@@ -53,6 +53,17 @@ def _path(value: Any) -> str:
         raise SplitError("a task cannot own .git files")
     if folded == ".agent/ipc" or folded.startswith(".agent/ipc/"):
         raise SplitError("a task cannot own JINX IPC files")
+    protected = (
+        ".agent/src/jinx",
+        ".agent/jinx.py",
+        ".agent/lessons.yaml",
+        ".agent/jinx.yaml",
+        ".agent/notices",
+        ".agent/.selfpatch",
+        ".claude/skills/jinx",
+    )
+    if any(folded == prefix or folded.startswith(prefix + "/") for prefix in protected):
+        raise SplitError("a task cannot own JINX framework or session-state files")
     return path
 
 
@@ -104,6 +115,8 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
         if not isinstance(owned, list):
             raise SplitError(f"{task_id}.files must be a list")
         normalized_files = [_path(value) for value in owned]
+        if not normalized_files:
+            raise SplitError(f"{task_id}.files must contain at least one project-relative path")
         if len(set(normalized_files)) != len(normalized_files):
             raise SplitError(f"{task_id}.files contains duplicate paths")
 

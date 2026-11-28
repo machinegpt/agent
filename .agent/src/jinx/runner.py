@@ -1757,6 +1757,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         user_msg = construct_round_prompt(
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
+            split_capable=(SESSION is not None and sessions.enabled()),
         )
         try:
             write_llm_request(
@@ -2064,6 +2065,7 @@ def _handle_llm_response(
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
+        split_capable=(SESSION is not None and sessions.enabled()),
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -2290,6 +2292,7 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
             rnd=rnd, min_rounds=min_rounds,
             state_dump=state_dump, missing_state=last_round_missing_state,
             adaptive=adaptive,
+            split_capable=False,
         )
         round_ledger["shown"] = min_rounds
         if pending_notes:

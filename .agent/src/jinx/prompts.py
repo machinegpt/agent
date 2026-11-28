@@ -948,6 +948,7 @@ Use 2-32 tasks, explicit project-relative files, and dependencies for ordered sh
 def construct_round_prompt(
     rnd: int, min_rounds: int, state_dump: str, missing_state: bool = False,
     lessons_text: str = "", adaptive: Optional[Dict[str, Any]] = None,
+    split_capable: bool = False,
 ) -> str:
     """Constructs the structured user prompt for a specific execution round in the cognitive loop.
 
@@ -977,7 +978,8 @@ def construct_round_prompt(
     sections = [f"{warning_prefix}{round_label}\nCURRENT STATE:\n{state_dump}"]
     if rnd == 1:
         sections.append(FIRST_ROUND_BRIEF)
-        sections.append(SPLIT_GUIDANCE)
+        if split_capable:
+            sections.append(SPLIT_GUIDANCE)
     notes = reasoning.render_notes(
         state_dump, REASONING_NOTES_HEADER, min_rounds=min_rounds, rnd=rnd,
     )

@@ -737,7 +737,14 @@ def _ensure_baseline() -> None:
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
     """Refuses a shell command that would wipe the other sessions' uncommitted work; None lets it through."""
     if ctx.split_task:
-        if not isinstance(script, str) or not _SAFE_SPLIT_SHELL.fullmatch(script.strip()):
+        if not isinstance(script, str):
+            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
+                    "use file_write for files assigned to this task.")
+        stripped = script.strip()
+        if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
+            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
+                    "use file_write for files assigned to this task.")
+        if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s)|-o(?:=|\s))", stripped):
             return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
                     "use file_write for files assigned to this task.")
     if not isinstance(script, str) or not _DESTRUCTIVE_GIT.search(script):
