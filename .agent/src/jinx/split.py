@@ -393,34 +393,65 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False) -> Optional[Dict[str, Any]]:
     """Build a host request from durable queue state; queue state remains authoritative."""
-    state = read_plan(office, parent_sid)
-    if state.get("status") != "active":
-        return None
-    plan, tasks = state.get("plan"), state.get("tasks")
-    if not isinstance(plan, dict) or not isinstance(tasks, dict):
-        raise SplitError("split state is incomplete")
-    completed = {task_id for task_id, item in tasks.items() if item.get("status") == "completed"}
-    ready = [task for task in ready_tasks(plan, completed)
-             if tasks.get(task["id"], {}).get("status") == "pending"]
-    running = [item for item in tasks.values() if item.get("status") == "running"]
-    slots = max(0, int(plan.get("max_workers", 1)) - len(running))
-    workers = min(slots, len(ready))
-    if not force and not workers and not running:
-        return None
-    return {
-        "type": "team",
-        "parent": parent_sid,
-        "workers": workers,
-        "worker_command": worker_command,
-        "resume_sessions": sorted({str(item["worker"]) for item in running if item.get("worker")}),
-        "plan": plan,
-        "status": task_status(state),
-        "instructions": (
-            "Start the requested number of worker sessions with worker_command, or resume the listed "
-            "sessions. Drive each child through its normal JINX file-IPC requests until it exits. "
-            "Return only after the current wave has finished; the parent queue records assignments and results."
-        ),
-    }
+    import contextlib
+    # Use the same queue lock as claim_next so closed worker recovery and handoff counts
+    # are published from one atomic view of the durable state.
+    with contextlib.ExitStack() as stack:
+        try:
+            parent = office.session(parent_sid)
+        except mail.MailError as exc:
+            raise SplitError(f"cannot open split parent: {exc}") from None
+        owner = parent
+        lock_name = _lock_name(office, parent_sid)
+        claim = owner.claim(lock_name)
+        if not claim.ok:
+            raise SplitBusy(f"split plan {parent_sid} is being updated by {claim.holder or 'another session'}")
+        stack.callback(owner.release, lock_name)
+
+        path = _queue_path(office, parent_sid)
+        state = _load(path)
+        if state.get("status") != "active":
+            return None
+        plan, tasks = state.get("plan"), state.get("tasks")
+        if not isinstance(plan, dict) or not isinstance(tasks, dict):
+            raise SplitError("split state is incomplete")
+
+        for item in tasks.values():
+            if item.get("status") != "running":
+                continue
+            old_sid = str(item.get("worker") or "")
+            card = office.card(old_sid) if old_sid else {}
+            if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
+                item.update(status="pending", worker="", started_at=None)
+        _refresh_status(state)
+        _save(office, path, state)
+
+        if state.get("status") != "active":
+            return None
+        completed = {task_id for task_id, item in tasks.items() if item.get("status") == "completed"}
+        ready = [task for task in ready_tasks(plan, completed)
+                 if tasks.get(task["id"], {}).get("status") == "pending"]
+        running = [item for item in tasks.values() if item.get("status") == "running"]
+        slots = max(0, int(plan.get("max_workers", 1)) - len(running))
+        workers = min(slots, len(ready))
+        if not force and not workers and not running:
+            return None
+        return {
+            "type": "team",
+            "parent": parent_sid,
+            "workers": workers,
+            "worker_command": worker_command,
+            "resume_sessions": sorted({str(item["worker"]) for item in running if item.get("worker")}),
+            "plan": plan,
+            "status": task_status(state),
+            "instructions": (
+                "Start the requested number of worker sessions with worker_command, or resume the listed "
+                "sessions. Drive each child through its normal JINX llm_generate and tool_calls file-IPC "
+                "requests until it exits. The split queue is authoritative: do not mark tasks completed, "
+                "failed or blocked from host output; only worker completion requests update queue state. "
+                "Return only after the current wave has finished."
+            ),
+        }
 
 
 def task_status(state: Mapping[str, Any]) -> Dict[str, str]:

@@ -1622,42 +1622,37 @@ def write_llm_request(
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     override = min_override if min_override is not None else carried.get("min_override")
 
-    # The notice describes what the MODEL was not shown, so it is measured against
-    # the send window; the persist window is deliberately larger.
-    messages = _request_messages(history)
-
-    # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
-    # notices folder (jinx.py). It is surfaced here because this is the one funnel every
-    # llm_generate request passes through. The files are removed as they are read, so the model
-    # sees each verdict once; a retry repeats the request it replaces, so it repeats the verdict
-    # too (kept in the run state below, which is rebuilt from explicit keys and so drops it again).
-    feedback = carried.get("self_patch_feedback") if retry else None
-    if not (isinstance(feedback, str) and feedback):
-        feedback = _take_notices()
-    if feedback:
-        messages.insert(0, {"role": "user", "content": feedback})
-
-    # Mail and the list of the other sessions, as one extra message at the END of the request:
-    # everything before it stays identical from request to request (so a prompt cache keeps
-    # working), and like the notices above it is never added to the history. A session that
-    # runs alone and has no mail gets nothing here, so the feature costs it no tokens. A retry
-    # repeats the digest of the request it replaces, because the mail it showed has already been
-    # filed as read.
-    mail_msg: Optional[Dict[str, Any]] = None
-    if SESSION is not None:
-        if retry and isinstance(carried.get("mail_digest"), dict):
-            mail_msg = carried["mail_digest"]
-        else:
-            mail_msg = sessions.digest_message(SESSION, round_start=(tool_depth == 0))
-        if mail_msg:
-            messages.append(mail_msg)
-
     request_payload = None
     waiting_state = "llm_generate"
     if SESSION is not None:
         request_payload = sessions.split_handoff(SESSION, force=force_team)
         if request_payload is not None:
             waiting_state = "team"
+
+    # The notice describes what the MODEL was not shown, so it is measured against
+    # the send window; the persist window is deliberately larger.
+    messages = _request_messages(history)
+
+    feedback = None
+    mail_msg = None
+    if request_payload is None:
+        # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
+        # notices folder. Only consume it for an llm_generate payload: a team handoff must not lose
+        # the verdict or acknowledge mail that was never shown to the model.
+        feedback = carried.get("self_patch_feedback") if retry else None
+        if not (isinstance(feedback, str) and feedback):
+            feedback = _take_notices()
+        if feedback:
+            messages.insert(0, {"role": "user", "content": feedback})
+
+        if SESSION is not None:
+            if retry and isinstance(carried.get("mail_digest"), dict):
+                mail_msg = carried["mail_digest"]
+            else:
+                mail_msg = sessions.digest_message(SESSION, round_start=(tool_depth == 0))
+            if mail_msg:
+                messages.append(mail_msg)
+
     if request_payload is None:
         request_payload = {
             "type": "llm_generate", "system": SYSTEM_PROMPT,

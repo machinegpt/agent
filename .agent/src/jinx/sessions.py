@@ -667,6 +667,17 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
         return None
     rel = project_rel(ctx, raw)
     if name == "file_write" and ctx.split_task:
+        if rel is not None:
+            outbox = ctx.outbox_rel
+            if (rel == outbox or rel.startswith(outbox + "/")) and rel.endswith(".yaml"):
+                return None
+        try:
+            plan = split.read_plan(ctx.office, ctx.split_team)
+            item = (plan.get("tasks") or {}).get(ctx.split_task)
+            if not isinstance(item, dict) or item.get("status") != "running" or item.get("worker") != ctx.sid:
+                return f"Split worker {ctx.split_task} no longer owns this running task."
+        except (OSError, mail.MailError, split.SplitError):
+            return f"Split worker {ctx.split_task} cannot verify ownership of this task."
         if rel is None or rel not in set(ctx.split_files):
             return (f"Split worker {ctx.split_task} may write only its assigned files: "
                     f"{', '.join(ctx.split_files) or '(none)'}.")
@@ -744,7 +755,7 @@ def screen_shell(ctx: Context, script: Any) -> Optional[str]:
         if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
             return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
                     "use file_write for files assigned to this task.")
-        if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s)|-o(?:=|\s))", stripped):
+        if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
             return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
                     "use file_write for files assigned to this task.")
     if not isinstance(script, str) or not _DESTRUCTIVE_GIT.search(script):
