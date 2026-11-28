@@ -47,6 +47,7 @@ Thumbs.db
 # --- Test Caches & Diagnostic Reports ---
 .pytest_cache/
 *.log
+/tests/
 
 # >>> JINX >>> (kept up to date by `jinx install`; write your own lines outside these markers)
 # --- JINX Runtime State ---

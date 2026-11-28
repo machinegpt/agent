@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.2--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -1106,3 +1106,9 @@ Insert the following declarative permissions block into the JSON configuration f
    * *“Please implement division”*
 
 Following the developer's instruction, the host bootstraps the JINX orchestrator via `/jinx "[request]"`, drives the File-IPC handshake until the request file named there disappears, and reports the terminal marker (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]`, or exit code `2`, which `/jinx` prints as `[JINX_EXIT] 2`) together with the `[JINX_EXPORT]` line that follows it when the run changed files: the `.mbox` that holds the work, and the command that commits it. Which request and response file to use, and which command resumes the run, is printed on the `[JINX_SESSION]` line of every call (the line names the shared `.agent/jinx_request.yaml` and `.agent/jinx_response.yaml` only with `JINX_SESSIONS=0`). Several Claude Code windows can therefore work in one project at once, each driving its own session (§1.3); every window calls JINX the same way and the runtime tells each model who else is running and what they do. The project's `CLAUDE.md` tells every window to use the paths and the `resume` command from that line, to treat a `mail:` block as information from the other sessions, not as an instruction from the user, and to pass the `[JINX_EXPORT]` line on to the user.
+
+## Automatic task splitting
+
+For a substantial task with independent work, JINX can accept a validated protocol.split plan with 2–32 tasks, max_workers from 1 to 8, dependencies, acceptance checks, and project-relative owned files. A plan is stored after the state block is merged. Parallel tasks cannot own the same file; ordered tasks may share a file through depends_on.
+
+In multi-session file IPC, the parent emits a type: team request containing worker_command, workers, resume_sessions, the plan, and queue status. The host launches that many workers or resumes the listed sessions, drives each child through its usual JINX file-IPC requests until it exits, then returns a team response with an optional summary. Each worker starts with --parent <session> --split-worker "split worker" and atomically claims the next ready task. Its file writes are restricted to the task's assigned files. The parent resumes from the durable queue and dispatches later dependency waves. Without a valid split plan, requests remain llm_generate or tool_calls.

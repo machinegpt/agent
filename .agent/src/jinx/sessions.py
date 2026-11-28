@@ -31,7 +31,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import export, identity, mail, scope, selfpatch, team
+import yaml
+
+from . import export, identity, mail, scope, selfpatch, split, team
 from .state import AGENT_DIR
 
 logger = logging.getLogger("jinx.sessions")
@@ -66,6 +68,10 @@ _DESTRUCTIVE_GIT = re.compile(
     r"|checkout\b[^;&|\n]*(?:\s-f\b|\s--force\b|\s(?:--\s+)?\.(?=\s|$|[;&|]))"
     r"|restore\b[^;&|\n]*\s\.(?=\s|$|[;&|])"
     r")"
+)
+_SAFE_SPLIT_SHELL = re.compile(
+    r"^(?:git\s+(?:status|diff|log|show)\b|rg\b|codegraph\s+explore\b|"
+    r"Get-Content\b|cat\b|type\b)[^;&|<>\x60$\r\n]*$", re.IGNORECASE
 )
 
 REFUSE_IPC_WRITE = (
@@ -145,6 +151,10 @@ class Context:
         self.others = 0                              # live sessions besides this one when this call began
         self.parent = ""                             # the session this run was started inside (scope.py), or ""
         self.depth = 0                               # how many runs deep it is nested
+        self.split_team = ""
+        self.split_task = ""
+        self.split_files: List[str] = []
+        self.split_assignment: Dict[str, Any] = {}
         self._round: Optional[mail.Round] = None
 
     @property
@@ -293,7 +303,7 @@ def _hold(ctx: Context, hold: Optional[contextlib.ExitStack]) -> None:
 
 def open_session(task: Optional[str], session_id: Optional[str], join: Optional[str] = None,
                  parent: Optional[str] = None, ambient: bool = False,
-                 hold: Optional[contextlib.ExitStack] = None) -> Context:
+                 hold: Optional[contextlib.ExitStack] = None, split_worker: bool = False) -> Context:
     """Finds or creates the session for this invocation.
 
     The launch command is the same for every agent. A task starts a new session (``join`` makes it a helper
@@ -310,6 +320,8 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
     Raises ``scope.Refused`` for a launch the scope rules do not allow, ``scope.Closed`` for the resume of a
     session that is closed and ``scope.Busy`` for one that another call is advancing.
     """
+    if split_worker and (not task or not parent or join):
+        raise SessionError("--split-worker needs a new task started with --parent.")
     try:
         office = _office()
     except (OSError, mail.MailError) as e:
@@ -335,6 +347,23 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
             ctx = Context(office, sess)
             _hold(ctx, hold)
             _seed(ctx, office)
+            if split_worker:
+                parent_sid = str(ctx.session.card().get("parent") or "")
+                if not parent_sid:
+                    ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
+                    raise SessionError("--split-worker requires a valid parent session.")
+                try:
+                    assignment = split.claim_next(office, parent_sid, ctx.session)
+                except split.SplitError as e:
+                    ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
+                    raise SessionError(f"Cannot claim a split task: {e}") from e
+                if assignment is None:
+                    ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
+                    raise SessionError("No ready split task is available for this worker.")
+                ctx.split_team = parent_sid
+                ctx.split_task = str(assignment["id"])
+                ctx.split_files = list(assignment["files"])
+                ctx.split_assignment = assignment
         else:
             fresh = False
             if session_id:
@@ -381,6 +410,11 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
     try:
         card = ctx.session.card()
         ctx.parent, ctx.depth = str(card.get("parent") or ""), scope.depth_of(card)
+        ctx.split_team = str(card.get("split_team") or "")
+        ctx.split_task = str(card.get("split_task") or "")
+        ctx.split_files = list(card.get("split_files") or [])
+        assignment = card.get("split_assignment")
+        ctx.split_assignment = dict(assignment) if isinstance(assignment, dict) else {}
         if not fresh:
             old, n = [str(t) for t in (card.get("who") or [])], int(card.get("who_n") or 0)
             tokens, seen = identity.refine(old, who, n)
@@ -632,6 +666,21 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
     if name not in ("file_read", "file_write") or not isinstance(raw, str) or not raw.strip():
         return None
     rel = project_rel(ctx, raw)
+    if name == "file_write" and ctx.split_task:
+        if rel is not None:
+            outbox = ctx.outbox_rel
+            if (rel == outbox or rel.startswith(outbox + "/")) and rel.endswith(".yaml"):
+                return None
+        try:
+            plan = split.read_plan(ctx.office, ctx.split_team)
+            item = (plan.get("tasks") or {}).get(ctx.split_task)
+            if not isinstance(item, dict) or item.get("status") != "running" or item.get("worker") != ctx.sid:
+                return f"Split worker {ctx.split_task} no longer owns this running task."
+        except (OSError, mail.MailError, split.SplitError):
+            return f"Split worker {ctx.split_task} cannot verify ownership of this task."
+        if rel is None or rel not in set(ctx.split_files):
+            return (f"Split worker {ctx.split_task} may write only its assigned files: "
+                    f"{', '.join(ctx.split_files) or '(none)'}.")
     if rel is None:
         return None                                   # outside the project: nobody else is coordinated there
     try:
@@ -698,6 +747,17 @@ def _ensure_baseline() -> None:
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
     """Refuses a shell command that would wipe the other sessions' uncommitted work; None lets it through."""
+    if ctx.split_task:
+        if not isinstance(script, str):
+            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
+                    "use file_write for files assigned to this task.")
+        stripped = script.strip()
+        if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
+            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
+                    "use file_write for files assigned to this task.")
+        if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
+            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
+                    "use file_write for files assigned to this task.")
     if not isinstance(script, str) or not _DESTRUCTIVE_GIT.search(script):
         return None
     try:
@@ -929,6 +989,46 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
 
 
 # ------------------------------------------------------------------------------ rounds and the end
+def _prepare_split_plan(ctx: Context) -> None:
+    """Validate and persist a model-declared split plan after its state block was merged."""
+    if ctx.split_task:
+        return
+    try:
+        raw_state = yaml.safe_load(ctx.manifest.read_text(encoding="utf-8")) or {}
+        protocol = raw_state.get("protocol") if isinstance(raw_state, dict) else None
+        raw_plan = protocol.get("split") if isinstance(protocol, dict) else None
+        if raw_plan is not None:
+            split.create_plan(ctx.office, ctx.session, raw_plan)
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as e:
+        note = f"Split plan was not dispatched: {e}"
+        if note not in ctx.pending_notes:
+            ctx.pending_notes.append(note)
+        logger.warning(note)
+
+
+def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, Any]]:
+    """Return the next durable host handoff for a parent session, if it has runnable split work."""
+    try:
+        command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
+        return split.handoff_request(ctx.office, ctx.sid, command, force=force)
+    except (OSError, ValueError, mail.MailError, split.SplitError) as e:
+        logger.warning("Could not prepare split handoff for %s: %s", ctx.sid, e)
+        return None
+
+
+def split_status(ctx: Context) -> str:
+    """A short parent-visible report from the durable worker queue."""
+    try:
+        state = split.read_plan(ctx.office, ctx.sid)
+        tasks = state.get("tasks") if isinstance(state, dict) else {}
+        lines = [f"{task_id}: {item.get('status')} — {str(item.get('result') or '')[:500]}"
+                 for task_id, item in (tasks or {}).items() if isinstance(item, dict)]
+        return "Split worker results:\n" + ("\n".join(lines) if lines else "no task results recorded")
+    except (OSError, ValueError, mail.MailError, split.SplitError) as e:
+        logger.warning("Could not read split status for %s: %s", ctx.sid, e)
+        return f"Split worker status is unavailable: {e}"
+
+
 def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[str, Any]] = None) -> Optional[Path]:
     """The model's round ended: record it as rounds/NNNN.mbox + NNNN.yaml, release the file leases, update the card.
 
@@ -945,6 +1045,7 @@ def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[s
             ctx.session.release_all()
         except OSError:
             pass
+    _prepare_split_plan(ctx)
     _publish_round(ctx, rnd, summary)
     return out
 
@@ -979,6 +1080,13 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
     A completed run that changed files also has its rounds collected into one .mbox and .yaml
     (export.py). What comes back is the ``[JINX_EXPORT]`` line for the editor to pass on, or "".
     """
+    if ctx.split_team and ctx.split_task:
+        try:
+            result = str((ctx.session.card().get("doing") or status)[:1000])
+            split.complete_task(ctx.office, ctx.split_team, ctx.session, ctx.split_task, result,
+                                failed=(not completed or status != "exit"))
+        except (OSError, ValueError, mail.MailError, split.SplitError) as e:
+            logger.warning("Could not record split task %s completion: %s", ctx.split_task, e)
     try:
         for item in ctx.session.flush_outbox():     # drafts written in the last round still go out
             _note_outbox(ctx, *item)

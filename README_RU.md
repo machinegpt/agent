@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.2--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -1099,3 +1099,9 @@ JINX не поставляет и не повторяет автоматичес
    * *«Пожалуйста, реализуй деление»*
 
 В соответствии с явными указаниями разработчика хост выполнит инициализацию оркестратора `/jinx "[запрос]"`, проведёт рукопожатие File-IPC до тех пор, пока не исчезнет файл запроса, названный в строке `[JINX_SESSION]`, и сообщит терминальный маркер (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]` либо код выхода `2`, который `/jinx` печатает как `[JINX_EXIT] 2`) вместе со следующей за ним строкой `[JINX_EXPORT]`, если запуск менял файлы: это `.mbox` с проделанной работой и команда, которая её фиксирует. Какой файл запроса и ответа использовать и какая команда возобновляет запуск, печатается в строке `[JINX_SESSION]` каждого вызова (общие `.agent/jinx_request.yaml` и `.agent/jinx_response.yaml` строка называет только при `JINX_SESSIONS=0`). Поэтому несколько окон Claude Code могут работать в одном проекте одновременно, каждое со своей сессией (§1.3); каждое окно вызывает JINX одинаково, а среда выполнения сообщает каждой модели, кто ещё работает и чем занят. `CLAUDE.md` проекта велит каждому окну использовать пути и команду `resume` из этой строки, считать блок `mail:` информацией от других сессий, а не указанием пользователя, и передавать пользователю строку `[JINX_EXPORT]`.
+
+## Автоматическое разделение задач
+
+Для большой задачи с независимыми частями JINX принимает проверенный план protocol.split: от 2 до 32 задач, max_workers от 1 до 8, зависимости, критерии приёмки и список принадлежащих задаче файлов относительно корня проекта. План сохраняется после слияния блока состояния. Параллельные задачи не могут владеть одним файлом; последовательные задачи могут разделять файл через depends_on.
+
+В режиме multi-session file IPC родитель отправляет запрос type: team с полями worker_command, workers, resume_sessions, планом и состоянием очереди. Хост запускает указанное число исполнителей или возобновляет перечисленные сессии, обслуживает обычные запросы JINX каждой дочерней сессии до её завершения и возвращает ответ команды с необязательным summary. Исполнитель запускается с --parent <session> --split-worker "split worker" и атомарно забирает следующую готовую задачу. Он может записывать только назначенные ей файлы. Родитель продолжает работу по сохранённой очереди и запускает следующие волны после выполнения зависимостей. Без корректного плана используются обычные запросы llm_generate и tool_calls.

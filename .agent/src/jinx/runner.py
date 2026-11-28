@@ -652,10 +652,29 @@ def _discard_sizing(jinx: Dict[str, Any]) -> None:
 
 def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     """Initializes a fresh task session in the JINX state."""
+    assignment: Dict[str, Any] = {}
+    if SESSION is not None:
+        try:
+            card = SESSION.session.card()
+            raw_assignment = card.get("split_assignment")
+            if isinstance(raw_assignment, dict):
+                assignment = raw_assignment
+        except (OSError, ValueError):
+            assignment = {}
+    facts: List[str] = []
+    if assignment:
+        task = f"Split task {assignment.get('id')}: {assignment.get('description')}"
+        context = str(assignment.get("context") or "").strip()
+        acceptance = assignment.get("acceptance") if isinstance(assignment.get("acceptance"), list) else []
+        files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
+        if context:
+            facts.append(f"Task context: {context}")
+        facts.extend(f"Acceptance criterion: {item}" for item in acceptance if isinstance(item, str))
+        facts.append("Permitted write files: " + (", ".join(str(path) for path in files) or "(none)"))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
     jinx["state"].update({
-        "task": task, "facts": [], "scores": [], "debt": [],
+        "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False
     })
     _discard_sizing(jinx)
@@ -1568,7 +1587,8 @@ def _update_tool_result_cache(
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
-        min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None
+        min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None,
+        force_team: bool = False
     ) -> None:
     """Writes the current prompt/history state and requests LLM generation.
 
@@ -1602,42 +1622,44 @@ def write_llm_request(
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     override = min_override if min_override is not None else carried.get("min_override")
 
+    request_payload = None
+    waiting_state = "llm_generate"
+    if SESSION is not None:
+        request_payload = sessions.split_handoff(SESSION, force=force_team)
+        if request_payload is not None:
+            waiting_state = "team"
+
     # The notice describes what the MODEL was not shown, so it is measured against
     # the send window; the persist window is deliberately larger.
     messages = _request_messages(history)
 
-    # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
-    # notices folder (jinx.py). It is surfaced here because this is the one funnel every
-    # llm_generate request passes through. The files are removed as they are read, so the model
-    # sees each verdict once; a retry repeats the request it replaces, so it repeats the verdict
-    # too (kept in the run state below, which is rebuilt from explicit keys and so drops it again).
-    feedback = carried.get("self_patch_feedback") if retry else None
-    if not (isinstance(feedback, str) and feedback):
-        feedback = _take_notices()
-    if feedback:
-        messages.insert(0, {"role": "user", "content": feedback})
+    feedback = None
+    mail_msg = None
+    if request_payload is None:
+        # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
+        # notices folder. Only consume it for an llm_generate payload: a team handoff must not lose
+        # the verdict or acknowledge mail that was never shown to the model.
+        feedback = carried.get("self_patch_feedback") if retry else None
+        if not (isinstance(feedback, str) and feedback):
+            feedback = _take_notices()
+        if feedback:
+            messages.insert(0, {"role": "user", "content": feedback})
 
-    # Mail and the list of the other sessions, as one extra message at the END of the request:
-    # everything before it stays identical from request to request (so a prompt cache keeps
-    # working), and like the notices above it is never added to the history. A session that
-    # runs alone and has no mail gets nothing here, so the feature costs it no tokens. A retry
-    # repeats the digest of the request it replaces, because the mail it showed has already been
-    # filed as read.
-    mail_msg: Optional[Dict[str, Any]] = None
-    if SESSION is not None:
-        if retry and isinstance(carried.get("mail_digest"), dict):
-            mail_msg = carried["mail_digest"]
-        else:
-            mail_msg = sessions.digest_message(SESSION, round_start=(tool_depth == 0))
-        if mail_msg:
-            messages.append(mail_msg)
+        if SESSION is not None:
+            if retry and isinstance(carried.get("mail_digest"), dict):
+                mail_msg = carried["mail_digest"]
+            else:
+                mail_msg = sessions.digest_message(SESSION, round_start=(tool_depth == 0))
+            if mail_msg:
+                messages.append(mail_msg)
 
-    request_payload = {
-        "type": "llm_generate", "system": SYSTEM_PROMPT,
-        "messages": messages, "tools": tool_schema(),
-        "processed_tool_use_ids": processed_ids,
-        "tool_result_cache": result_cache, "retry": bool(retry)
-    }
+    if request_payload is None:
+        request_payload = {
+            "type": "llm_generate", "system": SYSTEM_PROMPT,
+            "messages": messages, "tools": tool_schema(),
+            "processed_tool_use_ids": processed_ids,
+            "tool_result_cache": result_cache, "retry": bool(retry)
+        }
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
@@ -1645,7 +1667,7 @@ def write_llm_request(
 
     run_state = {
         "rnd": rnd, "tool_depth": tool_depth, "history": _persist_window(history),
-        "waiting_for": "llm_generate", "min_rounds": min_rounds,
+        "waiting_for": waiting_state, "min_rounds": min_rounds,
         "processed_tool_use_ids": processed_ids,
         "tool_result_cache": result_cache,
         # Carried, not recomputed: this function rebuilds the run state from an
@@ -1675,10 +1697,11 @@ def write_llm_request(
     # Only now is the digest in front of the editor: file the mail it showed as read. A crash
     # before this line means the same mail is shown again, never that it is lost.
     if SESSION is not None:
-        sessions.mark_waiting(SESSION, "llm_generate")
+        sessions.mark_waiting(SESSION, waiting_state)
         sessions.commit_digest(SESSION)
 
-    print(f"[JINX_WAITING] Requesting LLM completion for Round {rnd}...", flush=True)
+    waiting_label = "team handoff" if waiting_state == "team" else "LLM completion"
+    print(f"[JINX_WAITING] Requesting {waiting_label} for Round {rnd}...", flush=True)
 
 
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
@@ -1729,6 +1752,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         user_msg = construct_round_prompt(
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
+            split_capable=(SESSION is not None and sessions.enabled()),
         )
         try:
             write_llm_request(
@@ -1778,7 +1802,8 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 if tool_calls:
                     _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
                     return
-            write_llm_request(history, rnd, tool_depth, min_rounds, retry=True)
+            write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
+                              force_team=(waiting_for == "team"))
             return
         logger.error("Awaiting editor response at %s", RESPONSE_PATH)
         sys.exit(1)
@@ -1805,6 +1830,13 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 _handle_tool_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
                 logger.error("IPC failure while handling tool response: %s", e, exc_info=True)
+                clean_up_ipc_files()
+                sys.exit(1)
+        elif waiting_for == "team":
+            try:
+                _handle_team_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
+            except (IPCError, OSError, JinxError) as e:
+                logger.error("IPC failure while handling team response: %s", e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         else:
@@ -2028,6 +2060,7 @@ def _handle_llm_response(
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
+        split_capable=(SESSION is not None and sessions.enabled()),
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -2041,6 +2074,18 @@ def _handle_llm_response(
         logger.error("IPC failure while writing next LLM request: %s", e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
+
+
+def _handle_team_response(
+    response_data: Dict[str, Any], history: List[Dict[str, Any]],
+    rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any]
+) -> None:
+    """Accept a host team handoff response and continue from the durable queue state."""
+    summary = sessions.split_status(SESSION) if SESSION is not None else "Split worker results are unavailable."
+    if isinstance(response_data, dict) and response_data.get("summary"):
+        summary += "\nHost summary: " + str(response_data["summary"])[:2000]
+    history.append({"role": "user", "content": summary})
+    write_llm_request(history, rnd, tool_depth, min_rounds, rounds=_ledger_of(run_state))
 
 
 def _handle_tool_response(
@@ -2242,6 +2287,7 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
             rnd=rnd, min_rounds=min_rounds,
             state_dump=state_dump, missing_state=last_round_missing_state,
             adaptive=adaptive,
+            split_capable=False,
         )
         round_ledger["shown"] = min_rounds
         if pending_notes:

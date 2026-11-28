@@ -82,6 +82,8 @@ def main() -> None:
              "finds that out by itself when it can (JINX_PARENT in the environment does the same); this says it "
              "when it cannot. A run inside a run is bounded in depth and number, and is closed with its parent."
     )
+    parser.add_argument("--split-worker", action="store_true",
+                        help="Claim the next ready task from the --parent session's validated split plan.")
     parser.add_argument(
         "--close",
         nargs="*",
@@ -121,6 +123,9 @@ def main() -> None:
         if value and not (args.ipc == "file" and sessions.enabled()):
             logger.error("%s needs several-session mode: file IPC, with JINX_SESSIONS not set to 0.", option)
             sys.exit(1)
+    if args.split_worker and (not args.parent or not task_str or args.join or args.ipc != "file" or not sessions.enabled()):
+        logger.error("--split-worker needs a task, --parent, and multi-session file IPC.")
+        sys.exit(1)
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
     with contextlib.ExitStack() as stack:
@@ -132,7 +137,7 @@ def main() -> None:
                 ctx = sessions.open_session(
                     task_str or None, args.session or os.environ.get("JINX_SESSION") or None, join=args.join,
                     parent=args.parent, ambient=not args.session and bool(os.environ.get("JINX_SESSION")),
-                    hold=stack)
+                    hold=stack, split_worker=args.split_worker)
             except scope.Refused as e:
                 print(f"[JINX_REFUSED] {e}", flush=True)         # no [JINX_SESSION] line: no run was started
                 sys.exit(3)
