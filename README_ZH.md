@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.2--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -1093,3 +1093,9 @@ JINX 架构规范将运行时部署定义为核心组件，内嵌于官方 **Ant
    * *“请实现除法功能”*
 
 在收到开发者明确指示后，宿主会通过 `/jinx "[请求]"` 引导编排器，持续驱动 File-IPC 握手直至 `[JINX_SESSION]` 行所指的请求文件消失，并报告最终的终止标记（`[JINX_COMPLETE]`、`[JINX_DEADLOCK]`，或退出码 `2`，`/jinx` 会把它打印为 `[JINX_EXIT] 2`），以及在运行改动了文件时紧随其后的 `[JINX_EXPORT]` 行：即装有这次工作的 `.mbox`，以及提交它的命令。每次调用的 `[JINX_SESSION]` 行都会打印要使用哪个请求文件和响应文件，以及哪条命令恢复运行（只有在 `JINX_SESSIONS=0` 时，该行才指向共享的 `.agent/jinx_request.yaml` 与 `.agent/jinx_response.yaml`）。因此多个 Claude Code 窗口可以同时在同一个项目中工作，各自驱动自己的会话（§1.3）；每个窗口都以同样的方式调用 JINX，运行时会告诉每个模型还有谁在运行、在做什么。项目的 `CLAUDE.md` 要求每个窗口使用该行中的路径和 `resume` 命令，把 `mail:` 块视为来自其他会话的信息而非用户指令，并把 `[JINX_EXPORT]` 行转告用户。
+
+## 自动拆分任务
+
+对于包含独立部分的大型任务，JINX 可接受经过验证的 protocol.split 计划：2–32 个任务，max_workers 为 1–8，并包含依赖关系、验收条件和相对于项目根目录的文件归属。状态块合并后会保存计划。并行任务不能同时拥有同一文件；有依赖顺序的任务可以通过 depends_on 共享文件。
+
+在多会话文件 IPC 模式下，父会话会发送 type: team 请求，其中包含 worker_command、workers、resume_sessions、计划和队列状态。宿主按数量启动工作会话或恢复列出的会话，逐一处理子会话的常规 JINX 文件 IPC 请求，直到子会话退出，然后返回可带 summary 的团队响应。工作会话使用 --parent <session> --split-worker "split worker" 启动，并原子领取下一项就绪任务。它只能写入任务分配的文件。父会话根据持久化队列继续处理，并在依赖完成后调度下一批任务。没有有效拆分计划时，仍使用常规的 llm_generate 或 tool_calls 请求。

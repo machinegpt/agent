@@ -652,10 +652,29 @@ def _discard_sizing(jinx: Dict[str, Any]) -> None:
 
 def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     """Initializes a fresh task session in the JINX state."""
+    assignment: Dict[str, Any] = {}
+    if SESSION is not None:
+        try:
+            card = SESSION.session.card()
+            raw_assignment = card.get("split_assignment")
+            if isinstance(raw_assignment, dict):
+                assignment = raw_assignment
+        except (OSError, ValueError):
+            assignment = {}
+    facts: List[str] = []
+    if assignment:
+        task = f"Split task {assignment.get('id')}: {assignment.get('description')}"
+        context = str(assignment.get("context") or "").strip()
+        acceptance = assignment.get("acceptance") if isinstance(assignment.get("acceptance"), list) else []
+        files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
+        if context:
+            facts.append(f"Task context: {context}")
+        facts.extend(f"Acceptance criterion: {item}" for item in acceptance if isinstance(item, str))
+        facts.append("Permitted write files: " + (", ".join(str(path) for path in files) or "(none)"))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
     jinx["state"].update({
-        "task": task, "facts": [], "scores": [], "debt": [],
+        "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False
     })
     _discard_sizing(jinx)
@@ -1568,7 +1587,8 @@ def _update_tool_result_cache(
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
-        min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None
+        min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None,
+        force_team: bool = False
     ) -> None:
     """Writes the current prompt/history state and requests LLM generation.
 
@@ -1632,12 +1652,19 @@ def write_llm_request(
         if mail_msg:
             messages.append(mail_msg)
 
-    request_payload = {
-        "type": "llm_generate", "system": SYSTEM_PROMPT,
-        "messages": messages, "tools": tool_schema(),
-        "processed_tool_use_ids": processed_ids,
-        "tool_result_cache": result_cache, "retry": bool(retry)
-    }
+    request_payload = None
+    waiting_state = "llm_generate"
+    if SESSION is not None:
+        request_payload = sessions.split_handoff(SESSION, force=force_team)
+        if request_payload is not None:
+            waiting_state = "team"
+    if request_payload is None:
+        request_payload = {
+            "type": "llm_generate", "system": SYSTEM_PROMPT,
+            "messages": messages, "tools": tool_schema(),
+            "processed_tool_use_ids": processed_ids,
+            "tool_result_cache": result_cache, "retry": bool(retry)
+        }
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
@@ -1645,7 +1672,7 @@ def write_llm_request(
 
     run_state = {
         "rnd": rnd, "tool_depth": tool_depth, "history": _persist_window(history),
-        "waiting_for": "llm_generate", "min_rounds": min_rounds,
+        "waiting_for": waiting_state, "min_rounds": min_rounds,
         "processed_tool_use_ids": processed_ids,
         "tool_result_cache": result_cache,
         # Carried, not recomputed: this function rebuilds the run state from an
@@ -1675,10 +1702,11 @@ def write_llm_request(
     # Only now is the digest in front of the editor: file the mail it showed as read. A crash
     # before this line means the same mail is shown again, never that it is lost.
     if SESSION is not None:
-        sessions.mark_waiting(SESSION, "llm_generate")
+        sessions.mark_waiting(SESSION, waiting_state)
         sessions.commit_digest(SESSION)
 
-    print(f"[JINX_WAITING] Requesting LLM completion for Round {rnd}...", flush=True)
+    waiting_label = "team handoff" if waiting_state == "team" else "LLM completion"
+    print(f"[JINX_WAITING] Requesting {waiting_label} for Round {rnd}...", flush=True)
 
 
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
@@ -1778,7 +1806,8 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 if tool_calls:
                     _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
                     return
-            write_llm_request(history, rnd, tool_depth, min_rounds, retry=True)
+            write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
+                              force_team=(waiting_for == "team"))
             return
         logger.error("Awaiting editor response at %s", RESPONSE_PATH)
         sys.exit(1)
@@ -1805,6 +1834,13 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 _handle_tool_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
                 logger.error("IPC failure while handling tool response: %s", e, exc_info=True)
+                clean_up_ipc_files()
+                sys.exit(1)
+        elif waiting_for == "team":
+            try:
+                _handle_team_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
+            except (IPCError, OSError, JinxError) as e:
+                logger.error("IPC failure while handling team response: %s", e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         else:
@@ -2041,6 +2077,18 @@ def _handle_llm_response(
         logger.error("IPC failure while writing next LLM request: %s", e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
+
+
+def _handle_team_response(
+    response_data: Dict[str, Any], history: List[Dict[str, Any]],
+    rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any]
+) -> None:
+    """Accept a host team handoff response and continue from the durable queue state."""
+    summary = sessions.split_status(SESSION) if SESSION is not None else "Split worker results are unavailable."
+    if isinstance(response_data, dict) and response_data.get("summary"):
+        summary += "\nHost summary: " + str(response_data["summary"])[:2000]
+    history.append({"role": "user", "content": summary})
+    write_llm_request(history, rnd, tool_depth, min_rounds, rounds=_ledger_of(run_state))
 
 
 def _handle_tool_response(

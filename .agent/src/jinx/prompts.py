@@ -926,6 +926,25 @@ def assemble_notes(header: str, parts: List[str], max_chars: int) -> str:
     return "%s\n%s" % (header, "\n".join(kept))
 
 
+SPLIT_GUIDANCE = """For a substantial task with at least two independent work units, you may add a validated plan under protocol.split in the state block:
+  split:
+    version: 1
+    max_workers: 2
+    tasks:
+      - id: api
+        description: Implement the API behavior
+        acceptance: [API behavior is verified]
+        depends_on: []
+        files: [src/api.py]
+        context: Relevant constraints and interfaces
+      - id: docs
+        description: Document the API behavior
+        acceptance: [Documentation matches the implementation]
+        depends_on: []
+        files: [README.md]
+Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning."""
+
+
 def construct_round_prompt(
     rnd: int, min_rounds: int, state_dump: str, missing_state: bool = False,
     lessons_text: str = "", adaptive: Optional[Dict[str, Any]] = None,
@@ -958,6 +977,7 @@ def construct_round_prompt(
     sections = [f"{warning_prefix}{round_label}\nCURRENT STATE:\n{state_dump}"]
     if rnd == 1:
         sections.append(FIRST_ROUND_BRIEF)
+        sections.append(SPLIT_GUIDANCE)
     notes = reasoning.render_notes(
         state_dump, REASONING_NOTES_HEADER, min_rounds=min_rounds, rnd=rnd,
     )
