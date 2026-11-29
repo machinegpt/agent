@@ -246,6 +246,11 @@ def install_skills(root: Path, files: Dict[str, bytes], known: Dict[str, str], f
             record[rel] = want
         elif rel in known:
             record[rel] = known[rel]
+        release_copy = root / AGENT_DIR / _new_name(rel)
+        if status == "kept":
+            _write(release_copy, data)
+        elif release_copy.exists():
+            release_copy.unlink()
         done.append((status, rel + (f" ({note})" if note else "")))
     for rel, old in sorted(known.items()):             # a skill file of an earlier release, not part of this one
         if not _is_support_skill(rel) or rel in files:
@@ -313,6 +318,8 @@ def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
     # anything is done with it.
     out["files"] = {rel: digest_ for rel, digest_ in out["files"].items()
                     if _stays_under_agent(rel) and _real_inside(agent, rel)}
+    out["blocks"] = {rel: digest_ for rel, digest_ in out["blocks"].items()
+                     if _stays_under_agent(rel)}
     return out
 
 
@@ -539,6 +546,7 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
     files: Dict[str, str] = {}
     blocks: Dict[str, str] = {}
     progress: Dict[str, str] = {}
+    skill_progress: Dict[str, str] = {}
     own_tree, written = True, False             # a manifest is kept only where the runtime is written (not in JINX's own tree)
     try:
         known = _load_manifest(agent)
@@ -622,7 +630,10 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
                     f"{AGENT_DIR}/{new_name}" + ("" if force else " (`jinx install --force` replaces it)"))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
-        done_skills, blocks = install_skills(root, release_skills(kit), blocks, force)
+        done_skills, skill_progress = install_skills(root, release_skills(kit), blocks, force, skill_progress)
+        for rel in [rel for rel in blocks if _is_support_skill(rel)]:
+            del blocks[rel]
+        blocks.update(skill_progress)
         skill_tally: Dict[str, int] = {}
         for status, _rel in done_skills:
             skill_tally[status] = skill_tally.get(status, 0) + 1
@@ -636,6 +647,7 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
     except (OSError, InstallError) as e:
         if written:                                     # what was written before the failure is on record, as far as it got
             try:
+                blocks.update(skill_progress)
                 _save_manifest(agent, kit.version, files, blocks)
             except OSError:
                 pass
