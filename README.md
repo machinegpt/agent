@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.4--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -723,6 +723,8 @@ The JINX runtime is comprised of the following Python components located in `.ag
 
 ### Runtime Environment Variables
 
+**Skill ladder and token economy.** Opt-in skill ladders keep the existing exit plateau/adaptive/deadlock rules intact: once a score contains a skill rung, exit waits for the latest sent skill to begin with closing `none`, or for `JINX_LADDER_CAP` (default `12`) to stop the wait. Missing or later omitted skill fields do not reopen or close the ladder. The request window also compacts older round prompts, truncates older tool output, and abridges old score entries.
+
 | Variable | Default | Applies to | Purpose |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(auto)* | both | Explicit path to `JINX.yaml` |
@@ -732,6 +734,10 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | `--ipc file` | Seconds before an unanswered run is considered stale |
 | `JINX_HISTORY_WINDOW` | `6` | both | Messages shipped in each `llm_generate` request |
 | `JINX_HISTORY_PERSIST_WINDOW` | `8` | both | Messages retained in `jinx_run_state.yaml` |
+| `JINX_LADDER_CAP` | `12` | both | Sent skill-rung cap before the ladder stop is reached |
+| `JINX_TEXT_ITEM_CHARS` | `400` | both | Max characters per `facts`, `debt`, or `open` item |
+| `JINX_SKILL_CHARS` | `200` | both | Max characters per sent `skill` line |
+| `JINX_HISTORY_RESULT_CHARS` | `800` | both | Head/tail budget for older tool-output strings |
 | `JINX_FACTS_CAP` | `60` | both | Max `facts` entries kept; oldest dropped first |
 | `JINX_KEEP_IPC_ON_SIGNAL` | *(unset)* | both | Set to `1` to keep IPC files on Ctrl+C for inspection |
 | `JINX_TOOL_RESULT_CACHE_CAP` | `64` | both | Max memoized tool results kept; oldest evicted |

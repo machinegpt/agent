@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.4--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -711,6 +711,8 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 
 ### 运行时环境变量
 
+**技能阶梯与令牌节省。** 仅发送 `skill` 后技能阶梯才启用：退出会等待最新已发送技能以 `none` 关闭，或达到 `JINX_LADDER_CAP`（默认 `12`）。省略后续 `skill` 字段不会改变阶梯状态。请求历史会缩短旧轮次提示和工具输出，并压缩较早的评分记录。
+
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(自动)* | 两者 | `JINX.yaml` 的显式路径 |
@@ -731,6 +733,10 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_IPC_DIR` | `.agent/ipc` | `--ipc file` | 办公目录：会话与租约 |
 | `JINX_PROJECT_ROOT` | *`.agent/` 的父目录* | `--ipc file` | 租约和轮次文件中的路径所相对的项目根目录；`--export` 用来检查序列的仓库 |
 | `JINX_MAIL_PURE_YAML` | *(未设置)* | `--ipc file` | 任意值都会让邮件层使用 PyYAML 的纯 Python 解析器，而不是 libyaml |
+| `JINX_LADDER_CAP` | `12` | 两者 | 等待关闭前允许发送的 skill 阶梯行数上限 |
+| `JINX_TEXT_ITEM_CHARS` | `400` | 两者 | `facts`、`debt` 或 `open` 单条记录的最大字符数 |
+| `JINX_SKILL_CHARS` | `200` | 两者 | 单条 `skill` 行的最大字符数 |
+| `JINX_HISTORY_RESULT_CHARS` | `800` | 两者 | 旧工具输出保留的首尾字符预算 |
 
 ---
 

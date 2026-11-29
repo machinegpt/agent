@@ -69,7 +69,7 @@ from . import reasoning
 SYSTEM_PROMPT: str = """You are JINX: an evidence-driven loop inside an editor CLI. Use the editor's own tools, skills and project instructions.
 
 SKILLS
-Every task enters through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`) and leaves through `skill-creator` (before `exit_ready: true`: a repeatable procedure that worked becomes a skill, a skill that misled is corrected; otherwise `facts` gets `no skill: <why>`). A skill the editor lacks: note it in `facts`, go on.
+Enter through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`). Then climb one rung per round: audit the deliverable against each phrase of `task`, not only your keys; name the largest gap left; write ONE new skill for that class of gap with `skill-creator` (correct an earlier skill only if it misled; fold one the new skill makes redundant into it); follow it this round; record `skill: <name> - <gap it closes>`. What a skill holds leaves `facts`. The ladder ends when a fresh check of every phrase of `task` finds no gap: `skill: none - <what you checked>`. A skill the editor lacks: note it in `facts`, go on.
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
@@ -84,7 +84,7 @@ End every round with exactly one final ```yaml block. Validation is all-or-nothi
 - Always send `exit_ready` and `deadlock`.
 
 EXIT
-`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or a blocker only the user can remove (put it in `open`).
+`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or a blocker only the user can remove (put it in `open`).
 
 LESSONS
 `lessons` = cross-run playbook, not a task log; additive, send only new ones, and only when evidence says it helps another task; brief evidence, no task-specific paths or status. `skill`: `When <trigger>: <ordered procedure or skill name>; verify <signal>.` `rule`: durable constraint. `antipattern`: proven failure.
@@ -117,6 +117,7 @@ state:
       <name>: <true|false>
     pass_count: <int, number of true requirements>
     all_pass: <bool, true only if every requirement is true>
+    skill: <skill-name> - <gap it closes, or "none - what the audit checked">
   debt:
   - <shortcut taken; [] if none>
   open:
@@ -135,10 +136,11 @@ state:
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 `task` in CURRENT STATE is the authoritative request. Before acting:
 1. `find-skills` for it; the skills you apply go in `facts`.
-2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable.
+2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`.
 3. Put the scope, constraints, paths and proof commands you find in `facts`.
-4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for code changes and risky or multi-part work. The label shows a default until you do; afterwards it only rises.
-5. Number this score entry `round: 1`.
+4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for code changes and risky or multi-part work, 6–10 for project or vaguely worded goals. The label shows a default until you do; afterwards it only rises.
+5. Rung 1: skill for building + proving the deliverable via `skill-creator` → `skill: <name> - <what it covers>`; for a simple question / one-step change → `skill: none - <why>`.
+6. Number this score entry `round: 1`.
 """
 
 # ==============================================================================
@@ -313,6 +315,10 @@ DEADLOCK_REFUSED: str = (
 # Spliced into an oversized string of a past tool call when the history window is
 # re-sent, so the model sees how much was left out instead of a silent cut.
 HISTORY_INPUT_TRUNCATED: str = " ...[%d more chars omitted from history]"
+HISTORY_RESULT_TRUNCATED: str = "\n...[%d chars of an earlier round's output omitted; re-run to see it]...\n"
+ELIDED_ROUND_PROMPT: str = "[the prompt of ROUND %d was elided: the ROUND %d prompt below carries the current state and notes]"
+TEXT_ITEM_TRUNCATED: str = " ...[+%d chars cut: one line per entry]"
+SCORES_ABRIDGED_MARK: str = "# entries before the newest %d are shown abridged and are read-only: send only this round's entry"
 
 REASONING_NOTES_HEADER: str = (
     "ACTIONABLE NOTES (derived from recorded score history):"
@@ -603,6 +609,42 @@ def exit_blocker_evidence(count: int) -> str:
 def exit_blocker_not_all_pass() -> str:
     """The exit blocker of a run whose latest recorded round is not all_pass."""
     return "the latest recorded round is not all_pass"
+
+
+def exit_blocker_rung_open(rung: str) -> str:
+    return (
+        "the skill ladder is open (latest rung '%s'): a round whose fresh check of every phrase of"
+        " `task` finds no gap ends it with `skill: none - <what you checked>`"
+        % rung
+    )
+
+
+def note_skill_ladder(
+    rung: int,
+    climbed: List[str],
+    hidden: int = 0,
+    facts: Optional[Tuple[int, int]] = None,
+    budget: Tuple[int, int] = (24, 2400),
+) -> str:
+    head = "SKILL LADDER — rung %d." % rung
+    if climbed:
+        head += " Climbed: %s%s." % (
+            ", ".join(climbed),
+            " (+%d earlier)" % hidden if hidden else "",
+        )
+    body = (
+        "Audit the deliverable against each phrase of `task`, not only the keys; "
+        "name the largest gap left; write ONE new skill for that class of gap with "
+        "`skill-creator`, follow it now and record `skill: <name> - <gap it closes>`. "
+        "A fresh check of every phrase that finds no gap: "
+        "`skill: none - <what you checked>`."
+    )
+    if facts:
+        body += (
+            " `facts` is %d entries / %d chars (budget %d / %d): send it whole and shorter."
+            % (facts[0], facts[1], budget[0], budget[1])
+        )
+    return "%s %s" % (head, body)
 
 
 def exit_blocker_plateau(last3: int, prior_best: int) -> str:
@@ -975,11 +1017,15 @@ def construct_round_prompt(
     """
     warning_prefix = MISSING_STATE_WARNING if missing_state else ""
     round_label = f"ROUND {rnd} (at least {min_rounds} rounds required before exit is considered)"
-    sections = [f"{warning_prefix}{round_label}\nCURRENT STATE:\n{state_dump}"]
+    compact_state = reasoning.compact_dump(state_dump)
+    sections = [f"{warning_prefix}{round_label}\nCURRENT STATE:\n{compact_state}"]
     if rnd == 1:
         sections.append(FIRST_ROUND_BRIEF)
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
+    ladder = reasoning.render_skill_ladder(state_dump, rnd)
+    if ladder:
+        sections.append(ladder)
     notes = reasoning.render_notes(
         state_dump, REASONING_NOTES_HEADER, min_rounds=min_rounds, rnd=rnd,
     )

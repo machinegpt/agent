@@ -47,6 +47,7 @@ Thumbs.db
 # --- Test Caches & Diagnostic Reports ---
 .pytest_cache/
 *.log
+.agent/tests/
 /tests/
 
 # >>> JINX >>> (kept up to date by `jinx install`; write your own lines outside these markers)

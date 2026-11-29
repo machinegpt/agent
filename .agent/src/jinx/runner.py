@@ -59,6 +59,10 @@ DEFAULT_MIN_ROUNDS: int = 10
 SIZING_ROUNDS: int = 2
 CONFIRM_ROUNDS: int = 1
 DEAD_ROUND_CAP: int = 4
+# The skill ladder. Opt-in: runs that never sent skill are unchanged.
+# In a run that did, check_exit also waits for latest skill to be closing "none".
+# LADDER_CAP ends the wait so exit stays reachable (well under HARD_CAP).
+LADDER_CAP: int = int(os.getenv("JINX_LADDER_CAP", "12"))
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
 REPEAT_NOTICE_AFTER: int = 3
@@ -263,7 +267,22 @@ def check_exit(scores: List[Dict[str, Any]], min_rounds: int, rnd: int) -> bool:
             if last3_best > prior_best:
                 return False
 
+    if _ladder_open(scores):
+        return False
+
     return True
+
+
+def _ladder_open(scores: List[Any]) -> bool:
+    """True while a run that climbs the skill ladder has not closed it."""
+    rungs = []
+    for entry in scores:
+        value = _get_val(entry, "skill", None)
+        if isinstance(value, str) and value.strip():
+            rungs.append(value.strip())
+    if not rungs or len(rungs) >= LADDER_CAP:
+        return False
+    return re.match(r"none(?=$|[\s:;,.])", rungs[-1], re.IGNORECASE) is None
 
 
 def _get_val(obj: Any, key: str, default: Any = None) -> Any:
@@ -1389,6 +1408,7 @@ HISTORY_PERSIST_WINDOW: int = int(os.getenv("JINX_HISTORY_PERSIST_WINDOW", "8"))
 # the REQUEST window are cut to this many characters; 0 disables the cut. The run
 # state keeps full inputs, because a call that has to be re-issued needs them.
 HISTORY_TOOL_INPUT_CHARS: int = int(os.getenv("JINX_HISTORY_TOOL_INPUT_CHARS", "1500"))
+JINX_HISTORY_RESULT_CHARS: int = int(os.getenv("JINX_HISTORY_RESULT_CHARS", "800"))
 # Bound on the memoized tool results kept in the run state. Large enough to cover
 # a deep tool loop, small enough that the cache never dominates the file.
 TOOL_RESULT_CACHE_CAP: int = int(os.getenv("JINX_TOOL_RESULT_CACHE_CAP", "64"))
@@ -1445,7 +1465,55 @@ def compact_history_for_request(
     # lone tool_result reach the API with no tool_use to answer.
     while idx < len(window) and _has_orphan_tool_result(window[idx]):
         idx += 1
-    return window[idx:]
+    window = window[idx:]
+
+    newest_round_index = -1
+    for index in range(len(window) - 1, -1, -1):
+        content = window[index].get("content")
+        if isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content):
+            newest_round_index = index
+            break
+
+    compacted: List[Dict[str, Any]] = []
+    for index, message in enumerate(window):
+        if not isinstance(message, dict):
+            compacted.append(message)
+            continue
+        copied = dict(message)
+        content = message.get("content")
+        if isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content) and index != newest_round_index:
+            match = re.search(r"(?:^|\n)ROUND (\d+)", content)
+            rnd = int(match.group(1)) if match else index
+            current_match = re.search(r"(?:^|\n)ROUND (\d+)", window[newest_round_index].get("content", ""))
+            current_rnd = int(current_match.group(1)) if current_match else index + 1
+            copied["content"] = prompts.ELIDED_ROUND_PROMPT % (rnd, current_rnd)
+        elif index < newest_round_index and isinstance(content, list):
+            blocks = []
+            changed = False
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    raw = block.get("content")
+                    if isinstance(raw, str) and JINX_HISTORY_RESULT_CHARS > 0 and len(raw) > JINX_HISTORY_RESULT_CHARS:
+                        cap = JINX_HISTORY_RESULT_CHARS
+                        cut = len(raw) - cap
+                        while True:
+                            marker = prompts.HISTORY_RESULT_TRUNCATED % cut
+                            payload_budget = max(0, cap - len(marker))
+                            next_cut = len(raw) - payload_budget
+                            if next_cut == cut:
+                                break
+                            cut = next_cut
+                        head_size = payload_budget // 2
+                        tail_size = payload_budget - head_size
+                        head = raw[:head_size] if head_size else ""
+                        tail = raw[-tail_size:] if tail_size else ""
+                        block = dict(block, content=head + marker + tail)
+                        changed = True
+                blocks.append(block)
+            if changed:
+                copied["content"] = blocks
+        compacted.append(copied)
+    return compacted
 
 
 def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1584,6 +1652,17 @@ def _update_tool_result_cache(
     return merged
 
 
+def _tool_result_cache_for_calls(
+    cache: Dict[str, str], tool_calls: List[Dict[str, Any]]
+) -> Dict[str, str]:
+    """Keep only cached results whose IDs belong to the requested tool batch."""
+    call_ids = {
+        call.get("id") for call in tool_calls
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    return {tool_id: result for tool_id, result in cache.items() if tool_id in call_ids}
+
+
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
@@ -1658,7 +1737,7 @@ def write_llm_request(
             "type": "llm_generate", "system": SYSTEM_PROMPT,
             "messages": messages, "tools": tool_schema(),
             "processed_tool_use_ids": processed_ids,
-            "tool_result_cache": result_cache, "retry": bool(retry)
+            "tool_result_cache": {}, "retry": bool(retry)
         }
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
@@ -2194,6 +2273,7 @@ def _write_tool_request(
     result_cache: Dict[str, str] = _update_tool_result_cache(
         run_state.get("tool_result_cache"), []
     )
+    result_cache = _tool_result_cache_for_calls(result_cache, tool_calls)
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,

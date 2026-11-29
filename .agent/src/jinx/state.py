@@ -14,7 +14,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Union
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import prompts
 
@@ -26,6 +26,25 @@ AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
 # re-sent every round, so an uncapped list is the dominant per-round cost once a
 # task runs long. Oldest entries are dropped first.
 FACTS_CAP: int = int(os.environ.get("JINX_FACTS_CAP", "60"))
+TEXT_ITEM_CHARS: int = int(os.environ.get("JINX_TEXT_ITEM_CHARS", "400"))
+SKILL_CHARS: int = int(os.environ.get("JINX_SKILL_CHARS", "200"))
+
+
+def one_line_skill(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dict):
+        text = ": ".join(str(v).strip() for v in value.values() if str(v).strip())
+    elif isinstance(value, (list, tuple)):
+        text = "; ".join(str(v).strip() for v in value if str(v).strip())
+    else:
+        text = str(value)
+    text = " ".join(text.split()).strip()
+    if not text:
+        return None
+    if SKILL_CHARS > 0 and len(text) > SKILL_CHARS:
+        text = text[:SKILL_CHARS] + "…"
+    return text
 
 
 def _safe_approach_text(value: Any, default: str = "unspecified") -> str:
@@ -161,6 +180,12 @@ class ScoreEntry(BaseModel):
     prediction_check: Optional[str] = None
     cause: Optional[str] = None
     plan: Optional[str] = None
+    skill: Optional[str] = None
+    abridged: Optional[bool] = None
+    @field_validator("skill", mode="before")
+    @classmethod
+    def validate_skill(cls, value: Any) -> Optional[str]:
+        return one_line_skill(value)
     # Simplified format fields (optional, auto-converted)
     verdict: Optional[str] = None
     detail: Optional[str] = None
@@ -222,6 +247,11 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     """
     if not isinstance(entry, dict):
         return entry
+    entry = dict(entry)
+    if "skill" in entry:
+        entry["skill"] = one_line_skill(entry.get("skill"))
+        if entry["skill"] is None:
+            entry.pop("skill", None)
 
     # Already in full format with requirements
     if entry.get("requirements") and isinstance(entry["requirements"], dict):
@@ -244,7 +274,7 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
             normalized["prior_failure"] = entry["prior_failure"]
         if entry.get("approach_graph"):
             normalized["approach_graph"] = entry["approach_graph"]
-        for field in ("hypothesis", "prediction_check", "cause", "plan"):
+        for field in ("hypothesis", "prediction_check", "cause", "plan", "skill"):
             value = entry.get(field)
             if value is not None and str(value).strip():
                 normalized[field] = value
@@ -280,30 +310,37 @@ def merge_scores(
     delta-only reply safe and removes the silent-data-loss mode where omitting a
     round permanently deleted it from disk.
 
-    Entries lacking an integer ``round`` are keyed positionally so they survive
-    round-trips without colliding with numbered entries. Unnumbered entries are
-    emitted BEFORE the numbered history: ``check_exit`` reads ``scores[-1]`` as the
-    current round, so a legacy entry sitting last would be mistaken for it.
+    Abridged entries in the incoming model echo are read-only and never promoted
+    into stored history. Entries lacking an integer ``round`` are keyed
+    positionally so they survive round-trips without colliding with numbered
+    entries. Unnumbered entries are emitted BEFORE the numbered history:
+    ``check_exit`` reads ``scores[-1]`` as the current round, so a legacy entry
+    sitting last would be mistaken for it.
     """
     merged: Dict[Any, Dict[str, Any]] = {}
     anon = 0
-    for entry in list(existing or []) + list(incoming or []):
-        if not isinstance(entry, dict):
-            continue
-        rnd = entry.get("round")
-        if isinstance(rnd, int) and not isinstance(rnd, bool):
-            key: Any = rnd
-        else:
-            key = ("anon", anon)
-            anon += 1
-        merged[key] = entry
+    for is_incoming, entries in ((False, existing or []), (True, incoming or [])):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if is_incoming and entry.get("abridged"):
+                continue
+            rnd = entry.get("round")
+            if isinstance(rnd, int) and not isinstance(rnd, bool):
+                key: Any = rnd
+            else:
+                key = ("anon", anon)
+                anon += 1
+            entry = dict(entry)
+            entry.pop("abridged", None)
+            merged[key] = entry
 
     numbered = sorted((k, v) for k, v in merged.items() if isinstance(k, int))
     unnumbered = [v for k, v in merged.items() if not isinstance(k, int)]
     return unnumbered + [v for _, v in numbered]
 
 
-def normalize_text_list(items: List[str], cap: int = 0) -> List[str]:
+def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int] = None) -> List[str]:
     """Deduplicate a prose list, preserving order, then apply an optional cap.
 
     ``facts``, ``debt`` and ``open`` are curated working memory: the model sends
@@ -327,6 +364,10 @@ def normalize_text_list(items: List[str], cap: int = 0) -> List[str]:
         norm = _normalize_fact(text)
         if norm in seen:
             continue
+        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
+        if limit > 0 and len(text) > limit:
+            cut = len(text) - limit
+            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
         seen.add(norm)
         out.append(text)
     if cap and len(out) > cap:

@@ -67,6 +67,30 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 SCHEMA: str = "jinx.reasoning/1"
+DEFAULT_LADDER_CAP = 12
+LADDER_CLIMBED_SHOWN = 6
+LADDER_NAME_CHARS = 40
+FACTS_BUDGET_ITEMS = 24
+FACTS_BUDGET_CHARS = 2400
+COMPACT_KEEP_SCORES = 3
+_CLOSING_RUNG = re.compile(r"none(?=$|[\s:;,.])", re.IGNORECASE)
+_RUNG_NAME_END = re.compile(r"\s+[-–—]\s+|:\s|;")
+
+
+class _FlowMapping(dict):
+    """A compact flow-style score entry used only for abridged prompt history."""
+
+
+class _CompactDumper(yaml.SafeDumper):
+    pass
+
+
+_CompactDumper.add_representer(
+    _FlowMapping,
+    lambda dumper, data: dumper.represent_mapping(
+        "tag:yaml.org,2002:map", data.items(), flow_style=True
+    ),
+)
 
 # Words a model may use for a prediction verdict. Matching looks at the first
 # token, so "missed - the guard runs before the write" reads as a miss instead of
@@ -665,6 +689,107 @@ def render_requirement_note(scores: List[Any]) -> str:
     )
 
 
+def rungs_of(scores: List[Any]) -> List[str]:
+    rungs: List[str] = []
+    for entry in scores or []:
+        value = _val(entry, "skill", None)
+        if isinstance(value, str) and value.strip():
+            rungs.append(value.strip())
+    return rungs
+
+
+def is_closing_rung(rung: str) -> bool:
+    return bool(_CLOSING_RUNG.match(rung.strip()))
+
+
+def rung_name(rung: str) -> str:
+    text = rung.strip()
+    match = _RUNG_NAME_END.search(text)
+    if match:
+        text = text[:match.start()].strip()
+    if len(text) > LADDER_NAME_CHARS:
+        text = text[:max(0, LADDER_NAME_CHARS - 1)].rstrip() + "…"
+    return text
+
+
+def ladder_cap() -> int:
+    try:
+        from . import runner
+        value = getattr(runner, "LADDER_CAP", DEFAULT_LADDER_CAP)
+    except Exception:
+        value = DEFAULT_LADDER_CAP
+    return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_LADDER_CAP
+
+
+def open_rung(scores: List[Any]) -> str:
+    rungs = rungs_of(scores)
+    if not rungs or len(rungs) >= ladder_cap():
+        return ""
+    latest = rungs[-1]
+    return rung_name(latest) if not is_closing_rung(latest) else ""
+
+
+def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
+    keep = max(0, keep)
+    if isinstance(state_dump, dict):
+        data = state_dump
+    else:
+        try:
+            data = yaml.safe_load(state_dump)
+        except Exception:
+            return str(state_dump)
+    if not isinstance(data, dict):
+        return str(state_dump)
+    wrapper = isinstance(data.get("state"), dict)
+    state = data["state"] if wrapper else data
+    scores = state.get("scores")
+    if isinstance(scores, list) and len(scores) > keep:
+        abridged = []
+        split_at = len(scores) - keep
+        for entry in scores[:split_at]:
+            if isinstance(entry, dict):
+                abridged.append(_FlowMapping({
+                    "round": entry.get("round"),
+                    "approach": str(entry.get("approach", "unspecified"))[:80],
+                    "pass_count": entry.get("pass_count", 0),
+                    "all_pass": entry.get("all_pass", False),
+                    "abridged": True,
+                }))
+        state["scores"] = abridged + scores[split_at:]
+    compact = yaml.dump(
+        data, Dumper=_CompactDumper, allow_unicode=True, sort_keys=False, width=1000
+    ).strip()
+    if isinstance(scores, list) and len(scores) > keep:
+        text = _prompts()
+        if text is not None:
+            compact = "# " + (text.SCORES_ABRIDGED_MARK % keep) + "\n" + compact
+    return compact
+
+
+def render_skill_ladder(state_dump: str, rnd: int) -> str:
+    if rnd < 2:
+        return ""
+    state = state_from_dump(state_dump)
+    rung = open_rung(state.get("scores") or [])
+    if not rung:
+        return ""
+    facts = state.get("facts")
+    fact_count = len(facts) if isinstance(facts, list) else 0
+    fact_chars = sum(len(str(item)) for item in facts) if isinstance(facts, list) else 0
+    rungs = rungs_of(state.get("scores") or [])
+    shown = rungs[-LADDER_CLIMBED_SHOWN:]
+    text = _prompts()
+    if text is None:
+        return ""
+    return text.note_skill_ladder(
+        len(rungs) + 1,
+        [rung_name(item) for item in shown],
+        hidden=max(0, len(rungs) - len(shown)),
+        facts=(fact_count, fact_chars) if fact_chars else None,
+        budget=(FACTS_BUDGET_ITEMS, FACTS_BUDGET_CHARS),
+    )
+
+
 def exit_blockers(scores: List[Any], min_rounds: int, rnd: int) -> List[str]:
     """Every condition runner.check_exit applies, phrased as what is missing.
 
@@ -697,6 +822,9 @@ def exit_blockers(scores: List[Any], min_rounds: int, rnd: int) -> List[str]:
                 prior_best = max(_pass_count(s) for s in prior)
                 if last3 > prior_best:
                     blockers.append(text.exit_blocker_plateau(last3, prior_best))
+    rung = open_rung(scores)
+    if rung:
+        blockers.append(text.exit_blocker_rung_open(rung))
     return blockers
 
 
@@ -1165,30 +1293,54 @@ def _observed_plateau_window(probe: Any) -> Optional[int]:
 
 
 def _exit_probe() -> List[Tuple[List[Dict[str, Any]], int, int]]:
-    """Score histories that separate the three clauses of check_exit.
+    """Score histories that cover every branch of check_exit.
 
     The table carries no expected answers: it exists to make the protected rule
     and the advisory mirror disagree if they ever do, not to re-state what either
     one is supposed to decide. The histories span the min_rounds floor, the
-    two-round evidence requirement, the plateau refusal while still improving, the
-    plateau that is allowed to exit, and a latest round that is not all_pass.
+    two-round evidence requirement, plateau refusal and release, latest all_pass,
+    and the opt-in skill ladder including closing, omission, parsing and cap cases.
     """
     def one(passed: bool, count: int, rnd: int) -> Dict[str, Any]:
         return {"round": rnd, "all_pass": passed, "pass_count": count,
                 "requirements": {"a": passed}}
 
-    def many(rounds: Any, counts: Any) -> List[Dict[str, Any]]:
-        return [{"round": r, "all_pass": True, "pass_count": c,
-                 "requirements": {"a": True}} for r, c in zip(rounds, counts)]
+    def many(rounds: Any, counts: Any, skills: Any = None) -> List[Dict[str, Any]]:
+        entries = [{"round": r, "all_pass": True, "pass_count": c,
+                    "requirements": {"a": True}} for r, c in zip(rounds, counts)]
+        if skills is not None:
+            for entry, skill in zip(entries, skills):
+                if skill is not None:
+                    entry["skill"] = skill
+        return entries
 
-    return [
+    probes = [
         ([], 10, 2),
         ([one(True, 1, 1)], 10, 2),
         ([one(True, 1, 1), one(True, 1, 2)], 2, 2),
         (many((1, 2, 3, 4, 5), (1, 2, 3, 4, 5)), 2, 5),
         (many((1, 2, 3, 4), (3, 3, 3, 3)), 2, 4),
         ([one(False, 0, 2)], 2, 2),
+        (many((1, 2), (1, 1), ("audit - gap remains", None)), 2, 2),
+        (many((1, 2, 3), (1, 1, 1), ("audit - gap", "none - audited", None)), 2, 3),
+        (many((1, 2), (1, 1), ("none-handler - not closing", None)), 2, 2),
+        (many((1, 2), (1, 1), ("   ", None)), 2, 2),
     ]
+    cap = ladder_cap()
+    if cap > 1:
+        before_cap = max(2, cap - 1)
+        probes.append((
+            many(tuple(range(1, before_cap + 1)), (1,) * before_cap,
+                 ("audit - gap",) * (cap - 1) + (None,) * (before_cap - cap + 1)),
+            2, before_cap,
+        ))
+    cap_rounds = max(2, cap)
+    cap_skills = ("audit - gap",) * cap + (None,) * (cap_rounds - cap)
+    probes.append((
+        many(tuple(range(1, cap_rounds + 1)), (1,) * cap_rounds, cap_skills),
+        2, cap_rounds,
+    ))
+    return probes
 
 
 def _similarity_probe() -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
