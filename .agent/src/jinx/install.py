@@ -13,8 +13,9 @@
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
-for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``) and the
-lines that keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
+for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``),
+every other skill shipped with the release (``find-skills``, ``skill-creator``) into both of those folders, and the lines that
+keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
 ``pip install -U`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
 
@@ -28,6 +29,7 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -62,8 +64,11 @@ INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
 CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
 AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
 SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI"))
+# The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
+SKILL_FOLDERS = (".claude/skills", ".agents/skills")
 # Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
 _NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
+_SKIP_SKILL_FILES = ("__pycache__", "*.pyc", ".DS_Store")
 _EDITORS = ("claude", "codex", "opencode", "gemini", "grok", "kimi")        # how the editors are started
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
@@ -74,14 +79,17 @@ class InstallError(Exception):
 
 
 class Kit:
-    """What one JINX release hands a project: the runtime, the text of the license, the rules for the instruction files and
-    the lines for .gitignore."""
+    """What one JINX release hands a project: the runtime, the text of the license, the rules for the instruction files,
+    the skills for the editor skill folders and the lines for .gitignore."""
 
-    def __init__(self, entry: Path, rules: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None):
+    def __init__(self, entry: Path, rules: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None,
+                 skill_folders: Optional[Sequence[Path]] = None):
         """``entry``: jinx.py. ``rules``: the file the rules are taken from. ``ignore``: the same for the .gitignore lines.
-        ``package``: the folder of the jinx package. ``licenses``: the files of the license text, by name."""
+        ``package``: the folder of the jinx package. ``licenses``: the license files by name. ``skill_folders``: where the
+        release keeps the skills that are not /jinx, one folder for each of ``SKILL_FOLDERS``."""
         self.entry, self.rules, self.ignore, self.package = entry, rules, ignore, package
         self.licenses: Dict[str, Path] = licenses or {}
+        self.skill_folders: Sequence[Path] = tuple(skill_folders or ())
 
     @property
     def version(self) -> str:
@@ -98,11 +106,13 @@ def find_kit() -> Kit:
     """The kit of this copy of JINX: packed next to the package by the build (``pip install``), or the checkout itself."""
     packed = PKG / "_kit"
     if (packed / "jinx.py").is_file():
-        kit = Kit(packed / "jinx.py", packed / "CLAUDE.md", packed / "gitignore", PKG, _licenses(packed))
+        kit = Kit(packed / "jinx.py", packed / "CLAUDE.md", packed / "gitignore", PKG, _licenses(packed),
+                  tuple(packed / "skills" / folder for folder in SKILL_FOLDERS))
     else:
         agent = PKG.parent.parent                   # a checkout: .agent/src/jinx
         root = agent.parent
-        kit = Kit(agent / "jinx.py", root / "CLAUDE.md", root / ".gitignore", PKG, _licenses(root))
+        kit = Kit(agent / "jinx.py", root / "CLAUDE.md", root / ".gitignore", PKG, _licenses(root),
+                  tuple(root / folder for folder in SKILL_FOLDERS))
     missing = [p.name for p in (kit.entry, kit.rules, kit.ignore) if not p.is_file()]
     if LICENSE_FILES[0] not in kit.licenses:
         missing.append(LICENSE_FILES[0])
@@ -183,6 +193,73 @@ def _chosen_shell(root: Path) -> str:
         return _skill_shell((root / CLAUDE_SKILL).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return default_shell()
+
+
+def _skill_tree(source: Path) -> Dict[str, bytes]:
+    """{path inside a skill folder: content} of every file of one skill."""
+    files: Dict[str, bytes] = {}
+    for path in sorted(source.rglob("*")):
+        if not path.is_file() or any(fnmatch.fnmatch(path.name, pat) for pat in _SKIP_SKILL_FILES):
+            continue
+        files[path.relative_to(source).as_posix()] = path.read_bytes()
+    return files
+
+
+def release_skills(kit: Kit) -> Dict[str, bytes]:
+    """{path under the project: content} of the skills of this release other than /jinx, for both editor folders.
+    A skill that exists in only one of the release's folders is copied into both, so every editor gets the same set."""
+    sources: Dict[str, Path] = {}
+    for folder in kit.skill_folders:
+        if not folder.is_dir():
+            continue
+        for skill in sorted(folder.iterdir()):
+            if skill.is_dir() and skill.name != "jinx":
+                sources.setdefault(skill.name, skill)
+    files: Dict[str, bytes] = {}
+    for name, source in sorted(sources.items()):
+        for rel, data in _skill_tree(source).items():
+            for folder in SKILL_FOLDERS:
+                files[f"{folder}/{name}/{rel}"] = data
+    return files
+
+
+def _is_support_skill(rel: str) -> bool:
+    """``rel`` is a file of a skill other than /jinx in one of the editor skill folders."""
+    parts = rel.split("/")
+    return len(parts) > 3 and "/".join(parts[:2]) in SKILL_FOLDERS and parts[2] != "jinx"
+
+
+def install_skills(root: Path, files: Dict[str, bytes], known: Dict[str, str], force: bool = False,
+                   record: Optional[Dict[str, str]] = None) -> Tuple[List[Tuple[str, str]], Dict[str, str]]:
+    """Writes the skills of the release into the project's skill folders. Returns (what happened, path) per file and
+    the digests to record, in the same shape as ``install_runtime``: a file changed by hand is kept, not overwritten."""
+    done: List[Tuple[str, str]] = []
+    record = {} if record is None else record
+    for rel, data in sorted(files.items()):
+        target, note = _write_target(root, rel)
+        if target is None:
+            _write(root / AGENT_DIR / _new_name(rel), data)
+            done.append(("kept", rel))
+            continue
+        status, want = put_file(target, data.decode("utf-8"), known.get(rel), force)
+        if want is not None:
+            record[rel] = want
+        elif rel in known:
+            record[rel] = known[rel]
+        done.append((status, rel + (f" ({note})" if note else "")))
+    for rel, old in sorted(known.items()):             # a skill file of an earlier release, not part of this one
+        if not _is_support_skill(rel) or rel in files:
+            continue
+        target, _note = _write_target(root, rel)
+        if target is None or not target.is_file():
+            continue
+        if digest(target.read_bytes()) == old or force:
+            target.unlink()
+            done.append(("removed", rel))
+        else:
+            record[rel] = old
+            done.append(("kept", rel))
+    return done, record
 
 
 # --------------------------------------------------------------------------- files
@@ -545,6 +622,15 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
                     f"{AGENT_DIR}/{new_name}" + ("" if force else " (`jinx install --force` replaces it)"))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
+        done_skills, blocks = install_skills(root, release_skills(kit), blocks, force)
+        skill_tally: Dict[str, int] = {}
+        for status, _rel in done_skills:
+            skill_tally[status] = skill_tally.get(status, 0) + 1
+        if skill_tally:
+            out("  skills/        " + ", ".join(f"{n} {s}" for s, n in sorted(skill_tally.items())))
+        for status, rel in (d for d in done_skills if d[0] == "kept"):
+            out(f"                 kept {rel}: it is not what `jinx install` wrote; this release's is "
+                f"{AGENT_DIR}/{_new_name(rel)}" + ("" if force else " (`jinx install --force` replaces it)"))
         if not own_tree:
             _save_manifest(agent, kit.version, files, blocks)
     except (OSError, InstallError) as e:
@@ -611,6 +697,7 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     works = _interpreters(root)
     usable = works[0] if works else None
     out.extend(_check_editors(root, kit, usable))
+    out.extend(_check_skills(root, kit))
     ignore_ok = False
     try:
         ignore_ok = bool(_IGNORE.search((root / ".gitignore").read_text(encoding="utf-8")))
@@ -719,6 +806,20 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
         else:
             out.append(("ok", f"/jinx is in {name}", editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell"
                                                                  else "")))
+    return out
+
+
+def _check_skills(root: Path, kit: Optional[Kit]) -> List[Check]:
+    """The skills of the release other than /jinx, in the folder of each editor group."""
+    names = {path.name for folder in (kit.skill_folders if kit else ()) if folder.is_dir()
+             for path in folder.iterdir() if path.is_dir() and path.name != "jinx"}
+    if not names:
+        return []
+    out: List[Check] = []
+    for folder in SKILL_FOLDERS:
+        missing = [name for name in sorted(names) if not (root / folder / name / "SKILL.md").is_file()]
+        out.append(("ok" if not missing else "warn", f"skills in {folder}",
+                    "" if not missing else "missing " + ", ".join(missing) + ": `jinx install` adds them"))
     return out
 
 
