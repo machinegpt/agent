@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.4--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -715,6 +715,8 @@ scores:
 
 ### Переменные окружения среды выполнения
 
+**Лестница навыков и экономия токенов.** Лестница навыков включается только при отправке `skill`: выход ждёт закрывающую строку `none` в последнем переданном навыке либо лимит `JINX_LADDER_CAP` (по умолчанию `12`). Пропущенные поля `skill` не меняют её состояние. История запросов сокращает старые промпты раундов и результаты инструментов, а старые записи оценок передаются в сокращённом виде.
+
 | Переменная | По умолчанию | Применимость | Назначение |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(авто)* | оба | Явный путь к `JINX.yaml` |
@@ -793,6 +795,10 @@ JINX может редактировать собственный код в `.ag
 | `JINX_LESSONS_INJECT_LIMIT` | `12` | оба | Максимум уроков, вставляемых в промпт раунда |
 | `JINX_LESSONS_BUDGET_CHARS` | `1200` | оба | Бюджет символов для вставляемого блока |
 | `JINX_LESSONS_PATH` | `.agent/lessons.yaml` | оба | Расположение долговременного реестра уроков |
+| `JINX_LADDER_CAP` | `12` | оба | Максимум отправленных ступеней skill до остановки ожидания |
+| `JINX_TEXT_ITEM_CHARS` | `400` | оба | Максимум символов в одной записи `facts`, `debt` или `open` |
+| `JINX_SKILL_CHARS` | `200` | оба | Максимум символов в одной строке `skill` |
+| `JINX_HISTORY_RESULT_CHARS` | `800` | оба | Бюджет начала и хвоста старых результатов инструментов |
 
 ---
 
