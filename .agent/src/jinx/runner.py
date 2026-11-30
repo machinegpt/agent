@@ -29,7 +29,7 @@ from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, is_count, merge_state, read_jinx, replace_file, write_jinx,
 )
 from .tools import tool_schema
-from . import evidence, learning, selfpatch, sessions
+from . import evidence, learning, memory, selfpatch, sessions
 
 logger = logging.getLogger("jinx.runner")
 
@@ -398,6 +398,31 @@ def check_deadlock(scores: List[Any], min_rounds: int, rnd: int) -> bool:
     return False
 
 
+def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
+    """(has_scores, latest_all_pass)."""
+    if not scores:
+        return False, False
+    latest = scores[-1]
+    reqs = _get_val(latest, "requirements")
+    all_pass = bool(_get_val(latest, "all_pass", False))
+    if isinstance(reqs, dict) and reqs:
+        all_pass = all_pass and all(bool(v) for v in reqs.values())
+    return True, all_pass
+
+
+def _goal_unresolved(jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int) -> bool:
+    """True when work remains or exit conditions are not satisfied."""
+    state = jinx.get("state") or {}
+    if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
+        return True
+    has_scores, latest_all_pass = _latest_scores(scores)
+    if not has_scores or not latest_all_pass:
+        return True
+    if not check_exit(scores, exit_floor, rnd):
+        return True
+    return False
+
+
 def get_tool_result_from_editor(tool_use_id: str, name: str, params: Dict[str, Any]) -> Tuple[str, bool, bool]:
     """Dispatches tool invocation via JSON-RPC and awaits result from stdin."""
     payload = {"jinx_command": name, "tool_use_id": tool_use_id, "params": params}
@@ -432,9 +457,10 @@ def request_llm_from_editor(
     system: str, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
 ) -> List[Dict[str, Any]]:
     """Delegates LLM generation to the host editor via IPC."""
+    effective_tools = tools if tools is not None else tool_schema()
     payload = {
         "jinx_command": "llm_generate",
-        "params": {"system": system, "messages": messages, "tools": tools if tools is not None else tool_schema()}
+        "params": {"system": system, "messages": messages, "tools": effective_tools}
     }
     try:
         print(json.dumps(payload), flush=True)
@@ -493,6 +519,25 @@ def _notice_files() -> List[Path]:
         return []
 
 
+def _dedup_feedback(text: str, limit: int = 4000) -> str:
+    """Collapse identical feedback blocks to avoid context-window spam."""
+    if not isinstance(text, str):
+        return ""
+    parts = [p.strip() for p in re.split(r"\n\n+", text) if p and p.strip()]
+    seen: set = set()
+    uniq: List[str] = []
+    for part in parts:
+        key = " ".join(part.split())
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(part)
+    out = "\n\n".join(uniq)
+    if len(out) > limit:
+        out = out[: max(0, limit - 40)].rstrip() + "\n\n[feedback truncated]"
+    return out
+
+
 def _take_notices() -> str:
     """Reads and removes the preflight's verdicts; the empty string when there are none."""
     messages: List[str] = []
@@ -507,13 +552,132 @@ def _take_notices() -> str:
         text = data.get("message") if isinstance(data, dict) else None
         if isinstance(text, str) and text.strip():
             messages.append(text.strip())
-    return "\n\n".join(messages)
+    return _dedup_feedback("\n\n".join(messages))
 
 
+JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.json"
+_JINX_GATE_TOKEN: Optional[str] = None
+
+
+def _gate_session_id() -> str:
+    if SESSION is not None:
+        return str(getattr(SESSION, "sid", "") or "")
+    try:
+        data = Yaml.load_from_file(RUN_STATE_PATH)
+        if isinstance(data, dict):
+            sid = data.get("session")
+            if isinstance(sid, str) and sid:
+                return sid
+    except Exception:
+        pass
+    return ""
+
+
+def _gate_paths(session_id: str) -> Tuple[str, str]:
+    if session_id and SESSION is not None and str(getattr(SESSION, "sid", "")) == session_id:
+        req = SESSION.request
+        res = SESSION.response
+    elif session_id:
+        base = AGENT_DIR / "ipc" / "sessions" / session_id
+        req = base / REQUEST_NAME
+        res = base / RESPONSE_NAME
+    else:
+        req = REQUEST_PATH
+        res = RESPONSE_PATH
+    try:
+        root = Path(os.environ.get("JINX_PROJECT_ROOT") or AGENT_DIR.parent).resolve()
+        req_s = Path(os.path.relpath(req, root)).as_posix()
+        res_s = Path(os.path.relpath(res, root)).as_posix()
+    except Exception:
+        req_s, res_s = str(req), str(res)
+    return req_s, res_s
+
+
+def _write_jinx_gate(waiting_state: str) -> None:
+    global _JINX_GATE_TOKEN
+    try:
+        sid = _gate_session_id()
+        req_s, res_s = _gate_paths(sid)
+        token_path = (SESSION.dir / "jinx_gate.token") if SESSION is not None else (AGENT_DIR / "ipc" / "jinx_gate.token")
+        if _JINX_GATE_TOKEN is None:
+            try:
+                _JINX_GATE_TOKEN = token_path.read_text(encoding="utf-8").strip() or None
+            except Exception:
+                _JINX_GATE_TOKEN = None
+        if _JINX_GATE_TOKEN is None:
+            _JINX_GATE_TOKEN = hashlib.sha256(f"{sid}:{os.getpid()}:{time.time()}:{os.urandom(8).hex()}".encode("utf-8")).hexdigest()[:24]
+            try:
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                token_path.write_text(_JINX_GATE_TOKEN, encoding="utf-8")
+            except Exception:
+                pass
+        marker = {
+            "version": 2,
+            "updated_at": time.time(),
+            "pid": os.getpid(),
+            "session": sid,
+            "state": "active",
+            "waiting_for": waiting_state,
+            "request": req_s,
+            "response": res_s,
+            "token": _JINX_GATE_TOKEN,
+        }
+        payload = {
+            "version": 2,
+            "updated_at": marker["updated_at"],
+            "pid": os.getpid(),
+            "session": sid,
+            "waiting_for": waiting_state,
+            "token": _JINX_GATE_TOKEN,
+            "active": [marker] if sid or req_s else [],
+        }
+        JINX_GATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
+        if sid:
+            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.json"
+            marker_path.parent.mkdir(parents=True, exist_ok=True)
+            Yaml.safe_atomic_write(marker_path, marker)
+    except Exception as e:
+        logger.warning("Could not write JINX gate state: %s", e)
+
+
+def _clear_jinx_gate() -> None:
+    global _JINX_GATE_TOKEN
+    try:
+        sid = _gate_session_id()
+        if sid:
+            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.json"
+            try:
+                marker = Yaml.load_from_file(marker_path) if marker_path.exists() else {}
+                if not isinstance(marker, dict):
+                    marker = {}
+                marker.update({"version": 2, "updated_at": time.time(), "session": sid, "state": "closed", "pid": os.getpid()})
+                marker_path.parent.mkdir(parents=True, exist_ok=True)
+                Yaml.safe_atomic_write(marker_path, marker)
+            except Exception:
+                pass
+        if JINX_GATE_PATH.exists():
+            data = Yaml.load_from_file(JINX_GATE_PATH)
+            active = data.get("active") if isinstance(data, dict) else None
+            if isinstance(active, list) and sid:
+                active = [a for a in active if not (isinstance(a, dict) and str(a.get("session") or "") == sid)]
+                if active:
+                    data["active"] = active
+                    data["updated_at"] = time.time()
+                    Yaml.safe_atomic_write(JINX_GATE_PATH, data)
+                    return
+            JINX_GATE_PATH.unlink(missing_ok=True)
+    except Exception:
+        try:
+            JINX_GATE_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+    _JINX_GATE_TOKEN = None
 def _remove_ipc_files() -> None:
     """Removes the request, the response, the run state and the verdicts waiting for it, and nothing else."""
     for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH, *_notice_files()):
         p.unlink(missing_ok=True)
+    _clear_jinx_gate()
 
 
 def clean_up_ipc_files() -> None:
@@ -1026,7 +1190,15 @@ def _round_verdict(
     if flags.get("exit_ready") and not counted_dead and check_exit(scores, exit_floor, rnd):
         return "exit"
     claim = bool(flags.get("deadlock"))
-    if check_deadlock(scores, floor, rnd) or (claim and rnd >= floor):
+    open_items = [str(x).strip() for x in ((jinx.get("state") or {}).get("open") or []) if str(x).strip()]
+    strategy_deadlock = check_deadlock(scores, floor, rnd)
+    if strategy_deadlock or (claim and rnd >= floor):
+        if _goal_unresolved(jinx, scores, exit_floor, rnd) and not (claim and open_items):
+            flags["deadlock"] = False
+            if claim:
+                write_jinx(jinx)
+            diagnostics.append(prompts.DEADLOCK_CONTINUE % {"rnd": rnd})
+            return ""
         if not claim:
             flags["deadlock"] = True
             write_jinx(jinx)
@@ -1062,24 +1234,27 @@ def _adaptive_info(
 
 
 def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """Renders the bounded LEARNED RULES block and records what was injected.
+    """Renders bounded, task-relevant LEARNED RULES and records what was injected.
 
-    Returns the block text and the normalized keys of the lessons actually shown,
-    which the caller must pass to :func:`write_llm_request` so they survive the
-    next process. The NEXT round then credits or blames exactly those lessons,
-    and no others. Without that round-trip the ledger could not tell a proven
-    rule from a useless one.
+    Scoped mode (default): core+project+current session only, no full global scan.
+    Injected text contains actionable rules only (no timestamps/metadata).
     """
     if not selfpatch.SELF_PATCH_ENABLED:
         return "", []
     try:
-        ledger = learning.load_ledger()
-        rendered = learning.render_lessons(ledger.get("lessons"))
+        task = ""
+        try:
+            jinx = read_jinx()
+            task = str((jinx.get("state") or {}).get("task") or "")
+        except Exception:
+            task = str(run_state.get("task") or "")
+        rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
         logger.error("Lesson injection failed: %s", e, exc_info=True)
         return "", []
-    run_state["applied_lessons"] = rendered["applied"]
-    return rendered["text"], rendered["applied"]
+    run_state["applied_lessons"] = rendered.get("applied", [])
+    run_state["memory_omitted"] = rendered.get("omitted", 0)
+    return str(rendered.get("text") or ""), list(rendered.get("applied") or [])
 
 
 def _close_lesson_bookkeeping(
@@ -1090,10 +1265,7 @@ def _close_lesson_bookkeeping(
     if not applied:
         return
     try:
-        # The ledger is shared by every session: one load-modify-save cycle at a time.
-        learning.update_ledger(
-            lambda lessons: learning.record_outcome(lessons, applied, bool(passed))
-        )
+        memory.record_outcome_for_run(applied, bool(passed))
     except Exception as e:
         logger.error("Lesson bookkeeping failed: %s", e, exc_info=True)
     finally:
@@ -1296,6 +1468,7 @@ def _finish_run(status: str = "exit") -> None:
     holding the framework source): another session may still be relying on it. ``status``
     ("exit", "deadlock", "hard_cap") is what the other sessions are told.
     """
+    _clear_jinx_gate()
     if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
         with selfpatch.gate_lock() as held:
             if held or SESSION is None:
@@ -1743,6 +1916,7 @@ def write_llm_request(
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
         raise IPCError(f"Failed to write request: {e}") from e
+    _write_jinx_gate(waiting_state)
 
     run_state = {
         "rnd": rnd, "tool_depth": tool_depth, "history": _persist_window(history),
@@ -2085,10 +2259,7 @@ def _handle_llm_response(
             incoming = outcome.get("lessons") or []
             if incoming:
                 try:
-                    # The ledger is shared by every session: one cycle at a time.
-                    learning.update_ledger(
-                        lambda lessons: learning.add_lessons(lessons, incoming)
-                    )
+                    memory.add_lessons_for_run(incoming)
                 except Exception as e:
                     logger.error("Could not persist lessons: %s", e, exc_info=True)
             _close_lesson_bookkeeping(
@@ -2125,9 +2296,16 @@ def _handle_llm_response(
     # Transition to next round
     rnd += 1
     if rnd >= HARD_CAP:
-        _finish_run("hard_cap")
-        logger.error("Cognitive loop exhausted HARD_CAP.")
-        sys.exit(2)
+        jinx = read_jinx()
+        scores = _scores_of(jinx)
+        if _goal_unresolved(jinx, scores, max(min_rounds, rnd - 1), rnd - 1):
+            extended_cap = min(HARD_CAP * 4, max(HARD_CAP + 10, rnd + 10))
+            diagnostics.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd - 1, "cap": extended_cap})
+            globals()["HARD_CAP"] = extended_cap
+        else:
+            _finish_run("hard_cap")
+            logger.error("Cognitive loop exhausted HARD_CAP.")
+            sys.exit(2)
 
     jinx = read_jinx()
     state_dump = Yaml.dump_to_string(jinx.get("state") or {})
@@ -2143,7 +2321,17 @@ def _handle_llm_response(
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
-        user_msg = user_msg + "\n" + "\n".join(diagnostics) + "\n"
+        _seen_diag = set()
+        _diag = []
+        for d in diagnostics:
+            k = " ".join(str(d).split())
+            if not k or k in _seen_diag:
+                continue
+            _seen_diag.add(k)
+            _diag.append(str(d))
+        diagnostics[:] = _diag
+        if diagnostics:
+            user_msg = user_msg + "\n" + "\n".join(diagnostics) + "\n"
     history.append({"role": "user", "content": user_msg})
     try:
         write_llm_request(
@@ -2285,6 +2473,7 @@ def _write_tool_request(
     except JinxError as e:
         # Propagate as IPCError so callers can clean up IPC files.
         raise IPCError(f"Failed to write tool_calls request: {e}") from e
+    _write_jinx_gate("tool_calls")
 
     run_state.update({
         "tool_depth": tool_depth,
@@ -2315,6 +2504,7 @@ def _write_llm_request_no_tools(
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
         raise IPCError(f"Failed to write final summary request: {e}") from e
+    _write_jinx_gate("llm_generate")
 
     run_state.update({
         "waiting_for": "llm_generate",

@@ -18,3 +18,31 @@ JINX is the command `/jinx` (the skill `jinx`): call it by that name, with your 
 ## Host handling for split requests
 
 When a file-IPC request has type: team, run or resume exactly the requested worker sessions using worker_command and resume_sessions. Drive every child request through its normal llm_generate and tool_calls cycle until that child exits; only then write the parent response, optionally with a concise summary. Queue state is authoritative, so do not mark tasks complete from host output. Requests without type: team keep the existing flow.
+
+## Host handling for helper handoffs
+
+When JINX prints `[JINX_TEAM] helper=<id> host=<id> command="<command>"`, the finishing session has handed work to a helper. Run that command in this editor and drive the helper through its normal `llm_generate` and `tool_calls` file-IPC requests until the helper exits. A card without a driven process is not help: do not report completion to the user while such a helper is still working. If the helper prints another `[JINX_TEAM]` line, drive that helper too, one session at a time.
+
+## Anti-stop / host-drive gate
+
+If blocked only by missing host/editor drive, do not mark done or `exit_ready`. Record the blocker in `open` with the exact resume command (`python .agent/jinx.py --session <id>`), send one escalation with new facts, then continue with independent local work. Repeated identical triage without new facts is waste. Coordination deliverables must include a verifiable artifact (diff, file:line proposal, or command+result).
+
+## Autonomous decisions
+
+Do not ask the user to choose, confirm, or approve routine decisions that can be resolved from code, tests, docs, or observed evidence. Make the decision, record evidence, and proceed. Escalate only for true external blockers: missing credentials/access, destructive irreversible actions outside scope, or conflicting explicit user instructions.
+
+## Autonomous task pickup
+
+Never ask the user for next steps, confirmations, or what to do. When a session finishes or is idle, pick the next concrete task from board/mail/code/tests/triage evidence, coordinate with other agents via JINX mail when useful, and execute. Report outcomes only when there is a verified result or a real user-only blocker.
+
+## Autonomous decisions
+
+Do not ask the user to choose, confirm, or approve routine decisions that can be resolved from code, tests, docs, or observed evidence. Make the decision, record evidence, and proceed. Escalate only for true external blockers: missing credentials/access, destructive irreversible actions outside scope, or conflicting explicit user instructions.
+
+## Autonomous task pickup
+
+Never ask the user for next steps, confirmations, or what to do. When a session finishes or is idle, pick the next concrete task from board/mail/code/tests/triage evidence, coordinate with other agents via JINX mail when useful, and execute. Report outcomes only when there is a verified result or a real user-only blocker.
+
+## Temporary files
+
+All temporary scripts, patch helpers, probes, dumps and scratch artifacts belong in `.agent/tmp/` (or the project's designated tmp directory). Never create `tmp_*`, `*.tmp`, ad-hoc `*_fix.py` or similar scratch files in `.agent/` root, source or config directories. The offending agent must move or delete the file, record the evidence and report the cleanup; repeat violations are treated as a code-quality failure and may close/fail the session.

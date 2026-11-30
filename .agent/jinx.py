@@ -31,6 +31,8 @@ sys.path.insert(0, str(src_path))
 # "0", "1", "?" (at most one) or "*". This file cannot import cli.py (the self-patch preflight below has to run before
 # anything of the package does), so the id of a session is written out here as it is in mail._SID_RE.
 _SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,15}")
+_MSG_ID = re.compile(r"[a-z][a-z0-9]{3,7}-\d+")
+_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _OPTIONS = {
     "--session": ("1", _SESSION_ID),
     "--join": ("1", _SESSION_ID),
@@ -44,6 +46,18 @@ _OPTIONS = {
     "--out": ("1", re.compile(r"[^-].*", re.S)),
     "--min": ("1", re.compile(r"[0-9]+")),
     "--ipc": ("1", re.compile(r"file|rpc")),
+    "--wait": ("0", None),
+    "--await-reply": ("0", None),
+    "--for": ("1", _MSG_ID),
+    "--from": ("1", _SESSION_ID),
+    "--kind": ("1", re.compile(r"any|tell|ask|reply")),
+    "--timeout": ("1", _NUMBER),
+    "--poll": ("1", _NUMBER),
+    "--interval": ("1", _NUMBER),
+    "--ack": ("0", None),
+    "--no-ack": ("0", None),
+    "--remind": ("0", None),
+    "--close-finished": ("0", None),
 }
 _TASK_AFTER = ("--join", "--parent")    # `--join <id> ["task"]`, `--parent <id> "task"`: the calls of an editor with a message behind their options
 _WORD = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
@@ -448,6 +462,9 @@ if "--export" in sys.argv[1:]:
 if "--close" in sys.argv[1:]:
     from jinx.scope import close_main
     sys.exit(_code(close_main(sys.argv[1:], src_path.parent)))
+if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
+    from jinx.wait import wait_main
+    sys.exit(_code(wait_main(sys.argv[1:], src_path.parent)))
 
 # Revert a broken self-edit before importing the package, not after.
 self_patch_preflight()

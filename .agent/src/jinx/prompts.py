@@ -73,6 +73,9 @@ Enter through `find-skills` (round 1, before the first edit: apply what fits, li
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
+Never ask the user for next steps, confirmations, or task selection. Never ask the user or other agents to choose/approve routine decisions resolvable from code, tests, docs, or evidence: decide autonomously, record evidence in `facts`, and proceed. Escalate only for real external blockers (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions).
+If idle or after a verified finish, self-select the next concrete task from board/mail/code/tests/triage evidence and execute it; coordinate with other agents through mail when useful.
+Coordination tasks must produce a verifiable artifact (diff, file:line proposal, command+result), not status-only mail. If the only blocker is missing host/editor drive, record blocker + exact resume command in `open`, send one escalation with new facts, then do local useful work; do not repeat identical triage.
 A round is every reply up to and including the first one without tool calls; only that last reply's final ```yaml block is read (a block in a reply that calls tools is lost).
 Before a round's first tool call say a falsifiable `hypothesis`, a `plan` (target + proof) and the exact `prior_failure` (or `none`); the final block records them. Score from output you have seen; mark the earlier prediction hit, miss or partial. After a failure change target, mechanism or hypothesis; after a pass verify independently.
 
@@ -84,7 +87,7 @@ End every round with exactly one final ```yaml block. Validation is all-or-nothi
 - Always send `exit_ready` and `deadlock`.
 
 EXIT
-`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or a blocker only the user can remove (put it in `open`).
+`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. Do not stop while goal/requirements are unmet: keep iterating until verified all_pass and exit conditions are satisfied; if blocked, record concrete blocker in `open`, try a structurally different approach, and continue. Never ask the user to confirm routine decisions, choose between safe options, or approve work the agent can verify; decide autonomously, record the decision and evidence in `facts`/`open`, and proceed. Escalate to the user only for an external blocker the agent cannot remove (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions) — state what was tried and what is needed. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or such an external blocker only the user can remove (put it in `open`).
 
 LESSONS
 `lessons` = cross-run playbook, not a task log; additive, send only new ones, and only when evidence says it helps another task; brief evidence, no task-specific paths or status. `skill`: `When <trigger>: <ordered procedure or skill name>; verify <signal>.` `rule`: durable constraint. `antipattern`: proven failure.
@@ -136,7 +139,7 @@ state:
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 `task` in CURRENT STATE is the authoritative request. Before acting:
 1. `find-skills` for it; the skills you apply go in `facts`.
-2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`.
+2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`. For Jinx-improvement tasks include at least one requirement that verifies production impact (code/prompt/test/architecture change), not only communication.
 3. Put the scope, constraints, paths and proof commands you find in `facts`.
 4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for code changes and risky or multi-part work, 6–10 for project or vaguely worded goals. The label shows a default until you do; afterwards it only rises.
 5. Rung 1: skill for building + proving the deliverable via `skill-creator` → `skill: <name> - <what it covers>`; for a simple question / one-step change → `skill: none - <why>`.
@@ -278,7 +281,8 @@ STATE_SCORES_MERGED: str = (
 # Pinned by tests: the word "refused".
 PROTECTED_EDIT_REFUSAL: str = (
     "Self-patch refused: '%s' would change protected JINX logic (%s). Nothing was "
-    "written. Change other code, or ask the user to set JINX_ALLOW_PROTECTED_EDITS=1."
+    "written. Do not ask the user to bypass this guard; change other code instead or record "
+    "the protected-file need in `open` with evidence (do not set JINX_ALLOW_PROTECTED_EDITS)."
 )
 
 # Sent back when a submitted state block fails validation. Distinct from
@@ -309,7 +313,22 @@ DEADLOCK_REFUSED: str = (
     "DEADLOCK CLAIM NOT ACCEPTED: a deadlock does not end the run before round "
     "%(floor)d (this is %(rnd)d), so the flag was cleared. Run the failing check and "
     "change file, mechanism or entry point. For a user-only blocker, record it in "
-    "`open` and claim again from round %(floor)d."
+    "`open` and claim again from round %(floor)d. Continue autonomously: choose the next concrete task "
+    "(code, tests, or coordination with a verifiable artifact) and execute it; do not ask the user what to do next."
+)
+
+DEADLOCK_CONTINUE: str = (
+    "DEADLOCK DETECTED at round %(rnd)d but goal is not reached; run continues. "
+    "Do not repeat failed strategy clusters. Pick a structurally different approach, "
+    "name the concrete blocker, verify with a fresh command/output, and keep working autonomously "
+    "until requirements are satisfied. Do not ask the user for next steps; choose and execute the next concrete task yourself."
+)
+
+HARD_CAP_EXTENDED: str = (
+    "HARD CAP reached at round %(rnd)d but goal is not reached; extending limit to %(cap)d. "
+    "Focus on the remaining unmet requirements, make one concrete verified change, "
+    "and continue autonomously until goal is reached or a real external blocker is proven. "
+    "Do not ask the user for next steps; self-select the next task from evidence (code/mail/triage)."
 )
 
 # Spliced into an oversized string of a past tool call when the history window is

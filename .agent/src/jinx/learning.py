@@ -58,6 +58,9 @@ logger = logging.getLogger("jinx.learning")
 LESSONS_PATH: Path = Path(
     os.environ.get("JINX_LESSONS_PATH", str(AGENT_DIR / "lessons.yaml"))
 )
+LESSONS_ARCHIVE_PATH: Path = Path(
+    os.environ.get("JINX_LESSONS_ARCHIVE_PATH", str(LESSONS_PATH.with_name(LESSONS_PATH.stem + ".archive.yaml")))
+)
 
 # Ceiling on stored lessons. Oldest are evicted first, but only after the
 # credit ranking below has had a chance to drop them.
@@ -69,6 +72,11 @@ LESSONS_INJECT_LIMIT: int = int(os.environ.get("JINX_LESSONS_INJECT_LIMIT", "12"
 # Character budget for the injected block. A count limit alone is not a real
 # bound: five 500-character rules cost more than forty 40-character ones.
 LESSONS_BUDGET_CHARS: int = int(os.environ.get("JINX_LESSONS_BUDGET_CHARS", "1200"))
+
+# Scalability: rebuild/inject lessons at most every N seconds unless dirty.
+LESSONS_REBUILD_INTERVAL_S: int = int(os.environ.get("JINX_LESSONS_REBUILD_INTERVAL_S", "30"))
+# Relevance filter: inject core + lessons overlapping task tokens/topics.
+LESSONS_RELEVANT_LIMIT: int = int(os.environ.get("JINX_LESSONS_RELEVANT_LIMIT", "20"))
 
 VALID_KINDS = ("rule", "skill", "antipattern")
 
@@ -323,29 +331,108 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
         return True
 
 
-def load_ledger() -> Dict[str, Any]:
-    """Loads the cross-run lesson ledger, tolerating absence and corruption."""
+def _load_yaml_list(path: Path) -> List[Dict[str, Any]]:
     try:
-        if not LESSONS_PATH.exists():
-            return {"lessons": []}
-        with open(LESSONS_PATH, "r", encoding="utf-8") as f:
+        if not path.exists():
+            return []
+        with open(path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
-    except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
-        logger.error("Failed to read lessons ledger at %s: %s", LESSONS_PATH, e)
-        return {"lessons": []}
-    if not isinstance(data, dict):
-        return {"lessons": []}
-    raw = data.get("lessons")
-    return {"lessons": raw if isinstance(raw, list) else []}
+    except (yaml.YAMLError, OSError, ValueError) as e:
+        logger.error("Failed to read lessons YAML at %s: %s", path, e)
+        return []
+    if isinstance(data, dict):
+        raw = data.get("lessons")
+    elif isinstance(data, list):
+        raw = data
+    else:
+        return []
+    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+
+def load_ledger() -> Dict[str, Any]:
+    """Loads the cross-run lesson ledger, tolerating absence and corruption.
+
+    Supports lossless hot/cold split: active lessons in LESSONS_PATH and archived
+    lessons in LESSONS_ARCHIVE_PATH. Both are merged by normalized text.
+    """
+    active = _load_yaml_list(LESSONS_PATH)
+    archive = _load_yaml_list(LESSONS_ARCHIVE_PATH)
+    merged: Dict[str, Dict[str, Any]] = {}
+    for item in active + archive:
+        text = normalize_lesson_text(item.get("text"))
+        if not text:
+            continue
+        key = _normalize(text)
+        cur = merged.get(key)
+        if cur is None:
+            cur = dict(item)
+            cur["text"] = text
+            merged[key] = cur
+            continue
+        for k, v in item.items():
+            if k == "text":
+                continue
+            if k not in cur or cur.get(k) in (None, "", [], {}):
+                cur[k] = v
+            elif isinstance(cur.get(k), list) and isinstance(v, list):
+                cur[k] = list(dict.fromkeys([*cur[k], *v]))
+    lessons = list(merged.values())
+    meta: Dict[str, Any] = {"lessons": lessons}
+    try:
+        if LESSONS_PATH.exists():
+            with open(LESSONS_PATH, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            if isinstance(data, dict):
+                for k in ("schema", "last_delta", "last_rebuild"):
+                    if k in data:
+                        meta[k] = data[k]
+    except Exception:
+        pass
+    return meta
+
+
+def _compact_lesson_for_save(item: Dict[str, Any], archive: bool = False) -> Dict[str, Any]:
+    """Lossless compaction: omit empty/default fields, keep meaning."""
+    defaults = {
+        "seen": 1, "uses": 0, "confirmed": 0, "failed": 0,
+        "scope": "project", "topic": "", "sources": [], "confirmed_by": [],
+        "state": "archived" if archive else "candidate",
+    }
+    out: Dict[str, Any] = {}
+    for k in ("kind", "text", "seen", "uses", "confirmed", "failed", "evidence", "state", "scope", "topic", "sources", "confirmed_by", "last_seen", "expires_at", "supersedes"):
+        v = item.get(k)
+        if v in (None, "", [], {}):
+            continue
+        if k in defaults and v == defaults[k]:
+            continue
+        out[k] = v
+    return out
 
 
 def save_ledger(data: Dict[str, Any]) -> None:
-    """Persists the ledger atomically.
+    """Persists the ledger atomically. Splits archived lessons to archive file.
 
     A write failure is logged, never raised: losing the learning store must not
     be able to abort a run that is otherwise making progress.
     """
     try:
-        atomic_write_yaml(LESSONS_PATH, data)
+        raw = data.get("lessons")
+        lessons = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+        active: List[Dict[str, Any]] = []
+        archived: List[Dict[str, Any]] = []
+        for item in lessons:
+            state = str(item.get("state") or "candidate").strip().lower()
+            target = archived if state == "archived" else active
+            target.append(_compact_lesson_for_save(item, archive=(state == "archived")))
+        active_doc: Dict[str, Any] = {k: v for k, v in data.items() if k != "lessons"}
+        active_doc["lessons"] = active
+        atomic_write_yaml(LESSONS_PATH, active_doc)
+        if archived:
+            atomic_write_yaml(LESSONS_ARCHIVE_PATH, {"schema": active_doc.get("schema", 2), "lessons": archived})
+        elif LESSONS_ARCHIVE_PATH.exists():
+            try:
+                LESSONS_ARCHIVE_PATH.unlink()
+            except OSError:
+                pass
     except OSError as e:
         logger.error("Failed to persist lessons ledger: %s", e)

@@ -258,17 +258,32 @@ def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str
     """Every session in one line: who runs, what each does, what it holds. The newest finished ones follow."""
     now = time.time() if now is None else now
     cards = {sid: read_card(office.sessions_dir / sid) for sid in office.session_ids()}
-    live = sorted((s for s, c in cards.items() if c and c.get("state") != "done"), key=lambda s: (s,))
+    live = [s for s, c in cards.items() if c and c.get("state") != "done"]
+    working = sorted((s for s in live if state_word(cards[s], now) == "working"), key=lambda s: (s,))
+    silent = sorted((s for s in live if state_word(cards[s], now) != "working"), key=lambda s: -float(cards[s].get("hb") or 0))
     done = sorted((s for s, c in cards.items() if c and c.get("state") == "done"),
                   key=lambda s: -float(cards[s].get("hb") or 0))
-    if not live and not done:
+    if not working and not silent and not done:
         return "no JINX sessions yet"
-    lines = [f"{len(live)} running" + (f", {len(done)} finished" if done else "")]
-    for sid in (live + done)[:LIST_SHOWN]:
+    waiting_host = [s for s in working
+                    if (office.sessions_dir / s / "jinx_request.yaml").exists()
+                    and not (office.sessions_dir / s / "jinx_response.yaml").exists()]
+    parts = [f"{len(working)} working"]
+    if waiting_host:
+        parts.append(f"{len(waiting_host)} host-pending")
+    if silent:
+        parts.append(f"{len(silent)} silent")
+    if done:
+        parts.append(f"{len(done)} finished")
+    lines = [", ".join(parts)]
+    shown = working + silent + done
+    for sid in shown[:LIST_SHOWN]:
         lines.append(_line(sid, cards[sid], now))
-    if len(live) + len(done) > LIST_SHOWN:
-        lines.append(f"(+{len(live) + len(done) - LIST_SHOWN} older)")
+    if len(shown) > LIST_SHOWN:
+        lines.append(f"(+{len(shown) - LIST_SHOWN} older)")
     lines.append(f"details and changes of one: {cmd or office.cmd} --peek <id> [--diff]")
+    if waiting_host:
+        lines.append(f"who needs an editor resume: {cmd or office.cmd} --peek --stalled")
     return "\n".join(lines)
 
 
@@ -287,6 +302,35 @@ def _emit(lines: List[str], text_lines: List[str], budget: List[Optional[int]], 
         budget[0] = left - cap
         return budget[0] > 0
     return True
+
+
+def _rel(root: Path, path: Path) -> str:
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, root: Path) -> Dict[str, Any]:
+    req = d / "jinx_request.yaml"
+    resp = d / "jinx_response.yaml"
+    gate = d / "gate.json"
+    req_age = round(now - req.stat().st_mtime, 1) if req.exists() else None
+    resp_age = round(now - resp.stat().st_mtime, 1) if resp.exists() else None
+    waiting = str(card.get("waiting") or "")
+    pending = bool(req.exists() and not resp.exists() and card.get("state") != "done")
+    drive = {
+        "pending_host": pending,
+        "waiting_for": waiting,
+        "req_age_s": req_age,
+        "resp_age_s": resp_age,
+        "request": _rel(root, req) if req.exists() else "",
+        "response": _rel(root, resp) if resp.exists() else "",
+        "gate": _rel(root, gate) if gate.exists() else "",
+    }
+    if pending:
+        drive["resume"] = f"{office.cmd} --session {card.get('id') or d.name}"
+    return drive
 
 
 def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, full: bool = False,
@@ -319,6 +363,17 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     holds = sorted((card.get("holds") or {}).keys())
     if holds:
         lines.append("holds: " + mail._names(holds, 6))
+    drive = _host_drive(office, d, card, now, root)
+    if drive.get("waiting_for") or drive.get("req_age_s") is not None:
+        bits = [f"waiting={drive.get('waiting_for') or '-'}"]
+        if drive.get("req_age_s") is not None:
+            bits.append(f"req_age={_ago(float(drive['req_age_s']))}")
+        if drive.get("resp_age_s") is not None:
+            bits.append(f"resp_age={_ago(float(drive['resp_age_s']))}")
+        bits.append(f"pending_host={'yes' if drive.get('pending_host') else 'no'}")
+        lines.append("host-drive: " + ", ".join(bits))
+        if drive.get("pending_host"):
+            lines.append(f"resume: {drive['resume']}")
     rounds = rounds_of(d)
     if rounds:
         shown = rounds if full else rounds[-ROUNDS_SHOWN:]
@@ -399,12 +454,40 @@ def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = No
 
 
 # --------------------------------------------------------------------------- command line
+def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> str:
+    now = time.time() if now is None else now
+    rows = []
+    for sid in office.session_ids():
+        d = office.sessions_dir / sid
+        card = read_card(d)
+        if not card or card.get("state") == "done":
+            continue
+        req = d / "jinx_request.yaml"
+        resp = d / "jinx_response.yaml"
+        if not req.exists() or resp.exists():
+            continue
+        age = now - req.stat().st_mtime
+        if age < min_age_s:
+            continue
+        rows.append((age, sid, card))
+    rows.sort(reverse=True)
+    if not rows:
+        return "no host-pending sessions"
+    lines = [f"{len(rows)} host-pending session(s):"]
+    for age, sid, card in rows:
+        waiting = str(card.get("waiting") or "-")
+        lines.append(f"{sid} r{int(card.get('round') or 0)} waiting={waiting} req_age={_ago(age)} resume={office.cmd} --session {sid}")
+    return "\n".join(lines)
+
+
 def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --peek [id] [--diff] [--full]``: print and return an exit code. Changes nothing."""
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
     ap.add_argument("--peek", nargs="?", const="*", default=None)
     ap.add_argument("--diff", action="store_true")
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--stalled", action="store_true")
+    ap.add_argument("--min-age", type=float, default=30.0)
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
@@ -419,7 +502,9 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(f"cannot read {ipc}: {e}")
         return 1
     try:
-        if args.peek in (None, "*", ""):
+        if args.stalled:
+            print(stalled(office, min_age_s=args.min_age))
+        elif args.peek in (None, "*", ""):
             print(board(office))
         else:
             print(status(office, root, args.peek.strip(), diff=args.diff, full=args.full))

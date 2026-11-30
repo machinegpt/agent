@@ -67,6 +67,8 @@ DEFAULT_LEASE_S = 900           # a session counts as alive this long after its 
 DEFAULT_TTL_S = 3600            # an unread message older than this is discarded
 SEQ_BLOCK = 1                   # message numbers are reserved one at a time: each JINX transition is a new process
 MAX_SHOWN = 3                   # a message that wants a reply is shown this many times, then counts as read
+DEDUP_WINDOW_S = 24 * 3600      # content sent/received twice in this window is treated as a duplicate
+DEDUP_CAP = 2000                # bounded signature ledger: drop the oldest when it grows past this
 BOARD_REFRESH_ROUNDS = 3        # the list of the other sessions is repeated at a round start at least this often
 MAX_BOARD = 6                   # peers named in one digest; the rest are counted
 MAX_TOUCHED = 8                 # files a card remembers from the last rounds of its session
@@ -82,8 +84,10 @@ INTRO = (                       # shown once per session, with its first digest 
 )
 USE = (                         # {outbox}, {limit} and {cmd} are filled in by the digest
     "mail: file_write {outbox}/<name>.yaml with to (<id>|room|*), kind (tell|ask|reply), summary "
-    "(one line, <={limit} chars) [, needs: reply, re: <message id>, body]. A session's work: "
-    "{cmd} --peek <id> [--diff]"
+    "(one line, <={limit} chars) [, needs: reply, re: <message id>, body]. Compact: STATUS/DONE/NOW/"
+    "BLOCKED/NEXT/FILES/EVIDENCE; no old quotes, cite id or {cmd} --peek <id>. Wait for a reply with "
+    "{cmd} --wait --for <id> [--timeout SEC]; it prints the reply and keeps it for the next round. Resolved: "
+    "send one tell summary 'RESOLVED: <id> <outcome>' and do not reopen."
 )
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
@@ -123,6 +127,44 @@ def parse_iso(s: str) -> float:
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _signature_parts(*, to: Iterable[Any], kind: Any, summary: Any, needs: Any = "none",
+                     re: Any = None, thread: Any = None, body: Any = None) -> str:
+    try:
+        body_text = dump_yaml(body)
+    except Exception:
+        body_text = str(body)
+    parts = [
+        "|".join(sorted(str(x) for x in to)),
+        str(kind),
+        " ".join(str(summary).split()),
+        str(needs),
+        str(re or ""),
+        str(thread or ""),
+        body_text,
+    ]
+    return "\x1e".join(parts)
+
+
+def _content_signature(draft: "Draft") -> str:
+    """Fingerprint the *meaning* of a draft, not its filename, id or send time.
+
+    Two agents that independently write the same message must not flood the
+    recipients' contexts with two copies. The volatile fields (``id``, ``sent``,
+    ``ttl``) are deliberately left out; the recipients, kind, message target and
+    normalized body are not.
+    """
+    raw = _signature_parts(to=draft.to, kind=draft.kind, summary=draft.summary, needs=draft.needs,
+                           re=draft.re, thread=draft.thread, body=draft.body)
+    return sha256_hex(raw.encode("utf-8", "replace"))
+
+
+def _envelope_signature(env: "Envelope") -> str:
+    """The delivery-time twin of :func:`_content_signature` (same normalized fields)."""
+    raw = _signature_parts(to=env.to, kind=env.kind, summary=env.summary, needs=env.needs,
+                           re=env.re, thread=env.thread, body=env.body)
+    return sha256_hex(raw.encode("utf-8", "replace"))
 
 
 def check_relpath(p: Any) -> str:
@@ -923,7 +965,8 @@ class Session:
 
     def _make_dirs(self) -> None:
         for d in (self.new, self.cur, self.bad, self.dir / "inbox" / "tmp", self.outbox,
-                  self.outbox / "sent", self.outbox / "rejected", self.outbox / ".tmp", self.rounds):
+                  self.outbox / "sent", self.outbox / "rejected", self.outbox / "duplicates",
+                  self.outbox / ".tmp", self.rounds):
             d.mkdir(parents=True, exist_ok=True)
 
     # -- presence -----------------------------------------------------------------
@@ -976,7 +1019,24 @@ class Session:
                           needs=needs, re=re, thread=thread, ttl=ttl, refs=refs or [])
         except ValidationError as e:
             raise InvalidMail(_problems(e)) from None
-        return self.deliver(draft, id=id)
+        receipt = self.deliver(draft, id=id)
+        try:
+            state = self._mail_state()
+            awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
+            changed = False
+            if needs == "reply":
+                awaiting[receipt.id] = {"id": receipt.id, "to": list(receipt.delivered or []), "summary": str(summary)[:160], "sent": utc_iso(), "reminders": 0}
+                changed = True
+            if re and (str(summary).upper().startswith("RESOLVED:") or kind == "reply"):
+                if awaiting.pop(str(re), None) is not None:
+                    changed = True
+            if changed:
+                state["awaiting"] = awaiting if awaiting else {}
+                if not awaiting: state.pop("awaiting", None)
+                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
+        except Exception:
+            pass
+        return receipt
 
     def _resolve(self, to: List[str]) -> List[str]:
         out: List[str] = []
@@ -1075,13 +1135,32 @@ class Session:
             contents[p] = (f"{p.name}:{sha256_hex(raw)[:12]}", raw)
         # Only what is still in the outbox, exactly as it was written, can be a retry.
         pending = {k: v for k, v in stored.items() if k in {key for key, _ in contents.values()}}
+        sent_signatures: Set[str] = set()
+        try:
+            for p in _files(self.outbox / "sent"):
+                if not p.name.endswith(".yaml"):
+                    continue
+                try:
+                    sent_signatures.add(_content_signature(parse_draft(p.read_bytes())))
+                except Exception:
+                    continue
+        except OSError:
+            pass
         for p in drafts:
             if p not in contents:
                 continue
             key, raw = contents[p]
             try:
                 draft = parse_draft(raw)
+                signature = _content_signature(draft)
                 draft_re = draft.re
+                if signature in sent_signatures:
+                    pending.pop(key, None)
+                    os.replace(p, self.outbox / "duplicates" / p.name)
+                    _annotate(self.outbox / "duplicates" / p.name, "duplicate draft: content already sent")
+                    results.append((p.name, True, f"duplicate of an earlier message, not sent (sig {signature[:12]})"))
+                    continue
+                sent_signatures.add(signature)
                 again = key in pending
                 if not again:
                     pending[key] = f"{self.sid}-{self._next_seq()}"
@@ -1102,10 +1181,44 @@ class Session:
             pending.pop(key, None)
             os.replace(p, self.outbox / "sent" / p.name)
             results.append((p.name, True, f"{receipt.id} -> {', '.join(receipt.delivered) or 'nobody'}"))
-            if draft_re:
-                self._ack_by_id(draft_re)            # answering a message means it has been read
+            summary = " ".join(str(getattr(draft, "summary", "") or "").split())
+            if draft_re and (draft.kind in ("reply", "ack", "nack") or summary.upper().startswith("RESOLVED:")):
+                self._ack_by_id(draft_re)            # answering/resolving closes the thread for this session
         if pending != stored:
             self._save_pending(pending)
+        try:
+            state = self._mail_state()
+            awaits = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
+            changed = False
+            for name, ok, why in results:
+                if not ok or " -> " not in why:
+                    continue
+                msg_id = why.split(" -> ", 1)[0].strip()
+                sent_path = self.outbox / "sent" / name
+                try:
+                    d = parse_draft(sent_path.read_bytes())
+                except Exception:
+                    continue
+                if getattr(d, "needs", "none") == "reply":
+                    awaits[msg_id] = {
+                        "id": msg_id,
+                        "to": list(getattr(d, "to", []) or []),
+                        "summary": str(getattr(d, "summary", "") or "")[:160],
+                        "sent": utc_iso(),
+                        "reminders": 0,
+                    }
+                    changed = True
+                if str(getattr(d, "summary", "") or "").upper().startswith("RESOLVED:") and getattr(d, "re", None):
+                    if awaits.pop(str(d.re), None) is not None:
+                        changed = True
+            if changed:
+                if awaits:
+                    state["awaiting"] = awaits
+                else:
+                    state.pop("awaiting", None)
+                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
+        except Exception as e:
+            logger.warning("Could not update awaiting mail state: %s", e)
         return results
 
     def _save_pending(self, pending: Dict[str, str]) -> None:
@@ -1135,6 +1248,22 @@ class Session:
         except FileNotFoundError:
             return []
         out: List[Message] = []
+        seen: Set[str] = set()
+        # A copy already moved to cur/ (or shown under another id) is not news. This
+        # closes the loop for duplicates that slipped past the sender-side check.
+        # Only cur/ is seeded: adding new/ here would quarantine every letter as a
+        # duplicate of itself before any of them could be read.
+        try:
+            old_names = sorted(e.name for e in os.scandir(self.cur) if e.name.endswith(".yaml"))
+        except OSError:
+            old_names = []
+        for old_name in old_names:
+            try:
+                old_env = parse_envelope((self.cur / old_name).read_bytes())
+                if now - parse_iso(old_env.sent) <= DEDUP_WINDOW_S:
+                    seen.add(_envelope_signature(old_env))
+            except Exception:
+                continue
         for name in names:
             if limit is not None and len(out) >= limit:
                 break
@@ -1151,6 +1280,11 @@ class Session:
             if ts / 1e9 + env.ttl < now:
                 _unlink(self.new / name)
                 continue
+            sig = _envelope_signature(env)
+            if sig in seen:
+                self._quarantine(name, "duplicate content: exact copy already delivered")
+                continue
+            seen.add(sig)
             out.append(Message(name=name, env=env, sent_ns=ts))
         return out
 
@@ -1180,6 +1314,91 @@ class Session:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _reply_debt(self) -> Dict[str, Dict[str, Any]]:
+        answered = self._answered_message_ids()
+        debt: Dict[str, Dict[str, Any]] = {}
+        for folder in (self.new, self.cur):
+            try:
+                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    env = parse_envelope((folder / name).read_bytes())
+                except Exception:
+                    continue
+                if getattr(env, "needs", "none") != "reply" or env.id in answered:
+                    continue
+                debt[env.id] = {"id": env.id, "from": env.frm, "kind": env.kind,
+                                "summary": str(env.summary)[:160], "folder": folder.name}
+        return debt
+
+    def _answered_message_ids(self) -> Set[str]:
+        answered: Set[str] = set()
+        try:
+            for p in _files(self.outbox / "sent"):
+                if not p.name.endswith(".yaml"):
+                    continue
+                try:
+                    d = parse_draft(p.read_bytes())
+                except Exception:
+                    continue
+                if d.kind in ("reply", "ack", "nack") and d.re:
+                    answered.add(str(d.re))
+                if str(getattr(d, "summary", "") or "").upper().startswith("RESOLVED:") and d.re:
+                    answered.add(str(d.re))
+        except OSError:
+            pass
+        for folder in (self.new, self.cur):
+            try:
+                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    env = parse_envelope((folder / name).read_bytes())
+                except Exception:
+                    continue
+                if str(getattr(env, "summary", "") or "").upper().startswith("RESOLVED:") and getattr(env, "re", None):
+                    answered.add(str(env.re))
+        return answered
+
+    def _reconcile_awaiting(self) -> Dict[str, Any]:
+        state = self._mail_state()
+        awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
+        if not awaiting:
+            return awaiting
+        answered: Set[str] = set()
+        for folder in (self.new, self.cur):
+            try:
+                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    env = parse_envelope((folder / name).read_bytes())
+                except Exception:
+                    continue
+                re_id = str(getattr(env, "re", "") or "")
+                summary = str(getattr(env, "summary", "") or "").upper()
+                if re_id and (env.kind == "reply" or summary.startswith("RESOLVED:")):
+                    answered.add(re_id)
+        changed = False
+        for mid in list(awaiting.keys()):
+            if mid in answered:
+                awaiting.pop(mid, None)
+                changed = True
+        if changed:
+            if awaiting:
+                state["awaiting"] = awaiting
+            else:
+                state.pop("awaiting", None)
+            try:
+                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
+            except Exception:
+                pass
+        return awaiting
+
     def digest(self, *, limit: int = 5, inline_chars: int = 300, round_start: bool = True,
                working: Optional[Callable[[], Iterable[str]]] = None) -> Optional[Digest]:
         """A compact YAML block for the next model request, or None when there is nothing to say.
@@ -1197,10 +1416,24 @@ class Session:
         is why every digest that can lead to an action ends with the short how-to (``use``).
         """
         msgs = self.receive()
+        # Dedup by message id - duplicate deliveries must never bloat context.
+        seen_ids: Set[str] = set()
+        deduped = []
+        for m in msgs:
+            env = getattr(m, "env", None)
+            mid = str(getattr(env, "id", "") or getattr(m, "id", "") or "").strip()
+            if mid and mid in seen_ids:
+                continue
+            if mid:
+                seen_ids.add(mid)
+            deduped.append(m)
+        msgs = deduped
         peers = self.office.peers(exclude=self.sid)
+        awaiting = self._reconcile_awaiting()
+        reply_debt = self._reply_debt()
         state = self._mail_state()
         prev = state.get("known") if isinstance(state.get("known"), dict) else None
-        if not msgs and not peers and not prev:
+        if not msgs and not peers and not prev and not awaiting and not reply_debt:
             return None
         card = self.card()
         rnd = int(card.get("round") or 0)
@@ -1218,7 +1451,17 @@ class Session:
             prev is None or bool(joined) or bool(left) or not isinstance(last_board, int)
             or rnd - last_board >= BOARD_REFRESH_ROUNDS)
         news = [] if (due or prev is None) else _news(prev, now)
-        if not msgs and not due and not news:
+        if news:
+            _seen_news = set()
+            _dedup_news = []
+            for n in news:
+                k = " ".join(str(n).split())
+                if k in _seen_news:
+                    continue
+                _seen_news.add(k)
+                _dedup_news.append(n)
+            news = _dedup_news
+        if not msgs and not due and not news and not awaiting and not reply_debt:
             return None
         msgs.sort(key=lambda m: (m.env.needs == "none", m.name))
         unread: List[Dict[str, Any]] = []
@@ -1249,6 +1492,20 @@ class Session:
         intro = not state.get("intro")
         if intro:
             block["how"] = INTRO
+        if reply_debt:
+            block["reply_needed"] = list(reply_debt.values())[:5]
+            block["reply_note"] = "Unanswered asks persist after inbox/new; send kind: reply with re: <id>."
+        if awaiting:
+            items = []
+            for k,v in list(awaiting.items())[:5]:
+                if isinstance(v, dict):
+                    items.append({"id": v.get("id", k), "to": v.get("to", []), "summary": v.get("summary", ""), "sent": v.get("sent"), "reminders": v.get("reminders", 0)})
+            if items:
+                block["awaiting_reply"] = items
+                block["awaiting_note"] = (
+                    f"Do not block on these; continue other work. Wait deliberately with "
+                    f"{self.office.cmd} --wait --for <id> --timeout 300; it prints the reply, which clears the await."
+                )
         known: Optional[Dict[str, Any]] = None        # what to remember as shown once the model has seen this
         if due:
             room = card.get("room") or self.sid
@@ -1277,7 +1534,7 @@ class Session:
             block["unread"] = unread
             if len(msgs) > limit:
                 block["more_unread"] = len(msgs) - limit
-        if due or news or intro or any(m.env.needs != "none" for m in msgs[:limit]):
+        if due or news or intro or reply_debt or any(m.env.needs != "none" for m in msgs[:limit]):
             block["use"] = USE.format(outbox=self.office.path("sessions", self.sid, "outbox"),
                                       limit=MAX_SUMMARY, cmd=self.office.cmd)
         return Digest(text=dump_yaml({"mail": block}), auto_ack=auto_ack, shown=shown,
@@ -1316,6 +1573,8 @@ class Session:
                 expired.append(n)
                 counts.pop(n)
         new: Dict[str, Any] = {"shown": counts, "intro": bool(state.get("intro")) or d.intro}
+        if state.get("awaiting"):
+            new["awaiting"] = state["awaiting"]
         # What the board looked like when the model last saw it, and when (see digest()).
         known = d.known if d.known is not None else state.get("known")
         board_round = d.board_round if d.board_round is not None else state.get("board_round")
@@ -1324,6 +1583,8 @@ class Session:
         if board_round is not None:
             new["board_round"] = board_round
         old = {"shown": dict(state.get("shown") or {}), "intro": bool(state.get("intro"))}
+        if state.get("awaiting"):
+            old["awaiting"] = state["awaiting"]
         for k in ("known", "board_round"):
             if state.get(k) is not None:
                 old[k] = state[k]

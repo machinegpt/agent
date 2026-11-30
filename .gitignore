@@ -47,8 +47,11 @@ Thumbs.db
 # --- Test Caches & Diagnostic Reports ---
 .pytest_cache/
 *.log
-.agent/tests/
 /tests/
+.agent/tests/
+
+# --- Temporary verification artifacts ---
+.agent/tmp/
 
 # >>> JINX >>> (kept up to date by `jinx install`; write your own lines outside these markers)
 # --- JINX Runtime State ---
@@ -76,3 +79,4 @@ Thumbs.db
 # Bytecode of the runtime itself.
 .agent/**/__pycache__/
 # <<< JINX <<<
+.agent/lessons/
