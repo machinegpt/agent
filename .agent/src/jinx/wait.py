@@ -39,9 +39,8 @@ def _awaiting_ids(session: mail.Session) -> Set[str]:
 
 
 def _is_reply(env: mail.Envelope) -> bool:
-    if env.kind in ("reply", "ack", "nack"):
-        return True
-    return str(env.summary or "").upper().startswith("RESOLVED:")
+    """A message that answers an ask: the same rule the digest and ``await_reply`` close on (mail.closes_ask)."""
+    return mail.closes_ask(env)
 
 
 def _resolved_id(env: mail.Envelope) -> str:
@@ -304,13 +303,19 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
             time.sleep(sleep_for)
 
     cleared: List[str] = []
+    cleared_pending = False
     if found:
         if args.ack:
             session.ack([m for _folder, m in found])
-        cleared = _clear_await(session, found)
-        if not cleared:
-            time.sleep(0.1)
+        answered = {_resolved_id(m.env) or m.env.id for _folder, m in found}
+        for attempt in range(3):
             cleared = _clear_await(session, found)
+            if cleared or not (answered & _awaiting_ids(session)):
+                break                                  # cleared, or nothing was left to clear
+            # Clearing takes the session's step lock; while another call holds it, _clear_await returns []
+            # without saying why. Reading the state again is what tells "nothing to clear" from "not yet".
+            time.sleep(0.1 * (attempt + 1))
+        cleared_pending = bool(answered & _awaiting_ids(session)) and not cleared
 
     closed: List[Dict[str, Any]] = []
     escalated: List[Dict[str, Any]] = []
@@ -350,13 +355,21 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         "escalated": escalated,
         "closed": closed,
         "cleared": cleared,
+        "cleared_pending": cleared_pending,
         "note": "timeout is not terminal; ask remains tracked/escalated unless explicitly terminalized" if (not found and not closed) else "",
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(_text(result))
+        if cleared_pending:
+            print("[JINX_WAIT_UNCLEARED] the reply matched but the ask is still recorded as awaiting "
+                  "(another call holds the session lock); run `--wait --for <id>` again before relying on it.")
         if escalated and not closed:
             print("[JINX_WAIT_ESCALATED] " + ", ".join(f"{e['id']}->{{{','.join(e['alive']) or 'none'}}} reminders={e['reminders']}" for e in escalated))
             print("No silent no-answer: ask remains tracked; continue other work and retry --wait or --close-finished when targets are dead.")
-    return 3 if closed else (0 if found else 2)
+    if closed:
+        return 3
+    if cleared_pending:
+        return 4
+    return 0 if found else 2

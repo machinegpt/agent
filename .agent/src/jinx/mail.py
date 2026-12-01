@@ -582,6 +582,21 @@ class Receipt:
     stale: List[str] = field(default_factory=list)   # delivered, but that session's heartbeat has expired
 
 
+# The kinds that answer the ask they name in ``re``: a reply is a full answer, an ack or a nack a short
+# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. ``--wait``, the digest and
+# ``await_reply`` all read this one rule; three separate ones showed an answered ask as still pending.
+CLOSING_KINDS = frozenset({"reply", "ack", "nack"})
+
+
+def closes_ask(env: Any) -> bool:
+    """Whether a message answers the ask it names in ``re`` (see :data:`CLOSING_KINDS`)."""
+    if not str(getattr(env, "re", "") or ""):
+        return False
+    if str(getattr(env, "kind", "") or "") in CLOSING_KINDS:
+        return True
+    return str(getattr(env, "summary", "") or "").upper().startswith("RESOLVED:")
+
+
 @dataclass
 class ClaimResult:
     ok: bool
@@ -1144,6 +1159,7 @@ class Session:
         # Only what is still in the outbox, exactly as it was written, can be a retry.
         pending = {k: v for k, v in stored.items() if k in {key for key, _ in contents.values()}}
         sent_signatures: Set[str] = set()
+        sent_paths: Dict[str, Path] = {}
         try:
             for p in _files(self.outbox / "sent"):
                 if not p.name.endswith(".yaml"):
@@ -1192,7 +1208,9 @@ class Session:
                 results.append((p.name, False, f"inbox full for {', '.join(receipt.full)}; draft kept, retry later"))
                 continue
             pending.pop(key, None)
-            os.replace(p, self.outbox / "sent" / p.name)
+            dest = self._sent_dest(p.name)
+            os.replace(p, dest)
+            sent_paths[p.name] = dest
             results.append((p.name, True, f"{receipt.id} -> {', '.join(receipt.delivered) or 'nobody'}"))
             summary = " ".join(str(getattr(draft, "summary", "") or "").split())
             if draft_re and (draft.kind in ("reply", "ack", "nack") or summary.upper().startswith("RESOLVED:")):
@@ -1207,7 +1225,7 @@ class Session:
                 if not ok or " -> " not in why:
                     continue
                 msg_id = why.split(" -> ", 1)[0].strip()
-                sent_path = self.outbox / "sent" / name
+                sent_path = sent_paths.get(name) or (self.outbox / "sent" / name)
                 try:
                     d = parse_draft(sent_path.read_bytes())
                 except Exception:
@@ -1236,6 +1254,25 @@ class Session:
         except Exception as e:
             logger.warning("Could not update awaiting mail state: %s", e)
         return results
+
+    def _sent_dest(self, name: str) -> Path:
+        """Where a delivered draft is kept: its own name, or a stamped one when that name is taken.
+
+        A draft keeps the name the agent gave it (``reply.yaml``, ``answer.yaml``), and the sent copies are the
+        record of which asks were answered (:meth:`_answered_message_ids`) and of what was already sent
+        (``flush_outbox``). A session that answers a second ask with the same file would overwrite the first
+        copy, and the ask it answered would look unanswered again. Stamped names keep both.
+        """
+        sent = self.outbox / "sent"
+        target = sent / name
+        if not target.exists():
+            return target
+        stamp = int(time.time() * 1_000_000)
+        while True:
+            candidate = sent / f"{stamp}-{name}"
+            if not candidate.exists():
+                return candidate
+            stamp += 1
 
     def _save_pending(self, pending: Dict[str, str]) -> None:
         """Remember the ids of the drafts that have been tried but are not finished (see flush_outbox)."""
@@ -1395,10 +1432,8 @@ class Session:
                     env = parse_envelope((folder / name).read_bytes())
                 except Exception:
                     continue
-                re_id = str(getattr(env, "re", "") or "")
-                summary = str(getattr(env, "summary", "") or "").upper()
-                if re_id and (env.kind == "reply" or summary.startswith("RESOLVED:")):
-                    answered.add(re_id)
+                if closes_ask(env):
+                    answered.add(str(getattr(env, "re", "") or ""))
         changed = False
         for mid in list(awaiting.keys()):
             if mid in answered:

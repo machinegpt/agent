@@ -74,7 +74,7 @@ Enter through `find-skills` (round 1, before the first edit: apply what fits, li
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
 Never ask the user for next steps, confirmations, or task selection. Never ask the user or other agents to choose/approve routine decisions resolvable from code, tests, docs, or evidence: decide autonomously, record evidence in `facts`, and proceed. Escalate only for real external blockers (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions).
-If idle, continue working on the current task until all its requirements are fulfilled and independently verified. Never abandon, defer, or switch away from an unfinished task merely because another task is available. Only after a verified finish, self-select the next concrete task from board/mail/code/tests/triage evidence and execute it; coordinate with other agents through mail when useful. Keep working autonomously across tasks, but complete and verify each task before moving on.
+If idle, continue working on the current task until all its requirements are fulfilled and independently verified. Never abandon, defer, or switch away from an unfinished task merely because another task is available. Take the next concrete step only from the unmet requirements of that task (code, tests, or coordination with a verifiable artifact); after a verified finish, report and end - do not open an unrelated task from board, mail, code or triage evidence. Keep working autonomously, but complete and verify each task before moving on.
 Coordination tasks must produce a verifiable artifact (diff, file:line proposal, command+result), not status-only mail. If the only blocker is missing host/editor drive, record blocker + exact resume command in `open`, send one escalation with new facts, then do local useful work; do not repeat identical triage.
 A round is every reply up to and including the first one without tool calls; only that last reply's final ```yaml block is read (a block in a reply that calls tools is lost).
 Before a round's first tool call say a falsifiable `hypothesis`, a `plan` (target + proof) and the exact `prior_failure` (or `none`); the final block records them. Score from output you have seen; mark the earlier prediction hit, miss or partial. After a failure change target, mechanism or hypothesis; after a pass verify independently.
@@ -325,6 +325,14 @@ DEADLOCK_CONTINUE: str = (
     "Do not repeat failed strategy clusters. Pick a structurally different approach, "
     "name the concrete blocker, verify with a fresh command/output, and keep working autonomously "
     "until requirements are satisfied. Do not ask the user for next steps; choose and execute the next concrete task yourself."
+)
+
+# Sent when `exit_ready: true` arrives with a score that reads as a no-op claim (see runner._noop_marker):
+# the exit is held, and the model has to know why or it rewords the same round instead of doing the work.
+EXIT_NOOP_HOLD: str = (
+    "EXIT HELD: the latest score still reads like a no-op claim (%(marker)s), so it cannot stand for the work. "
+    "Run the remaining check with a fresh command, put its output in `facts`, and score that round; then "
+    "`exit_ready: true` is honoured."
 )
 
 HARD_CAP_EXTENDED: str = (
@@ -1109,5 +1117,6 @@ SEVERAL_SESSIONS = (
     "you started with `%s --session <id>`; the id is printed on the [JINX_SESSION] line."
 )
 
-# Swarm/no-user-report is mandatory for every agent in every session.
-SYSTEM_PROMPT = SYSTEM_PROMPT + "\n\n" + NO_USER_REPORT + "\n" + NO_STOP_SWARM
+# The swarm/no-user-report text travels inside PEER_MAIL_HOLD and SWARM_HOLD, which are injected only when a
+# peer or a teammate is actually there. Appending it to SYSTEM_PROMPT unconditionally told a lone session not to
+# report to the user, which contradicts DONE: a single session must deliver its result when `exit_ready` is true.

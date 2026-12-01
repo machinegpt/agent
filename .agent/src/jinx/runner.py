@@ -1172,16 +1172,27 @@ def _close_round(
     }
 
 
+NOOP_MARKERS: Tuple[str, ...] = (
+    "no-op", "noop", "echo ok", "echo_ok", "no new evidence", "no new command",
+    "nothing new left to run",
+)
+# A marker counts as a whole word. "no change to config, but added a test" is real work, and a plain
+# substring search called it a no-op, held the exit back and pushed the run towards the hard cap.
+_NOOP_RE = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(re.escape(m) for m in NOOP_MARKERS))
+
+
+def _noop_marker(score: Any) -> str:
+    """The marker that makes a score read as a no-op claim, or "" for an ordinary one."""
+    if not isinstance(score, dict):
+        return ""
+    text = " ".join(str(score.get(k) or "") for k in ("approach", "plan", "prediction_check", "hypothesis", "cause")).lower()
+    found = _NOOP_RE.search(text)
+    return found.group(0) if found else ""
+
+
 def _is_noop_score(score: Any) -> bool:
     """True for scores that claim completion without new verifiable work."""
-    if not isinstance(score, dict):
-        return False
-    text = " ".join(str(score.get(k) or "") for k in ("approach", "plan", "prediction_check", "hypothesis", "cause")).lower()
-    markers = (
-        "no-op", "noop", "echo ok", "echo_ok", "no new evidence", "no new command",
-        "no change", "no new skill", "nothing new left to run",
-    )
-    return any(marker in text for marker in markers)
+    return bool(_noop_marker(score))
 
 
 def _round_verdict(
@@ -1200,6 +1211,9 @@ def _round_verdict(
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
+    if flags.get("exit_ready") and latest_noop and check_exit(scores, exit_floor, rnd):
+        # The exit is held and nothing else says so: the model would resend the same wording.
+        diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
     if flags.get("exit_ready") and not counted_dead and not latest_noop and check_exit(scores, exit_floor, rnd):
         return "exit"
     claim = bool(flags.get("deadlock"))

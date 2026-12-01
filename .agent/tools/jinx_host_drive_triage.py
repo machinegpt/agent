@@ -19,10 +19,22 @@ CLOSED_STATES = {"done", "complete", "closed"}
 
 
 def load_yaml(path: Path):
-    text = path.read_text(encoding="utf-8", errors="replace")
+    """The mapping a YAML file holds, or {} when it is missing, unreadable or not a mapping.
+
+    Best-effort by design: the report says who waits for host drive, so a damaged optional file (a gate
+    written in rushes, a hand-edited card) must not take the whole summary down. PyYAML's ParserError is
+    a YAMLError and not a ValueError, which is why the read is guarded as a whole.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
     if yaml is None:
         return {}
-    data = yaml.safe_load(text)
+    try:
+        data = yaml.safe_load(text)
+    except Exception:
+        return {}
     return data if isinstance(data, dict) else {}
 
 
@@ -36,10 +48,7 @@ def safe_float(value, default=0.0) -> float:
 def active_gate_sessions(agent: Path) -> set[str]:
     """Sessions the global gate currently lists as active; best-effort only."""
     gate_path = agent / "ipc" / "jinx_gate.json"
-    try:
-        data = load_yaml(gate_path)
-    except (OSError, ValueError):
-        return set()
+    data = load_yaml(gate_path)
     active = data.get("active") if isinstance(data, dict) else None
     ids: set[str] = set()
     if isinstance(active, list):
@@ -65,10 +74,9 @@ def main() -> int:
     gate_active = active_gate_sessions(agent)
     rows = []
 
-    if not sessions_dir.exists():
-        sessions_dir = agent / "ipc" / "sessions"
+    session_dirs = sorted(p for p in sessions_dir.iterdir() if p.is_dir()) if sessions_dir.exists() else []
 
-    for sid_dir in sorted(p for p in sessions_dir.iterdir() if p.is_dir()):
+    for sid_dir in session_dirs:
         sid = sid_dir.name
         card = load_yaml(sid_dir / "card.yaml")
         run = (sid_dir / "jinx_run_state.yaml").exists()

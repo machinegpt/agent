@@ -231,7 +231,9 @@ def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Opt
         if sid == exclude:
             continue
         card = office.card(sid)
-        if card.get("state") == "done":
+        if not office.alive(sid, card):
+            # `_active` only says a run-state file exists; a session nobody has driven for its lease is not a
+            # peer to join. Joining it would brief a helper about work that is not being advanced.
             continue
         candidates.append((int(card.get("round") or 0), sid))
     if not candidates:
@@ -779,13 +781,17 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
                 "EVIDENCE": f"awaiting since {sent}, reminders={reminders}",
             }
             try:
-                ctx.session.send(live, "tell", summary, body=body, re=mid)
-                info["reminders"] = reminders + 1
-                info["last_nudge"] = mail.utc_iso()
-                awaiting[mid] = info
-                changed = True
+                receipt = ctx.session.send(live, "tell", summary, body=body, re=mid)
             except Exception:
                 continue
+            if not receipt.delivered:
+                # A full inbox is not a reminder anybody read. Counting it would use up the one nudge
+                # a recipient gets (JINX_MAIL_NUDGE_MAX) before they ever saw it.
+                continue
+            info["reminders"] = reminders + 1
+            info["last_nudge"] = mail.utc_iso()
+            awaiting[mid] = info
+            changed = True
         if changed:
             if awaiting:
                 st["awaiting"] = awaiting
@@ -808,13 +814,8 @@ def flush_outbox(ctx: Context) -> None:
 
 
 def _is_reply_to(env: Any, target: str) -> bool:
-    """A direct reply, or a RESOLVED notice, closes the ask; other mail does not."""
-    if not target or str(getattr(env, "re", "") or "") != target:
-        return False
-    kind = str(getattr(env, "kind", "") or "")
-    if kind == "reply":
-        return True
-    return kind in ("tell", "ack", "nack") and str(getattr(env, "summary", "") or "").upper().startswith("RESOLVED:")
+    """A message that answers the ask it names, by the one rule ``--wait`` and the digest also close on."""
+    return bool(target) and str(getattr(env, "re", "") or "") == str(target) and mail.closes_ask(env)
 
 
 def _find_replies(session: mail.Session, target: str) -> List[Tuple[Path, Any]]:
@@ -1335,11 +1336,15 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
     A completed run that changed files also has its rounds collected into one .mbox and .yaml
     (export.py). What comes back is the ``[JINX_EXPORT]`` line for the editor to pass on, or "".
     """
-    try:
-        from . import barrier as _barrier
-        _barrier.handoff(ctx)
-    except Exception as e:
-        logger.warning("Team handoff failed for %s: %s", ctx.sid, e)
+    if completed:
+        # A handoff starts helpers for the hosts that have none. Only a run that ended on its own terms may do
+        # that: an aborted session (an error, a signal) frees its leases and closes, and starting new work
+        # while its card is still open is not its call to make.
+        try:
+            from . import barrier as _barrier
+            _barrier.handoff(ctx)
+        except Exception as e:
+            logger.warning("Team handoff failed for %s: %s", ctx.sid, e)
     if ctx.split_team and ctx.split_task:
         try:
             result = str((ctx.session.card().get("doing") or status)[:1000])

@@ -65,12 +65,23 @@ from . import mail
 logger = logging.getLogger("jinx.scope")
 
 def _env_limit(name: str, default: int) -> int:
-    """A non-negative integer limit from the environment. 0 means unlimited (no cap enforced by code)."""
+    """A non-negative integer limit from the environment. 0 means unlimited (no cap enforced by code).
+
+    A value that is not a whole, non-negative number is ignored in favour of ``default``. ``int(float(x))``
+    truncated "0.5" and "-0.5" to 0, and 0 means "no limit", so a decimal or a minus sign silently removed
+    the cap instead of being rejected.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
     try:
-        value = int(float(os.environ.get(name, default)))
+        value = float(raw)
+        whole = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    return value if value >= 0 else default
+    if whole < 0 or whole != value:
+        return default
+    return whole
 
 
 DEFAULT_MAX_DEPTH = _env_limit("JINX_MAX_DEPTH", 3)          # runs inside runs: the first run is level 0
@@ -200,7 +211,12 @@ def sessions_allowed(parent: Optional[Dict[str, Any]]) -> int:
         return 10**9
     if parent is None:
         return DEFAULT_MAX_SESSIONS
-    return max(DEFAULT_MAX_SESSIONS, SESSIONS_PER_CHILD * children_allowed(parent))
+    kids = children_allowed(parent)
+    if kids >= 10**9:
+        # JINX_MAX_CHILDREN=0 lifts the cap on child runs of one run; it is not a request to make the
+        # project-wide session cap unlimited as well. Returning 3 * 10**9 here did exactly that.
+        return DEFAULT_MAX_SESSIONS
+    return max(DEFAULT_MAX_SESSIONS, SESSIONS_PER_CHILD * kids)
 
 
 # --------------------------------------------------------------------------- reading the state
