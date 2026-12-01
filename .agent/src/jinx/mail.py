@@ -1162,9 +1162,13 @@ class Session:
                 draft = parse_draft(raw)
                 signature = _content_signature(draft)
                 draft_re = draft.re
-                if signature in sent_signatures:
+                # Only suppress exact duplicates; partial deliveries keep their id.
+                # Dynamic groups may have changed; do not suppress without a recipient snapshot.
+                dynamic_audience = any(target in ("room", "*") for target in draft.to)
+                if signature in sent_signatures and key not in pending and not dynamic_audience:
                     pending.pop(key, None)
-                    (self.outbox / "duplicates").mkdir(parents=True, exist_ok=True)
+                    dup_dir = self.outbox / "duplicates"
+                    dup_dir.mkdir(parents=True, exist_ok=True)
                     os.replace(p, self.outbox / "duplicates" / p.name)
                     _annotate(self.outbox / "duplicates" / p.name, "duplicate draft: content already sent")
                     results.append((p.name, True, f"duplicate of an earlier message, not sent (sig {signature[:12]})"))

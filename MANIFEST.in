@@ -2,5 +2,7 @@
 include CLAUDE.md .gitignore .agent/jinx.py LICENSE.md LICENSE_RU.md LICENSE_ZH.md
 recursive-include .claude/skills *
 recursive-include .agents/skills *
+prune tests
+prune .agent/tests
 global-exclude *.pyc
 prune __pycache__

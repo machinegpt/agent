@@ -1555,6 +1555,13 @@ def _is_run_state_stale(run_state: Dict[str, Any], timeout_seconds: int = BACKGR
     return True
 
 
+def _host_resume_command() -> str:
+    """Return the exact CLI command the editor host must run to continue this IPC session."""
+    if SESSION is not None:
+        return f"python .agent/jinx.py --session {SESSION.sid}"
+    return "python .agent/jinx.py"
+
+
 def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Extracts the latest tool_use blocks that have no result yet.
 
@@ -2060,8 +2067,9 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     if not RESPONSE_PATH.exists():
         if _is_run_state_stale(run_state):
             logger.warning(
-                "Waiting for %s timed out after %ss; reissuing request in background-safe retry mode.",
-                waiting_for, BACKGROUND_WAIT_TIMEOUT
+                "JINX_HOST_DRIVE_REQUIRED: request type=%s timed out after %ss; reissuing in "
+                "background-safe retry mode. The editor must drive the request; resume with: %s",
+                waiting_for, BACKGROUND_WAIT_TIMEOUT, _host_resume_command(),
             )
             if waiting_for == "tool_calls":
                 tool_calls = _extract_last_tool_calls(history)
@@ -2071,7 +2079,11 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
                               force_team=(waiting_for == "team"))
             return
-        logger.error("Awaiting editor response at %s", RESPONSE_PATH)
+        logger.error(
+            "JINX_HOST_DRIVE_REQUIRED: request type=%s has no response at %s; "
+            "the editor host must answer it, then resume with: %s",
+            waiting_for, RESPONSE_PATH, _host_resume_command(),
+        )
         sys.exit(1)
 
     try:

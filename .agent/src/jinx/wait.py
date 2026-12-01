@@ -81,14 +81,25 @@ def _scan(session: mail.Session) -> List[Tuple[Path, mail.Message]]:
             try:
                 stamp = int(name.split("-", 1)[0])
                 env = mail.parse_envelope((folder / name).read_bytes())
+                expired = env.expires_at <= time.time()
             except (ValueError, OSError, Exception):
+                continue
+            if expired:
                 continue
             found.append((folder, mail.Message(name=name, env=env, sent_ns=stamp)))
     return found
 
 
 def _clear_await(session: mail.Session, matched: Sequence[Tuple[Path, mail.Message]]) -> List[str]:
-    state = session._mail_state()
+    from . import scope
+    with scope.step_lock(session.dir / scope.LOCK_NAME, timeout=1.0) as held:
+        if not held:
+            return []
+        return _clear_await_unlocked(session, matched)
+
+
+def _clear_await_unlocked(session: mail.Session, matched: Sequence[Tuple[Path, mail.Message]]) -> List[str]:
+    state = session._mail_state()          # re-read under the lock
     awaiting = state.get("awaiting")
     if not isinstance(awaiting, dict):
         return []
@@ -266,7 +277,10 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
             print(f"[jinx.wait] outbox: {e}", file=sys.stderr)
         try:
             awaiting = _awaiting_ids(session)
-            matches = [(folder, m) for folder, m in _scan(session) if _matches(m, args, awaiting)]
+            scanned = _scan(session)
+            if not args.for_id and not awaiting:
+                scanned = [(folder, m) for folder, m in scanned if folder == session.new]
+            matches = [(folder, m) for folder, m in scanned if _matches(m, args, awaiting)]
         except Exception as e:
             print(f"[JINX_REFUSED] {e}")
             return 1

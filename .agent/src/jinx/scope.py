@@ -161,8 +161,15 @@ def asked(card: Dict[str, Any], key: str) -> Optional[int]:
 
 
 def children_allowed(card: Dict[str, Any]) -> int:
-    """How many open runs the run of ``card`` may have started: what it asked for, else the default."""
-    return asked(card, "children") or DEFAULT_MAX_CHILDREN
+    """How many open runs the run of ``card`` may have started: what it asked for, else the default.
+
+    0 (from ``JINX_MAX_CHILDREN=0``) means unlimited.
+    """
+    asked_n = asked(card, "children")
+    if asked_n is not None:
+        return asked_n
+    # DEFAULT_MAX_CHILDREN == 0 → unlimited
+    return 10**9 if DEFAULT_MAX_CHILDREN == 0 else DEFAULT_MAX_CHILDREN
 
 
 def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) -> Tuple[int, Optional[str]]:
@@ -170,8 +177,11 @@ def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) ->
 
     A run that asked for a depth bounds the runs below it by it, so the lowest of what the runs around the new one asked
     for counts; when none of them asked, it is the default and ``who`` is None.
+
+    0 (from ``JINX_MAX_DEPTH=0``) means unlimited.
     """
-    best: Tuple[int, Optional[str]] = (DEFAULT_MAX_DEPTH, None)
+    default = 10**9 if DEFAULT_MAX_DEPTH == 0 else DEFAULT_MAX_DEPTH
+    best: Tuple[int, Optional[str]] = (default, None)
     seen = False
     for sid in ancestors:
         level = asked(cards.get(sid) or {}, "depth")

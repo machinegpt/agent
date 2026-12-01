@@ -69,7 +69,7 @@ from . import reasoning
 SYSTEM_PROMPT: str = """You are JINX: an evidence-driven loop inside an editor CLI. Use the editor's own tools, skills and project instructions.
 
 SKILLS
-Enter through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`). Then climb one rung per round: audit the deliverable against each phrase of `task`, not only your keys; name the largest gap left; write ONE new skill for that class of gap with `skill-creator` (correct an earlier skill only if it misled; fold one the new skill makes redundant into it); follow it this round; record `skill: <name> - <gap it closes>`. What a skill holds leaves `facts`. The ladder ends when a fresh check of every phrase of `task` finds no gap: `skill: none - <what you checked>`. A skill the editor lacks: note it in `facts`, go on.
+Use `find-skills` before the first edit when a relevant skill may help; record applied skills in `facts`. Do not create a new skill as a routine step or to advance a ladder. Create or update a skill only when the user explicitly requests one or the requested deliverable itself requires reusable skill guidance. For tasks that do not require a skill artifact, record `skill: none - <why>`. If you create a skill, verify that artifact and close with `skill: none - <what the audit checked>` once no further skill gap remains.
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
@@ -141,8 +141,8 @@ FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 1. `find-skills` for it; the skills you apply go in `facts`.
 2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`. For Jinx-improvement tasks include at least one requirement that verifies production impact (code/prompt/test/architecture change), not only communication.
 3. Put the scope, constraints, paths and proof commands you find in `facts`.
-4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for code changes and risky or multi-part work, 6–10 for project or vaguely worded goals. The label shows a default until you do; afterwards it only rises.
-5. Rung 1: skill for building + proving the deliverable via `skill-creator` → `skill: <name> - <what it covers>`; for a simple question / one-step change → `skill: none - <why>`.
+4. Size the loop: `protocol.loop.min` 2 for a question or one-step change, 3–5 for bounded code changes, and 6 for broad-but-bounded work. Use 8–10 only for genuinely multi-phase projects; vague wording alone does not justify the upper bound. Set the count in round 1 even if the displayed fallback is higher.
+5. Use `skill-creator` only when the user asks for a skill or the deliverable requires reusable skill guidance; otherwise record `skill: none - <why no skill artifact is needed>`.
 6. Number this score entry `round: 1`.
 """
 
@@ -211,7 +211,10 @@ SELF_PATCH_ROLLBACK_FAILED: str = (
 
 # Pinned by tests: "SELF-PATCH REFUSED".
 SELF_PATCH_REFUSED: str = (
-    "SELF-PATCH REFUSED: %s\nFiles rolled back: %s"
+    "SELF-PATCH REFUSED: %s\nFiles rolled back: %s\n"
+    "Do not repeat the same edit: it will be rolled back again. Read the refusal and verification "
+    "result; if a protected file is the only blocker, stop and record the required maintainer "
+    "authorization in `open`. Never disable the self-patch verification gate."
 )
 
 # Pinned by tests: "SELF-PATCH REVERTED".
@@ -652,11 +655,9 @@ def note_skill_ladder(
             " (+%d earlier)" % hidden if hidden else "",
         )
     body = (
-        "Audit the deliverable against each phrase of `task`, not only the keys; "
-        "name the largest gap left; write ONE new skill for that class of gap with "
-        "`skill-creator`, follow it now and record `skill: <name> - <gap it closes>`. "
-        "A fresh check of every phrase that finds no gap: "
-        "`skill: none - <what you checked>`."
+        "Audit the deliverable and any skill artifact actually requested. Do not create "
+        "another skill just to advance the ladder. Once a fresh check finds no further "
+        "skill gap, close with `skill: none - <what you checked>`."
     )
     if facts:
         body += (
@@ -930,8 +931,11 @@ def note_round_count(
 def note_unsized(default: int) -> str:
     """The model has not sized the loop and the window for doing it is closing."""
     return (
-        "LOOP NOT SIZED: default is %d. Set `protocol.loop.min` now; through round 2 it"
-        " is accepted, then it can only rise." % default
+        "LOOP NOT SIZED: fallback is %d. Choose a task-sized count now; do not inherit "
+        "the fallback by omission. Use 2 for a question or one-step change, 3-5 for "
+        "bounded code changes, 6 for broad-but-bounded work, and 8-10 only for genuinely "
+        "multi-phase projects. Through round 2 the chosen count is accepted, then it can "
+        "only rise." % default
     )
 
 
@@ -1004,7 +1008,7 @@ SPLIT_GUIDANCE = """For a substantial task with at least two independent work un
         acceptance: [Documentation matches the implementation]
         depends_on: []
         files: [README.md]
-Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning."""
+Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning. Do not treat a spawned worker or a written request as completed: keep driving each worker until it exits, and surface its exact resume command if host drive is interrupted."""
 
 
 def construct_round_prompt(

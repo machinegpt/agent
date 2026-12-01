@@ -325,57 +325,58 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
         if not held:
             logger.warning("The lesson ledger is locked by another session; this update is skipped")
             return False
-        ledger = load_ledger()
+        ledger = load_ledger(strict_archive=True)
         ledger["lessons"] = change(ledger.get("lessons"))
         save_ledger(ledger)
         return True
 
 
-def _load_yaml_list(path: Path) -> List[Dict[str, Any]]:
+def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool = False) -> List[Dict[str, Any]]:
+    """Load a YAML list of lesson dicts, distinguishing absence from unreadable data."""
     try:
-        if not path.exists():
-            return []
         with open(path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
+    except FileNotFoundError:
+        if missing_ok:
+            return []
+        raise
     except (yaml.YAMLError, OSError, ValueError) as e:
         logger.error("Failed to read lessons YAML at %s: %s", path, e)
+        if raise_on_error:
+            raise
         return []
     if isinstance(data, dict):
         raw = data.get("lessons")
     elif isinstance(data, list):
         raw = data
     else:
+        if raise_on_error:
+            raise ValueError(f"Expected lesson list or mapping in {path}")
         return []
-    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        if raise_on_error:
+            raise ValueError(f"Expected lessons list in {path}")
+        return []
+    if raise_on_error and any(not isinstance(item, dict) for item in raw):
+        raise ValueError(f"Expected lesson mappings in {path}")
+    return [item for item in raw if isinstance(item, dict)]
 
 
-def load_ledger() -> Dict[str, Any]:
+def load_ledger(*, strict_archive: bool = False) -> Dict[str, Any]:
     """Loads the cross-run lesson ledger, tolerating absence and corruption.
 
     Supports lossless hot/cold split: active lessons in LESSONS_PATH and archived
     lessons in LESSONS_ARCHIVE_PATH. Both are merged by normalized text.
     """
-    active = _load_yaml_list(LESSONS_PATH)
-    archive = _load_yaml_list(LESSONS_ARCHIVE_PATH)
+    active = _load_yaml_list(LESSONS_PATH, raise_on_error=strict_archive)
+    archive = _load_yaml_list(LESSONS_ARCHIVE_PATH, missing_ok=True, raise_on_error=strict_archive)
     merged: Dict[str, Dict[str, Any]] = {}
-    for item in active + archive:
-        text = normalize_lesson_text(item.get("text"))
-        if not text:
-            continue
-        key = _normalize(text)
-        cur = merged.get(key)
-        if cur is None:
-            cur = dict(item)
-            cur["text"] = text
-            merged[key] = cur
-            continue
-        for k, v in item.items():
-            if k == "text":
-                continue
-            if k not in cur or cur.get(k) in (None, "", [], {}):
-                cur[k] = v
-            elif isinstance(cur.get(k), list) and isinstance(v, list):
-                cur[k] = list(dict.fromkeys([*cur[k], *v]))
+    for item in active:
+        _merge_lesson(merged, item, force_state=None)
+    for item in archive:
+        # Anything that came from the archive file is archived, even if the
+        # field was stripped by an earlier compact write.
+        _merge_lesson(merged, item, force_state="archived")
     lessons = list(merged.values())
     meta: Dict[str, Any] = {"lessons": lessons}
     try:
@@ -389,6 +390,28 @@ def load_ledger() -> Dict[str, Any]:
     except Exception:
         pass
     return meta
+
+
+def _merge_lesson(merged: Dict[str, Dict[str, Any]], item: Dict[str, Any], force_state: Optional[str]) -> None:
+    text = normalize_lesson_text(item.get("text"))
+    if not text:
+        return
+    key = _normalize(text)
+    cur = merged.get(key)
+    if cur is None:
+        cur = dict(item)
+        cur["text"] = text
+        if force_state:
+            cur["state"] = force_state
+        merged[key] = cur
+        return
+    for k, v in item.items():
+        if k == "text":
+            continue
+        if k not in cur or cur.get(k) in (None, "", [], {}):
+            cur[k] = v
+        elif isinstance(cur.get(k), list) and isinstance(v, list):
+            cur[k] = list(dict.fromkeys([*cur[k], *v]))
 
 
 def _compact_lesson_for_save(item: Dict[str, Any], archive: bool = False) -> Dict[str, Any]:
