@@ -1009,7 +1009,14 @@ class Session:
 
     def close(self, **fields: Any) -> None:
         """Release every lease and mark the session done. ``fields`` go on the card with it: how it ended and who
-        closed it (see scope.py)."""
+        closed it (see scope.py).
+
+        A caller that already names the state (``close(state="done")``, or a scope that passes the whole ending
+        as one mapping) used to reach ``beat`` with ``state`` twice and raise TypeError, leaving the session
+        alive with its leases still held. The closing state is what this method is for, so it wins and the
+        duplicate is dropped instead of crashing.
+        """
+        fields.pop("state", None)
         self.release_all()
         self.beat(state="done", **fields)
 

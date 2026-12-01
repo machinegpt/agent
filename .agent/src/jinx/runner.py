@@ -557,6 +557,34 @@ def _take_notices() -> str:
 
 JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.json"
 _JINX_GATE_TOKEN: Optional[str] = None
+GATE_ACTIVE_TTL_S = 3600.0        # a gate entry nobody refreshed this long names a driver that is gone
+
+
+def _gate_keep(active: Any, sid: str, now: float) -> List[Dict[str, Any]]:
+    """The entries of the shared gate worth keeping when this process adds its own.
+
+    One per session, never this session's own (it is written again below), and none older than
+    ``GATE_ACTIVE_TTL_S``: a writer that dies leaves its entry behind, and an entry nobody refreshed
+    for an hour names a driver that is gone. Without this the shared file would be a single-slot
+    registry - whichever session wrote last would be the only one an editor or a host tool could see.
+    """
+    kept: List[Dict[str, Any]] = []
+    seen = set()
+    for item in active if isinstance(active, list) else []:
+        if not isinstance(item, dict):
+            continue
+        who = str(item.get("session") or "")
+        if not who or who == sid or who in seen:
+            continue
+        try:
+            fresh = now - float(item.get("updated_at") or 0) <= GATE_ACTIVE_TTL_S
+        except (TypeError, ValueError):
+            fresh = False
+        if not fresh:
+            continue
+        seen.add(who)
+        kept.append(item)
+    return kept
 
 
 def _gate_session_id() -> str:
@@ -632,7 +660,17 @@ def _write_jinx_gate(waiting_state: str) -> None:
             "active": [marker] if sid or req_s else [],
         }
         JINX_GATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
+        # Several sessions write this file at once, so it is a registry and not a single slot: the entries
+        # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
+        # ledger uses, so two writers cannot drop each other's entry.
+        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
+            try:
+                old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
+            except Exception:
+                old = None
+            others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
+            payload["active"] = others + payload["active"]
+            Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
         if sid:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.json"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -657,21 +695,24 @@ def _clear_jinx_gate() -> None:
             except Exception:
                 pass
         if JINX_GATE_PATH.exists():
-            data = Yaml.load_from_file(JINX_GATE_PATH)
-            active = data.get("active") if isinstance(data, dict) else None
-            if isinstance(active, list) and sid:
-                active = [a for a in active if not (isinstance(a, dict) and str(a.get("session") or "") == sid)]
-                if active:
-                    data["active"] = active
-                    data["updated_at"] = time.time()
-                    Yaml.safe_atomic_write(JINX_GATE_PATH, data)
-                    return
-            JINX_GATE_PATH.unlink(missing_ok=True)
+            # The file is shared by every session, so this is a read-modify-write like the write above:
+            # under the lock, and it removes this session's entry only. Dropping the whole file would
+            # take the other sessions' entries with it, and they would look gone to an editor or a host.
+            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
+                data = Yaml.load_from_file(JINX_GATE_PATH)
+                active = data.get("active") if isinstance(data, dict) else None
+                if isinstance(active, list) and sid:
+                    active = [a for a in active if not (isinstance(a, dict) and str(a.get("session") or "") == sid)]
+                    if active:
+                        data["active"] = active
+                        data["updated_at"] = time.time()
+                        Yaml.safe_atomic_write(JINX_GATE_PATH, data)
+                        return
+                JINX_GATE_PATH.unlink(missing_ok=True)
     except Exception:
-        try:
-            JINX_GATE_PATH.unlink(missing_ok=True)
-        except Exception:
-            pass
+        # A failed write leaves a stale entry behind, which the TTL in ``_gate_keep`` drops; the file
+        # itself must stay, or the entries of the sessions that are still running would go with it.
+        pass
     _JINX_GATE_TOKEN = None
 def _remove_ipc_files() -> None:
     """Removes the request, the response, the run state and the verdicts waiting for it, and nothing else."""
