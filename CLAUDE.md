@@ -15,6 +15,10 @@ JINX is the command `/jinx` (the skill `jinx`): call it by that name, with your 
    For `type: team`, the split queue is authoritative: never mark tasks completed, failed or blocked from host output. Update queue state only through worker completion requests.
 <!-- JINX:END -->
 
+## Peer coordination
+
+Agent-to-agent messages are never relayed to the user and never written as user-facing status. Send coordination only by writing `.agent/ipc/sessions/<sid>/outbox/<name>.yaml` (or `room`/`*` where supported), never `user`; verify recipient `inbox/new`. Final text to the user is only for an explicit user-facing answer or a required JINX `[JINX_EXPORT]` line; swarm countdown, `SWARM_HOLD`, `PEER_MAIL_HOLD`, `ROUND COUNT RAISED`, and `PASS NEEDS FRESH RE-VERIFICATION` notes go to peers, not the user.
+
 ## Host handling for split requests
 
 When a file-IPC request has type: team, run or resume exactly the requested worker sessions using worker_command and resume_sessions. Drive every child request through its normal llm_generate and tool_calls cycle until that child exits; only then write the parent response, optionally with a concise summary. Queue state is authoritative, so do not mark tasks complete from host output. Requests without type: team keep the existing flow.

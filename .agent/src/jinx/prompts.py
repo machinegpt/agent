@@ -21,7 +21,7 @@ rather than by convention:
   built inside ``merge_state``, which is protected brake logic, so they stay
   where they are. Moving them out would mean editing a function JINX refuses to
   edit.
-* ``mail.py``, ``sessions.py``, ``scope.py`` and ``team.py`` — the text of the several-sessions
+* ``mail.py``, ``scope.py`` and ``team.py`` — the text of the several-sessions
   feature (the board, the mail how-to, the refusals about another session's files, the
   refusals and the one-line hold of runs started inside runs).
   It describes the mail protocol and the rules those modules validate, and a session that runs
@@ -689,8 +689,9 @@ def note_exit(blockers: List[str]) -> str:
 def note_confirm() -> str:
     """A pass that came right after a failure and has not been re-verified yet."""
     return (
-        "UNCONFIRMED PASS: the last pass followed a failure. Re-verify with a fresh"
-        " check, edge case or bad input; a round without a command confirms nothing."
+        "PASS NEEDS FRESH RE-VERIFICATION: the last pass followed a failure. "
+        "Do not ask the user; re-verify yourself with a fresh command, edge case "
+        "or bad input; a round without a command proves nothing."
     )
 
 
@@ -910,7 +911,7 @@ def note_round_count(
 
     ``base`` is the count the model sized (and only ever raised), ``dead`` how many
     rounds that ran nothing new are being charged on top of it, and
-    ``failed_round`` the failed round a later pass has to be confirmed after (0 when
+    ``failed_round`` the failed round a later pass has to be re-verified after (0 when
     that is not what sets the count). Only the terms that apply are listed.
     """
     parts = ["your plan is %d" % base]
@@ -918,7 +919,7 @@ def note_round_count(
         parts.append("+%d for round(s) that ran nothing new" % dead)
     if failed_round:
         parts.append(
-            "a pass after the failure in round %d needs one more confirming round"
+            "a pass after the failure in round %d needs one more round re-verified with a fresh command"
             % failed_round
         )
     return "ROUND COUNT RAISED: %d → %d (%s). It only rises." % (
@@ -945,7 +946,7 @@ def note_adaptive(min_rounds: int, info: Dict[str, Any]) -> str:
     nothing about them gets an empty string.
 
     The count is reported as raised only after a round that did not fail. After a
-    failure the count moves with every round (a pass has to be confirmed after it),
+    failure the count moves with every round (a pass has to be re-verified after it),
     the job is the fix, and a "raised" line on every failing round would be noise.
     """
     lines: List[str] = []
@@ -1062,3 +1063,45 @@ def construct_round_prompt(
     if lessons_text:
         sections.append(lessons_text)
     return "\n\n".join(sections)
+
+
+# Swarm / peer-mail holds. Prompt text lives here, not in sessions.py.
+NO_STOP_SWARM = (
+    "No stop while any teammate or helper is active; coordinate until the whole swarm is ready. "
+    "Do not no-op or emit `echo ok`; produce a verifiable artifact, file:line proposal, command+result, "
+    "or do useful local work; never repeat an identical command with no new evidence."
+)
+NO_USER_REPORT = (
+    "Coordination goes to peer inboxes, not the user; no user relay, no user-facing status, "
+    "and no final message until swarm work is finished. Final text to the user is only for an explicit "
+    "user-facing answer or a required JINX [JINX_EXPORT] line; swarm countdown, SWARM_HOLD, PEER_MAIL_HOLD, "
+    "ROUND COUNT RAISED, and PASS NEEDS FRESH RE-VERIFICATION notes go to peers, not the user."
+)
+PEER_MAIL_HOLD = (
+    "Exit held: unread peer mail %s or unanswered asks %s are still pending. "
+    "Send mail to the peer, not the user: read it and send kind: reply with re: <id> "
+    "or a RESOLVED notice before finishing; flush_outbox is called before rechecking; "
+    "do not ask the user to relay messages or approve routine agent-to-agent coordination. "
+    + NO_USER_REPORT + " " + NO_STOP_SWARM
+)
+SWARM_HOLD = (
+    "Swarm exit held: teammates are still working or not ready: %s. "
+    "Work collectively as one swarm; send/flush mail to teammates; do not write a final message "
+    "while any teammate is working; finish only when every active teammate is ready. "
+    + NO_USER_REPORT + " " + NO_STOP_SWARM
+)
+SHELL_CONFLICT = (
+    "A shell command of yours changed %s while session %s holds it. That session was told; check the "
+    "file before relying on either version."
+)
+SHELL_FRAMEWORK = (
+    "A shell command of yours changed JINX's own source (%s) while other sessions are running (%s). Their "
+    "next steps import it, and nothing verifies the change for you: undo it, or make sure it is complete."
+)
+SEVERAL_SESSIONS = (
+    "Several JINX sessions are unfinished and this call cannot be matched to one of them: %s. Resume the one "
+    "you started with `%s --session <id>`; the id is printed on the [JINX_SESSION] line."
+)
+
+# Swarm/no-user-report is mandatory for every agent in every session.
+SYSTEM_PROMPT = SYSTEM_PROMPT + "\n\n" + NO_USER_REPORT + "\n" + NO_STOP_SWARM

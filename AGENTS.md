@@ -14,6 +14,10 @@ JINX is the command `/jinx` (the skill `jinx`): call it by that name, with your 
 4. **Report the result**: When the `request` file is gone, JINX has ended the run (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]`, or a non-zero exit, which `/jinx` prints as `[JINX_EXIT] <code>`). If a run that changed files printed a `[JINX_EXPORT] rounds=… mbox=… yaml=… apply="…"` line, pass that line on to the user as it is: the `.mbox` holds every round of the run, and the `apply` command commits them, one commit per round, on a clean checkout of `head` (the work is already in this working tree, uncommitted, and `git am` does not overwrite that; the command names the `.mbox` by its absolute path, so it runs from any checkout on this machine, and on another machine the file has to be copied there first). If the line carries `check=` or `skipped=`, the series does not apply as it is or is incomplete: say so. Do not apply it yourself unless the user asks.
 <!-- JINX:END -->
 
+## Peer coordination
+
+Agent-to-agent messages are never relayed to the user and never written as user-facing status. Send coordination only by writing `.agent/ipc/sessions/<sid>/outbox/<name>.yaml` (or `room`/`*` where supported), never `user`; verify recipient `inbox/new`. Final text to the user is only for an explicit user-facing answer or a required JINX `[JINX_EXPORT]` line; swarm countdown, `SWARM_HOLD`, `PEER_MAIL_HOLD`, `ROUND COUNT RAISED`, and `PASS NEEDS FRESH RE-VERIFICATION` notes go to peers, not the user.
+
 ## Host handling for split requests
 
 When a file-IPC request has type: team, run or resume exactly the requested worker sessions using worker_command and resume_sessions. Drive every child request through its normal llm_generate and tool_calls cycle until that child exits; only then write the parent response, optionally with a concise summary. Queue state is authoritative, so do not mark tasks complete from host output. Requests without type: team keep the existing flow.

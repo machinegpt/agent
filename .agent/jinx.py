@@ -31,7 +31,7 @@ sys.path.insert(0, str(src_path))
 # "0", "1", "?" (at most one) or "*". This file cannot import cli.py (the self-patch preflight below has to run before
 # anything of the package does), so the id of a session is written out here as it is in mail._SID_RE.
 _SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,15}")
-_MSG_ID = re.compile(r"[a-z][a-z0-9]{3,7}-\d+")
+_MSG_ID = re.compile(r"[a-z][a-z0-9]{2,15}-\d+")
 _NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _OPTIONS = {
     "--session": ("1", _SESSION_ID),

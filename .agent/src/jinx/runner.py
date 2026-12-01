@@ -1172,6 +1172,18 @@ def _close_round(
     }
 
 
+def _is_noop_score(score: Any) -> bool:
+    """True for scores that claim completion without new verifiable work."""
+    if not isinstance(score, dict):
+        return False
+    text = " ".join(str(score.get(k) or "") for k in ("approach", "plan", "prediction_check", "hypothesis", "cause")).lower()
+    markers = (
+        "no-op", "noop", "echo ok", "echo_ok", "no new evidence", "no new command",
+        "no change", "no new skill", "nothing new left to run",
+    )
+    return any(marker in text for marker in markers)
+
+
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
@@ -1187,7 +1199,8 @@ def _round_verdict(
     """
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
-    if flags.get("exit_ready") and not counted_dead and check_exit(scores, exit_floor, rnd):
+    latest_noop = bool(scores) and _is_noop_score(scores[-1])
+    if flags.get("exit_ready") and not counted_dead and not latest_noop and check_exit(scores, exit_floor, rnd):
         return "exit"
     claim = bool(flags.get("deadlock"))
     open_items = [str(x).strip() for x in ((jinx.get("state") or {}).get("open") or []) if str(x).strip()]

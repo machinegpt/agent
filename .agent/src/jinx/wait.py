@@ -38,7 +38,15 @@ def _awaiting_ids(session: mail.Session) -> Set[str]:
     return set(value) if isinstance(value, dict) else set()
 
 
+def _is_reply(env: mail.Envelope) -> bool:
+    if env.kind in ("reply", "ack", "nack"):
+        return True
+    return str(env.summary or "").upper().startswith("RESOLVED:")
+
+
 def _resolved_id(env: mail.Envelope) -> str:
+    if not _is_reply(env):
+        return ""
     if env.re:
         return str(env.re)
     summary = str(env.summary or "")
@@ -56,7 +64,7 @@ def _matches(msg: mail.Message, args: argparse.Namespace, awaiting: Set[str]) ->
     if args.kind != "any" and env.kind != args.kind:
         return False
     if args.for_id:
-        return env.id == args.for_id or env.re == args.for_id or _resolved_id(env) == args.for_id
+        return env.id == args.for_id or _resolved_id(env) == args.for_id
     if awaiting:
         return _resolved_id(env) in awaiting or env.id in awaiting
     return True

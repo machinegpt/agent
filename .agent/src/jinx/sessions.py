@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
-from . import export, identity, mail, scope, selfpatch, split, team
+from . import export, identity, mail, prompts, scope, selfpatch, split, team
 from .state import AGENT_DIR
 
 logger = logging.getLogger("jinx.sessions")
@@ -59,12 +59,7 @@ SHELL_APPEND_CAP = 1_000_000       # bytes: larger files are not compared to see
 SHELL_WATCH_BUDGET_S = 2.5         # a tree that takes longer than this to inspect is left alone from then on
 SHELL_SCRIPT_KEEP = 8000           # characters of the script kept to see which files it names
 
-MAIL_EXIT_HOLDS = 2
-PEER_MAIL_HOLD = (
-    "Exit held: unread peer mail %s or unanswered asks %s are still pending. "
-    "Read them now and send kind: reply with re: <id> or a RESOLVED notice before finishing; "
-    "the next round rechecks this gate."
-)
+MAIL_EXIT_HOLDS = 2  # kept for compatibility; peer mail no longer releases swarm exit after N rounds
 
 # What `git` commands throw away other sessions' uncommitted work. Best effort: it is a pattern, not a sandbox.
 _DESTRUCTIVE_GIT = re.compile(
@@ -98,20 +93,6 @@ SHELL_DESTRUCTIVE = (
     "are editing it right now (%s). Undo only the files you changed yourself (`git checkout -- <path>`), "
     "or wait until the others have finished."
 )
-SHELL_CONFLICT = (
-    "A shell command of yours changed %s while session %s holds it. That session was told; check the "
-    "file before relying on either version."
-)
-SHELL_FRAMEWORK = (
-    "A shell command of yours changed JINX's own source (%s) while other sessions are running (%s). Their "
-    "next steps import it, and nothing verifies the change for you: undo it, or make sure it is complete."
-)
-SEVERAL_SESSIONS = (
-    "Several JINX sessions are unfinished and this call cannot be matched to one of them: %s. Resume the one "
-    "you started with `%s --session <id>`; the id is printed on the [JINX_SESSION] line."
-)
-
-
 class SessionError(Exception):
     """A problem with the way the session was asked for; the message is for the person at the CLI."""
 
@@ -276,7 +257,7 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
         sid, _ = identity.identify(who, marks)
         if sid:
             return office.session(sid)
-    raise SessionError(SEVERAL_SESSIONS % (_unfinished(office), office.cmd))
+    raise SessionError(prompts.SEVERAL_SESSIONS % (_unfinished(office), office.cmd))
 
 
 def _auto_join_idle(office: mail.Office, who: List[str], explicit_session: Optional[str] = None) -> Optional[Context]:
@@ -410,22 +391,16 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                 try:
                     sess = office.session(session_id)
                 except mail.MailError as e:
-                    # No task and target session is unknown/unusable: help an active peer instead of failing.
-                    ctx = _auto_join_idle(office, who, explicit_session=session_id)
-                    if ctx is None:
-                        raise SessionError(f"{e}; unfinished sessions: {_unfinished(office) or 'none'}") from e
-                    _hold(ctx, hold)
-                    return _finish(ctx, who, True)
+                    # Do not silently turn an explicit resume into a different helper session.
+                    raise SessionError(f"{e}; unfinished sessions: {_unfinished(office) or 'none'}") from e
                 ctx = Context(office, sess)
                 _hold(ctx, hold)
                 try:
                     _require_open(ctx)
                 except scope.Closed:
-                    ctx = _auto_join_idle(office, who, explicit_session=session_id)
-                    if ctx is None:
-                        raise
-                    _hold(ctx, hold)
-                    return _finish(ctx, who, True)
+                    # An explicit resume of a closed session must not silently become a new helper
+                    # in another room: pending responses would be lost and awaited asks would target a dead id.
+                    raise
             else:
                 # Idle agent with no task: help an active peer by joining, not by resuming its session.
                 ctx = _auto_join_idle(office, who)
@@ -451,6 +426,7 @@ def _require_open(ctx: Context) -> None:
     """
     card = ctx.session.card()
     ended = {k: card.get(k) for k in ("ended", "closed_by")}
+    pending_response = ctx.response.read_bytes() if ctx.response.exists() else None
     if card.get("state") != "done":
         orphaned = scope.orphan_close(ctx.office, ctx.sid, card)
         if orphaned is None:
@@ -458,6 +434,10 @@ def _require_open(ctx: Context) -> None:
         ended = orphaned
     else:
         scope.discard_files(ctx.office, ctx.sid)
+    if pending_response is not None:
+        # Do not lose an editor response just because the session was closed/orphaned before `commit_digest`.
+        ctx.response.parent.mkdir(parents=True, exist_ok=True)
+        ctx.response.write_bytes(pending_response)
     raise scope.Closed(
         f"session {ctx.sid} is closed ({scope.how_ended(ended)}), so there is nothing to resume. "
         f"`{ctx.office.cmd} --peek {ctx.sid}` shows what it did; start a new session with a task.")
@@ -585,29 +565,76 @@ def _pending_peer_mail(ctx: Context) -> Tuple[List[str], List[str]]:
     return unread, debt
 
 
-def hold_exit(ctx: Context) -> Optional[str]:
-    """The note that holds back the end while peer mail is pending or runs it started are open.
+def _swarm_peers_not_ready(ctx: Context) -> List[str]:
+    """Active teammates that are still working, have pending IPC, have unread mail, or are not ready to finish.
 
-    Unread mail and unanswered asks are held first, for at most ``MAIL_EXIT_HOLDS`` rounds, so the model gets
-    a fresh request naming the ids before it can finish. Open child runs keep the existing
-    ``scope.EXIT_HOLDS`` bound. Both counters live on the card, so a restart cannot forget them.
+    Do not create a mutual readiness deadlock between a parent and its helper:
+    the child should not require its parent's `exit_ready`, and a parent should
+    not require a helper that is itself waiting for the parent. Pending IPC and
+    unread peer mail still hold; protected scope/mail rules are unchanged.
     """
+    out: List[str] = []
     try:
+        mates = ctx.office.teammates(ctx.sid)
+    except (OSError, ValueError, TypeError, mail.MailError):
+        return out
+    for peer in mates:
+        sid = str(peer.get("id") or "")
+        if not sid or peer.get("state") == "done":
+            continue
+        sid_dir = ctx.office.sessions_dir / sid
+        pending_ipc = (sid_dir / "jinx_request.yaml").exists() and not (sid_dir / "jinx_response.yaml").exists()
+        unread = False
+        try:
+            new_dir = sid_dir / "inbox" / "new"
+            unread = new_dir.is_dir() and any(p.name.endswith(".yaml") for p in new_dir.iterdir())
+        except OSError:
+            unread = False
+        ready = False
+        try:
+            data = mail.load_yaml((sid_dir / "JINX.yaml").read_text(encoding="utf-8", errors="replace"))
+            state = data.get("state") if isinstance(data, dict) else {}
+            ready = bool(isinstance(state, dict) and state.get("exit_ready"))
+        except (OSError, ValueError, TypeError):
+            ready = False
+        parent = str(ctx.session.card().get("parent") or "")
+        is_helper = str(peer.get("parent") or "") == ctx.sid
+        if pending_ipc or unread or (not ready and sid != parent and not is_helper):
+            out.append(sid)
+    return out
+
+
+def hold_exit(ctx: Context) -> Optional[str]:
+    """The note that holds back the end while peer mail, swarm work, or runs it started are open.
+
+    Unread mail and unanswered asks are held first; swarm mode does not release peer-mail holds after N rounds.
+    Open child runs are not released after ``scope.EXIT_HOLDS`` while swarm work remains. Counters live on the card.
+    The session's own outbox is flushed first, and answered asks are reconciled, so a model does not need
+    to ask the user to relay agent-to-agent mail. Swarm work is checked before any bounded mail release:
+    no final message while an active teammate is working or not ready.
+    """
+    flush_outbox(ctx)
+    try:
+        ctx.session._reconcile_awaiting()
+    except (OSError, ValueError, TypeError, mail.MailError) as e:
+        logger.warning("Could not reconcile awaited peer replies for %s: %s", ctx.sid, e)
+    try:
+        swarm_pending = _swarm_peers_not_ready(ctx)
+        if swarm_pending:
+            return prompts.SWARM_HOLD % ", ".join(swarm_pending)
         unread, debt = _pending_peer_mail(ctx)
         held_mail = int(ctx.session.card().get("mail_exit_held") or 0)
         if unread or debt:
-            if held_mail >= MAIL_EXIT_HOLDS:
-                return None
+            # Swarm mode: do not release peer-mail holds after N rounds while agents are still working.
             ctx.session.beat(mail_exit_held=held_mail + 1)
-            return PEER_MAIL_HOLD % (", ".join(unread) or "none", ", ".join(debt) or "none")
+            return prompts.PEER_MAIL_HOLD % (", ".join(unread) or "none", ", ".join(debt) or "none")
         if held_mail:
             ctx.session.beat(mail_exit_held=0)
         held = int(ctx.session.card().get("exit_held") or 0)
-        if held >= scope.EXIT_HOLDS:
-            return None
         kids = scope.children(ctx.office, scope.cards_of(ctx.office), ctx.sid)
         if not kids:
             return None
+        # No bounded release for open children in swarm mode; wait for collective completion.
         ctx.session.beat(exit_held=held + 1)
         return scope.hold_note(ctx.office, kids)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
@@ -695,13 +722,13 @@ def commit_digest(ctx: Context) -> None:
     if ctx.briefing_pending:
         ctx.briefing, ctx.briefing_pending = None, False          # told once: it is in a request that was written
     if d is None:
-        _auto_nudge_awaiting(ctx)
+        flush_outbox(ctx)
         return
     try:
         ctx.session.commit_digest(d)
     except (OSError, mail.MailError) as e:
         logger.warning("Could not mark the mail as shown: %s", e)
-    _auto_nudge_awaiting(ctx)
+    flush_outbox(ctx)
 
 
 def _note_outbox(ctx: Context, name: str, ok: bool, why: str) -> None:
@@ -1166,14 +1193,14 @@ def after_batch(ctx: Context) -> List[str]:
                     holder = str((ctx.session.claim_info(p) or {}).get("owner") or "")
                     foreign = bool(holder) and holder != ctx.sid
             if not ours and foreign and named and not _only_appended(ctx, p, before):
-                notes.append(SHELL_CONFLICT % (p, holder))
+                notes.append(prompts.SHELL_CONFLICT % (p, holder))
                 try:
                     ctx.session.send(holder, "conflict", f"{p}: a shell command of mine changed it while you hold it",
                                      body={"path": p}, needs="reply")
                 except (mail.MailError, OSError):
                     pass
             if (ours or named) and peers and selfpatch.within_src_tree(str(ctx.root / p)):
-                notes.append(SHELL_FRAMEWORK % (p, ", ".join(peers)))
+                notes.append(prompts.SHELL_FRAMEWORK % (p, ", ".join(peers)))
         if unattributed:
             kept = sorted(set(rnd.notes.get("shell_unattributed") or []) | set(unattributed))
             rnd.notes["shell_unattributed"] = kept[:SHELL_UNATTRIBUTED_CAP]
@@ -1353,4 +1380,9 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
         ctx.session.close(ended=ended, closed_by="self", closed_at=mail.utc_iso())
     except OSError as e:
         logger.warning("Could not close the session cleanly: %s", e)
+    else:
+        try:
+            scope.discard_files(ctx.office, ctx.sid)
+        except (OSError, ValueError, TypeError) as e:
+            logger.warning("Could not discard batch files for %s after close: %s", ctx.sid, e)
     return exported

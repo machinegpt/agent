@@ -41,6 +41,7 @@ from __future__ import annotations
 import email.utils
 import errno
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -57,6 +58,8 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+logger = logging.getLogger("jinx.mail")
 
 PROTOCOL = 1
 MAX_YAML_BYTES = 64 * 1024      # one message; anything larger travels as a .mbox/file reference
@@ -87,7 +90,10 @@ USE = (                         # {outbox}, {limit} and {cmd} are filled in by t
     "(one line, <={limit} chars) [, needs: reply, re: <message id>, body]. Compact: STATUS/DONE/NOW/"
     "BLOCKED/NEXT/FILES/EVIDENCE; no old quotes, cite id or {cmd} --peek <id>. Wait for a reply with "
     "{cmd} --wait --for <id> [--timeout SEC]; it prints the reply and keeps it for the next round. Resolved: "
-    "send one tell summary 'RESOLVED: <id> <outcome>' and do not reopen."
+    "send one tell summary 'RESOLVED: <id> <outcome>' with re: <id> and do not reopen. "
+    "Final text is only for an explicit user-facing answer; agent-to-agent messages require file_write to outbox, "
+    "never a user relay; never write agent-to-agent mail or status to the user; no user-facing status in swarm work; "
+    "`to` accepts live session ids, `room`, or `*`, not `user`."
 )
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
@@ -1024,8 +1030,8 @@ class Session:
             state = self._mail_state()
             awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
             changed = False
-            if needs == "reply":
-                awaiting[receipt.id] = {"id": receipt.id, "to": list(receipt.delivered or []), "summary": str(summary)[:160], "sent": utc_iso(), "reminders": 0}
+            if needs == "reply" and receipt.delivered:
+                awaiting[receipt.id] = {"id": receipt.id, "to": list(receipt.delivered or []), "summary": str(summary)[:160], "sent": utc_iso(), "reminders": 0, "full": list(receipt.full or [])}
                 changed = True
             if re and (str(summary).upper().startswith("RESOLVED:") or kind == "reply"):
                 if awaiting.pop(str(re), None) is not None:
@@ -1046,8 +1052,10 @@ class Session:
             elif x == "room":
                 mates = [p["id"] for p in self.office.teammates(self.sid)]
                 if not mates and len(to) == 1:
-                    raise UnknownSession("you have no teammates (no other session has joined your work); "
-                                         "address a session id, or '*' for everybody")
+                    # No team yet does not mean no other agent: broadcast instead of forcing a user relay.
+                    mates = [s for s in self.office.session_ids() if s != self.sid and self.office.alive(s)]
+                    if not mates:
+                        raise UnknownSession("you have no teammates and no other live sessions; address a session id when one exists")
                 out.extend(mates)
             else:
                 if not (self.office.sessions_dir / x / "inbox" / "new").is_dir():
@@ -1156,6 +1164,7 @@ class Session:
                 draft_re = draft.re
                 if signature in sent_signatures:
                     pending.pop(key, None)
+                    (self.outbox / "duplicates").mkdir(parents=True, exist_ok=True)
                     os.replace(p, self.outbox / "duplicates" / p.name)
                     _annotate(self.outbox / "duplicates" / p.name, "duplicate draft: content already sent")
                     results.append((p.name, True, f"duplicate of an earlier message, not sent (sig {signature[:12]})"))
@@ -1200,14 +1209,17 @@ class Session:
                 except Exception:
                     continue
                 if getattr(d, "needs", "none") == "reply":
-                    awaits[msg_id] = {
-                        "id": msg_id,
-                        "to": list(getattr(d, "to", []) or []),
-                        "summary": str(getattr(d, "summary", "") or "")[:160],
-                        "sent": utc_iso(),
-                        "reminders": 0,
-                    }
-                    changed = True
+                    tail = why.split("->", 1)[1] if "->" in why else ""
+                    delivered = [x.strip() for x in tail.split(",") if x.strip() and x.strip() != "nobody"]
+                    if delivered:
+                        awaits[msg_id] = {
+                            "id": msg_id,
+                            "to": delivered,
+                            "summary": str(getattr(d, "summary", "") or "")[:160],
+                            "sent": utc_iso(),
+                            "reminders": 0,
+                        }
+                        changed = True
                 if str(getattr(d, "summary", "") or "").upper().startswith("RESOLVED:") and getattr(d, "re", None):
                     if awaits.pop(str(d.re), None) is not None:
                         changed = True
