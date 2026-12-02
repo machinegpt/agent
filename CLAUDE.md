@@ -17,7 +17,7 @@ JINX is the command `/jinx` (the skill `jinx`): call it by that name, with your 
 
 ## Peer coordination
 
-Agent-to-agent messages are never relayed to the user and never written as user-facing status. Send coordination only by writing `.agent/ipc/sessions/<sid>/outbox/<name>.yaml` (or `room`/`*` where supported), never `user`; verify recipient `inbox/new`. Final text to the user is only for an explicit user-facing answer or a required JINX `[JINX_EXPORT]` line; swarm countdown, `SWARM_HOLD`, `PEER_MAIL_HOLD`, `ROUND COUNT RAISED`, and `PASS NEEDS FRESH RE-VERIFICATION` notes go to peers, not the user.
+Agent-to-agent messages are never relayed to the user and never written as user-facing status. Send coordination only by writing `.agent/ipc/sessions/<sid>/outbox/<name>.yaml` (or `room`/`*` where supported), never `user`; confirm delivery in the recipient's `inbox/new`, the one read that is allowed outside your own session directory. Final text to the user is only for an explicit user-facing answer or a required JINX `[JINX_EXPORT]` line; swarm countdown, `SWARM_HOLD`, `PEER_MAIL_HOLD`, `ROUND COUNT RAISED`, and `PASS NEEDS FRESH RE-VERIFICATION` notes go to peers, not the user.
 
 ## Host handling for split requests
 
@@ -37,7 +37,7 @@ Do not ask the user to choose, confirm, or approve routine decisions that can be
 
 ## Autonomous task pickup
 
-Never ask the user for next steps, confirmations, or what to do. When a session finishes or is idle, pick the next concrete task from board/mail/code/tests/triage evidence, coordinate with other agents via JINX mail when useful, and execute. Report outcomes only when there is a verified result or a real user-only blocker.
+Never ask the user for next steps, confirmations, or what to do. While a task is unfinished, take its next concrete step from its own unmet requirements, coordinate with other agents via JINX mail when useful, and execute. A task that has finished and been verified is reported and ended: do not open an unrelated task from board, mail, code or triage evidence. Report outcomes only when there is a verified result or a real user-only blocker.
 
 ## Autonomous decisions
 
@@ -45,7 +45,7 @@ Do not ask the user to choose, confirm, or approve routine decisions that can be
 
 ## Autonomous task pickup
 
-Never ask the user for next steps, confirmations, or what to do. When a session finishes or is idle, pick the next concrete task from board/mail/code/tests/triage evidence, coordinate with other agents via JINX mail when useful, and execute. Report outcomes only when there is a verified result or a real user-only blocker.
+Never ask the user for next steps, confirmations, or what to do. While a task is unfinished, take its next concrete step from its own unmet requirements, coordinate with other agents via JINX mail when useful, and execute. A task that has finished and been verified is reported and ended: do not open an unrelated task from board, mail, code or triage evidence. Report outcomes only when there is a verified result or a real user-only blocker.
 
 ## Temporary files
 

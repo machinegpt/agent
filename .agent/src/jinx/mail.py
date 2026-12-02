@@ -167,9 +167,18 @@ def _content_signature(draft: "Draft") -> str:
 
 
 def _envelope_signature(env: "Envelope") -> str:
-    """The delivery-time twin of :func:`_content_signature` (same normalized fields)."""
+    """The delivery-time twin of :func:`_content_signature`, plus the sender.
+
+    The sender is part of what a received message means. Two agents can honestly send the same
+    words to a third one (both answer "tests pass", both report the same STATUS); those are two
+    pieces of news, not one delivered twice. Dedup exists for a copy of one message that slipped
+    through the sender-side check, and that copy always has the same ``frm``. Leaving the sender
+    out made :meth:`Session.receive` quarantine the second agent's message as a duplicate, so the
+    recipient never saw what that agent said.
+    """
     raw = _signature_parts(to=env.to, kind=env.kind, summary=env.summary, needs=env.needs,
                            re=env.re, thread=env.thread, body=env.body)
+    raw = str(env.frm) + "\x1e" + raw
     return sha256_hex(raw.encode("utf-8", "replace"))
 
 
