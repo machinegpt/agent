@@ -335,6 +335,22 @@ EXIT_NOOP_HOLD: str = (
     "`exit_ready: true` is honoured."
 )
 
+# Hard stop on a runaway no-progress loop. Sent once, when a run is ended rather
+# than re-prompted: no applied state block and no new evidence for several rounds
+# in a row, or no parseable state block at all. Filled with `rnd` (this round)
+# and `streak` (consecutive no-progress rounds).
+NO_PROGRESS_ABORT: str = (
+    "[JINX_DEADLOCK] no-progress loop aborted at round %(rnd)d after %(streak)d "
+    "consecutive round(s) without progress. The model kept repeating without a "
+    "parseable final ```yaml block, any new command/output, or any score "
+    "progress; the run is stopped instead of re-prompting forever. The run's "
+    "request/response/run-state files are removed, so this cannot be resumed in "
+    "place. Start a NEW task (`python .agent/jinx.py '<task>'`) carrying any "
+    "saved context; if a real external blocker is why nothing could be applied, "
+    "note it in the new task (`open`) and require exactly one valid final "
+    "```yaml block (schema in the round prompt)."
+)
+
 HARD_CAP_EXTENDED: str = (
     "HARD CAP reached at round %(rnd)d but goal is not reached; extending limit to %(cap)d. "
     "Focus on the remaining unmet requirements, make one concrete verified change, "
