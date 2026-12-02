@@ -59,14 +59,15 @@ DEFAULT_MIN_ROUNDS: int = 10
 SIZING_ROUNDS: int = 2
 CONFIRM_ROUNDS: int = 1
 DEAD_ROUND_CAP: int = 4
-# Hard stop on a runaway no-progress loop. A round counts as progress only when
-# it produces new evidence (a tool call never seen, or whose output changed);
-# separately, NO_STATE_CAP consecutive rounds with no parseable applied state
-# block end the run, and NO_PROGRESS_CAP consecutive rounds with no new evidence
-# (plus NO_PROGRESS_CAP dead rounds, see _finish_round) end it instead of
-# re-prompting forever. Without this, a model stuck emitting repetitive non-YAML
-# junk ("goal. no. _goal. no." style) is told "goal not reached; run continues"
-# every round, never counts a dead round, and even has the hard cap extended.
+# Hard stop on a runaway no-progress loop. NO_STATE_CAP consecutive rounds with
+# no parseable applied state block end the run, and NO_PROGRESS_CAP consecutive
+# dead rounds (applied but no new evidence while work is due, see _finish_round)
+# end it instead of re-prompting forever. Both are checked only AFTER
+# _round_verdict, so a legitimately progressing or confirming round, or a
+# verdict=exit that hold_exit pauses for open children, is never killed as
+# no-progress. Without this, a model stuck emitting repetitive non-YAML junk
+# ("goal. no. _goal. no." style) is told "goal not reached; run continues" every
+# round, never counts a dead round, and even has the hard cap extended.
 NO_PROGRESS_CAP: int = 4
 NO_STATE_CAP: int = 4
 # The skill ladder. Opt-in: runs that never sent skill are unchanged.
@@ -418,6 +419,31 @@ def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
     if isinstance(reqs, dict) and reqs:
         all_pass = all_pass and all(bool(v) for v in reqs.values())
     return True, all_pass
+
+
+def _no_progress_stalled(ledger: Dict[str, Any]) -> bool:
+    """True when the no-progress hard stop should end the run.
+
+    N consecutive rounds with no parseable applied state block (no_state_streak),
+    or N consecutive dead rounds (dead_streak), with N=NO_STATE_CAP/NO_PROGRESS_CAP.
+    Callers check this only AFTER `_round_verdict`, so a legitimately progressing
+    or confirming round, or a verdict=exit that hold_exit pauses for open
+    children, is never killed as no-progress. Shared by both transports
+    (file-IPC and JSON-RPC) so the two cannot drift apart.
+    """
+    return (
+        ledger.get("no_state_streak", 0) >= NO_STATE_CAP
+        or ledger.get("dead_streak", 0) >= NO_PROGRESS_CAP
+    )
+
+
+def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> None:
+    """Ends a stalled run. `_round_verdict` runs first so never a verdict=exit +
+    hold_exit case reaches here; `close_children=False` further guarantees the
+    no-progress stop does not orphan still-unfinished (incl. held) children."""
+    streak = max(ledger.get("no_state_streak", 0), ledger.get("dead_streak", 0))
+    print(prompts.NO_PROGRESS_ABORT % {"rnd": rnd, "streak": streak}, flush=True)
+    _finish_run("no_progress", close_children=False)
 
 
 def _goal_unresolved(jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int) -> bool:
@@ -945,7 +971,7 @@ def _new_ledger() -> Dict[str, Any]:
     return {
         "declared": None, "shown": None, "dead": 0, "dead_streak": 0,
         "last_fail": 0, "round_calls": 0, "round_novel": 0, "calls": {},
-        "no_state_streak": 0, "no_progress_streak": 0,
+        "no_state_streak": 0,
     }
 
 
@@ -961,7 +987,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(raw, dict):
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
-            "no_state_streak", "no_progress_streak",
+            "no_state_streak",
         ):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else 0
@@ -1208,16 +1234,14 @@ def _close_round(
     entry, because that is what decided whether work was due; only then is the
     block merged, the sized count ratcheted and the floors recomputed.
 
-    It also tracks the no-progress streaks read by the NO_STATE_CAP/NO_PROGRESS_CAP
-    hard stop. ``novel`` (a tool call never seen, or whose output changed) is read
-    before ``_finish_round`` clears the round tally. ``no_state_streak`` counts
-    consecutive rounds with no parseable applied block (reset only by applied),
-    independent of tool activity; ``no_progress_streak`` counts consecutive rounds
-    with no new evidence (reset only by a novel tool result); together with the
-    existing ``dead_streak`` a model that keeps repeating without making progress
-    cannot loop forever, even when it emits an applied block every round.
+    It also tracks ``no_state_streak`` for the NO_STATE_CAP/NO_PROGRESS_CAP hard
+    stop: consecutive rounds with no parseable applied block (reset only by an
+    applied block), independent of tool activity, so a model that keeps repeating
+    cannot loop forever. Applied-but-noop rounds are already bounded by the
+    existing ``dead_streak`` (``_finish_round``); a legitimately applied,
+    progressing or confirming round keeps both streaks at 0, and `_round_verdict`
+    still gets its chance to exit/deadlock first.
     """
-    novel = ledger.get("round_novel", 0)
     dead = _finish_round(ledger, _scores_of(jinx))
     outcome: Dict[str, Any] = {}
     if update:
@@ -1231,14 +1255,6 @@ def _close_round(
     if applied:
         _note_round_result(ledger, scores, rnd)
     ledger["no_state_streak"] = 0 if applied else ledger.get("no_state_streak", 0) + 1
-    # Only genuinely new evidence resets this: a bare applied block that changes
-    # nothing observable (no novel tool output) is not progress, and `_goal_unresolved`
-    # would otherwise still re-extend the cap. `_round_verdict` still gets its
-    # chance to exit/deadlock first; this streak only bounds a stuck run.
-    if novel > 0:
-        ledger["no_progress_streak"] = 0
-    else:
-        ledger["no_progress_streak"] = ledger.get("no_progress_streak", 0) + 1
     floor, exit_floor = _round_floors(base, ledger)
     return {
         "jinx": jinx, "outcome": outcome, "applied": applied, "scores": scores,
@@ -1557,7 +1573,7 @@ def _render_check_failures(checks: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _finish_run(status: str = "exit") -> None:
+def _finish_run(status: str = "exit", *, close_children: bool = True) -> None:
     """Terminal cleanup for a run that ended on its own terms.
 
     The self-patch baseline is dropped here because the run is over and the next
@@ -1575,7 +1591,7 @@ def _finish_run(status: str = "exit") -> None:
             if held or SESSION is None:
                 selfpatch.clear_baseline()
     if SESSION is not None:
-        exported = sessions.end(SESSION, completed=True, status=status)
+        exported = sessions.end(SESSION, completed=True, status=status, close_children=close_children)
         if exported:
             print(exported, flush=True)     # where the code of this run was collected, for the editor to pass on
     _remove_ipc_files()
@@ -2406,24 +2422,18 @@ def _handle_llm_response(
                 "rejected response and continuing to the next round."
             )
 
-    # No-progress hard stop. A parseable applied block resets no_state_streak, a
-    # novel tool result resets no_progress_streak, and a non-dead round resets
-    # dead_streak (see _close_round/_finish_round); N consecutive rounds without
-    # progress end the run instead of re-prompting a stuck model forever.
-    # `_round_verdict` above has already had its chance to exit or deadlock.
-    stalled = (
-        round_ledger.get("no_progress_streak", 0) >= NO_PROGRESS_CAP
-        or round_ledger.get("no_state_streak", 0) >= NO_STATE_CAP
-        or round_ledger.get("dead_streak", 0) >= NO_PROGRESS_CAP
-    )
-    if stalled:
-        streak = max(
-            round_ledger.get("no_progress_streak", 0),
-            round_ledger.get("no_state_streak", 0),
-            round_ledger.get("dead_streak", 0),
-        )
-        print(prompts.NO_PROGRESS_ABORT % {"rnd": rnd, "streak": streak}, flush=True)
-        _finish_run("no_progress")
+    # No-progress hard stop. A parseable applied block resets no_state_streak and
+    # a non-dead round resets dead_streak (see _close_round/_finish_round); N
+    # consecutive rounds without progress end the run instead of re-prompting a
+    # stuck model forever. `_round_verdict` above has already had its chance to
+    # exit or deadlock; it runs first precisely so a verdict=exit (even when
+    # hold_exit pauses for open children) or a legitimately confirming/progressing
+    # round is never killed here. Like `_round_verdict`'s own deadlock, this ends
+    # the run; close_tree then closes still-unfinished children ORPHANED - but,
+    # by ordering, never a child held for exit (Major). Only repeated no-state /
+    # no-evidence rounds reach this point.
+    if _no_progress_stalled(round_ledger):
+        _abort_no_progress(round_ledger, rnd)
         return
 
     # Transition to next round
@@ -2774,6 +2784,11 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
                     break
         else:
             last_round_missing_state = True
+        # No-progress hard stop, same as file-IPC. `_round_verdict` above already
+        # had its chance to break on exit/deadlock; this is checked after it.
+        if _no_progress_stalled(round_ledger):
+            _abort_no_progress(round_ledger, rnd)
+            return
         adaptive = _adaptive_info(
             jinx, closed["base"], round_ledger, floor, min_rounds, closed["dead"],
             rnd + 1, min_override,

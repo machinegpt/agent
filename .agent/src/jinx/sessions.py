@@ -1324,7 +1324,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
         logger.warning("Could not update the session card after round %s: %s", rnd, e)
 
 
-def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
+def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_children: bool = True) -> str:
     """The session is over (finished, deadlocked, aborted): free everything it held and say goodbye.
 
     ``completed`` is True for a run that ended on its own terms (``status``: exit, deadlock,
@@ -1335,6 +1335,10 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
 
     A completed run that changed files also has its rounds collected into one .mbox and .yaml
     (export.py). What comes back is the ``[JINX_EXPORT]`` line for the editor to pass on, or "".
+
+    ``close_children`` (default True) closes still-unfinished child runs; a
+    no-progress stop passes False so it cannot orphan children (in particular
+    any held for exit).
     """
     if completed:
         # A handoff starts helpers for the hosts that have none. Only a run that ended on its own terms may do
@@ -1371,9 +1375,15 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit") -> str:
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
     # No scope outlives the one it was started in: runs that are still open inside this one are closed with it.
+    # A no-progress stop (close_children=False) does NOT orphan still-unfinished
+    # children, in particular any child held for exit; they are left for their own
+    # drivers (and anything started after this snapshot sees the closed parent).
     try:
-        closed, busy = scope.close_tree(ctx.office, ctx.sid, ended=scope.ORPHANED if completed else scope.CANCELLED,
-                                        by="self", include_self=False)
+        closed, busy = (
+            scope.close_tree(ctx.office, ctx.sid, ended=scope.ORPHANED if completed else scope.CANCELLED,
+                             by="self", include_self=False)
+            if close_children else ([], [])
+        )
         if closed:
             logger.info("Closed with %s: %s", ctx.sid, ", ".join(closed))
         if busy:
