@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import os
 import re
 import time
@@ -41,6 +42,10 @@ FILE_DIFF_LINES = 80            # ... of which at most this many per file
 DIFF_ROUNDS = 3                 # rounds whose diff --diff shows (newest first)
 ROUNDS_SHOWN = 8                # rounds listed in the status
 LIST_SHOWN = 12                 # sessions listed by a bare --peek
+DRIVABLE_REQUEST_TYPES = {"llm_generate", "tool_calls", "team"}
+SYNCHRONIZE = 0x00100000        # Windows: WaitForSingleObject access
+WAIT_TIMEOUT = 0x00000102       # Windows: object still active
+ERROR_INVALID_PARAMETER = 87    # Windows: no such process
 MAX_FILE_BYTES = 400_000        # a larger file is only counted, not diffed
 MAX_PATCH_BYTES = 5_000_000     # a larger round .mbox is listed from its .yaml only (no diff, no checksum)
 
@@ -329,7 +334,14 @@ def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, 
         "gate": _rel(root, gate) if gate.exists() else "",
     }
     if pending:
-        drive["resume"] = f"{office.cmd} --session {card.get('id') or d.name}"
+        driver_pid = _driver_pid(d, card)
+        driver_alive = _pid_alive(driver_pid)
+        drive.update({
+            "driver_pid": driver_pid,
+            "driver_alive": driver_alive,
+            "safe_to_resume": driver_alive is not True,
+            "resume": f"{office.cmd} --session {card.get('id') or d.name}",
+        })
     return drive
 
 
@@ -371,6 +383,12 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         if drive.get("resp_age_s") is not None:
             bits.append(f"resp_age={_ago(float(drive['resp_age_s']))}")
         bits.append(f"pending_host={'yes' if drive.get('pending_host') else 'no'}")
+        if drive.get("pending_host"):
+            alive = drive.get("driver_alive")
+            alive_word = "unknown" if alive is None else str(alive).lower()
+            bits.append(f"driver_pid={drive.get('driver_pid', 0)}")
+            bits.append(f"driver_alive={alive_word}")
+            bits.append(f"safe_to_resume={str(drive.get('safe_to_resume')).lower()}")
         lines.append("host-drive: " + ", ".join(bits))
         if drive.get("pending_host"):
             lines.append(f"resume: {drive['resume']}")
@@ -454,9 +472,55 @@ def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = No
 
 
 # --------------------------------------------------------------------------- command line
-def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> str:
+def _driver_pid(d: Path, card: Dict[str, Any]) -> int:
+    """PID recorded by the current host driver, from gate.json first and card.yaml second."""
+    for source in (_load(d / "gate.json"), card):
+        try:
+            pid = int(source.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid:
+            return pid
+    return 0
+
+
+def _pid_alive(pid: int) -> Optional[bool]:
+    """Whether ``pid`` is alive; None means cannot tell. On Windows never sends a signal."""
+    if not pid or pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+        except Exception:
+            return None
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return False if ctypes.get_last_error() == ERROR_INVALID_PARAMETER else None
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def stalled_rows(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> List[Dict[str, Any]]:
+    """Host-pending rows plus no-double-drive safety; pure read, no closing/completion."""
     now = time.time() if now is None else now
-    rows = []
+    rows: List[Dict[str, Any]] = []
     for sid in office.session_ids():
         d = office.sessions_dir / sid
         card = read_card(d)
@@ -464,19 +528,49 @@ def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: floa
             continue
         req = d / "jinx_request.yaml"
         resp = d / "jinx_response.yaml"
-        if not req.exists() or resp.exists():
+        run_state = d / "jinx_run_state.yaml"
+        if not req.exists() or resp.exists() or not run_state.exists():
             continue
-        age = now - req.stat().st_mtime
-        if age < min_age_s:
+        try:
+            req_age = now - req.stat().st_mtime
+        except OSError:
             continue
-        rows.append((age, sid, card))
-    rows.sort(reverse=True)
+        if req_age < min_age_s:
+            continue
+        request_type = str(_load(req).get("type") or "")
+        if request_type not in DRIVABLE_REQUEST_TYPES:
+            continue
+        driver_pid = _driver_pid(d, card)
+        driver_alive = _pid_alive(driver_pid)
+        safe_to_resume = driver_alive is not True
+        rows.append({
+            "id": sid,
+            "round": int(card.get("round") or 0),
+            "waiting": str(card.get("waiting") or "-"),
+            "request_type": request_type,
+            "req_age_s": round(req_age, 1),
+            "needs_host_drive": True,
+            "driver_pid": driver_pid,
+            "driver_alive": driver_alive,
+            "safe_to_resume": safe_to_resume,
+            "resume": f"{office.cmd} --session {sid}",
+        })
+    rows.sort(key=lambda row: float(row["req_age_s"]), reverse=True)
+    return rows
+
+
+def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> str:
+    rows = stalled_rows(office, now=now, min_age_s=min_age_s)
     if not rows:
         return "no host-pending sessions"
     lines = [f"{len(rows)} host-pending session(s):"]
-    for age, sid, card in rows:
-        waiting = str(card.get("waiting") or "-")
-        lines.append(f"{sid} r{int(card.get('round') or 0)} waiting={waiting} req_age={_ago(age)} resume={office.cmd} --session {sid}")
+    for row in rows:
+        alive = "unknown" if row["driver_alive"] is None else str(row["driver_alive"]).lower()
+        lines.append(
+            f"{row['id']} r{row['round']} waiting={row['waiting']} req_age={_ago(float(row['req_age_s']))} "
+            f"type={row['request_type']} driver_pid={row['driver_pid']} driver_alive={alive} "
+            f"safe_to_resume={str(row['safe_to_resume']).lower()} resume={row['resume']}"
+        )
     return "\n".join(lines)
 
 
@@ -488,6 +582,8 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--stalled", action="store_true")
     ap.add_argument("--min-age", type=float, default=30.0)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--resume-cmds", action="store_true")
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
@@ -503,7 +599,15 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
         return 1
     try:
         if args.stalled:
-            print(stalled(office, min_age_s=args.min_age))
+            rows = stalled_rows(office, min_age_s=args.min_age)
+            if args.resume_cmds:
+                for row in rows:
+                    if row["safe_to_resume"]:
+                        print(row["resume"])
+            elif args.json:
+                print(json.dumps({"host_pending": len(rows), "rows": rows}, ensure_ascii=False, indent=2))
+            else:
+                print(stalled(office, min_age_s=args.min_age))
         elif args.peek in (None, "*", ""):
             print(board(office))
         else:

@@ -61,7 +61,8 @@ def _matches(msg: mail.Message, args: argparse.Namespace, awaiting: Set[str]) ->
     if args.sender and env.frm != args.sender:
         return False
     if args.kind != "any" and env.kind != args.kind:
-        return False
+        if not (args.kind == "reply" and mail.closes_ask(env)):
+            return False
     if args.for_id:
         return env.id == args.for_id or _resolved_id(env) == args.for_id
     if awaiting:
@@ -81,7 +82,7 @@ def _scan(session: mail.Session) -> List[Tuple[Path, mail.Message]]:
                 stamp = int(name.split("-", 1)[0])
                 env = mail.parse_envelope((folder / name).read_bytes())
                 expired = env.expires_at <= time.time()
-            except (ValueError, OSError, Exception):
+            except (ValueError, OSError, mail.InvalidMail):
                 continue
             if expired:
                 continue
@@ -201,6 +202,21 @@ def _record(session: mail.Session, folder: Path, msg: mail.Message) -> Dict[str,
         "folder": folder.name,
         "file": session.office.path("sessions", session.sid, "inbox", folder.name, msg.name),
     }
+
+
+def _pending_host(office: mail.Office, targets: Sequence[str]) -> bool:
+    """Whether any target is waiting for host drive; read-only."""
+    for target in targets:
+        d = office.sessions_dir / target
+        req = d / "jinx_request.yaml"
+        resp = d / "jinx_response.yaml"
+        try:
+            card = office.card(target)
+            if req.exists() and not resp.exists() and card.get("state") != "done":
+                return True
+        except (OSError, mail.MailError):
+            continue
+    return False
 
 
 def _text(result: Dict[str, Any]) -> str:
@@ -341,7 +357,15 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                     if not alive and targets:
                         closed.extend(_close_finished(session, office, [mid]))
                         continue
-                    escalated.append({"id": mid, "to": targets, "alive": alive, "action": "reminded_or_waiting", "reminders": int(info.get("reminders") or 0)})
+                    pending_host = _pending_host(office, targets)
+                    escalated.append({
+                        "id": mid,
+                        "to": targets,
+                        "alive": alive,
+                        "pending_host": pending_host,
+                        "action": "reminded_or_waiting",
+                        "reminders": int(info.get("reminders") or 0),
+                    })
         except Exception as e:
             print(f"[jinx.wait] escalate: {e}", file=sys.stderr)
 
@@ -366,7 +390,10 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
             print("[JINX_WAIT_UNCLEARED] the reply matched but the ask is still recorded as awaiting "
                   "(another call holds the session lock); run `--wait --for <id>` again before relying on it.")
         if escalated and not closed:
-            print("[JINX_WAIT_ESCALATED] " + ", ".join(f"{e['id']}->{{{','.join(e['alive']) or 'none'}}} reminders={e['reminders']}" for e in escalated))
+            print("[JINX_WAIT_ESCALATED] " + ", ".join(
+                f"{e['id']}->{{{','.join(e['alive']) or 'none'}}} reminders={e['reminders']} pending_host={str(e['pending_host']).lower()}"
+                for e in escalated
+            ))
             print("No silent no-answer: ask remains tracked; continue other work and retry --wait or --close-finished when targets are dead.")
     if closed:
         return 3
