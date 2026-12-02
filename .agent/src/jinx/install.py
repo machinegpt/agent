@@ -162,7 +162,7 @@ def agents_skill(python: str = "python") -> str:
     return ("---\nname: jinx\ndescription: %s\n---\n" % _SKILL_DESCRIPTION
             + "`/jinx <arguments>` means running this in the project folder, with your shell tool:\n\n"
               "    %s .agent/jinx.py <arguments>\n\n" % python
-            + "The arguments are options of JINX (`--session <id>`, `--peek <id>`, `--join <id>`, `--export`: pass them as they "
+            + "The arguments are options of JINX (`--session <id>`, `--peek <id>`, `--join <id>`, `--export`, `--wait [--for <msgid>] [--timeout SEC] [--close-finished]`: pass them as they "
               "are) or the user's message. Give the message as ONE argument, exactly as written: in single quotes, so that the "
               "shell reads nothing in it (a `'` inside it is written `'\\''` in bash and `''` in PowerShell), and after `--` "
               "when it begins with `-`. What the command prints is what `/jinx` "

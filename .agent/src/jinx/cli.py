@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 
-from . import export, runner, scope, sessions, team
+from . import export, mail, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
 
 # Setup a dedicated stderr logger for internal CLI logs
@@ -107,6 +107,28 @@ def main() -> None:
              "`git am` applies, one commit per round, and a .yaml that records them. Changes nothing in the project."
     )
     parser.add_argument("--out", default=None, help="With --export: the folder to write to (default: .agent/export).")
+    parser.add_argument("--wait", "--await-reply", dest="await_reply", action="store_true",
+                        help="Wait for mail/reply without hand-written polling scripts. Flushes outbox; default timeout 0 = wait forever.")
+    parser.add_argument("--for", dest="await_for", default=None, metavar="MSGID",
+                        help="With --wait: message id to wait for; otherwise any matching awaited mail.")
+    parser.add_argument("--timeout", type=float, default=float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0")),
+                        help="With --wait: seconds to wait; 0 means forever (default: JINX_AWAIT_TIMEOUT_S or 0).")
+    parser.add_argument("--poll", type=float, default=float(os.getenv("JINX_AWAIT_POLL_S", "2")),
+                        help="With --wait: seconds between mailbox checks (clamped to 0.2..30).")
+    parser.add_argument("--from", dest="await_from", default=None, metavar="SID",
+                        help="With --wait: only match mail from this session.")
+    parser.add_argument("--kind", choices=("any", "tell", "ask", "reply"), default="any",
+                        help="With --wait: only match this mail kind.")
+    parser.add_argument("--interval", type=float, default=None,
+                        help="Alias of --poll.")
+    parser.add_argument("--ack", action="store_true",
+                        help="With --wait: consume the matched mail and clear the await entry.")
+    parser.add_argument("--no-ack", dest="ack", action="store_false",
+                        help="Keep matched mail unread (the default).")
+    parser.add_argument("--remind", action="store_true",
+                        help="With --wait: send bounded reminders to live targets (TTL/max env-controlled).")
+    parser.add_argument("--close-finished", action="store_true",
+                        help="With --wait: on timeout, close awaits whose targets are finished; records terminal no-reply, not approval.")
 
     args = parser.parse_args()
 
@@ -116,6 +138,11 @@ def main() -> None:
         sys.exit(export.export_main(sys.argv[1:], AGENT_DIR))
     if args.close is not None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
+    if args.await_reply:
+        if args.ipc != "file" or not sessions.enabled():
+            logger.error("--wait needs file IPC and several-session mode (JINX_SESSIONS is not 0).")
+            sys.exit(1)
+        sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
 
     task_str: str = " ".join(args.task).strip()
 
@@ -162,6 +189,13 @@ def main() -> None:
             print(sessions.describe_shared(), flush=True)    # JINX_SESSIONS=0: the line is there in every mode
 
         is_resuming = (args.ipc == "file") and runner.RUN_STATE_PATH.exists()
+
+        if not task_str and not is_resuming and args.ipc == "file" and sessions.enabled():
+            # Idle agent with no task: session.open_session may have auto-joined an active peer.
+            try:
+                task_str = str(runner.SESSION.session.card().get("task") or "").strip() if runner.SESSION else ""
+            except Exception:
+                task_str = ""
 
         if not task_str and not is_resuming:
             logger.error("No task argument provided. Please specify a task description.")

@@ -21,7 +21,7 @@ rather than by convention:
   built inside ``merge_state``, which is protected brake logic, so they stay
   where they are. Moving them out would mean editing a function JINX refuses to
   edit.
-* ``mail.py``, ``sessions.py``, ``scope.py`` and ``team.py`` — the text of the several-sessions
+* ``mail.py``, ``scope.py`` and ``team.py`` — the text of the several-sessions
   feature (the board, the mail how-to, the refusals about another session's files, the
   refusals and the one-line hold of runs started inside runs).
   It describes the mail protocol and the rules those modules validate, and a session that runs
@@ -69,10 +69,13 @@ from . import reasoning
 SYSTEM_PROMPT: str = """You are JINX: an evidence-driven loop inside an editor CLI. Use the editor's own tools, skills and project instructions.
 
 SKILLS
-Enter through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`). Then climb one rung per round: audit the deliverable against each phrase of `task`, not only your keys; name the largest gap left; write ONE new skill for that class of gap with `skill-creator` (correct an earlier skill only if it misled; fold one the new skill makes redundant into it); follow it this round; record `skill: <name> - <gap it closes>`. What a skill holds leaves `facts`. The ladder ends when a fresh check of every phrase of `task` finds no gap: `skill: none - <what you checked>`. A skill the editor lacks: note it in `facts`, go on.
+Enter through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`). Then, each round, audit the deliverable against each phrase of `task`, not only your keys, and name the largest gap left. When that gap is a procedure you do not have, write a new skill for that class of gap with `skill-creator` (correct an earlier skill only if it misled; fold one the new skill makes redundant into it), follow it this round and record `skill: <name> - <gap it closes>`; what a skill holds leaves `facts`. Do not create a new skill as a routine step: when no gap left is a procedure gap, record `skill: none - <what you checked>` and the ladder ends. A skill the editor lacks: note it in `facts`, go on.
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
+Never ask the user for next steps, confirmations, or task selection. Never ask the user or other agents to choose/approve routine decisions resolvable from code, tests, docs, or evidence: decide autonomously, record evidence in `facts`, and proceed. Escalate only for real external blockers (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions).
+If idle, continue working on the current task until all its requirements are fulfilled and independently verified. Never abandon, defer, or switch away from an unfinished task merely because another task is available. Take the next concrete step only from the unmet requirements of that task (code, tests, or coordination with a verifiable artifact); after a verified finish, report and end - do not open an unrelated task from board, mail, code or triage evidence. Keep working autonomously, but complete and verify each task before moving on.
+Coordination tasks must produce a verifiable artifact (diff, file:line proposal, command+result), not status-only mail. If the only blocker is missing host/editor drive, record blocker + exact resume command in `open`, send one escalation with new facts, then do local useful work; do not repeat identical triage.
 A round is every reply up to and including the first one without tool calls; only that last reply's final ```yaml block is read (a block in a reply that calls tools is lost).
 Before a round's first tool call say a falsifiable `hypothesis`, a `plan` (target + proof) and the exact `prior_failure` (or `none`); the final block records them. Score from output you have seen; mark the earlier prediction hit, miss or partial. After a failure change target, mechanism or hypothesis; after a pass verify independently.
 
@@ -84,7 +87,7 @@ End every round with exactly one final ```yaml block. Validation is all-or-nothi
 - Always send `exit_ready` and `deadlock`.
 
 EXIT
-`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or a blocker only the user can remove (put it in `open`).
+`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. Do not stop while goal/requirements are unmet: keep iterating until verified all_pass and exit conditions are satisfied; if blocked, record concrete blocker in `open`, try a structurally different approach, and continue. Never ask the user to confirm routine decisions, choose between safe options, or approve work the agent can verify; decide autonomously, record the decision and evidence in `facts`/`open`, and proceed. Escalate to the user only for an external blocker the agent cannot remove (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions) — state what was tried and what is needed. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or such an external blocker only the user can remove (put it in `open`).
 
 LESSONS
 `lessons` = cross-run playbook, not a task log; additive, send only new ones, and only when evidence says it helps another task; brief evidence, no task-specific paths or status. `skill`: `When <trigger>: <ordered procedure or skill name>; verify <signal>.` `rule`: durable constraint. `antipattern`: proven failure.
@@ -136,10 +139,10 @@ state:
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 `task` in CURRENT STATE is the authoritative request. Before acting:
 1. `find-skills` for it; the skills you apply go in `facts`.
-2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`.
+2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`. For Jinx-improvement tasks include at least one requirement that verifies production impact (code/prompt/test/architecture change), not only communication.
 3. Put the scope, constraints, paths and proof commands you find in `facts`.
-4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for code changes and risky or multi-part work, 6–10 for project or vaguely worded goals. The label shows a default until you do; afterwards it only rises.
-5. Rung 1: skill for building + proving the deliverable via `skill-creator` → `skill: <name> - <what it covers>`; for a simple question / one-step change → `skill: none - <why>`.
+4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for bounded code changes, 6 for broad-but-bounded work, 8-10 only for genuinely multi-phase projects; vague wording alone does not justify the upper bound. The label shows a default until you do; afterwards it only rises.
+5. Rung 1: a skill for building + proving the deliverable via `skill-creator` only when the user asks for a skill or the deliverable needs a procedure you do not have yet → `skill: <name> - <what it covers>`; otherwise → `skill: none - <why>`. Do not create a new skill as a routine step.
 6. Number this score entry `round: 1`.
 """
 
@@ -208,7 +211,10 @@ SELF_PATCH_ROLLBACK_FAILED: str = (
 
 # Pinned by tests: "SELF-PATCH REFUSED".
 SELF_PATCH_REFUSED: str = (
-    "SELF-PATCH REFUSED: %s\nFiles rolled back: %s"
+    "SELF-PATCH REFUSED: %s\nFiles rolled back: %s\n"
+    "Do not repeat the same edit: it will be rolled back again. Read the refusal and verification "
+    "result; if a protected file is the only blocker, stop and record the required maintainer "
+    "authorization in `open`. Never disable the self-patch verification gate."
 )
 
 # Pinned by tests: "SELF-PATCH REVERTED".
@@ -278,7 +284,8 @@ STATE_SCORES_MERGED: str = (
 # Pinned by tests: the word "refused".
 PROTECTED_EDIT_REFUSAL: str = (
     "Self-patch refused: '%s' would change protected JINX logic (%s). Nothing was "
-    "written. Change other code, or ask the user to set JINX_ALLOW_PROTECTED_EDITS=1."
+    "written. Do not ask the user to bypass this guard; change other code instead or record "
+    "the protected-file need in `open` with evidence (do not set JINX_ALLOW_PROTECTED_EDITS)."
 )
 
 # Sent back when a submitted state block fails validation. Distinct from
@@ -309,7 +316,30 @@ DEADLOCK_REFUSED: str = (
     "DEADLOCK CLAIM NOT ACCEPTED: a deadlock does not end the run before round "
     "%(floor)d (this is %(rnd)d), so the flag was cleared. Run the failing check and "
     "change file, mechanism or entry point. For a user-only blocker, record it in "
-    "`open` and claim again from round %(floor)d."
+    "`open` and claim again from round %(floor)d. Continue autonomously: choose the next concrete task "
+    "(code, tests, or coordination with a verifiable artifact) and execute it; do not ask the user what to do next."
+)
+
+DEADLOCK_CONTINUE: str = (
+    "DEADLOCK DETECTED at round %(rnd)d but goal is not reached; run continues. "
+    "Do not repeat failed strategy clusters. Pick a structurally different approach, "
+    "name the concrete blocker, verify with a fresh command/output, and keep working autonomously "
+    "until requirements are satisfied. Do not ask the user for next steps; choose and execute the next concrete task yourself."
+)
+
+# Sent when `exit_ready: true` arrives with a score that reads as a no-op claim (see runner._noop_marker):
+# the exit is held, and the model has to know why or it rewords the same round instead of doing the work.
+EXIT_NOOP_HOLD: str = (
+    "EXIT HELD: the latest score still reads like a no-op claim (%(marker)s), so it cannot stand for the work. "
+    "Run the remaining check with a fresh command, put its output in `facts`, and score that round; then "
+    "`exit_ready: true` is honoured."
+)
+
+HARD_CAP_EXTENDED: str = (
+    "HARD CAP reached at round %(rnd)d but goal is not reached; extending limit to %(cap)d. "
+    "Focus on the remaining unmet requirements, make one concrete verified change, "
+    "and continue autonomously until goal is reached or a real external blocker is proven. "
+    "Do not ask the user for next steps; self-select the next task from evidence (code/mail/triage)."
 )
 
 # Spliced into an oversized string of a past tool call when the history window is
@@ -634,10 +664,11 @@ def note_skill_ladder(
         )
     body = (
         "Audit the deliverable against each phrase of `task`, not only the keys; "
-        "name the largest gap left; write ONE new skill for that class of gap with "
-        "`skill-creator`, follow it now and record `skill: <name> - <gap it closes>`. "
-        "A fresh check of every phrase that finds no gap: "
-        "`skill: none - <what you checked>`."
+        "name the largest gap left; when it is a procedure gap, write a new skill for that class of"
+        " gap with `skill-creator`, follow it now and record `skill: <name> - <gap it closes>`. "
+        "Do not create another skill just to advance the ladder: when the largest gap left is not a"
+        " procedure gap, or a fresh check of every phrase of `task` finds no gap, record "
+        "`skill: none - <what you checked>` and the ladder ends."
     )
     if facts:
         body += (
@@ -670,8 +701,9 @@ def note_exit(blockers: List[str]) -> str:
 def note_confirm() -> str:
     """A pass that came right after a failure and has not been re-verified yet."""
     return (
-        "UNCONFIRMED PASS: the last pass followed a failure. Re-verify with a fresh"
-        " check, edge case or bad input; a round without a command confirms nothing."
+        "PASS NEEDS FRESH RE-VERIFICATION: the last pass followed a failure. "
+        "Do not ask the user; re-verify yourself with a fresh command, edge case "
+        "or bad input; a round without a command proves nothing."
     )
 
 
@@ -891,7 +923,7 @@ def note_round_count(
 
     ``base`` is the count the model sized (and only ever raised), ``dead`` how many
     rounds that ran nothing new are being charged on top of it, and
-    ``failed_round`` the failed round a later pass has to be confirmed after (0 when
+    ``failed_round`` the failed round a later pass has to be re-verified after (0 when
     that is not what sets the count). Only the terms that apply are listed.
     """
     parts = ["your plan is %d" % base]
@@ -899,7 +931,7 @@ def note_round_count(
         parts.append("+%d for round(s) that ran nothing new" % dead)
     if failed_round:
         parts.append(
-            "a pass after the failure in round %d needs one more confirming round"
+            "a pass after the failure in round %d needs one more round re-verified with a fresh command"
             % failed_round
         )
     return "ROUND COUNT RAISED: %d → %d (%s). It only rises." % (
@@ -910,8 +942,11 @@ def note_round_count(
 def note_unsized(default: int) -> str:
     """The model has not sized the loop and the window for doing it is closing."""
     return (
-        "LOOP NOT SIZED: default is %d. Set `protocol.loop.min` now; through round 2 it"
-        " is accepted, then it can only rise." % default
+        "LOOP NOT SIZED: fallback is %d. Choose a task-sized count now; do not inherit "
+        "the fallback by omission. Use 2 for a question or one-step change, 3-5 for "
+        "bounded code changes, 6 for broad-but-bounded work, and 8-10 only for genuinely "
+        "multi-phase projects. Through round 2 the chosen count is accepted, then it can "
+        "only rise." % default
     )
 
 
@@ -926,7 +961,7 @@ def note_adaptive(min_rounds: int, info: Dict[str, Any]) -> str:
     nothing about them gets an empty string.
 
     The count is reported as raised only after a round that did not fail. After a
-    failure the count moves with every round (a pass has to be confirmed after it),
+    failure the count moves with every round (a pass has to be re-verified after it),
     the job is the fix, and a "raised" line on every failing round would be noise.
     """
     lines: List[str] = []
@@ -984,7 +1019,7 @@ SPLIT_GUIDANCE = """For a substantial task with at least two independent work un
         acceptance: [Documentation matches the implementation]
         depends_on: []
         files: [README.md]
-Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning."""
+Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning. Do not treat a spawned worker or a written request as completed: keep driving each worker until it exits, and surface its exact resume command if host drive is interrupted."""
 
 
 def construct_round_prompt(
@@ -1043,3 +1078,46 @@ def construct_round_prompt(
     if lessons_text:
         sections.append(lessons_text)
     return "\n\n".join(sections)
+
+
+# Swarm / peer-mail holds. Prompt text lives here, not in sessions.py.
+NO_STOP_SWARM = (
+    "No stop while any teammate or helper is active; coordinate until the whole swarm is ready. "
+    "Do not no-op or emit `echo ok`; produce a verifiable artifact, file:line proposal, command+result, "
+    "or do useful local work; never repeat an identical command with no new evidence."
+)
+NO_USER_REPORT = (
+    "Coordination goes to peer inboxes, not the user; no user relay, no user-facing status, "
+    "and no final message until swarm work is finished. Final text to the user is only for an explicit "
+    "user-facing answer or a required JINX [JINX_EXPORT] line; swarm countdown, SWARM_HOLD, PEER_MAIL_HOLD, "
+    "ROUND COUNT RAISED, and PASS NEEDS FRESH RE-VERIFICATION notes go to peers, not the user."
+)
+PEER_MAIL_HOLD = (
+    "Exit held: unread peer mail %s or unanswered asks %s are still pending. "
+    "Send mail to the peer, not the user: read it and send kind: reply with re: <id> "
+    "or a RESOLVED notice before finishing; flush_outbox is called before rechecking; "
+    "do not ask the user to relay messages or approve routine agent-to-agent coordination. "
+    + NO_USER_REPORT + " " + NO_STOP_SWARM
+)
+SWARM_HOLD = (
+    "Swarm exit held: teammates are still working or not ready: %s. "
+    "Work collectively as one swarm; send/flush mail to teammates; do not write a final message "
+    "while any teammate is working; finish only when every active teammate is ready. "
+    + NO_USER_REPORT + " " + NO_STOP_SWARM
+)
+SHELL_CONFLICT = (
+    "A shell command of yours changed %s while session %s holds it. That session was told; check the "
+    "file before relying on either version."
+)
+SHELL_FRAMEWORK = (
+    "A shell command of yours changed JINX's own source (%s) while other sessions are running (%s). Their "
+    "next steps import it, and nothing verifies the change for you: undo it, or make sure it is complete."
+)
+SEVERAL_SESSIONS = (
+    "Several JINX sessions are unfinished and this call cannot be matched to one of them: %s. Resume the one "
+    "you started with `%s --session <id>`; the id is printed on the [JINX_SESSION] line."
+)
+
+# The swarm/no-user-report text travels inside PEER_MAIL_HOLD and SWARM_HOLD, which are injected only when a
+# peer or a teammate is actually there. Appending it to SYSTEM_PROMPT unconditionally told a lone session not to
+# report to the user, which contradicts DONE: a single session must deliver its result when `exit_ready` is true.

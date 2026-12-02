@@ -64,11 +64,34 @@ from . import mail
 
 logger = logging.getLogger("jinx.scope")
 
-DEFAULT_MAX_DEPTH = 3          # runs inside runs: the first run is level 0, so three more can be nested in it
-DEFAULT_MAX_CHILDREN = 4       # open runs that one run has started
-DEFAULT_MAX_SESSIONS = 12      # open sessions in one project: the backstop for a recursion nobody could link
+def _env_limit(name: str, default: int) -> int:
+    """A non-negative integer limit from the environment. 0 means unlimited (no cap enforced by code).
+
+    A value that is not a whole, non-negative number is ignored in favour of ``default``. ``int(float(x))``
+    truncated "0.5" and "-0.5" to 0, and 0 means "no limit", so a decimal or a minus sign silently removed
+    the cap instead of being rejected.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+        whole = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if whole < 0 or whole != value:
+        return default
+    return whole
+
+
+DEFAULT_MAX_DEPTH = _env_limit("JINX_MAX_DEPTH", 3)          # runs inside runs: the first run is level 0
+DEFAULT_MAX_CHILDREN = _env_limit("JINX_MAX_CHILDREN", 4)   # open runs that one run has started
+DEFAULT_MAX_SESSIONS = _env_limit("JINX_MAX_SESSIONS", 12)  # open sessions in one project; 0 = unlimited
 SESSIONS_PER_CHILD = 3         # ... which grows with the room a run was given for its children: three sessions for each
-CEILING = {"children": 8, "depth": 5}    # the most that can be asked for (what HARD_CAP is to the rounds): the code's call
+CEILING = {
+    "children": max(8, DEFAULT_MAX_CHILDREN) if DEFAULT_MAX_CHILDREN else 10**9,
+    "depth": max(5, DEFAULT_MAX_DEPTH) if DEFAULT_MAX_DEPTH else 10**9,
+}    # the most that can be asked for; env raises the ceiling with the default
 EXIT_HOLDS = 1                 # rounds in which a run that is ready to end waits for its open children
 REAP_AFTER_S = 3600.0          # a child nobody has driven this long (and at least four leases) may be closed as lost
 TASK_KEY_MIN = 12              # letters and digits a task needs before it can be recognised inside a script
@@ -149,8 +172,15 @@ def asked(card: Dict[str, Any], key: str) -> Optional[int]:
 
 
 def children_allowed(card: Dict[str, Any]) -> int:
-    """How many open runs the run of ``card`` may have started: what it asked for, else the default."""
-    return asked(card, "children") or DEFAULT_MAX_CHILDREN
+    """How many open runs the run of ``card`` may have started: what it asked for, else the default.
+
+    0 (from ``JINX_MAX_CHILDREN=0``) means unlimited.
+    """
+    asked_n = asked(card, "children")
+    if asked_n is not None:
+        return asked_n
+    # DEFAULT_MAX_CHILDREN == 0 → unlimited
+    return 10**9 if DEFAULT_MAX_CHILDREN == 0 else DEFAULT_MAX_CHILDREN
 
 
 def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) -> Tuple[int, Optional[str]]:
@@ -158,8 +188,11 @@ def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) ->
 
     A run that asked for a depth bounds the runs below it by it, so the lowest of what the runs around the new one asked
     for counts; when none of them asked, it is the default and ``who`` is None.
+
+    0 (from ``JINX_MAX_DEPTH=0``) means unlimited.
     """
-    best: Tuple[int, Optional[str]] = (DEFAULT_MAX_DEPTH, None)
+    default = 10**9 if DEFAULT_MAX_DEPTH == 0 else DEFAULT_MAX_DEPTH
+    best: Tuple[int, Optional[str]] = (default, None)
     seen = False
     for sid in ancestors:
         level = asked(cards.get(sid) or {}, "depth")
@@ -171,12 +204,19 @@ def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) ->
 def sessions_allowed(parent: Optional[Dict[str, Any]]) -> int:
     """How many sessions may be open in the project for a launch started in ``parent`` (None: a launch with no parent).
 
-    The backstop is for a recursion that nobody could link, so it does not depend on what a model asks for; it only
-    follows the room a run was given for its children, and is never below the default.
+    0 means unlimited. Otherwise the backstop follows the room a run was given for its children, and is never below
+    the configured default.
     """
+    if DEFAULT_MAX_SESSIONS == 0:
+        return 10**9
     if parent is None:
         return DEFAULT_MAX_SESSIONS
-    return max(DEFAULT_MAX_SESSIONS, SESSIONS_PER_CHILD * children_allowed(parent))
+    kids = children_allowed(parent)
+    if kids >= 10**9:
+        # JINX_MAX_CHILDREN=0 lifts the cap on child runs of one run; it is not a request to make the
+        # project-wide session cap unlimited as well. Returning 3 * 10**9 here did exactly that.
+        return DEFAULT_MAX_SESSIONS
+    return max(DEFAULT_MAX_SESSIONS, SESSIONS_PER_CHILD * kids)
 
 
 # --------------------------------------------------------------------------- reading the state
@@ -404,14 +444,16 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
         ancestors = chain(cards, link.parent)
         depth = depth_of(parent) + 1
         level, who = depth_allowed(cards, ancestors)
-        if depth > level:
+        if level < 10**9 and depth > level:
+            ceiling = CEILING["depth"]
+            ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
             by = f", as {who} asked" if who else ""
             text = (f"nested too deep: this run would be level {depth} inside {' > '.join(reversed(ancestors))} "
                     f"(the deepest allowed is {level}{by}). Do this part in the session you are in instead of "
                     "starting another run.")
-            if depth <= CEILING["depth"] and who in (None, link.parent):          # the run that was refused can change it
+            if (ceiling >= 10**9 or depth <= ceiling) and who in (None, link.parent):          # the run that was refused can change it
                 text += (f" If it really needs that level, declare `protocol: {{scope: {{depth: {depth}}}}}` in your "
-                         f"next state block (up to {CEILING['depth']}) and start it after that.")
+                         f"next state block (up to {ceiling_note}), or set JINX_MAX_DEPTH=0 for unlimited.")
             raise Refused(text)
         key = task_key(_card_task(task))
         if key:
@@ -423,21 +465,23 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
                         "smaller task than its parent's.")
         kids = children(office, cards, link.parent, now)
         room = children_allowed(parent)
-        if len(kids) >= room:
+        if room < 10**9 and len(kids) >= room:
+            ceiling = CEILING["children"]
+            ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
             text = (f"{link.parent} already has {len(kids)} open child runs ({', '.join(kids)}; the limit is {room}). "
                     "Let one of them finish before starting another.")
-            if room < CEILING["children"]:
+            if ceiling >= 10**9 or room < ceiling:
                 text += (" If the task needs more at once, declare `protocol: {scope: {children: <n>}}` in your next "
-                         f"state block (up to {CEILING['children']}) and start it after that.")
+                         f"state block (up to {ceiling_note}), or set JINX_MAX_CHILDREN=0 for unlimited.")
             raise Refused(text)
         fields = {"parent": link.parent, "root": ancestors[-1], "depth": depth, "via": link.via}
     live = sorted(s for s, c in cards.items() if state_of(office, s, c, now) == OPEN)
     room = sessions_allowed(cards.get(link.parent) if link is not None else None)
-    if len(live) >= room:
+    if room < 10**9 and len(live) >= room:
         raise Refused(
             f"{len(live)} sessions are open in this project (the limit is {room}): "
             f"{', '.join(live[:8])}{' ...' if len(live) > 8 else ''}. Finish some of them, or close abandoned ones "
-            f"with `{cmd} --close <id> --force`.")
+            f"with `{cmd} --close <id> --force`, or raise the limit with JINX_MAX_SESSIONS=0 for unlimited.")
     return fields
 
 
