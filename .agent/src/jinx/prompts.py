@@ -335,6 +335,19 @@ EXIT_NOOP_HOLD: str = (
     "`exit_ready: true` is honoured."
 )
 
+# Hard stop on a runaway no-progress loop. Sent once, when a run is ended rather
+# than re-prompted: no applied state block and no new evidence for several rounds
+# in a row, or no parseable state block at all. Filled with `rnd` (this round)
+# and `streak` (consecutive no-progress rounds).
+NO_PROGRESS_ABORT: str = (
+    "[JINX_DEADLOCK] no-progress loop aborted at round %(rnd)d after %(streak)d "
+    "consecutive round(s) without progress. The model kept repeating without a "
+    "parseable final ```yaml block, any new command/output, or any score "
+    "progress; the run is stopped instead of re-prompting forever. If a real "
+    "external blocker exists, it is in `open`; otherwise produce exactly one "
+    "valid final ```yaml block (schema in the round prompt) and resume."
+)
+
 HARD_CAP_EXTENDED: str = (
     "HARD CAP reached at round %(rnd)d but goal is not reached; extending limit to %(cap)d. "
     "Focus on the remaining unmet requirements, make one concrete verified change, "
