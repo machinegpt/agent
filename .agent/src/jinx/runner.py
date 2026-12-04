@@ -1787,12 +1787,45 @@ def _truncate_result_text(raw: str, cap: int) -> str:
     return head + marker + tail
 
 
+def _is_round_prompt_content(content: Any) -> bool:
+    """Whether message content is a JINX round prompt (string or text blocks)."""
+    if isinstance(content, str):
+        return bool(_ROUND_PROMPT_RE.search(content)) or content.lstrip().startswith("ROUND ")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict):
+                text = block.get("text") or block.get("content") or ""
+            else:
+                text = str(block) if block is not None else ""
+            if isinstance(text, str) and (
+                _ROUND_PROMPT_RE.search(text) or text.lstrip().startswith("ROUND ")
+            ):
+                return True
+    return False
+
+
 def _newest_round_index(messages: List[Dict[str, Any]]) -> int:
-    """Index of the newest ``ROUND n`` prompt in the window, or -1."""
+    """Index of the newest user-round prompt in the window, or -1.
+
+    History trimming (``_cap_tool_results``, ``_elide_round_prompts``) must not
+    cut the round currently in progress. The boundary is the newest *user*
+    message that carries a ROUND prompt: role is the durable signal, the ROUND
+    line is the content check. Falling back to a bare content match keeps older
+    windows that never set role consistently working.
+    """
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, str) and _ROUND_PROMPT_RE.search(content):
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") == "user" and _is_round_prompt_content(content):
+            return index
+        if message.get("role") not in ("user", "assistant", "tool", "system") and _is_round_prompt_content(content):
+            return index
+    # Last resort: any message with a ROUND marker (legacy windows).
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, dict) and _is_round_prompt_content(message.get("content")):
             return index
     return -1
 
@@ -1865,15 +1898,27 @@ def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 def _elide_state_echo_text(text: str) -> str:
-    """A reply text whose applied state block is replaced by a short marker."""
+    """A reply text whose *applied* state block is replaced by a short marker.
+
+    Only fences that look like a JINX state block (``state:`` wrapper or strong
+    marker keys the merger recognises) are elided. A yaml code fence that was
+    never applied — parse failure, example dump, tool payload — must stay so the
+    model can see what it tried and correct it. CURRENT STATE in the next round
+    prompt remains authoritative for applied values.
+    """
     if "exit_ready:" not in text or "```" not in text:
         return text
+    # Strong markers mirrored from the state-block detector in this module /
+    # state.merge path: a bare exit_ready inside unrelated yaml is not enough.
+    _strong = ("scores:", "facts:", "debt:", "exit_ready:", "deadlock:")
 
     def _replace(match: "re.Match[str]") -> str:
         body = match.group(1)
         if "exit_ready:" not in body:
             return match.group(0)
-        if "\nstate:" not in body and not body.lstrip().startswith("state:"):
+        has_state_wrap = "\nstate:" in body or body.lstrip().startswith("state:")
+        has_strong = sum(1 for k in _strong if k in body) >= 2
+        if not (has_state_wrap or has_strong):
             return match.group(0)
         return prompts.STATE_ECHO_ELIDED
 
@@ -2123,6 +2168,7 @@ def _tool_result_cache_for_calls(
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
+        applied_knowledge: Optional[List[str]] = None,
         min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None,
         force_team: bool = False
     ) -> None:
@@ -2215,6 +2261,13 @@ def write_llm_request(
             applied_lessons if applied_lessons is not None
             else carried.get("applied_lessons") or []
         ),
+        # Same contract as applied_lessons: knowledge ids shown this round are
+        # stashed on the in-memory run_state by _inject_knowledge, then must be
+        # listed here or the explicit key rebuild drops them on every persist.
+        "applied_knowledge": (
+            applied_knowledge if applied_knowledge is not None
+            else carried.get("applied_knowledge") or []
+        ),
         "updated_at": time.time()
     }
     if override is not None:
@@ -2284,6 +2337,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         ledger = _ledger_of(run_state)
         ledger["shown"] = min_rounds
         lessons_text, applied = _inject_lessons(run_state)
+        applied_knowledge = list(run_state.get("applied_knowledge") or [])
 
         state_dump = Yaml.dump_to_string(jinx["state"])
         user_msg = construct_round_prompt(
@@ -2294,7 +2348,8 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         try:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
-                applied_lessons=applied, min_override=min_override, rounds=ledger,
+                applied_lessons=applied, applied_knowledge=applied_knowledge,
+                min_override=min_override, rounds=ledger,
             )
         except (IPCError, OSError, JinxError) as e:
             logger.error("Failed to write initial LLM request: %s", e, exc_info=True)
@@ -2641,7 +2696,9 @@ def _handle_llm_response(
     history.append({"role": "user", "content": user_msg})
     try:
         write_llm_request(
-            history, rnd, 0, min_rounds, applied_lessons=applied, rounds=round_ledger,
+            history, rnd, 0, min_rounds, applied_lessons=applied,
+            applied_knowledge=list(run_state.get("applied_knowledge") or []),
+            rounds=round_ledger,
         )
     except (IPCError, OSError, JinxError) as e:
         logger.error("IPC failure while writing next LLM request: %s", e, exc_info=True)
@@ -2859,7 +2916,14 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
         state_data = jinx.get("state") or {}
         state_dump = Yaml.dump_to_string(state_data)
 
-        knowledge_text = _inject_knowledge({}, str(state_data.get("task") or ""))
+        # Fresh render every RPC round — never reuse a prior snapshot. Superseded
+        # / retracted records must not reappear as live context because an old
+        # string was cached on the loop. The ephemeral dict still records
+        # applied_knowledge for this turn's diagnostics.
+        rpc_knowledge_state: Dict[str, Any] = {}
+        knowledge_text = _inject_knowledge(
+            rpc_knowledge_state, str(state_data.get("task") or "")
+        )
         user_msg = construct_round_prompt(
             rnd=rnd, min_rounds=min_rounds,
             state_dump=state_dump, missing_state=last_round_missing_state,
@@ -2867,6 +2931,9 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
             split_capable=False,
         )
         round_ledger["shown"] = min_rounds
+        round_ledger["applied_knowledge"] = list(
+            rpc_knowledge_state.get("applied_knowledge") or []
+        )
         if pending_notes:
             user_msg = user_msg + "\n" + "\n".join(pending_notes) + "\n"
             pending_notes = []

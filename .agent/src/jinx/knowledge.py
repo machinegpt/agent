@@ -62,21 +62,39 @@ logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
 # one memory a project shares across sessions, not a per-run file.
+def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    """Parse an integer env var without crashing package import on garbage values.
+
+    Knowledge is optional (JINX_KNOWLEDGE=0). A typo in JINX_KNOWLEDGE_CAP must not
+    prevent ``import jinx`` — the same contract memory/selfpatch keep for their toggles.
+    """
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw is not None and str(raw).strip() != "" else default
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
 STORE_PATH: Path = Path(
     os.environ.get("JINX_KNOWLEDGE_PATH", str(AGENT_DIR / "knowledge" / "store.yaml"))
 )
 ENABLED: bool = os.environ.get("JINX_KNOWLEDGE", "1").strip().lower() not in (
     "0", "false", "no", "off",
 )
-MAX_RECORDS: int = max(50, int(os.environ.get("JINX_KNOWLEDGE_CAP", "5000")))
-MAX_HISTORY: int = max(50, int(os.environ.get("JINX_KNOWLEDGE_HISTORY_CAP", "500")))
-MAX_RELATIONS: int = max(4, int(os.environ.get("JINX_KNOWLEDGE_RELATIONS_CAP", "64")))
-MAX_TAGS: int = max(4, int(os.environ.get("JINX_KNOWLEDGE_TAGS_CAP", "24")))
-INJECT_LIMIT: int = max(1, int(os.environ.get("JINX_KNOWLEDGE_INJECT_LIMIT", "8")))
-BUDGET_CHARS: int = max(200, int(os.environ.get("JINX_KNOWLEDGE_BUDGET_CHARS", "1800")))
-SEARCH_LIMIT: int = max(1, int(os.environ.get("JINX_KNOWLEDGE_SEARCH_LIMIT", "10")))
-GRAPH_DEPTH: int = max(0, min(2, int(os.environ.get("JINX_KNOWLEDGE_GRAPH_DEPTH", "2"))))
-RECORD_LINE_CHARS: int = max(80, int(os.environ.get("JINX_KNOWLEDGE_LINE_CHARS", "320")))
+MAX_RECORDS: int = _env_int("JINX_KNOWLEDGE_CAP", 5000, minimum=50)
+MAX_HISTORY: int = _env_int("JINX_KNOWLEDGE_HISTORY_CAP", 500, minimum=50)
+MAX_RELATIONS: int = _env_int("JINX_KNOWLEDGE_RELATIONS_CAP", 64, minimum=4)
+MAX_TAGS: int = _env_int("JINX_KNOWLEDGE_TAGS_CAP", 24, minimum=4)
+INJECT_LIMIT: int = _env_int("JINX_KNOWLEDGE_INJECT_LIMIT", 8, minimum=1)
+BUDGET_CHARS: int = _env_int("JINX_KNOWLEDGE_BUDGET_CHARS", 1800, minimum=200)
+SEARCH_LIMIT: int = _env_int("JINX_KNOWLEDGE_SEARCH_LIMIT", 10, minimum=1)
+GRAPH_DEPTH: int = _env_int("JINX_KNOWLEDGE_GRAPH_DEPTH", 2, minimum=0, maximum=2)
+RECORD_LINE_CHARS: int = _env_int("JINX_KNOWLEDGE_LINE_CHARS", 320, minimum=80)
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
@@ -499,6 +517,33 @@ def _make_id(record: KnowledgeRecord) -> str:
     return "k_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
 
 
+def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise context the same way create and identity-probe must.
+
+    Flat ``project`` / ``component`` / ``scope`` on the op payload are folded
+    into ``context`` before the default project is applied. Both ``_new_record``
+    and the upsert identity probe call this so a fact hashed at lookup time is
+    the same fact hashed at insert time — otherwise a second upsert without an
+    explicit id creates a twin instead of merging.
+    """
+    value = dict(payload)
+    context = value.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    else:
+        context = dict(context)
+    for key in ("project", "component", "scope"):
+        if key in value and not context.get(key):
+            context[key] = value.pop(key)
+        elif key in value and context.get(key):
+            value.pop(key, None)
+    if not context.get("project"):
+        context["project"] = default_project()
+    value["context"] = context
+    return value
+
+
+
 # ---------------------------------------------------------------------------
 # Loading and saving
 # ---------------------------------------------------------------------------
@@ -528,10 +573,12 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
 
     records: List[KnowledgeRecord] = []
     by_id: Dict[str, KnowledgeRecord] = {}
+    skipped = 0
     for item in raw.get("records") or []:
         try:
             record = KnowledgeRecord.model_validate(item)
         except Exception as e:
+            skipped += 1
             logger.warning("Skipping invalid knowledge record in %s: %s", path, e)
             continue
         if record.id in by_id:
@@ -539,15 +586,31 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
         by_id[record.id] = record
     records = list(by_id.values())
 
+    # A partially-parsed store is read-only: rewriting it would drop the skipped
+    # records permanently. Mirror the lessons ledger stance — refuse the write
+    # path rather than silently shrink the project's durable memory.
+    if skipped and strict:
+        raise KnowledgeError(
+            "knowledge store %s has %d invalid record(s); refusing to load for write"
+            % (path, skipped)
+        )
+    if skipped:
+        logger.error(
+            "knowledge store %s loaded with %d invalid record(s) skipped; writes blocked until fixed",
+            path, skipped,
+        )
+
     history = raw.get("history")
     if not isinstance(history, list):
         history = []
-    return StoreData(
+    data = StoreData(
         schema_version=int(raw.get("schema_version") or raw.get("schema") or 1),
         records=records,
         history=[h for h in history if isinstance(h, dict)][-MAX_HISTORY:],
         updated_at=_iso_or_now(raw.get("updated_at")),
     )
+    setattr(data, "_load_skipped", skipped)
+    return data
 
 
 def _save(path: Path, data: StoreData) -> None:
@@ -1051,7 +1114,9 @@ def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_
     used = len(header)
     for hit in hits:
         record = hit.record
-        marker = "!" if record.state.status == "disputed" else "-"
+        # `!` = disputed OR stale — matches SHARED_KNOWLEDGE_HEADER so the model
+        # does not treat a stale dependency as a quiet dash.
+        marker = "!" if (record.state.status == "disputed" or record.state.stale) else "-"
         meta = "[%s] conf=%.2f %s" % (record.type, record.state.confidence, record.state.status)
         if record.state.stale:
             meta += " STALE"
@@ -1067,8 +1132,18 @@ def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_
         via = next((reason[4:] for reason in hit.reasons if reason.startswith("via ")), "")
         if via:
             line += " | via=" + via
+        # Never truncate id=: confirm/link/revise/retract need the full handle.
+        # Trim the statement/meta head instead, the way tool-result caps keep a
+        # usable tail under JINX_HISTORY_RESULT_CHARS.
         if len(line) > RECORD_LINE_CHARS:
-            line = line[: RECORD_LINE_CHARS - 1].rstrip() + "…"
+            id_suffix = " | id=" + record.id
+            via_suffix = (" | via=" + via) if via else ""
+            tail = id_suffix + via_suffix
+            head_budget = max(48, RECORD_LINE_CHARS - len(tail) - 1)
+            head = line[: max(0, len(line) - len(tail))]
+            if len(head) > head_budget:
+                head = head[:head_budget].rstrip() + "…"
+            line = head + tail
         projected = used + 1 + len(line)
         if projected > budget:
             continue
@@ -1231,7 +1306,7 @@ class KnowledgeStore:
     # -- operations ---------------------------------------------------------
 
     def _new_record(self, data: StoreData, payload: Dict[str, Any]) -> KnowledgeRecord:
-        value = dict(payload)
+        value = _fold_context(payload)
         provenance = value.get("provenance")
         if not isinstance(provenance, dict):
             provenance = {}
@@ -1243,14 +1318,6 @@ class KnowledgeStore:
         provenance.setdefault("created_at", _now())
         provenance.setdefault("updated_at", _now())
         value["provenance"] = provenance
-        context = value.get("context")
-        if not isinstance(context, dict):
-            context = {}
-        else:
-            context = dict(context)
-        if not context.get("project"):
-            context["project"] = default_project()
-        value["context"] = context
         record = KnowledgeRecord.model_validate(value)
         if record.revision_of:
             # A revision may change only the body, which is not part of the
@@ -1270,8 +1337,9 @@ class KnowledgeStore:
         if existing is None:
             # A record written twice without an id is the same fact, not a new
             # one: the id is a content hash, so a probe finds the first copy.
+            # Probe through _fold_context so lookup and create share one ID space.
             try:
-                probe = KnowledgeRecord.model_validate(payload)
+                probe = KnowledgeRecord.model_validate(_fold_context(payload))
             except Exception:
                 probe = None
             if probe is not None:
@@ -1288,10 +1356,16 @@ class KnowledgeStore:
                     merged = dict(base.get(key) or {})
                     merged.update(value)
                     base[key] = merged
+                elif key == "relations":
+                    base[key] = value
                 else:
                     base[key] = value
+            # Relations are cumulative knowledge: an upsert that omits them must
+            # not wipe edges (depends_on, confirms, ...) already on the record.
+            if "relations" not in payload or payload.get("relations") in (None, "", [], {}):
+                base["relations"] = existing.model_dump(mode="python").get("relations") or []
             incoming = KnowledgeRecord.model_validate(base)
-            for field_name in ("type", "subject", "relation", "object", "body", "context", "tags"):
+            for field_name in ("type", "subject", "relation", "object", "body", "context", "tags", "relations"):
                 setattr(existing, field_name, getattr(incoming, field_name))
             existing.state.status = incoming.state.status
             existing.state.confidence = min(
@@ -1377,6 +1451,8 @@ class KnowledgeStore:
             new = self._new_record(data, payload)
         if new is None:
             raise ValueError("supersede: provide an existing `by` id or a new `record`")
+        if new.id == old.id:
+            raise ValueError("supersede: a record cannot supersede itself (%s)" % old.id)
         old.state.status = "superseded"
         old.superseded_by = new.id
         old.provenance.updated_at = _now()
@@ -1395,6 +1471,9 @@ class KnowledgeStore:
             "type": old.type, "subject": old.subject, "relation": old.relation,
             "object": old.object, "body": old.body, "context": dict(old.context),
             "tags": list(old.tags), "revision_of": old.id,
+            # Text-only revises must keep the dependency graph: depends_on /
+            # derived_from edges still point at the same upstream facts.
+            "relations": [edge.model_dump(mode="python") for edge in old.relations],
             "state": {"status": "active", "confidence": old.state.confidence},
             "provenance": {
                 "created_by": self.actor, "session": self.session,
@@ -1432,6 +1511,8 @@ class KnowledgeStore:
         b = _find(data, str(raw.get("b") or raw.get("id_b") or ""))
         if a is None or b is None:
             raise ValueError("resolve: both `a` and `b` must be existing ids")
+        if a.id == b.id:
+            raise ValueError("resolve: `a` and `b` must name two different records")
         keep = _find(data, str(raw.get("keep") or ""))
         if keep not in (a, b):
             raise ValueError("resolve: `keep` must name `a` or `b`")
@@ -1509,6 +1590,11 @@ class KnowledgeStore:
         try:
             with self.locked():
                 data = _load(self.path, strict=True)
+                if getattr(data, "_load_skipped", 0):
+                    raise KnowledgeError(
+                        "refusing to write: store has invalid records that would be lost on save"
+                    )
+                pending: List[Dict[str, Any]] = []
                 for index, raw in enumerate(ops):
                     op_name = str((raw or {}).get("op") if isinstance(raw, dict) else "") or "?"
                     try:
@@ -1519,15 +1605,29 @@ class KnowledgeStore:
                         if diagnostics is not None:
                             diagnostics.append("knowledge op %d (%s) rejected: %s" % (index, op_name, message))
                         continue
-                    summary["applied"].append(result["id"])
-                    summary["conflicts"].extend(result.get("conflicts") or [])
-                    summary["stale"].extend(result.get("stale") or [])
-                    summary["details"].append(result)
+                    pending.append(result)
+                # Durability first — same honesty the lessons ledger keeps: an
+                # op is "applied" only when the file on disk reflects it. A
+                # failed atomic replace must not report success for in-memory
+                # mutations the next session will never see.
+                if pending:
+                    try:
+                        _save(self.path, data)
+                    except Exception as e:
+                        summary["errors"].append({
+                            "index": 0, "op": "save",
+                            "error": "persist failed after %d op(s): %s: %s"
+                            % (len(pending), type(e).__name__, e),
+                        })
+                        return summary
+                    for result in pending:
+                        summary["applied"].append(result["id"])
+                        summary["conflicts"].extend(result.get("conflicts") or [])
+                        summary["stale"].extend(result.get("stale") or [])
+                        summary["details"].append(result)
                 summary["applied"] = list(dict.fromkeys(summary["applied"]))
                 summary["conflicts"] = list(dict.fromkeys(summary["conflicts"]))
                 summary["stale"] = list(dict.fromkeys(summary["stale"]))
-                if summary["applied"] or summary["stale"]:
-                    _save(self.path, data)
         except KnowledgeBusy as e:
             summary["errors"].append({"index": 0, "op": "", "error": str(e)})
         except KnowledgeError as e:
@@ -1662,6 +1762,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "apply":
+            # Match the lessons/self-patch toggles: a disabled layer is a hard
+            # refusal, not a silent no-op that reports success.
+            if not ENABLED:
+                msg = "knowledge store is disabled (JINX_KNOWLEDGE=0); refusing to apply"
+                if args.json:
+                    _print_json({
+                        "enabled": False, "applied": [], "errors": [
+                            {"index": 0, "op": "apply", "error": msg}
+                        ],
+                    })
+                else:
+                    print(msg, file=sys.stderr)
+                return 1
             ops = _read_ops(args.file)
             result = store.apply_ops(ops)
             if args.json:

@@ -1112,7 +1112,26 @@ def construct_round_prompt(
         sections.append(FIRST_ROUND_BRIEF)
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
-        sections.append(KNOWLEDGE_PROTOCOL)
+    # Knowledge is a third memory layer (with state + lessons). The full write
+    # protocol is taught once on round 1; later rounds keep a one-line handle so
+    # a durable fact discovered mid-run can still be recorded without re-paying
+    # the full protocol tokens every turn. When the store is disabled the layer
+    # is silent — same stance as SELF_PATCH_ENABLED / SCOPED_LESSONS toggles.
+    try:
+        from .knowledge import ENABLED as _KNOWLEDGE_ENABLED
+    except Exception:
+        _KNOWLEDGE_ENABLED = True
+    if _KNOWLEDGE_ENABLED:
+        if rnd == 1:
+            sections.append(KNOWLEDGE_PROTOCOL)
+        else:
+            sections.append(
+                "SHARED KNOWLEDGE — still writable: "
+                "`python .agent/jinx.py --knowledge apply --file .agent/tmp/knowledge.yaml` "
+                "(ops: upsert, confirm, link, revise, retract, resolve). "
+                "Working-memory `facts` do not outlive the task; use the store for "
+                "architecture, decisions, gotchas and patterns another session needs."
+            )
     ladder = reasoning.render_skill_ladder(state_dump, rnd)
     if ladder:
         sections.append(ladder)

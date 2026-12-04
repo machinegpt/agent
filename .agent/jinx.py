@@ -468,9 +468,36 @@ if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
 
 # The shared knowledge store is a runtime command of its own: it validates and persists
 # knowledge operations without starting a loop, so every session writes to one file.
-if "--knowledge" in sys.argv[1:]:
+# Dispatch rules match the other runtime commands (--peek, --export, --wait):
+#   * only tokens before a bare `--` separator count as JINX options;
+#   * the editor may rewrite argv to the bare subcommand (apply/search/...);
+#   * task text after `--` must never trip this path.
+_KNOWLEDGE_SUBS = frozenset({"apply", "search", "get", "render", "stats", "path"})
+
+def _argv_before_separator(argv):
+    out = []
+    for a in argv:
+        if a == "--":
+            break
+        out.append(a)
+    return out
+
+_pre = _argv_before_separator(sys.argv[1:])
+_other_runtime = any(
+    flag in _pre
+    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join")
+)
+if (
+    "--knowledge" in _pre
+    or (
+        _pre
+        and _pre[0] in _KNOWLEDGE_SUBS
+        and not _other_runtime
+    )
+):
     from jinx.knowledge import main as knowledge_main
-    sys.exit(_code(knowledge_main([arg for arg in sys.argv[1:] if arg != "--knowledge"])))
+    knowledge_argv = [arg for arg in _pre if arg != "--knowledge"]
+    sys.exit(_code(knowledge_main(knowledge_argv)))
 
 # Revert a broken self-edit before importing the package, not after.
 self_patch_preflight()
