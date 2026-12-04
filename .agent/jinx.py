@@ -466,6 +466,12 @@ if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
     from jinx.wait import wait_main
     sys.exit(_code(wait_main(sys.argv[1:], src_path.parent)))
 
+# The shared knowledge store is a runtime command of its own: it validates and persists
+# knowledge operations without starting a loop, so every session writes to one file.
+if "--knowledge" in sys.argv[1:]:
+    from jinx.knowledge import main as knowledge_main
+    sys.exit(_code(knowledge_main([arg for arg in sys.argv[1:] if arg != "--knowledge"])))
+
 # Revert a broken self-edit before importing the package, not after.
 self_patch_preflight()
 

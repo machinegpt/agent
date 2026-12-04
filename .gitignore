@@ -80,3 +80,4 @@ Thumbs.db
 .agent/**/__pycache__/
 # <<< JINX <<<
 .agent/lessons/
+.agent/knowledge/

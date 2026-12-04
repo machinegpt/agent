@@ -153,9 +153,13 @@ FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 # Recovery message for a response whose final state block could not be parsed.
 MISSING_STATE_WARNING: str = (
     "STATE NOT RECORDED: the prior reply had no parseable final ```yaml block, so no score, "
-    "fact or flag changed. Start from CURRENT STATE and end this reply with one block: "
+    "fact or flag changed. A bare `No.`, refusal, or prose-only reply is not a valid response; "
+    "do not emit `No.`. Start from CURRENT STATE and end this reply with one block: "
     "this round's score plus any complete `facts`, `debt` or `open` list. Spaces; quote "
     "`: ` and ` #`.\n\n"
+    "If blocked, do not repeat `No.`: output valid YAML with `all_pass: false`, "
+    "`exit_ready: false`, a concrete blocker in `open`, and the next concrete action; "
+    "set `deadlock: true` only with evidence under the protocol.\n\n"
 )
 
 # Recovery message for the per-round tool-call cap.
@@ -363,6 +367,7 @@ HARD_CAP_EXTENDED: str = (
 HISTORY_INPUT_TRUNCATED: str = " ...[%d more chars omitted from history]"
 HISTORY_RESULT_TRUNCATED: str = "\n...[%d chars of an earlier round's output omitted; re-run to see it]...\n"
 ELIDED_ROUND_PROMPT: str = "[the prompt of ROUND %d was elided: the ROUND %d prompt below carries the current state and notes]"
+STATE_ECHO_ELIDED: str = "[the state block of this reply was applied; the CURRENT STATE below supersedes it]"
 TEXT_ITEM_TRUNCATED: str = " ...[+%d chars cut: one line per entry]"
 SCORES_ABRIDGED_MARK: str = "# entries before the newest %d are shown abridged and are read-only: send only this round's entry"
 
@@ -377,6 +382,39 @@ REASONING_NOTES_HEADER: str = (
 # Pinned by tests: "LEARNED RULES".
 LEARNED_RULES_HEADER: str = (
     "LEARNED RULES — use only when the trigger fits (* skill, - rule, ! avoid):"
+)
+
+
+# Header above the shared knowledge records injected into a round. Bounded by
+# JINX_KNOWLEDGE_BUDGET_CHARS in knowledge.render; every character here is a
+# character fewer for records, so it stays one line. Pinned by tests: "SHARED KNOWLEDGE".
+SHARED_KNOWLEDGE_HEADER: str = (
+    "SHARED KNOWLEDGE — cross-session project records; `!` marks disputed or stale, verify before relying:"
+)
+
+# Round-1 guidance for the shared store. The store is written through a runtime
+# command, not through the state block (StateBlock ignores unknown keys by design),
+# so the model has to learn the command once. Kept to the first round: later
+# rounds already have the relevant records in front of them and need the context
+# for work.
+KNOWLEDGE_PROTOCOL: str = (
+    "SHARED KNOWLEDGE STORE — durable, cross-session knowledge; working-memory `facts` do not outlive the task.\n"
+    "Record only what another session would need: verified architecture and behaviour, decisions with their why, "
+    "gotchas, incidents, reusable patterns. Never task logs or round status.\n"
+    "Write one YAML batch and apply it:\n"
+    "  python .agent/jinx.py --knowledge apply --file .agent/tmp/knowledge.yaml\n"
+    "  knowledge:\n"
+    "  - op: upsert            # type, subject, relation, object, body, context.project, tags,\n"
+    "                          # provenance.source/evidence, state.confidence\n"
+    "  - op: confirm           # id, delta, source/evidence\n"
+    "  - op: link              # from, predicate, to, note\n"
+    "  - op: revise            # id, changes, reason\n"
+    "  - op: supersede         # id, record, reason\n"
+    "  - op: retract           # id, reason\n"
+    "  - op: resolve           # a, b, keep, reason\n"
+    "The runtime validates every field, reports rejected operations, flags possible contradictions and marks "
+    "dependent records stale. Search with `python .agent/jinx.py --knowledge search <words>`; the round prompt "
+    "already shows the most relevant records."
 )
 
 # Appended to the round prompt only when the latest score entry failed, which is
@@ -1074,6 +1112,7 @@ def construct_round_prompt(
         sections.append(FIRST_ROUND_BRIEF)
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
+        sections.append(KNOWLEDGE_PROTOCOL)
     ladder = reasoning.render_skill_ladder(state_dump, rnd)
     if ladder:
         sections.append(ladder)

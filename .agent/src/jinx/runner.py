@@ -29,7 +29,7 @@ from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, is_count, merge_state, read_jinx, replace_file, write_jinx,
 )
 from .tools import tool_schema
-from . import evidence, learning, memory, selfpatch, sessions
+from . import evidence, knowledge, learning, memory, selfpatch, sessions
 
 logger = logging.getLogger("jinx.runner")
 
@@ -266,8 +266,8 @@ def check_exit(scores: List[Dict[str, Any]], min_rounds: int, rnd: int) -> bool:
     if not scores or len(scores) < 2:
         return False
 
-    latest = scores[-1]
-    if not _get_val(latest, "all_pass", False):
+    has_scores, latest_all_pass = _latest_scores(scores)
+    if not has_scores or not latest_all_pass:
         return False
 
     if len(scores) >= 4:
@@ -860,14 +860,14 @@ def _install_signal_handlers() -> None:
 
 def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> int:
     """Resolves the minimum rounds configuration from override or JINX.yaml."""
-    if min_override is not None:
+    if is_count(min_override):
         return min_override
     protocol_config = jinx.get("protocol")
     if isinstance(protocol_config, dict):
         loop_config = protocol_config.get("loop")
         if isinstance(loop_config, dict):
             configured_min = loop_config.get("min")
-            if isinstance(configured_min, int):
+            if is_count(configured_min):
                 return configured_min
     return 10
 
@@ -1263,7 +1263,7 @@ def _close_round(
 
 
 NOOP_MARKERS: Tuple[str, ...] = (
-    "no-op", "noop", "echo ok", "echo_ok", "no new evidence", "no new command",
+    "no-op", "noop", "_noop", "echo ok", "echo_ok", "no new evidence", "no new command",
     "nothing new left to run",
 )
 # A marker counts as a whole word. "no change to config, but added a test" is real work, and a plain
@@ -1304,7 +1304,12 @@ def _round_verdict(
     if flags.get("exit_ready") and latest_noop and check_exit(scores, exit_floor, rnd):
         # The exit is held and nothing else says so: the model would resend the same wording.
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
-    if flags.get("exit_ready") and not counted_dead and not latest_noop and check_exit(scores, exit_floor, rnd):
+    if (
+        flags.get("exit_ready")
+        and not counted_dead
+        and not latest_noop
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd)
+    ):
         return "exit"
     claim = bool(flags.get("deadlock"))
     open_items = [str(x).strip() for x in ((jinx.get("state") or {}).get("open") or []) if str(x).strip()]
@@ -1350,28 +1355,50 @@ def _adaptive_info(
     }
 
 
-def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """Renders bounded, task-relevant LEARNED RULES and records what was injected.
+def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
+    """Renders bounded, task-relevant SHARED KNOWLEDGE and records what was shown.
 
-    Scoped mode (default): core+project+current session only, no full global scan.
-    Injected text contains actionable rules only (no timestamps/metadata).
+    Reads only: writes go through the ``--knowledge`` runtime command, so a
+    malformed round block can never corrupt the project's knowledge.
     """
-    if not selfpatch.SELF_PATCH_ENABLED:
-        return "", []
     try:
-        task = ""
-        try:
-            jinx = read_jinx()
-            task = str((jinx.get("state") or {}).get("task") or "")
-        except Exception:
-            task = str(run_state.get("task") or "")
+        rendered = knowledge.render_for_run(task)
+    except Exception as e:  # never let the store break a round
+        logger.error("Knowledge injection failed: %s", e, exc_info=True)
+        return ""
+    run_state["applied_knowledge"] = list(rendered.get("applied") or [])
+    run_state["knowledge_omitted"] = int(rendered.get("omitted") or 0)
+    return str(rendered.get("text") or "")
+
+
+def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """Renders bounded LEARNED RULES plus SHARED KNOWLEDGE for the next prompt.
+
+    Knowledge injection is independent of the self-patch switch: it reads the
+    project's own store and edits no framework source. The lesson ledger keeps
+    its scoped core+project+session rule; the knowledge store is already
+    project-level, so every session sees the same records.
+    """
+    task = ""
+    try:
+        jinx = read_jinx()
+        task = str((jinx.get("state") or {}).get("task") or "")
+    except Exception:
+        task = str(run_state.get("task") or "")
+
+    knowledge_text = _inject_knowledge(run_state, task)
+    if not selfpatch.SELF_PATCH_ENABLED:
+        return knowledge_text, []
+    try:
         rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
         logger.error("Lesson injection failed: %s", e, exc_info=True)
-        return "", []
+        return knowledge_text, []
     run_state["applied_lessons"] = rendered.get("applied", [])
     run_state["memory_omitted"] = rendered.get("omitted", 0)
-    return str(rendered.get("text") or ""), list(rendered.get("applied") or [])
+    lessons_text = str(rendered.get("text") or "")
+    text = "\n\n".join(part for part in (lessons_text, knowledge_text) if part)
+    return text, list(rendered.get("applied") or [])
 
 
 def _close_lesson_bookkeeping(
@@ -1738,6 +1765,164 @@ def _has_unanswered_tool_use(msg: Dict[str, Any]) -> bool:
     )
 
 
+
+_ROUND_PROMPT_RE = re.compile(r"(?:^|\n)ROUND (\d+)")
+_STATE_FENCE_RE = re.compile(r"```ya?ml[ \t]*\r?\n(.*?)```", re.DOTALL)
+
+
+def _truncate_result_text(raw: str, cap: int) -> str:
+    """``raw`` cut to ``cap`` chars around a marker that names what was left out."""
+    cut = len(raw) - cap
+    while True:
+        marker = prompts.HISTORY_RESULT_TRUNCATED % cut
+        payload_budget = max(0, cap - len(marker))
+        next_cut = len(raw) - payload_budget
+        if next_cut == cut:
+            break
+        cut = next_cut
+    head_size = payload_budget // 2
+    tail_size = payload_budget - head_size
+    head = raw[:head_size] if head_size else ""
+    tail = raw[-tail_size:] if tail_size else ""
+    return head + marker + tail
+
+
+def _newest_round_index(messages: List[Dict[str, Any]]) -> int:
+    """Index of the newest ``ROUND n`` prompt in the window, or -1."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str) and _ROUND_PROMPT_RE.search(content):
+            return index
+    return -1
+
+
+def _cap_tool_results(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copies ``messages``, cutting tool results older than the newest round prompt.
+
+    The full text stays in ``tool_result_cache`` for re-issued calls, and the
+    request already showed the cut version, so the run state kept a second,
+    bigger copy of an output the model cannot see whole anyway. Results of the
+    round in progress stay whole: the model may still act on them.
+    """
+    cap = JINX_HISTORY_RESULT_CHARS
+    newest = _newest_round_index(messages)
+    if cap <= 0 or newest <= 0:
+        return list(messages)
+    out: List[Dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if index >= newest or not isinstance(content, list):
+            out.append(message)
+            continue
+        blocks: List[Any] = []
+        changed = False
+        for block in content:
+            raw = block.get("content") if isinstance(block, dict) else None
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_result"
+                and isinstance(raw, str)
+                and len(raw) > cap
+            ):
+                block = dict(block, content=_truncate_result_text(raw, cap))
+                changed = True
+            blocks.append(block)
+        out.append(dict(message, content=blocks) if changed else message)
+    return out
+
+
+def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Replaces every superseded round prompt with a one-line pointer.
+
+    Only the newest ``CURRENT STATE`` is authoritative: ``facts``, ``debt`` and
+    ``open`` are replaced each round and ``scores`` are merged by round number,
+    so an older copy is stale in every field. A window with no round prompt is
+    returned unchanged: eliding the only state the model can see would cost more
+    than the bytes it saves.
+    """
+    newest = _newest_round_index(messages)
+    if newest < 0:
+        return list(messages)
+    newest_content = messages[newest].get("content")
+    newest_match = _ROUND_PROMPT_RE.search(
+        newest_content if isinstance(newest_content, str) else ""
+    )
+    current_rnd = int(newest_match.group(1)) if newest_match else newest + 1
+    out: List[Dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if index != newest and isinstance(content, str):
+            match = _ROUND_PROMPT_RE.search(content)
+            if match:
+                message = dict(
+                    message,
+                    content=prompts.ELIDED_ROUND_PROMPT
+                    % (int(match.group(1)), current_rnd),
+                )
+        out.append(message)
+    return out
+
+
+def _elide_state_echo_text(text: str) -> str:
+    """A reply text whose applied state block is replaced by a short marker."""
+    if "exit_ready:" not in text or "```" not in text:
+        return text
+
+    def _replace(match: "re.Match[str]") -> str:
+        body = match.group(1)
+        if "exit_ready:" not in body:
+            return match.group(0)
+        if "\nstate:" not in body and not body.lstrip().startswith("state:"):
+            return match.group(0)
+        return prompts.STATE_ECHO_ELIDED
+
+    return _STATE_FENCE_RE.sub(_replace, text)
+
+
+def _elide_state_echoes(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Strips the applied state block from an assistant reply kept in the history.
+
+    The reply's final `yaml` block repeats the whole state the runner has just
+    merged; the next round's ``CURRENT STATE`` says the same thing with newer
+    values. The prose around the block is kept, and a reply with no state block
+    (a tool-call turn, whose block was ignored anyway) is untouched.
+    """
+    content = message.get("content")
+    if isinstance(content, str):
+        text = _elide_state_echo_text(content)
+        return dict(message, content=text) if text != content else message
+    if isinstance(content, list):
+        blocks: List[Any] = []
+        changed = False
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                text = _elide_state_echo_text(block["text"])
+                if text != block["text"]:
+                    block = dict(block, text=text)
+                    changed = True
+            blocks.append(block)
+        if changed:
+            return dict(message, content=blocks)
+    return message
+
+
+def _abridge_history_window(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The deduplication both the request window and the persisted window apply."""
+    capped = _cap_tool_results(messages)
+    elided = _elide_round_prompts(capped)
+    return [
+        _elide_state_echoes(message)
+        if isinstance(message, dict) and message.get("role") == "assistant"
+        else message
+        for message in elided
+    ]
+
+
 def compact_history_for_request(
     history: List[Dict[str, Any]], max_messages: Optional[int] = None
 ) -> List[Dict[str, Any]]:
@@ -1778,39 +1963,14 @@ def compact_history_for_request(
             continue
         copied = dict(message)
         content = message.get("content")
-        if isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content) and index != newest_round_index:
+        if newest_round_index >= 0 and isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content) and index != newest_round_index:
             match = re.search(r"(?:^|\n)ROUND (\d+)", content)
             rnd = int(match.group(1)) if match else index
             current_match = re.search(r"(?:^|\n)ROUND (\d+)", window[newest_round_index].get("content", ""))
             current_rnd = int(current_match.group(1)) if current_match else index + 1
             copied["content"] = prompts.ELIDED_ROUND_PROMPT % (rnd, current_rnd)
-        elif index < newest_round_index and isinstance(content, list):
-            blocks = []
-            changed = False
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    raw = block.get("content")
-                    if isinstance(raw, str) and JINX_HISTORY_RESULT_CHARS > 0 and len(raw) > JINX_HISTORY_RESULT_CHARS:
-                        cap = JINX_HISTORY_RESULT_CHARS
-                        cut = len(raw) - cap
-                        while True:
-                            marker = prompts.HISTORY_RESULT_TRUNCATED % cut
-                            payload_budget = max(0, cap - len(marker))
-                            next_cut = len(raw) - payload_budget
-                            if next_cut == cut:
-                                break
-                            cut = next_cut
-                        head_size = payload_budget // 2
-                        tail_size = payload_budget - head_size
-                        head = raw[:head_size] if head_size else ""
-                        tail = raw[-tail_size:] if tail_size else ""
-                        block = dict(block, content=head + marker + tail)
-                        changed = True
-                blocks.append(block)
-            if changed:
-                copied["content"] = blocks
         compacted.append(copied)
-    return compacted
+    return _abridge_history_window(compacted)
 
 
 def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1830,7 +1990,7 @@ def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     idx = 0
     while idx < len(window) and _has_orphan_tool_result(window[idx]):
         idx += 1
-    return window[idx:]
+    return _abridge_history_window(window[idx:])
 
 
 def _shrink_tool_inputs(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2699,10 +2859,11 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
         state_data = jinx.get("state") or {}
         state_dump = Yaml.dump_to_string(state_data)
 
+        knowledge_text = _inject_knowledge({}, str(state_data.get("task") or ""))
         user_msg = construct_round_prompt(
             rnd=rnd, min_rounds=min_rounds,
             state_dump=state_dump, missing_state=last_round_missing_state,
-            adaptive=adaptive,
+            adaptive=adaptive, lessons_text=knowledge_text,
             split_capable=False,
         )
         round_ledger["shown"] = min_rounds
