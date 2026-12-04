@@ -40,6 +40,8 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from . import prompts
+
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
 MANIFEST = ".installed.json"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
@@ -132,48 +134,18 @@ def read_version(init: Path) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- the /jinx skill
-_SKILL_DESCRIPTION = ("Runs a request through JINX. Use for every user message, greeting or task, "
-                      "and to go on with a JINX run in progress.")
-
-
 def claude_skill(python: str = "python", shell: str = "bash") -> str:
-    """The skill of Claude Code. Its body is one shell command that Claude Code runs *before* the model reads the skill, so
-    the model never sees the command, only what JINX printed; and it hands the arguments over in one piece (a here-document,
-    or a here-string in PowerShell) so that no quoting of the person's message is ever needed. See jinx.py (``--via``).
-
-    The message goes into the script as it is, so a line of it that is exactly ``JINX_ARGS`` (in PowerShell: one that begins
-    with ``'@``) ends the here-document early, and what follows it would be read as commands. No delimiter prevents that:
-    Claude Code fills ``${CLAUDE_SESSION_ID}`` into the person's text too, so a delimiter made of it can be written by the
-    message (tried on Claude Code 2.1), and ``exec python ...`` (which would end the script at the first command) is refused
-    by its permission check. What stops it is that check: ``allowed-tools`` lets only ``<python> .agent/jinx.py *`` through,
-    and any other command in the script has to be approved (where nobody can, the skill does not run)."""
-    head = ("---\nname: jinx\ndescription: %s\nargument-hint: '<request> | --session <id>'\n" % _SKILL_DESCRIPTION)
-    if shell == "powershell":
-        return (head + "shell: powershell\nallowed-tools: PowerShell(%s .agent/jinx.py *)\n---\n" % python
-                + "```!\n%s .agent/jinx.py --via /jinx --args @'\n$ARGUMENTS\n'@\n```\n" % python)
-    return (head + "allowed-tools: Bash(%s .agent/jinx.py *)\n---\n" % python
-            + "```!\n%s .agent/jinx.py --via /jinx --stdin <<'JINX_ARGS'\n$ARGUMENTS\nJINX_ARGS\n```\n" % python)
+    """Backward-compatible installer wrapper; prompt text lives in prompts.py."""
+    return prompts.claude_skill(python, shell)
 
 
 def agents_skill(python: str = "python") -> str:
-    """The skill of the other editors (Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI): they load its text into the
-    conversation and have no way to run a command for it, so it says which command the model is to run, and the model runs it
-    with its shell tool."""
-    return ("---\nname: jinx\ndescription: %s\n---\n" % _SKILL_DESCRIPTION
-            + "`/jinx <arguments>` means running this in the project folder, with your shell tool:\n\n"
-              "    %s .agent/jinx.py <arguments>\n\n" % python
-            + "The arguments are options of JINX (`--session <id>`, `--peek <id>`, `--join <id>`, `--export`, `--wait [--for <msgid>] [--timeout SEC] [--close-finished]`: pass them as they "
-              "are) or the user's message. Give the message as ONE argument, exactly as written: in single quotes, so that the "
-              "shell reads nothing in it (a `'` inside it is written `'\\''` in bash and `''` in PowerShell), and after `--` "
-              "when it begins with `-`. What the command prints is what `/jinx` "
-              "returns: its `[JINX_SESSION]` line has the `resume` command, which you run again and again until the run ends. "
-              "Where the rules of the project say `[JINX_EXIT] <code>`, that is the exit code of this command when it is not 0 "
-              "(1: the launch or the run failed; 2: the run reached its limit of rounds). The instruction file of the project "
-              "says what to do with what JINX prints.\n")
+    """Backward-compatible installer wrapper; prompt text lives in prompts.py."""
+    return prompts.agents_skill(python)
 
 
 def skill_text(name: str, python: str, shell: str) -> str:
-    """The text this release writes to the skill file ``name`` (``CLAUDE_SKILL`` or ``AGENTS_SKILL``)."""
+    """The text this release writes to the skill file ``name``."""
     return claude_skill(python, shell) if name == CLAUDE_SKILL else agents_skill(python)
 
 

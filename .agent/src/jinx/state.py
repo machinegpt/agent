@@ -492,11 +492,18 @@ def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
             loop = {}
             protocol["loop"] = loop
         sent = {k: v for k, v in value.items() if k not in (AGENT_SET_KEY, CONFIG_MIN_KEY)}
+        other = {k: v for k, v in sent.items() if k != "min"}
+        loop.update(other)
         if "min" in sent:
-            if not loop.get(AGENT_SET_KEY) and is_count(loop.get("min")):
-                loop[CONFIG_MIN_KEY] = loop["min"]
-            loop[AGENT_SET_KEY] = True
-        loop.update(sent)
+            sent_min = sent.get("min")
+            # `bool` is a Python `int`, but not a count. An invalid `min` is
+            # ignored atomically: it cannot overwrite a valid value, mark
+            # sizing as agent-set, or leave a `config_min` restore key behind.
+            if is_count(sent_min):
+                if not loop.get(AGENT_SET_KEY) and is_count(loop.get("min")):
+                    loop[CONFIG_MIN_KEY] = loop["min"]
+                loop[AGENT_SET_KEY] = True
+                loop["min"] = sent_min
 
 
 def merge_state(

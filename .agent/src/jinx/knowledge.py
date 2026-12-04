@@ -1,0 +1,1912 @@
+"""Shared, cross-session knowledge store for JINX.
+
+Why this layer exists
+---------------------
+``JINX.yaml`` is the model's working memory for one task: ``facts``, ``debt`` and
+``open`` are rewritten by the model every round and reset when a new task starts.
+``lessons.yaml`` is a credit-assigned playbook for behaviour. Neither is a place
+where two sessions can build one durable, typed picture of the project.
+
+This module adds that third layer without replacing either:
+
+* records are structured (subject/relation/object plus an optional body) and
+  carry provenance, confidence, tags, context and lifecycle state;
+* relations form a small graph (confirms, contradicts, derived_from,
+  depends_on, used_in, supersedes, refines, related_to, plus project-specific
+  predicates);
+* revision and retraction never delete history: they supersede/retract a record
+  and mark its dependants stale so the next reader knows what needs review;
+* search uses field-weighted BM25, corpus-derived term rarity, cautious word-form
+  matching, context/type/status filters, recency, confidence and relation expansion.
+  It does not discard words through language-specific stopword lists;
+* the store is one project-level YAML file guarded by an OS file lock and an
+  atomic replace, so every session sees the same knowledge.
+
+The model writes through ``python .agent/jinx.py --knowledge apply --file ...``
+(or directly through :func:`apply_ops` from the runtime). The runtime validates
+every field; a malformed operation is rejected without losing the store.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import sys
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from . import selfpatch
+from .state import AGENT_DIR, atomic_write_yaml
+
+try:
+    from .prompts import SHARED_KNOWLEDGE_HEADER
+except ImportError:
+    # Keep the knowledge module usable with JINX revisions that do not yet
+    # define a dedicated prompt header for retrieved shared knowledge.
+    SHARED_KNOWLEDGE_HEADER = "## Shared project knowledge (retrieved records)"
+
+logger = logging.getLogger("jinx.knowledge")
+
+# The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
+# one memory a project shares across sessions, not a per-run file.
+def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    """Parse an integer env var without crashing package import on garbage values.
+
+    Knowledge is optional (JINX_KNOWLEDGE=0). A typo in JINX_KNOWLEDGE_CAP must not
+    prevent ``import jinx`` — the same contract memory/selfpatch keep for their toggles.
+    """
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw is not None and str(raw).strip() != "" else default
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+STORE_PATH: Path = Path(
+    os.environ.get("JINX_KNOWLEDGE_PATH", str(AGENT_DIR / "knowledge" / "store.yaml"))
+)
+ENABLED: bool = os.environ.get("JINX_KNOWLEDGE", "1").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+MAX_RECORDS: int = _env_int("JINX_KNOWLEDGE_CAP", 5000, minimum=50)
+MAX_HISTORY: int = _env_int("JINX_KNOWLEDGE_HISTORY_CAP", 500, minimum=50)
+MAX_RELATIONS: int = _env_int("JINX_KNOWLEDGE_RELATIONS_CAP", 64, minimum=4)
+MAX_TAGS: int = _env_int("JINX_KNOWLEDGE_TAGS_CAP", 24, minimum=4)
+INJECT_LIMIT: int = _env_int("JINX_KNOWLEDGE_INJECT_LIMIT", 8, minimum=1)
+BUDGET_CHARS: int = _env_int("JINX_KNOWLEDGE_BUDGET_CHARS", 1800, minimum=200)
+SEARCH_LIMIT: int = _env_int("JINX_KNOWLEDGE_SEARCH_LIMIT", 10, minimum=1)
+GRAPH_DEPTH: int = _env_int("JINX_KNOWLEDGE_GRAPH_DEPTH", 2, minimum=0, maximum=2)
+RECORD_LINE_CHARS: int = _env_int("JINX_KNOWLEDGE_LINE_CHARS", 320, minimum=80)
+
+VALID_STATUSES: Tuple[str, ...] = (
+    "active", "disputed", "superseded", "retracted", "archived",
+)
+DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
+CANONICAL_TYPES: Tuple[str, ...] = (
+    "technical_fact", "decision", "hypothesis", "pattern", "research",
+    "project_map", "incident", "preference", "agent_experience", "note",
+)
+CANONICAL_PREDICATES: Tuple[str, ...] = (
+    "confirms", "contradicts", "derived_from", "depends_on", "used_in",
+    "supersedes", "refines", "related_to",
+)
+SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
+STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
+PREDICATE_WEIGHT: Dict[str, float] = {
+    "confirms": 1.0, "contradicts": 1.0, "depends_on": 0.9,
+    "derived_from": 0.9, "refines": 0.8, "supersedes": 0.7,
+    "used_in": 0.6, "related_to": 0.5,
+}
+STATUS_BOOST: Dict[str, float] = {
+    "active": 2.0, "disputed": 1.0, "archived": -2.0,
+    "superseded": -4.0, "retracted": -4.0,
+}
+
+# Search deliberately has no language-specific stopword list. Every query token
+# is retained; corpus statistics decide how informative it is.
+
+
+def _now() -> str:
+    """UTC timestamp in the same stable shape the rest of JINX writes."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    if limit > 0 and len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _norm(value: Any) -> str:
+    """Case/punctuation/whitespace-insensitive text for matching and duplicate checks."""
+    lowered = str(value or "").casefold()
+    stripped = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in lowered)
+    return " ".join(stripped.split())
+
+
+def _slug(value: Any, limit: int = 40) -> str:
+    text = _norm(value).replace(" ", "_")
+    text = re.sub(r"[^0-9a-zа-яё_]+", "_", text, flags=re.IGNORECASE).strip("_")
+    return text[:limit] or ""
+
+
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _tokens(text: Any) -> List[str]:
+    """Unicode-normalized words; no language-dependent words are discarded."""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return _TOKEN_RE.findall(normalized)
+
+
+def _content_tokens(text: Any) -> List[str]:
+    """Compatibility name retained for callers; returns every token."""
+    return _tokens(text)
+
+
+def _iso_or_now(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return _now()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (TypeError, ValueError):
+        return _now()
+
+
+def _age_days(value: Any) -> float:
+    try:
+        text = str(value or "").replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds() / 86400.0)
+    except (TypeError, ValueError):
+        return 3650.0
+
+
+def default_project() -> str:
+    """The project name a new record is filed under when the caller gives none."""
+    env = os.environ.get("JINX_KNOWLEDGE_PROJECT", "").strip()
+    if env:
+        return env
+    root = os.environ.get("JINX_PROJECT_ROOT", "").strip()
+    try:
+        return Path(root).name if root else AGENT_DIR.parent.name
+    except (OSError, ValueError):
+        return "project"
+
+
+class KnowledgeError(RuntimeError):
+    """A store problem the caller should report rather than silently accept."""
+
+
+class KnowledgeBusy(KnowledgeError):
+    """Another session held the store lock for the whole timeout."""
+
+
+# ---------------------------------------------------------------------------
+# Schema
+# ---------------------------------------------------------------------------
+
+
+class Relation(BaseModel):
+    """One directed edge from a record to another id (or an external entity)."""
+
+    predicate: str = "related_to"
+    target: str
+    note: str = ""
+
+    @field_validator("predicate", mode="before")
+    @classmethod
+    def _valid_predicate(cls, value: Any) -> str:
+        slug = _slug(value, 32) or "related_to"
+        return slug
+
+    @field_validator("target", mode="before")
+    @classmethod
+    def _valid_target(cls, value: Any) -> str:
+        text = _clip(value, 120)
+        if not text:
+            raise ValueError("relation target cannot be empty")
+        return text
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _valid_note(cls, value: Any) -> str:
+        return _clip(value, 240)
+
+
+class Provenance(BaseModel):
+    """Where a record came from and who last touched it."""
+
+    created_by: str = "jinx"
+    session: str = ""
+    source: str = ""
+    evidence: str = ""
+    created_at: str = Field(default_factory=_now)
+    updated_at: str = Field(default_factory=_now)
+
+    @field_validator("created_by", "session", "source", mode="before")
+    @classmethod
+    def _short_text(cls, value: Any) -> str:
+        return _clip(value, 160)
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _evidence(cls, value: Any) -> str:
+        return _clip(value, 600)
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _timestamp(cls, value: Any) -> str:
+        return _iso_or_now(value)
+
+
+class KnowledgeState(BaseModel):
+    """Lifecycle and trust of a record. A record is never silently overwritten."""
+
+    status: str = "active"
+    confidence: float = 0.6
+    confirmations: int = 0
+    validators: List[str] = Field(default_factory=list)
+    stale: bool = False
+    stale_reason: str = ""
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _status(cls, value: Any) -> str:
+        name = str(value or "active").strip().lower()
+        if name not in VALID_STATUSES:
+            raise ValueError("status must be one of: %s" % ", ".join(VALID_STATUSES))
+        return name
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _confidence(cls, value: Any) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = 0.6
+        return max(0.0, min(1.0, number))
+
+    @field_validator("confirmations", mode="before")
+    @classmethod
+    def _confirmations(cls, value: Any) -> int:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    @field_validator("validators", mode="before")
+    @classmethod
+    def _validators(cls, value: Any) -> List[str]:
+        if value is None or value == "":
+            return []
+        items = value if isinstance(value, (list, tuple, set)) else [value]
+        return list(dict.fromkeys(_clip(x, 160) for x in items if _clip(x, 160)))[:32]
+
+    @field_validator("stale_reason", mode="before")
+    @classmethod
+    def _stale_reason(cls, value: Any) -> str:
+        return _clip(value, 300)
+
+
+class KnowledgeRecord(BaseModel):
+    """One durable piece of project knowledge.
+
+    ``subject relation object`` is the compact triple (``database uses
+    PostgreSQL``); ``body`` carries longer prose when a triple is not enough.
+    ``context`` distinguishes otherwise identical statements in different
+    projects/components. ``provenance`` and ``state`` make trust explicit.
+    """
+
+    id: str = ""
+    type: str = "note"
+    subject: str = ""
+    relation: str = ""
+    object: str = ""
+    body: str = ""
+    context: Dict[str, str] = Field(default_factory=dict)
+    tags: List[str] = Field(default_factory=list)
+    provenance: Provenance = Field(default_factory=Provenance)
+    state: KnowledgeState = Field(default_factory=KnowledgeState)
+    relations: List[Relation] = Field(default_factory=list)
+    superseded_by: str = ""
+    revision_of: str = ""
+    schema_version: int = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_flat_fields(cls, data: Any) -> Any:
+        """Accept the documented nested shape and a forgiving flat variant.
+
+        The model may write ``state: {status, confidence}`` (the documented
+        example) or put ``status``/``confidence`` at the top. It may nest
+        provenance or write ``source``/``evidence`` beside the record. Both are
+        the same operation; rejecting one for shape alone would teach the model
+        the wrong lesson.
+        """
+        if not isinstance(data, dict):
+            return data
+        value = dict(data)
+
+        state = value.get("state")
+        flat_status = value.pop("status", None)
+        flat_confidence = value.pop("confidence", None)
+        flat_confirmations = value.pop("confirmations", None)
+        if isinstance(state, str):
+            state = {"status": state}
+        if not isinstance(state, dict):
+            state = {}
+        else:
+            state = dict(state)
+        if flat_status is not None:
+            state.setdefault("status", flat_status)
+        if flat_confidence is not None:
+            state.setdefault("confidence", flat_confidence)
+        if flat_confirmations is not None:
+            state.setdefault("confirmations", flat_confirmations)
+        if state:
+            value["state"] = state
+
+        provenance = value.get("provenance")
+        if not isinstance(provenance, dict):
+            provenance = {}
+        else:
+            provenance = dict(provenance)
+        for key in ("created_by", "session", "source", "evidence", "created_at", "updated_at"):
+            if key in value:
+                provenance.setdefault(key, value.pop(key))
+        if provenance:
+            value["provenance"] = provenance
+
+        context = value.get("context")
+        if not isinstance(context, dict):
+            context = {}
+        else:
+            context = dict(context)
+        for key in ("project", "component", "scope"):
+            if key in value and key not in context:
+                context[key] = value.pop(key)
+        if context:
+            value["context"] = context
+
+        tags = value.get("tags")
+        if isinstance(tags, str):
+            value["tags"] = [tags]
+        relations = value.get("relations")
+        if isinstance(relations, dict):
+            value["relations"] = [relations]
+        return value
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _type(cls, value: Any) -> str:
+        return _slug(value, 32) or "note"
+
+    @field_validator("subject", "object", mode="before")
+    @classmethod
+    def _subject_object(cls, value: Any) -> str:
+        return _clip(value, 200)
+
+    @field_validator("relation", mode="before")
+    @classmethod
+    def _relation(cls, value: Any) -> str:
+        return _slug(value, 40)
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def _body(cls, value: Any) -> str:
+        return _clip(value, 2400)
+
+    @field_validator("context", mode="before")
+    @classmethod
+    def _context(cls, value: Any) -> Dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        cleaned: Dict[str, str] = {}
+        for key, item in value.items():
+            name = _slug(key, 40)
+            if name and item not in (None, ""):
+                cleaned[name] = _clip(item, 160)
+        return cleaned
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _tags(cls, value: Any) -> List[str]:
+        if value is None or value == "":
+            return []
+        items = value if isinstance(value, (list, tuple, set)) else [value]
+        cleaned = [(_clip(x, 48)) for x in items if _clip(x, 48)]
+        return list(dict.fromkeys(cleaned))[:MAX_TAGS]
+
+    @field_validator("relations", mode="before")
+    @classmethod
+    def _relations(cls, value: Any) -> List[Any]:
+        if value is None or value == "":
+            return []
+        items = value if isinstance(value, (list, tuple, set)) else [value]
+        return list(items)[:MAX_RELATIONS]
+
+    @field_validator("superseded_by", "revision_of", mode="before")
+    @classmethod
+    def _reference(cls, value: Any) -> str:
+        return _clip(value, 120)
+
+    @model_validator(mode="after")
+    def _finish(self) -> "KnowledgeRecord":
+        if not self.id:
+            self.id = _make_id(self)
+        else:
+            self.id = _clean_id(self.id)
+        if not (self.subject or self.body):
+            raise ValueError("a knowledge record needs a subject or a body")
+        if self.subject and self.relation and not self.object:
+            raise ValueError("a relation needs an object when a subject is present")
+        # Deduplicate edges by (predicate, target); keep the first note.
+        seen: set = set()
+        edges: List[Relation] = []
+        for edge in self.relations:
+            key = (edge.predicate, edge.target)
+            if key in seen:
+                continue
+            seen.add(key)
+            edges.append(edge)
+        self.relations = edges[:MAX_RELATIONS]
+        return self
+
+    @property
+    def statement(self) -> str:
+        parts = [part for part in (self.subject, self.relation, self.object) if part]
+        return " ".join(parts) if parts else (self.body or self.id)
+
+    @property
+    def search_text(self) -> str:
+        return " ".join((
+            self.id, self.type, self.subject, self.relation, self.object, self.body,
+            " ".join(self.tags), " ".join(f"{k} {v}" for k, v in self.context.items()),
+            self.provenance.source, self.provenance.evidence,
+        ))
+
+
+class StoreData(BaseModel):
+    schema_version: int = 1
+    records: List[KnowledgeRecord] = Field(default_factory=list)
+    history: List[Dict[str, Any]] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=_now)
+
+
+def _clean_id(value: Any) -> str:
+    text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(value or "").strip()).strip("_")
+    return text[:120] or ""
+
+
+def _make_id(record: KnowledgeRecord) -> str:
+    material = "|".join((
+        record.type, record.subject, record.relation, record.object,
+        record.context.get("project", ""), record.context.get("component", ""),
+    ))
+    # A triple identifies the fact: a later upsert that only refines the body has
+    # to merge into it, not create a twin. A body-only note has no triple, so its
+    # body is the identity.
+    if not (record.subject or record.relation or record.object):
+        material += "|" + record.body
+    return "k_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
+
+
+def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise context the same way create and identity-probe must.
+
+    Flat ``project`` / ``component`` / ``scope`` on the op payload are folded
+    into ``context`` before the default project is applied. Both ``_new_record``
+    and the upsert identity probe call this so a fact hashed at lookup time is
+    the same fact hashed at insert time — otherwise a second upsert without an
+    explicit id creates a twin instead of merging.
+    """
+    value = dict(payload)
+    context = value.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    else:
+        context = dict(context)
+    for key in ("project", "component", "scope"):
+        if key in value and not context.get(key):
+            context[key] = value.pop(key)
+        elif key in value and context.get(key):
+            value.pop(key, None)
+    if not context.get("project"):
+        context["project"] = default_project()
+    value["context"] = context
+    return value
+
+
+
+# ---------------------------------------------------------------------------
+# Loading and saving
+# ---------------------------------------------------------------------------
+
+
+def _load(path: Path, *, strict: bool = False) -> StoreData:
+    """Read the store; a corrupt file is reported, never silently replaced."""
+    try:
+        if not path.exists():
+            return StoreData()
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return StoreData()
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        if strict:
+            raise KnowledgeError("cannot read knowledge store %s: %s" % (path, e)) from e
+        logger.error("Failed to read knowledge store at %s: %s", path, e)
+        return StoreData()
+    if raw is None:
+        return StoreData()
+    if not isinstance(raw, dict):
+        message = "knowledge store %s is not a mapping" % path
+        if strict:
+            raise KnowledgeError(message)
+        logger.error(message)
+        return StoreData()
+
+    records: List[KnowledgeRecord] = []
+    by_id: Dict[str, KnowledgeRecord] = {}
+    skipped = 0
+    for item in raw.get("records") or []:
+        try:
+            record = KnowledgeRecord.model_validate(item)
+        except Exception as e:
+            skipped += 1
+            logger.warning("Skipping invalid knowledge record in %s: %s", path, e)
+            continue
+        if record.id in by_id:
+            # A duplicate key is just as unsafe for a write as a malformed
+            # record: the in-memory mapping would otherwise silently discard
+            # one durable fact before the next atomic save.  Non-strict reads
+            # keep the last copy for diagnostics, but strict mutation loads
+            # must refuse the store.
+            skipped += 1
+            logger.warning("Duplicate knowledge id %s in %s; keeping the last", record.id, path)
+        by_id[record.id] = record
+    records = list(by_id.values())
+
+    # A partially-parsed store is read-only: rewriting it would drop the skipped
+    # records permanently. Mirror the lessons ledger stance — refuse the write
+    # path rather than silently shrink the project's durable memory.
+    if skipped and strict:
+        raise KnowledgeError(
+            "knowledge store %s has %d invalid record(s); refusing to load for write"
+            % (path, skipped)
+        )
+    if skipped:
+        logger.error(
+            "knowledge store %s loaded with %d invalid record(s) skipped; writes blocked until fixed",
+            path, skipped,
+        )
+
+    history = raw.get("history")
+    if not isinstance(history, list):
+        history = []
+    data = StoreData(
+        schema_version=int(raw.get("schema_version") or raw.get("schema") or 1),
+        records=records,
+        history=[h for h in history if isinstance(h, dict)][-MAX_HISTORY:],
+        updated_at=_iso_or_now(raw.get("updated_at")),
+    )
+    setattr(data, "_load_skipped", skipped)
+    return data
+
+
+def _save(path: Path, data: StoreData) -> None:
+    if len(data.records) > MAX_RECORDS:
+        # Keep the records a reader is most likely to need: live knowledge first,
+        # then the most recently touched. Archived/retracted history is valuable
+        # but must not push out the active picture.
+        live = [r for r in data.records if r.state.status in DEFAULT_STATUSES]
+        rest = [r for r in data.records if r.state.status not in DEFAULT_STATUSES]
+        live.sort(key=lambda r: _age_days(r.provenance.updated_at))
+        rest.sort(key=lambda r: _age_days(r.provenance.updated_at))
+        data.records = (live + rest)[:MAX_RECORDS]
+    data.history = data.history[-MAX_HISTORY:]
+    data.updated_at = _now()
+    atomic_write_yaml(path, data.model_dump(mode="json"))
+
+
+# ---------------------------------------------------------------------------
+# Search
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Hit:
+    """A ranked record plus the evidence for its rank (which fields matched)."""
+
+    record: KnowledgeRecord
+    score: float = 0.0
+    reasons: List[str] = field(default_factory=list)
+
+
+_FIELD_WEIGHTS: Tuple[Tuple[str, float], ...] = (
+    # Structured fields are stronger evidence than free-form explanations.
+    ("id", 2.4),
+    ("subject", 3.2),
+    ("object", 3.0),
+    ("relation", 2.2),
+    ("tags", 2.4),
+    ("type", 1.2),
+    ("body", 1.0),
+    ("context", 1.1),
+    ("evidence", 0.65),
+    ("source", 0.55),
+)
+
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+
+
+@dataclass
+class _SearchIndex:
+    """Small in-memory index built once for a search request."""
+
+    tokens: Dict[str, Dict[str, List[str]]]
+    counts: Dict[str, Dict[str, Counter]]
+    lengths: Dict[str, Dict[str, int]]
+    field_df: Dict[str, Counter]
+    global_df: Counter
+    average_lengths: Dict[str, float]
+    vocabulary: set
+    gram_index: Dict[str, set]
+    document_count: int
+
+
+def _field_text(record: KnowledgeRecord) -> Dict[str, str]:
+    return {
+        "id": record.id,
+        "subject": record.subject,
+        "object": record.object,
+        "relation": record.relation,
+        "tags": " ".join(record.tags),
+        "type": record.type,
+        "body": record.body,
+        "context": " ".join(f"{k} {v}" for k, v in record.context.items()),
+        "evidence": record.provenance.evidence,
+        "source": record.provenance.source,
+    }
+
+
+def _char_ngrams(token: str, size: int = 3) -> set:
+    if len(token) < size:
+        return {token} if token else set()
+    return {token[i:i + size] for i in range(len(token) - size + 1)}
+
+
+def _build_search_index(records: Sequence[KnowledgeRecord]) -> _SearchIndex:
+    fields = [name for name, _ in _FIELD_WEIGHTS]
+    token_docs: Dict[str, Dict[str, List[str]]] = {}
+    count_docs: Dict[str, Dict[str, Counter]] = {}
+    length_docs: Dict[str, Dict[str, int]] = {}
+    field_df: Dict[str, Counter] = {name: Counter() for name in fields}
+    global_df: Counter = Counter()
+    vocabulary: set = set()
+    gram_index: Dict[str, set] = {}
+    total_lengths: Counter = Counter()
+
+    for record in records:
+        record_tokens: Dict[str, List[str]] = {}
+        record_counts: Dict[str, Counter] = {}
+        record_lengths: Dict[str, int] = {}
+        all_record_terms: set = set()
+        for name, value in _field_text(record).items():
+            terms = _tokens(value)
+            counts = Counter(terms)
+            record_tokens[name] = terms
+            record_counts[name] = counts
+            record_lengths[name] = len(terms)
+            total_lengths[name] += len(terms)
+            if counts:
+                field_df[name].update(counts.keys())
+                all_record_terms.update(counts.keys())
+                vocabulary.update(counts.keys())
+        token_docs[record.id] = record_tokens
+        count_docs[record.id] = record_counts
+        length_docs[record.id] = record_lengths
+        global_df.update(all_record_terms)
+
+    for token in vocabulary:
+        for gram in _char_ngrams(token):
+            gram_index.setdefault(gram, set()).add(token)
+
+    count = len(records)
+    averages = {
+        name: (total_lengths[name] / float(count)) if count else 1.0
+        for name in fields
+    }
+    return _SearchIndex(
+        tokens=token_docs,
+        counts=count_docs,
+        lengths=length_docs,
+        field_df=field_df,
+        global_df=global_df,
+        average_lengths=averages,
+        vocabulary=vocabulary,
+        gram_index=gram_index,
+        document_count=count,
+    )
+
+
+def _idf(document_frequency: int, document_count: int) -> float:
+    """Positive BM25 inverse-document-frequency; common words fade naturally."""
+    if document_count <= 0:
+        return 0.0
+    df = max(0, min(document_count, int(document_frequency)))
+    return math.log(1.0 + (document_count - df + 0.5) / (df + 0.5))
+
+
+def _token_similarity(left: str, right: str) -> float:
+    """Conservative word-form matching without language-specific stop/suffix lists."""
+    if left == right:
+        return 1.0
+    if min(len(left), len(right)) < 4:
+        return 0.0
+
+    # Inflections and many English plurals retain a stable word beginning.
+    shorter = left if len(left) <= len(right) else right
+    longer = right if shorter is left else left
+    if longer.startswith(shorter):
+        return 0.86
+
+    left_grams = _char_ngrams(left)
+    right_grams = _char_ngrams(right)
+    overlap = len(left_grams & right_grams)
+    dice = (2.0 * overlap) / float(len(left_grams) + len(right_grams))
+
+    prefix = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        prefix += 1
+    # Require both a meaningful shared beginning and substantial character
+    # overlap; this catches endings such as память/памяти but avoids loose matches.
+    if prefix >= 3 and dice >= 0.55:
+        return min(0.84, max(0.60, dice))
+    if len(left) >= 6 and len(right) >= 6 and dice >= 0.72:
+        return min(0.78, dice)
+    return 0.0
+
+
+def _best_token_matches(query_token: str, index: _SearchIndex, limit: int = 8) -> List[Tuple[str, float]]:
+    """Return exact and nearby word forms, with exact matches ranked first."""
+    if len(query_token) < 4 or not index.vocabulary:
+        return [(query_token, 1.0)] if query_token in index.vocabulary else []
+
+    candidates: set = set()
+    for gram in _char_ngrams(query_token):
+        candidates.update(index.gram_index.get(gram, ()))
+    if query_token in index.vocabulary:
+        candidates.add(query_token)
+    if not candidates:
+        return []
+
+    matches: List[Tuple[str, float, float]] = []
+    for candidate in candidates:
+        quality = _token_similarity(query_token, candidate)
+        if quality < 0.55:
+            continue
+        information = _idf(index.global_df.get(candidate, 0), index.document_count)
+        matches.append((candidate, quality, information))
+
+    # Keep several close forms: an exact form in one record must not prevent
+    # matching inflected forms used by other records.
+    matches.sort(key=lambda item: (-item[1], -item[2], item[0]))
+    return [(token, quality) for token, quality, _ in matches[:max(1, limit)]]
+
+
+def _resolve_query_tokens(
+    query_tokens: Sequence[str], index: _SearchIndex,
+) -> Dict[str, List[Tuple[str, float]]]:
+    return {token: _best_token_matches(token, index) for token in dict.fromkeys(query_tokens)}
+
+
+def _lexical_score(
+    record: KnowledgeRecord,
+    query_tokens: Sequence[str],
+    query_norm: str,
+    *,
+    index: _SearchIndex,
+    resolved_tokens: Dict[str, List[Tuple[str, float]]],
+    project: str = "",
+    component: str = "",
+    prefer_project: str = "",
+) -> Tuple[float, List[str], bool]:
+    """Field-weighted BM25 with corpus IDF and cautious word-form matching.
+
+    No words are removed. A term repeated in nearly every record contributes
+    little through IDF, while distinctive terms have a stronger influence.
+    """
+    score = 0.0
+    reasons: List[str] = []
+    matched_importance = 0.0
+    total_importance = 0.0
+    lexical_match = False
+    field_counts = index.counts.get(record.id, {})
+    field_lengths = index.lengths.get(record.id, {})
+    field_tokens = index.tokens.get(record.id, {})
+
+    for token in dict.fromkeys(query_tokens):
+        variants = resolved_tokens.get(token, [])
+        variant_importance = max(
+            (_idf(index.global_df.get(term, 0), index.document_count) * quality
+             for term, quality in variants),
+            default=0.0,
+        )
+        if variants:
+            total_importance += max(variant_importance, 0.05)
+
+        token_was_found = False
+        for field_name, field_weight in _FIELD_WEIGHTS:
+            best_contribution = 0.0
+            best_variant = ""
+            best_quality = 0.0
+            for matched_token, quality in variants:
+                tf = field_counts.get(field_name, Counter()).get(matched_token, 0)
+                if not tf:
+                    continue
+                df = index.field_df[field_name].get(matched_token, 0)
+                term_idf = _idf(df, index.document_count)
+                doc_len = field_lengths.get(field_name, 0)
+                avg_len = max(index.average_lengths.get(field_name, 1.0), 1.0)
+                denominator = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * doc_len / avg_len)
+                bm25 = (tf * (_BM25_K1 + 1.0)) / max(denominator, 1e-9)
+                contribution = field_weight * term_idf * bm25 * quality
+                if contribution > best_contribution:
+                    best_contribution = contribution
+                    best_variant = matched_token
+                    best_quality = quality
+            if best_variant:
+                score += best_contribution
+                reasons.append(("%s:%s" if best_quality == 1.0 else "%s~%s") % (field_name, token))
+                token_was_found = True
+                lexical_match = True
+
+        if token_was_found:
+            matched_importance += max(variant_importance, 0.05)
+
+    if total_importance:
+        score += 1.5 * (matched_importance / total_importance)
+
+    # Adjacent query terms preserve short relationships such as "not enabled"
+    # / "не использует". Negation is kept as ordinary searchable text, not a
+    # manually maintained special case.
+    phrase_fields = {"subject", "object", "relation", "tags", "body", "context"}
+    for left_query, right_query in zip(query_tokens, query_tokens[1:]):
+        left_variants = {term for term, _ in resolved_tokens.get(left_query, [])}
+        right_variants = {term for term, _ in resolved_tokens.get(right_query, [])}
+        if not left_variants or not right_variants:
+            continue
+        pair_found = False
+        for name, tokens in field_tokens.items():
+            if name not in phrase_fields:
+                continue
+            if any(tokens[i] in left_variants and tokens[i + 1] in right_variants
+                   for i in range(len(tokens) - 1)):
+                pair_found = True
+                break
+        if pair_found:
+            left_idf = max(
+                (_idf(index.global_df.get(term, 0), index.document_count) * quality
+                 for term, quality in resolved_tokens.get(left_query, [])),
+                default=0.05,
+            )
+            right_idf = max(
+                (_idf(index.global_df.get(term, 0), index.document_count) * quality
+                 for term, quality in resolved_tokens.get(right_query, [])),
+                default=0.05,
+            )
+            score += min(1.2, 0.45 * math.sqrt(max(left_idf, 0.05) * max(right_idf, 0.05)))
+            reasons.append("adjacent:%s %s" % (left_query, right_query))
+            lexical_match = True
+
+    if query_norm:
+        normalized_record_text = _norm(record.statement + " " + record.body)
+        if query_norm in normalized_record_text:
+            score += 2.0
+            reasons.append("phrase")
+            lexical_match = True
+
+    score += 2.0 * record.state.confidence
+    score += STATUS_BOOST.get(record.state.status, 0.0)
+    if record.state.stale:
+        score -= 3.0
+    score += max(0.0, 1.5 - _age_days(record.provenance.updated_at) / 120.0)
+
+    rec_project = _norm(record.context.get("project"))
+    rec_component = _norm(record.context.get("component"))
+    if project:
+        if rec_project == _norm(project):
+            score += 4.0
+            reasons.append("project")
+        elif rec_project:
+            score -= 1.0
+    if component:
+        if rec_component == _norm(component):
+            score += 3.0
+            reasons.append("component")
+        elif rec_component:
+            score -= 0.5
+    if prefer_project and rec_project == _norm(prefer_project):
+        score += 3.0
+        reasons.append("home-project")
+    return score, reasons, lexical_match
+
+def _passes_filters(
+    record: KnowledgeRecord, *, project: str, component: str,
+    types: Optional[Sequence[str]], statuses: Sequence[str], tags: Sequence[str],
+) -> bool:
+    if record.state.status not in statuses:
+        return False
+    if types and record.type not in {_slug(t, 32) for t in types}:
+        return False
+    if project and _norm(record.context.get("project")) not in ("", _norm(project)):
+        return False
+    if component and _norm(record.context.get("component")) not in ("", _norm(component)):
+        return False
+    if tags:
+        have = {_norm(t) for t in record.tags}
+        if not any(_norm(t) in have for t in tags):
+            return False
+    return True
+
+
+def _neighbors(record: KnowledgeRecord, records: Dict[str, KnowledgeRecord]) -> Iterable[Tuple[str, str, KnowledgeRecord]]:
+    """Yield ``(predicate, direction, other)`` for outgoing and incoming edges."""
+    for edge in record.relations:
+        other = records.get(edge.target)
+        if other is not None:
+            yield edge.predicate, "out", other
+    for other in records.values():
+        if other.id == record.id:
+            continue
+        for edge in other.relations:
+            if edge.target == record.id:
+                yield edge.predicate, "in", other
+
+
+def search(
+    self: "KnowledgeStore",
+    query: str = "",
+    *,
+    project: str = "",
+    component: str = "",
+    types: Optional[Sequence[str]] = None,
+    statuses: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    limit: int = SEARCH_LIMIT,
+    expand: bool = True,
+    prefer_project: str = "",
+) -> List[Hit]:
+    """Search with field-weighted BM25; no stopword lists or language tables.
+
+    Corpus IDF automatically downweights ubiquitous terms. Similar surface forms
+    can match through conservative character overlap, while exact field matches
+    remain strongest. Relation expansion is kept as a separate second stage.
+    """
+    data = _load(self.path)
+    wanted_statuses = tuple(statuses) if statuses else DEFAULT_STATUSES
+    records = {r.id: r for r in data.records}
+    candidates = [
+        r for r in data.records
+        if _passes_filters(
+            r, project=project, component=component,
+            types=types, statuses=wanted_statuses, tags=tags or (),
+        )
+    ]
+    query_tokens = _content_tokens(query)
+    query_norm = " ".join(_tokens(query))
+    search_index = _build_search_index(candidates)
+    resolved_tokens = _resolve_query_tokens(query_tokens, search_index)
+
+    # One reverse index per search keeps incoming graph expansion linear in edges.
+    incoming: Dict[str, List[Tuple[str, KnowledgeRecord]]] = {}
+    for other in data.records:
+        for edge in other.relations:
+            if edge.target in records:
+                incoming.setdefault(edge.target, []).append((edge.predicate, other))
+
+    def neighbors(record: KnowledgeRecord):
+        for edge in record.relations:
+            other_record = records.get(edge.target)
+            if other_record is not None:
+                yield edge.predicate, "out", other_record
+        for predicate, other_record in incoming.get(record.id, []):
+            yield predicate, "in", other_record
+
+    hits: Dict[str, Hit] = {}
+    for record in candidates:
+        if query_tokens or query_norm:
+            score, reasons, lexical_match = _lexical_score(
+                record,
+                query_tokens,
+                query_norm,
+                index=search_index,
+                resolved_tokens=resolved_tokens,
+                project=project,
+                component=component,
+                prefer_project=prefer_project,
+            )
+            # Context bonuses alone must not make an unrelated record a text hit.
+            if query_tokens and not lexical_match:
+                continue
+        else:
+            score = 2.0 * record.state.confidence + STATUS_BOOST.get(record.state.status, 0.0)
+            score += max(0.0, 1.5 - _age_days(record.provenance.updated_at) / 120.0)
+            reasons = ["recent"]
+            if _norm(record.context.get("project")) == _norm(prefer_project) and prefer_project:
+                score += 3.0
+                reasons.append("home-project")
+        hits[record.id] = Hit(record=record, score=score, reasons=list(dict.fromkeys(reasons)))
+
+    if expand and hits and GRAPH_DEPTH:
+        seeds = sorted(hits.values(), key=lambda h: (-h.score, h.record.id))[: max(limit * 2, 12)]
+        for seed in seeds:
+            best: Dict[str, float] = {seed.record.id: seed.score}
+            frontier: List[Tuple[KnowledgeRecord, int]] = [(seed.record, 1)]
+            while frontier:
+                current, depth = frontier.pop(0)
+                if depth > GRAPH_DEPTH:
+                    continue
+                for predicate, direction, other in neighbors(current):
+                    if not _passes_filters(
+                        other, project=project, component=component,
+                        types=types, statuses=wanted_statuses, tags=tags or (),
+                    ):
+                        continue
+                    decay = 0.35 if depth == 1 else 0.15
+                    weight = PREDICATE_WEIGHT.get(predicate, 0.5)
+                    proposed = seed.score * decay * weight
+                    if proposed <= best.get(other.id, 0.0) + 1e-9:
+                        continue
+                    best[other.id] = proposed
+                    existing = hits.get(other.id)
+                    reason = "via %s %s %s" % (direction, predicate, seed.record.id)
+                    if existing is None:
+                        hits[other.id] = Hit(record=other, score=proposed, reasons=[reason])
+                    else:
+                        existing.score += proposed * 0.5
+                        existing.reasons.append(reason)
+                    frontier.append((other, depth + 1))
+
+    ranked = sorted(
+        hits.values(),
+        key=lambda h: (-h.score, _age_days(h.record.provenance.updated_at), h.record.id),
+    )[: max(1, limit)]
+    for hit in ranked:
+        hit.reasons = list(dict.fromkeys(hit.reasons))
+    return ranked
+
+
+def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_CHARS) -> Dict[str, Any]:
+    """Render ranked hits into one bounded prompt block.
+
+    Returns the text, the ids actually shown (for credit/telemetry) and how many
+    were omitted by the budget. The caller can inject the result without
+    re-deriving any cost bound.
+    """
+    header = SHARED_KNOWLEDGE_HEADER
+    budget = max(len(header) + 2, int(budget))
+    lines: List[str] = []
+    applied: List[str] = []
+    used = len(header)
+    for hit in hits:
+        record = hit.record
+        # `!` = disputed OR stale — matches SHARED_KNOWLEDGE_HEADER so the model
+        # does not treat a stale dependency as a quiet dash.
+        marker = "!" if (record.state.status == "disputed" or record.state.stale) else "-"
+        meta = "[%s] conf=%.2f %s" % (record.type, record.state.confidence, record.state.status)
+        if record.state.stale:
+            meta += " STALE"
+        line = "%s %s | %s" % (marker, record.statement, meta)
+        where = " ".join(
+            "%s=%s" % (key, value) for key, value in sorted(record.context.items()) if value
+        )
+        if where:
+            line += " | " + where
+        if record.provenance.source:
+            line += " | src=" + record.provenance.source
+        line += " | id=" + record.id
+        via = next((reason[4:] for reason in hit.reasons if reason.startswith("via ")), "")
+        if via:
+            line += " | via=" + via
+        # Never truncate id=: confirm/link/revise/retract need the full handle.
+        # Trim the statement/meta head instead, the way tool-result caps keep a
+        # usable tail under JINX_HISTORY_RESULT_CHARS.
+        if len(line) > RECORD_LINE_CHARS:
+            id_suffix = " | id=" + record.id
+            via_suffix = (" | via=" + via) if via else ""
+            tail = id_suffix + via_suffix
+            head_budget = max(48, RECORD_LINE_CHARS - len(tail) - 1)
+            head = line[: max(0, len(line) - len(tail))]
+            if len(head) > head_budget:
+                head = head[:head_budget].rstrip() + "…"
+            line = head + tail
+        projected = used + 1 + len(line)
+        if projected > budget:
+            continue
+        lines.append(line)
+        applied.append(record.id)
+        used = projected
+    if not lines:
+        return {"text": "", "applied": [], "omitted": len(hits)}
+    return {
+        "text": header + "\n" + "\n".join(lines),
+        "applied": applied,
+        "omitted": max(0, len(hits) - len(applied)),
+    }
+
+
+def render_for_task(
+    store: "KnowledgeStore",
+    task: str,
+    *,
+    project: str = "",
+    component: str = "",
+    limit: int = INJECT_LIMIT,
+    budget: int = BUDGET_CHARS,
+) -> Dict[str, Any]:
+    """Select and render the knowledge a round's task actually needs."""
+    if not ENABLED:
+        return {"text": "", "applied": [], "omitted": 0, "enabled": False}
+    hits = search(
+        store, task,
+        project=project, component=component,
+        prefer_project=project or default_project(),
+        limit=limit,
+    )
+    rendered = render(store, hits, budget=budget)
+    rendered["enabled"] = True
+    rendered["slugs"] = [hit.record.id for hit in hits]
+    return rendered
+
+
+# ---------------------------------------------------------------------------
+# Mutations
+# ---------------------------------------------------------------------------
+
+
+def _find(data: StoreData, record_id: str) -> Optional[KnowledgeRecord]:
+    clean = _clean_id(record_id)
+    for record in data.records:
+        if record.id == clean:
+            return record
+    return None
+
+
+def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: str = "") -> None:
+    edge = Relation(predicate=predicate, target=target, note=note)
+    for existing in record.relations:
+        if existing.predicate == edge.predicate and existing.target == edge.target:
+            return
+    if len(record.relations) >= MAX_RELATIONS:
+        record.relations = record.relations[-(MAX_RELATIONS - 1):]
+    record.relations.append(edge)
+
+
+def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> None:
+    """Keep a record stale when a newly attached/copied dependency is stale.
+
+    ``_mark_stale`` handles the reverse direction (an upstream fact changes
+    after dependants already exist).  This check handles the other half of the
+    lifecycle: a new record, revision, upsert or link can point at an upstream
+    fact that was *already* superseded/retracted before the dependent existed.
+    Without it, a text-only revision of a stale record would incorrectly become
+    fresh while retaining the exact dependency that made its predecessor
+    stale.
+    """
+    for edge in record.relations:
+        if edge.predicate not in STALE_PREDICATES:
+            continue
+        dependency = _find(data, edge.target)
+        if dependency is None:
+            continue
+        if not dependency.state.stale and dependency.state.status not in ("superseded", "retracted"):
+            continue
+        reason = dependency.state.stale_reason or (
+            "dependency %s is %s" % (dependency.id, dependency.state.status)
+        )
+        record.state.stale = True
+        record.state.stale_reason = _clip(reason, 300)
+        return
+
+
+def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
+    for key in ("project", "component"):
+        av = _norm(a.context.get(key))
+        bv = _norm(b.context.get(key))
+        if av and bv and av != bv:
+            return False
+    return True
+
+
+def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord]:
+    """Possible contradictions: same type/subject/relation, different object, same context."""
+    if not (record.subject and record.relation and record.object):
+        return []
+    found: List[KnowledgeRecord] = []
+    for other in data.records:
+        if other.id == record.id:
+            continue
+        if other.state.status not in DEFAULT_STATUSES:
+            continue
+        if other.type != record.type:
+            continue
+        if not (other.subject and other.relation and other.object):
+            continue
+        if _norm(other.subject) != _norm(record.subject):
+            continue
+        if _norm(other.relation) != _norm(record.relation):
+            continue
+        if _norm(other.object) == _norm(record.object):
+            continue
+        if not _same_context(other, record):
+            continue
+        found.append(other)
+    return found
+
+
+def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
+    """Mark records that depend on ``root_id`` stale, transitively (bounded depth)."""
+    by_id = {r.id: r for r in data.records}
+    reverse: Dict[str, List[Tuple[KnowledgeRecord, str]]] = {}
+    for record in data.records:
+        for edge in record.relations:
+            reverse.setdefault(_clean_id(edge.target), []).append((record, edge.predicate))
+    stale: List[str] = []
+    seen = {root_id}
+    queue: List[Tuple[str, int]] = [(root_id, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        if depth >= 3:
+            continue
+        for dependent, predicate in reverse.get(current, []):
+            if dependent.id in seen:
+                continue
+            if predicate not in STALE_PREDICATES:
+                continue
+            seen.add(dependent.id)
+            if not dependent.state.stale:
+                dependent.state.stale = True
+                dependent.state.stale_reason = _clip(reason, 300)
+                dependent.provenance.updated_at = _now()
+                stale.append(dependent.id)
+            queue.append((dependent.id, depth + 1))
+    return stale
+
+
+def _history(data: StoreData, op: str, record_id: str, actor: str, session: str, **extra: Any) -> None:
+    entry: Dict[str, Any] = {
+        "at": _now(), "op": op, "id": record_id, "by": actor, "session": session,
+    }
+    entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
+    data.history.append(entry)
+
+
+class KnowledgeStore:
+    """A handle to one project-level knowledge file."""
+
+    def __init__(self, path: Optional[Path] = None, *, session: str = "", actor: str = ""):
+        self.path = Path(path) if path else STORE_PATH
+        self.session = session or os.environ.get("JINX_SESSION", "") or ""
+        self.actor = actor or self.session or os.environ.get("JINX_AGENT", "") or "jinx"
+
+    @contextlib.contextmanager
+    def locked(self, timeout: float = 5.0):
+        """One load-modify-save cycle under an OS file lock shared by sessions."""
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        with selfpatch.file_lock(lock_path, timeout) as held:
+            if not held:
+                raise KnowledgeBusy(
+                    "another session held the knowledge store lock for %ss" % timeout
+                )
+            yield
+
+    def load(self, *, strict: bool = False) -> StoreData:
+        return _load(self.path, strict=strict)
+
+    def save(self, data: StoreData) -> None:
+        _save(self.path, data)
+
+    # -- operations ---------------------------------------------------------
+
+    def _new_record(self, data: StoreData, payload: Dict[str, Any]) -> KnowledgeRecord:
+        value = _fold_context(payload)
+        provenance = value.get("provenance")
+        if not isinstance(provenance, dict):
+            provenance = {}
+        else:
+            provenance = dict(provenance)
+        provenance.setdefault("created_by", self.actor)
+        if self.session:
+            provenance.setdefault("session", self.session)
+        provenance.setdefault("created_at", _now())
+        provenance.setdefault("updated_at", _now())
+        value["provenance"] = provenance
+        record = KnowledgeRecord.model_validate(value)
+        if record.revision_of:
+            # A revision may change only the body, which is not part of the
+            # identity hash: give every revision an id of its own so the
+            # superseded original and the revision coexist in the store.
+            record.id = "%s_r%s" % (record.id[:100], os.urandom(3).hex())
+        data.records.append(record)
+        _refresh_dependency_staleness(data, record)
+        return record
+
+    def _op_upsert(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        payload = raw.get("record") if isinstance(raw.get("record"), dict) else {
+            key: value for key, value in raw.items() if key != "op"
+        }
+        payload = dict(payload)
+        raw_id = payload.get("id")
+        existing = _find(data, str(raw_id)) if raw_id else None
+        if existing is None:
+            # A record written twice without an id is the same fact, not a new
+            # one: the id is a content hash, so a probe finds the first copy.
+            # Probe through _fold_context so lookup and create share one ID space.
+            try:
+                probe = KnowledgeRecord.model_validate(_fold_context(payload))
+            except Exception:
+                probe = None
+            if probe is not None:
+                existing = _find(data, probe.id)
+        if existing is not None:
+            # Merge the partial payload over the stored record before validating:
+            # an upsert that only raises confidence must not need to repeat the
+            # whole subject/body it is confirming.
+            base = existing.model_dump(mode="python")
+            for key, value in payload.items():
+                if key == "id" or value in (None, "", [], {}):
+                    continue
+                if key in ("state", "provenance", "context") and isinstance(value, dict):
+                    merged = dict(base.get(key) or {})
+                    merged.update(value)
+                    base[key] = merged
+                elif key == "relations":
+                    # Upsert is a merge, not a graph replacement. Keep the
+                    # existing edges and append only new (predicate, target)
+                    # pairs; explicit relation edits belong to revise/link.
+                    state = list(base.get("relations") or [])
+                    incoming_edges = list(value) if isinstance(value, (list, tuple, set)) else [value]
+                    seen = set()
+                    merged_relations = []
+                    for edge_data in state + incoming_edges:
+                        edge = Relation.model_validate(edge_data)
+                        key_pair = (edge.predicate, edge.target)
+                        if key_pair in seen:
+                            continue
+                        seen.add(key_pair)
+                        merged_relations.append(edge.model_dump(mode="python"))
+                    base[key] = merged_relations[-MAX_RELATIONS:]
+                elif key in ("status", "confidence", "confirmations"):
+                    # Flat state fields are supported by KnowledgeRecord's
+                    # input validator.  Here they must override the stored
+                    # value, not be hidden by the existing nested state dict's
+                    # setdefault semantics.
+                    state = base.get("state")
+                    if isinstance(state, str):
+                        state = {"status": state}
+                    else:
+                        state = dict(state or {})
+                    state[key] = value
+                    base["state"] = state
+                else:
+                    base[key] = value
+            # Relations are cumulative knowledge: an upsert that omits them must
+            # not wipe edges (depends_on, confirms, ...) already on the record.
+            if "relations" not in payload or payload.get("relations") in (None, "", [], {}):
+                base["relations"] = existing.model_dump(mode="python").get("relations") or []
+            incoming = KnowledgeRecord.model_validate(base)
+            for field_name in ("type", "subject", "relation", "object", "body", "context", "tags", "relations"):
+                setattr(existing, field_name, getattr(incoming, field_name))
+            existing.state.status = incoming.state.status
+            existing.state.stale = incoming.state.stale
+            existing.state.stale_reason = incoming.state.stale_reason
+            existing.state.confidence = min(
+                1.0, max(existing.state.confidence, incoming.state.confidence) + 0.02
+            )
+            existing.state.confirmations += 1
+            prov_in = payload.get("provenance")
+            if isinstance(prov_in, dict):
+                for key in ("source", "evidence"):
+                    if prov_in.get(key):
+                        setattr(existing.provenance, key, _clip(prov_in[key], 600 if key == "evidence" else 160))
+            existing.provenance.updated_at = _now()
+            _refresh_dependency_staleness(data, existing)
+            conflicts = _conflicts(data, existing)
+            for other in conflicts:
+                _add_relation(existing, "contradicts", other.id, "possible: differing object")
+                _add_relation(other, "contradicts", existing.id, "possible: differing object")
+            _history(data, "upsert", existing.id, self.actor, self.session, merged=True)
+            return {
+                "id": existing.id, "action": "merged",
+                "conflicts": [r.id for r in conflicts],
+            }
+
+        record = self._new_record(data, payload)
+        conflicts = _conflicts(data, record)
+        for other in conflicts:
+            _add_relation(record, "contradicts", other.id, "possible: differing object")
+            _add_relation(other, "contradicts", record.id, "possible: differing object")
+        _history(data, "upsert", record.id, self.actor, self.session, created=True)
+        return {
+            "id": record.id, "action": "created",
+            "conflicts": [r.id for r in conflicts],
+        }
+
+    def _op_confirm(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        record = _find(data, str(raw.get("id") or ""))
+        if record is None:
+            raise ValueError("confirm: unknown id %r" % raw.get("id"))
+        try:
+            delta = float(raw.get("confidence_delta", raw.get("delta", 0.05)))
+        except (TypeError, ValueError):
+            delta = 0.05
+        record.state.confidence = max(0.0, min(1.0, record.state.confidence + delta))
+        record.state.confirmations += 1
+        validator = _clip(raw.get("by") or self.actor or self.session, 160)
+        if validator:
+            record.state.validators = list(dict.fromkeys(record.state.validators + [validator]))[:32]
+        for key in ("source", "evidence"):
+            if raw.get(key):
+                setattr(record.provenance, key, _clip(raw[key], 600 if key == "evidence" else 160))
+        record.provenance.updated_at = _now()
+        _history(data, "confirm", record.id, self.actor, self.session, delta=delta)
+        return {"id": record.id, "action": "confirmed"}
+
+    def _op_link(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        source_id = raw.get("from") or raw.get("source") or raw.get("id")
+        target_id = raw.get("to") or raw.get("target")
+        record = _find(data, str(source_id or ""))
+        if record is None:
+            raise ValueError("link: unknown source id %r" % source_id)
+        target = str(target_id or "").strip()
+        if not target:
+            raise ValueError("link: target is required")
+        predicate = _slug(raw.get("predicate") or raw.get("relation") or "related_to", 32) or "related_to"
+        _add_relation(record, predicate, target, _clip(raw.get("note"), 240))
+        _refresh_dependency_staleness(data, record)
+        if predicate in SYMMETRIC_PREDICATES:
+            other = _find(data, target)
+            if other is not None:
+                _add_relation(other, predicate, record.id, _clip(raw.get("note"), 240))
+                other.provenance.updated_at = _now()
+        record.provenance.updated_at = _now()
+        _history(data, "link", record.id, self.actor, self.session, predicate=predicate, target=target)
+        return {"id": record.id, "action": "linked", "target": target, "predicate": predicate}
+
+    def _op_supersede(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        old = _find(data, str(raw.get("id") or raw.get("old") or raw.get("old_id") or ""))
+        if old is None:
+            raise ValueError("supersede: unknown id %r" % (raw.get("id") or raw.get("old")))
+        new_id = raw.get("by") or raw.get("new") or raw.get("new_id")
+        new: Optional[KnowledgeRecord] = _find(data, str(new_id or "")) if new_id else None
+        if new is None and isinstance(raw.get("record"), dict):
+            payload = dict(raw["record"])
+            payload.setdefault("revision_of", old.id)
+            new = self._new_record(data, payload)
+        if new is None:
+            raise ValueError("supersede: provide an existing `by` id or a new `record`")
+        if new.id == old.id:
+            raise ValueError("supersede: a record cannot supersede itself (%s)" % old.id)
+        old.state.status = "superseded"
+        old.superseded_by = new.id
+        old.provenance.updated_at = _now()
+        _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
+        new.provenance.updated_at = _now()
+        stale = _mark_stale(data, old.id, "superseded by %s" % new.id)
+        _history(data, "supersede", old.id, self.actor, self.session, new_id=new.id, stale=stale)
+        return {"id": old.id, "new_id": new.id, "action": "superseded", "stale": stale}
+
+    def _op_revise(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        old = _find(data, str(raw.get("id") or ""))
+        if old is None:
+            raise ValueError("revise: unknown id %r" % raw.get("id"))
+        changes = raw.get("changes") if isinstance(raw.get("changes"), dict) else {}
+        payload: Dict[str, Any] = {
+            "type": old.type, "subject": old.subject, "relation": old.relation,
+            "object": old.object, "body": old.body, "context": dict(old.context),
+            "tags": list(old.tags), "revision_of": old.id,
+            # Text-only revises must keep the dependency graph: depends_on /
+            # derived_from edges still point at the same upstream facts.
+            "relations": [edge.model_dump(mode="python") for edge in old.relations],
+            "state": {"status": "active", "confidence": old.state.confidence},
+            "provenance": {
+                "created_by": self.actor, "session": self.session,
+                "source": old.provenance.source, "evidence": _clip(raw.get("reason"), 600),
+            },
+        }
+        payload.update({k: v for k, v in changes.items() if k not in ("id", "state", "provenance")})
+        if isinstance(changes.get("state"), dict):
+            payload["state"].update(changes["state"])
+        new = self._new_record(data, payload)
+        old.state.status = "superseded"
+        old.superseded_by = new.id
+        old.provenance.updated_at = _now()
+        _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
+        stale = _mark_stale(data, old.id, "revised as %s" % new.id)
+        _history(data, "revise", old.id, self.actor, self.session, new_id=new.id, stale=stale)
+        return {"id": old.id, "new_id": new.id, "action": "revised", "stale": stale}
+
+    def _op_retract(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        record = _find(data, str(raw.get("id") or ""))
+        if record is None:
+            raise ValueError("retract: unknown id %r" % raw.get("id"))
+        reason = _clip(raw.get("reason"), 600) or "retracted"
+        record.state.status = "retracted"
+        record.provenance.evidence = _clip(
+            (record.provenance.evidence + " | " if record.provenance.evidence else "") + reason, 600
+        )
+        record.provenance.updated_at = _now()
+        stale = _mark_stale(data, record.id, "dependency retracted: %s" % reason)
+        _history(data, "retract", record.id, self.actor, self.session, reason=reason, stale=stale)
+        return {"id": record.id, "action": "retracted", "stale": stale}
+
+    def _op_resolve(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        a = _find(data, str(raw.get("a") or raw.get("id_a") or ""))
+        b = _find(data, str(raw.get("b") or raw.get("id_b") or ""))
+        if a is None or b is None:
+            raise ValueError("resolve: both `a` and `b` must be existing ids")
+        if a.id == b.id:
+            raise ValueError("resolve: `a` and `b` must name two different records")
+        keep = _find(data, str(raw.get("keep") or ""))
+        if keep not in (a, b):
+            raise ValueError("resolve: `keep` must name `a` or `b`")
+        loser = b if keep is a else a
+        reason = _clip(raw.get("reason"), 600) or "resolved in favour of %s" % keep.id
+        loser.state.status = "retracted"
+        loser.provenance.evidence = _clip(
+            (loser.provenance.evidence + " | " if loser.provenance.evidence else "") + reason, 600
+        )
+        loser.provenance.updated_at = _now()
+        keep.state.confidence = min(1.0, max(keep.state.confidence, 0.7) + 0.05)
+        keep.state.confirmations += 1
+        keep.provenance.updated_at = _now()
+        _add_relation(keep, "contradicts", loser.id, reason)
+        _add_relation(loser, "contradicts", keep.id, reason)
+        stale = _mark_stale(data, loser.id, "conflict resolved against %s" % loser.id)
+        _history(data, "resolve", keep.id, self.actor, self.session, loser=loser.id, reason=reason, stale=stale)
+        return {"id": keep.id, "action": "resolved", "loser": loser.id, "stale": stale}
+
+    def _op_archive(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
+        record = _find(data, str(raw.get("id") or ""))
+        if record is None:
+            raise ValueError("archive: unknown id %r" % raw.get("id"))
+        record.state.status = "archived"
+        record.provenance.updated_at = _now()
+        _history(data, "archive", record.id, self.actor, self.session)
+        return {"id": record.id, "action": "archived"}
+
+    def _apply_one(self, data: StoreData, raw: Any) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("operation must be a mapping")
+        op = str(raw.get("op") or raw.get("action") or "").strip().lower()
+        if not op:
+            op = "upsert" if (raw.get("subject") or raw.get("body")) else ""
+        handlers = {
+            "upsert": self._op_upsert, "add": self._op_upsert, "record": self._op_upsert,
+            "confirm": self._op_confirm,
+            "link": self._op_link, "relate": self._op_link,
+            "supersede": self._op_supersede,
+            "revise": self._op_revise, "revision": self._op_revise,
+            "retract": self._op_retract,
+            "resolve": self._op_resolve, "resolve_conflict": self._op_resolve,
+            "archive": self._op_archive,
+        }
+        handler = handlers.get(op)
+        if handler is None:
+            raise ValueError("unknown knowledge op %r (expected upsert, confirm, link, supersede, revise, retract, resolve, archive)" % op)
+        result = handler(data, raw)
+        result["op"] = op
+        return result
+
+    def apply_ops(self, ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Validate and apply a list of operations under one lock.
+
+        Invalid operations are reported per index and skipped; valid ones in the
+        same batch still apply. A corrupt store is never overwritten: the batch
+        fails with an error instead, so a bad file cannot be "fixed" by erasing
+        the knowledge it still contains.
+        """
+        summary: Dict[str, Any] = {
+            "enabled": ENABLED, "applied": [], "errors": [], "conflicts": [],
+            "stale": [], "details": [],
+        }
+        if not ENABLED:
+            return summary
+        if ops is None:
+            return summary
+        if isinstance(ops, dict):
+            ops = [ops]
+        if not isinstance(ops, list):
+            summary["errors"].append({"index": 0, "op": "", "error": "expected a list of operations"})
+            return summary
+        if not ops:
+            return summary
+        try:
+            with self.locked():
+                data = _load(self.path, strict=True)
+                if getattr(data, "_load_skipped", 0):
+                    raise KnowledgeError(
+                        "refusing to write: store has invalid records that would be lost on save"
+                    )
+                pending: List[Dict[str, Any]] = []
+                for index, raw in enumerate(ops):
+                    op_name = str((raw or {}).get("op") if isinstance(raw, dict) else "") or "?"
+                    try:
+                        result = self._apply_one(data, raw)
+                    except Exception as e:
+                        message = "%s: %s" % (type(e).__name__, e)
+                        summary["errors"].append({"index": index, "op": op_name, "error": message})
+                        if diagnostics is not None:
+                            diagnostics.append("knowledge op %d (%s) rejected: %s" % (index, op_name, message))
+                        continue
+                    pending.append(result)
+                # Durability first — same honesty the lessons ledger keeps: an
+                # op is "applied" only when the file on disk reflects it. A
+                # failed atomic replace must not report success for in-memory
+                # mutations the next session will never see.
+                if pending:
+                    try:
+                        _save(self.path, data)
+                    except Exception as e:
+                        summary["errors"].append({
+                            "index": 0, "op": "save",
+                            "error": "persist failed after %d op(s): %s: %s"
+                            % (len(pending), type(e).__name__, e),
+                        })
+                        return summary
+                    for result in pending:
+                        summary["applied"].append(result["id"])
+                        summary["conflicts"].extend(result.get("conflicts") or [])
+                        summary["stale"].extend(result.get("stale") or [])
+                        summary["details"].append(result)
+                summary["applied"] = list(dict.fromkeys(summary["applied"]))
+                summary["conflicts"] = list(dict.fromkeys(summary["conflicts"]))
+                summary["stale"] = list(dict.fromkeys(summary["stale"]))
+        except KnowledgeBusy as e:
+            summary["errors"].append({"index": 0, "op": "", "error": str(e)})
+        except KnowledgeError as e:
+            summary["errors"].append({"index": 0, "op": "", "error": str(e)})
+        except (OSError, yaml.YAMLError) as e:
+            summary["errors"].append({"index": 0, "op": "", "error": "%s: %s" % (type(e).__name__, e)})
+        return summary
+
+    # -- read helpers -------------------------------------------------------
+
+    def get(self, record_id: str) -> Optional[KnowledgeRecord]:
+        return _find(self.load(), record_id)
+
+    def stats(self) -> Dict[str, Any]:
+        data = self.load()
+        by_type: Dict[str, int] = {}
+        by_status: Dict[str, int] = {}
+        for record in data.records:
+            by_type[record.type] = by_type.get(record.type, 0) + 1
+            by_status[record.state.status] = by_status.get(record.state.status, 0) + 1
+        return {
+            "path": str(self.path),
+            "exists": self.path.exists(),
+            "records": len(data.records),
+            "by_type": dict(sorted(by_type.items())),
+            "by_status": dict(sorted(by_status.items())),
+            "history": len(data.history),
+            "updated_at": data.updated_at,
+            "enabled": ENABLED,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Module-level convenience (the runtime uses these)
+# ---------------------------------------------------------------------------
+
+_DEFAULT: Optional[KnowledgeStore] = None
+
+
+def default_store(session: Optional[str] = None) -> KnowledgeStore:
+    global _DEFAULT
+    if _DEFAULT is None:
+        _DEFAULT = KnowledgeStore()
+    if session:
+        _DEFAULT.session = session
+        if _DEFAULT.actor == "jinx":
+            _DEFAULT.actor = session
+    return _DEFAULT
+
+
+def apply_ops(ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str, Any]:
+    return default_store().apply_ops(ops, diagnostics=diagnostics)
+
+
+def search_records(query: str = "", **kwargs: Any) -> List[Hit]:
+    return search(default_store(), query, **kwargs)
+
+
+def render_for_run(task: str, **kwargs: Any) -> Dict[str, Any]:
+    return render_for_task(default_store(), task, **kwargs)
+
+
+def stats() -> Dict[str, Any]:
+    return default_store().stats()
+
+
+# ---------------------------------------------------------------------------
+# CLI: python .agent/jinx.py --knowledge ...
+# ---------------------------------------------------------------------------
+
+
+def _read_ops(path: str) -> Any:
+    if path in ("-", ""):
+        raw = sys.stdin.read() if sys.stdin is not None else ""
+    else:
+        raw = Path(path).read_text(encoding="utf-8")
+    data = yaml.safe_load(raw)
+    if isinstance(data, dict):
+        for key in ("knowledge", "ops", "operations", "records"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        if data.get("op"):
+            return [data]
+        raise KnowledgeError("the file must contain a `knowledge:`/`ops:` list or one operation mapping")
+    if isinstance(data, list):
+        return data
+    raise KnowledgeError("the file must contain a YAML list or a mapping with `knowledge:`")
+
+
+def _print_json(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Entry point for ``python .agent/jinx.py --knowledge ...``."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+    parser = argparse.ArgumentParser(prog="jinx --knowledge", description="Shared cross-session knowledge store.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    apply_parser = sub.add_parser("apply", help="validate and apply a YAML list of operations")
+    apply_parser.add_argument("--file", default="-", help="YAML file with a knowledge:/ops: list, or - for stdin")
+    apply_parser.add_argument("--json", action="store_true", help="print the full result as JSON")
+
+    search_parser = sub.add_parser("search", help="rank knowledge records")
+    search_parser.add_argument("query", nargs="*", help="task or question to search for")
+    search_parser.add_argument("--limit", type=int, default=SEARCH_LIMIT)
+    search_parser.add_argument("--project", default="")
+    search_parser.add_argument("--component", default="")
+    search_parser.add_argument("--type", dest="types", action="append", default=[])
+    search_parser.add_argument("--status", dest="statuses", action="append", default=[])
+    search_parser.add_argument("--tag", dest="tags", action="append", default=[])
+    search_parser.add_argument("--json", action="store_true")
+
+    get_parser = sub.add_parser("get", help="print one record as YAML")
+    get_parser.add_argument("id")
+
+    render_parser = sub.add_parser("render", help="show the block that would be injected for a task")
+    render_parser.add_argument("query", nargs="*")
+    render_parser.add_argument("--budget", type=int, default=BUDGET_CHARS)
+    render_parser.add_argument("--limit", type=int, default=INJECT_LIMIT)
+
+    sub.add_parser("stats", help="counts by type and status")
+    sub.add_parser("path", help="print the store path")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    store = default_store()
+
+    try:
+        if args.command == "apply":
+            # Match the lessons/self-patch toggles: a disabled layer is a hard
+            # refusal, not a silent no-op that reports success.
+            if not ENABLED:
+                msg = "knowledge store is disabled (JINX_KNOWLEDGE=0); refusing to apply"
+                if args.json:
+                    _print_json({
+                        "enabled": False, "applied": [], "errors": [
+                            {"index": 0, "op": "apply", "error": msg}
+                        ],
+                    })
+                else:
+                    print(msg, file=sys.stderr)
+                return 1
+            ops = _read_ops(args.file)
+            result = store.apply_ops(ops)
+            if args.json:
+                _print_json(result)
+            else:
+                print("applied: %s" % (", ".join(result["applied"]) or "none"))
+                if result["conflicts"]:
+                    print("possible contradictions: %s" % ", ".join(result["conflicts"]))
+                if result["stale"]:
+                    print("marked stale: %s" % ", ".join(result["stale"]))
+                for error in result["errors"]:
+                    print("REJECTED [%s] %s: %s" % (error["index"], error["op"], error["error"]), file=sys.stderr)
+            return 0 if result["applied"] or not result["errors"] else 1
+        if args.command == "search":
+            hits = search(
+                store, " ".join(args.query),
+                project=args.project, component=args.component,
+                types=args.types or None, statuses=args.statuses or None,
+                tags=args.tags or None, limit=args.limit,
+            )
+            if args.json:
+                _print_json([
+                    {
+                        "id": hit.record.id, "score": round(hit.score, 3),
+                        "statement": hit.record.statement, "status": hit.record.state.status,
+                        "type": hit.record.type, "reasons": hit.reasons,
+                    }
+                    for hit in hits
+                ])
+            else:
+                for hit in hits:
+                    print("%.2f  %s  [%s/%s]  %s  (%s)" % (
+                        hit.score, hit.record.id, hit.record.type,
+                        hit.record.state.status, hit.record.statement,
+                        ", ".join(hit.reasons[:4]),
+                    ))
+            return 0
+        if args.command == "get":
+            record = store.get(args.id)
+            if record is None:
+                print("no record %s" % args.id, file=sys.stderr)
+                return 1
+            print(yaml.safe_dump(record.model_dump(mode="json"), allow_unicode=True, sort_keys=False), end="")
+            return 0
+        if args.command == "render":
+            rendered = render_for_task(store, " ".join(args.query), limit=args.limit, budget=args.budget)
+            print(rendered.get("text") or "(no relevant knowledge)", end="")
+            if rendered.get("text"):
+                print()
+            print("\n# applied: %s; omitted: %s" % (
+                ", ".join(rendered.get("applied") or []) or "none",
+                rendered.get("omitted", 0),
+            ))
+            return 0
+        if args.command == "stats":
+            _print_json(store.stats())
+            return 0
+        if args.command == "path":
+            print(store.path)
+            return 0
+    except (KnowledgeError, OSError, yaml.YAMLError) as e:
+        print("knowledge: %s" % e, file=sys.stderr)
+        return 1
+    return 1
+
+
+knowledge_main = main
+
+
+if __name__ == "__main__":
+    sys.exit(main())

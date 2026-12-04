@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.6--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.7--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -150,9 +150,8 @@ tools:                                                      # tools.tool_schema(
         path: {type: string, description: Path to the file}
         content: {type: string, description: The full content to write}
       required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # уже выполненные вызовы, для дедупликации на стороне редактора
-tool_result_cache:                          # memoized results, keyed by tool_use_id
-  call_00: "85 passed in 0.21s"
+processed_tool_use_ids: [call_00, call_01]   # уже выполненные вызовы для дедупликации на стороне редактора
+tool_result_cache: {}                        # llm_generate не запускает и не воспроизводит результаты инструментов
 retry: false                                  # true при перевыдаче после устаревшего ожидания
 ```
 
@@ -178,11 +177,13 @@ calls:
   - id: call_123
     name: bash_exec
     params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: []
-tool_result_cache:
-  call_00: "85 passed in 0.21s"
+processed_tool_use_ids: [call_00, call_01]   # предыдущие выполненные вызовы сохраняются в ledger
+tool_result_cache: {}
+tool_execution_cache: {}
 retry: false
 ```
+
+`processed_tool_use_ids` переносит ID ранее выполненных вызовов. При этом оба кэша в `tool_calls` фильтруются по ID из текущего `calls[]`: новый `call_123` ещё не кэширован, поэтому при первой отправке оба кэша пусты. После надёжной фиксации результата повторно выданный устаревший запрос с тем же ID (`call_123`) может содержать его в обоих кэшах; тогда хост должен воспроизвести результат, а не повторять побочный эффект. Запрос `llm_generate` передаёт пустой `tool_result_cache` и не содержит `tool_execution_cache`.
 
 **Ожидаемый ответ хоста:**
 
@@ -191,6 +192,8 @@ results:
   - tool_use_id: call_123
     content: "59 passed in 0.14s"
 ```
+
+Результат может также содержать метаданные выполнения: `executed: false`, `blocked: true`, `synthetic: true` либо `status: blocked|refused|denied` означают, что хост не запускал команду. Эти поля должны оставаться отдельно от `content`: текст отказа всё равно передаётся модели, но не считается выполненной командой или проверкой. Не определяйте отказ по префиксу текста — реальная команда может вывести такую же строку. Для обратной совместимости отсутствие этих полей означает, что команда была выполнена; поэтому хост обязан указывать `executed: false`, когда сам формирует отказ без запуска инструмента. Команда, которая действительно запустилась и вернула ошибку, всё равно считается выполненной.
 
 #### Контракт состояния запуска — `jinx_run_state.yaml`
 
@@ -924,11 +927,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # эффекта. Одного идентификатора вызова недостаточно: кэш хранит то, что
         # вызов действительно вернул.
         cache = request.get("tool_result_cache") or {}
-        done: List[Dict[str, str]] = []
+        execution_cache = request.get("tool_execution_cache") or {}
+        done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                done.append({"tool_use_id": cid, "content": cache[cid]})
+                result = {"tool_use_id": cid, "content": cache[cid]}
+                if execution_cache.get(cid) is False:
+                    result["executed"] = False
+                done.append(result)
                 continue
             done.append({
                 "tool_use_id": cid,
@@ -980,11 +987,13 @@ if __name__ == "__main__":
 | `type` | Читать из запроса | Записать в ответ |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:` — список блоков `text` / `tool_use` |
-| `tool_calls` | `calls[]` с `id`, `name`, `params` | `results[]` с `tool_use_id`, `content` |
+| `tool_calls` | `calls[]` с `id`, `name`, `params` | `results[]` с `tool_use_id`, `content` и необязательными метаданными выполнения (`executed`, `blocked`, `synthetic`, `status`) |
 
-Оба типа запросов содержат `tool_result_cache` — отображение `tool_use_id` в результат, который данный вызов вернул. Раннер записывает каждый полученный результат и сохраняет это отображение (с ограничением `JINX_TOOL_RESULT_CACHE_CAP`, по умолчанию **64**, самые старые вытесняются), поэтому последующий запрос — в том числе повторный `retry: true` после устаревшего ожидания — может быть выполнен из памяти.
+Оба типа запросов содержат `tool_result_cache` — отображение `tool_use_id` в текст результата. File-IPC запросы `tool_calls` дополнительно содержат `tool_execution_cache` — параллельное отображение, сохраняющее признак фактического выполнения для каждого кэшированного результата. Оба кэша ограничены `JINX_TOOL_RESULT_CACHE_CAP` (по умолчанию **64**, вытесняются самые старые записи), поэтому повторное ожидание сохраняет и текст вывода, и статус выполнения. При воспроизведении кэшированного результата хост должен переносить `executed: false` из `tool_execution_cache` в соответствующий элемент `results`; иначе синтетический отказ может ошибочно стать доказательством выполнения команды.
 
 Именно это делает `processed_tool_use_ids` достаточным. Список идентификаторов сообщает хосту только *то*, что вызов уже выполнялся, но не *что он вернул*, поэтому единственным безопасным ответом было пропустить вызов и потерять его вывод — вместе с результатом, который был нужен модели. С кэшем хост может воспроизвести точное сохранённое содержимое под тем же `tool_use_id`, и побочный эффект не повторится. Поэтому сначала следует проверять `tool_result_cache`, а к `processed_tool_use_ids` обращаться только если кэш недоступен, поскольку тот же вызов позже может быть запрошен снова с другими параметрами.
+
+**Окно сбоя:** эта гарантия начинает действовать только после того, как хост надёжно сохранил результат. Если хост выполнил вызов с побочным эффектом и аварийно завершился до сохранения результата, у JINX не будет записи кэша для повтора, и повторный запрос может выполнить вызов ещё раз. Хосту следует надёжно журналировать каждый результат до подтверждения пакета либо обеспечивать идемпотентность вызовов с побочными эффектами (например, используя стабильный ключ идемпотентности).
 
 ---
 

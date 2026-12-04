@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.6--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.7--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -150,9 +150,8 @@ tools:                                                      # tools.tool_schema(
         path: {type: string, description: Path to the file}
         content: {type: string, description: The full content to write}
       required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # 已执行的调用，供编辑器侧去重
-tool_result_cache:                          # memoized results, keyed by tool_use_id
-  call_00: "85 passed in 0.21s"
+processed_tool_use_ids: [call_00, call_01]   # 已执行的调用 ID，供编辑器侧去重
+tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
 retry: false                                  # 因等待超时而重新下发时为 true
 ```
 
@@ -178,11 +177,13 @@ calls:
   - id: call_123
     name: bash_exec
     params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: []
-tool_result_cache:
-  call_00: "85 passed in 0.21s"
+processed_tool_use_ids: [call_00, call_01]   # ledger 中保留较早已执行的调用
+tool_result_cache: {}
+tool_execution_cache: {}
 retry: false
 ```
+
+`processed_tool_use_ids` 会继续携带较早已执行的调用 ID。不过，`tool_calls` 中的两个缓存只保留当前 `calls[]` 所含 ID 的条目：新的 `call_123` 尚未缓存，因此首次发送时两个缓存都为空。结果被可靠持久化后，若同一过期请求再次下发，`call_123` 可能同时出现在两个缓存中；此时宿主必须重放结果，而不能再次执行副作用。`llm_generate` 请求只携带空的 `tool_result_cache`，且不包含 `tool_execution_cache`。
 
 **宿主应返回的响应：**
 
@@ -191,6 +192,8 @@ results:
   - tool_use_id: call_123
     content: "59 passed in 0.14s"
 ```
+
+工具结果还可以携带执行元数据：`executed: false`、`blocked: true`、`synthetic: true`，或 `status: blocked|refused|denied` 表示宿主没有实际分派该命令。这些字段必须与 `content` 分开：拒绝文本仍会传给模型，但不会被计为已执行的命令或验证。不要根据输出文本前缀判断拒绝，因为真实命令也可能打印相同文本。为保持向后兼容，缺少这些字段时仍默认视为已执行；因此宿主在未运行工具而自行生成拒绝结果时，应明确设置 `executed: false`。实际运行后返回错误的命令仍算已执行。
 
 #### 运行状态契约 —— `jinx_run_state.yaml`
 
@@ -918,11 +921,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # 重放已记忆化的结果，而不是重复产生副作用。仅有调用 ID 并不够：
         # 缓存中保存的是该调用实际返回的内容。
         cache = request.get("tool_result_cache") or {}
-        done: List[Dict[str, str]] = []
+        execution_cache = request.get("tool_execution_cache") or {}
+        done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                done.append({"tool_use_id": cid, "content": cache[cid]})
+                result = {"tool_use_id": cid, "content": cache[cid]}
+                if execution_cache.get(cid) is False:
+                    result["executed"] = False
+                done.append(result)
                 continue
             done.append({
                 "tool_use_id": cid,
@@ -974,11 +981,13 @@ if __name__ == "__main__":
 | `type` | 从请求中读取 | 写入响应 |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
-| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` |
+| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` 及可选执行元数据（`executed`、`blocked`、`synthetic`、`status`） |
 
-两种请求类型都带有 `tool_result_cache`，即 `tool_use_id` 到该调用实际返回结果的映射。运行器会记录收到的每一个结果并持久化该映射（上限为 `JINX_TOOL_RESULT_CACHE_CAP`，默认 **64**，超出时淘汰最旧的条目），因此后续请求 —— 包括等待超时后以 `retry: true` 重新下发的请求 —— 都可以直接从记忆中作答。
+两种请求类型都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项；否则合成拒绝结果可能被误认为已执行的命令。
 
 这正是 `processed_tool_use_ids` 得以成立的原因。ID 列表只能告诉宿主某个调用*已经*执行过，却无法告诉它*返回了什么*，于是唯一安全的做法是跳过该调用并丢弃其输出 —— 连模型需要的结果也一并丢失。有了缓存，宿主可以在同一个 `tool_use_id` 下原样重放已保存的内容，副作用不会重复发生。因此宿主应优先检查 `tool_result_cache`，仅在缓存不可用时才回退到 `processed_tool_use_ids`，因为同一个调用之后可能以不同参数被重新请求。
+
+**崩溃窗口：** 只有在宿主已持久化保存结果后，上述保证才成立。如果宿主执行了有副作用的调用，却在保存结果前崩溃，JINX 就没有可供重放的缓存项，重试时可能再次执行该调用。宿主应在确认整个批次之前先持久化记录每个结果，或确保有副作用的工具调用具备幂等性（例如使用稳定的幂等键）。
 
 ---
 

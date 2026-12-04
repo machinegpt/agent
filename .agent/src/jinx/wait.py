@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import mail
+from . import mail, prompts
 
 KINDS = ("any", "tell", "ask", "reply")
 
@@ -29,7 +29,7 @@ def _target_session(office: mail.Office, explicit: Optional[str]) -> mail.Sessio
     active = [s for s in office.session_ids() if office.alive(s)]
     if len(active) == 1:
         return office.session(active[0])
-    raise ValueError("name the session: --session <id>; candidates: " + (", ".join(active) or "none"))
+    raise ValueError(prompts.WAIT_SESSION_REQUIRED.format(candidates=(", ".join(active) or "none")))
 
 
 def _awaiting_ids(session: mail.Session) -> Set[str]:
@@ -170,12 +170,12 @@ def _remind(session: mail.Session, office: mail.Office, ids: Iterable[str]) -> L
         targets = [t for t in (info.get("to") or []) if isinstance(t, str) and office.alive(t)]
         if not targets:
             continue
-        session.send(targets, "tell", f"REMINDER: awaiting reply to {mid}", re=mid, body={
+        session.send(targets, "tell", prompts.MAIL_REMINDER_SUMMARY.format(mid=mid), re=mid, body={
             "STATUS": "waiting",
             "DONE": f"Asked {mid}: {str(info.get('summary', ''))[:120]}",
-            "NOW": "Continuing other work without blocking",
-            "BLOCKED": "No reply yet",
-            "NEXT": f"Reply to {mid} with compact STATUS/DONE/NOW/BLOCKED/NEXT/FILES/EVIDENCE or RESOLVED.",
+            "NOW": prompts.MAIL_REMINDER_NOW,
+            "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
+            "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
             "FILES": "none",
             "EVIDENCE": f"awaiting since {since}, reminders={reminders}",
         })
@@ -225,7 +225,7 @@ def _text(result: Dict[str, Any]) -> str:
         for item in result["closed"]:
             lines.append(f"[JINX_TERMINAL] id={item['id']} to={','.join(item['to'])} outcome={item['outcome']} "
                          f"summary={item['summary']}")
-        lines.append("A terminal close records no reply; it is not an approval.")
+        lines.append(prompts.WAIT_TERMINAL_CLOSE_NOTE)
         if result.get("reminded"):
             lines.append("reminded: " + ", ".join(result["reminded"]))
         return "\n".join(lines)
@@ -261,9 +261,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.set_defaults(ack=False)
     args, _ = ap.parse_known_args(list(argv))
     if not args.wait_mode:
-        print("[JINX_REFUSED] use --wait [--session SID] [--for MSGID] [--from SID] "
-              "[--kind any|tell|ask|reply] [--timeout SEC|0=forever] [--poll SEC] [--ack] [--remind] "
-              "[--close-finished]")
+        print(prompts.WAIT_USAGE_REFUSAL)
         return 1
 
     timeout = args.timeout if args.timeout is not None else float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0"))
@@ -380,21 +378,20 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         "closed": closed,
         "cleared": cleared,
         "cleared_pending": cleared_pending,
-        "note": "timeout is not terminal; ask remains tracked/escalated unless explicitly terminalized" if (not found and not closed) else "",
+        "note": prompts.WAIT_TIMEOUT_NOTE if (not found and not closed) else "",
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(_text(result))
         if cleared_pending:
-            print("[JINX_WAIT_UNCLEARED] the reply matched but the ask is still recorded as awaiting "
-                  "(another call holds the session lock); run `--wait --for <id>` again before relying on it.")
+            print(prompts.WAIT_UNCLEARED_NOTE)
         if escalated and not closed:
             print("[JINX_WAIT_ESCALATED] " + ", ".join(
                 f"{e['id']}->{{{','.join(e['alive']) or 'none'}}} reminders={e['reminders']} pending_host={str(e['pending_host']).lower()}"
                 for e in escalated
             ))
-            print("No silent no-answer: ask remains tracked; continue other work and retry --wait or --close-finished when targets are dead.")
+            print(prompts.WAIT_ESCALATED_NOTE)
     if closed:
         return 3
     if cleared_pending:
