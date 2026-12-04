@@ -561,6 +561,8 @@ SPLIT_PLAN_MAPPING: str = "split plan must be a mapping"
 SPLIT_PLAN_VERSION: str = "unsupported split plan version: {version!r}"
 SPLIT_MAX_WORKERS_INTEGER: str = "max_workers must be an integer"
 SPLIT_MAX_WORKERS_RANGE: str = "max_workers must be between 1 and {maximum}"
+SPLIT_MAX_ATTEMPTS_INTEGER: str = "max_attempts must be an integer"
+SPLIT_MAX_ATTEMPTS_RANGE: str = "max_attempts must be between 1 and {maximum}"
 SPLIT_TASK_COUNT: str = "tasks must contain between 2 and {maximum} items"
 SPLIT_TASK_MAPPING: str = "task {number} must be a mapping"
 SPLIT_TASK_ID: str = "task {number} has an invalid id"
@@ -666,6 +668,10 @@ SPLIT_TASK_LABEL: str = "Split task {task_id}: {description}"
 SPLIT_CONTEXT_FACT: str = "Task context: {context}"
 SPLIT_ACCEPTANCE_FACT: str = "Acceptance criterion: {criterion}"
 SPLIT_PERMITTED_FILES_FACT: str = "Permitted write files: {files}"
+SPLIT_RETRY_CONTEXT_FACT: str = (
+    "Previous worker attempt {attempt} did not complete: {context}. Inspect the current files and continue safely; "
+    "do not assume that the previous attempt made no changes."
+)
 SESSION_CLOSED: str = (
     "session {session} is closed ({ended}), so there is nothing to resume. "
     "`{command} --peek {session}` shows what it did; start a new session with a task."
@@ -1406,7 +1412,8 @@ def assemble_notes(header: str, parts: List[str], max_chars: int) -> str:
 SPLIT_GUIDANCE = """For a substantial task with at least two independent work units, you may add a validated plan under protocol.split in the state block:
   split:
     version: 1
-    max_workers: 2
+    max_workers: 8
+    max_attempts: 2
     tasks:
       - id: api
         description: Implement the API behavior
@@ -1419,7 +1426,9 @@ SPLIT_GUIDANCE = """For a substantial task with at least two independent work un
         acceptance: [Documentation matches the implementation]
         depends_on: []
         files: [README.md]
-Use 2-32 tasks, explicit project-relative files, and dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning. Do not treat a spawned worker or a written request as completed: keep driving each worker until it exits, and surface its exact resume command if host drive is interrupted."""
+  scope:
+    children: 8
+Use 2-32 tasks and up to 32 workers when there are that many genuinely independent work units; the split plan automatically reserves enough child-session capacity. Use max_attempts: 1-3 (default 2) for bounded retries after failed or lost workers. Prefer a smaller worker count when tasks share interfaces, the host has limited model/API capacity, or extra workers would mostly wait. Give every task explicit project-relative owned files, and use dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning. Do not treat a spawned worker or a written request as completed: keep driving each worker until it exits, and surface its exact resume command if host drive is interrupted."""
 
 
 def construct_round_prompt(

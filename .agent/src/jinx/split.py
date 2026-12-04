@@ -19,7 +19,10 @@ from . import mail, prompts
 
 PROTOCOL_VERSION = 1
 MAX_TASKS = 32
-MAX_WORKERS = 8
+MAX_WORKERS = 32
+DEFAULT_MAX_WORKERS = 4
+MAX_ATTEMPTS = 3
+DEFAULT_MAX_ATTEMPTS = 2
 MAX_CRITERIA = 20
 MAX_TEXT = 8_000
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -70,20 +73,25 @@ def _path(value: Any) -> str:
 def validate_plan(raw: Any) -> Dict[str, Any]:
     """Validate and normalize a complete split plan before any task is created.
 
-    Plan shape: {version: 1, max_workers: 1..8, tasks: [{id, description,
-    acceptance: [str], depends_on: [id], files: [project-relative path],
-    context?: str}]}.
+    Plan shape: {version: 1, max_workers: 1..32, max_attempts: 1..3,
+    tasks: [{id, description, acceptance: [str], depends_on: [id],
+    files: [project-relative path], context?: str}]}.
     """
     if not isinstance(raw, Mapping):
         raise SplitError(prompts.SPLIT_PLAN_MAPPING)
     version = raw.get("version", PROTOCOL_VERSION)
     if version != PROTOCOL_VERSION or isinstance(version, bool):
         raise SplitError(prompts.SPLIT_PLAN_VERSION.format(version=version))
-    max_workers = raw.get("max_workers", min(MAX_WORKERS, 4))
+    max_workers = raw.get("max_workers", DEFAULT_MAX_WORKERS)
     if isinstance(max_workers, bool) or not isinstance(max_workers, int):
         raise SplitError(prompts.SPLIT_MAX_WORKERS_INTEGER)
     if not 1 <= max_workers <= MAX_WORKERS:
         raise SplitError(prompts.SPLIT_MAX_WORKERS_RANGE.format(maximum=MAX_WORKERS))
+    max_attempts = raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+        raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_INTEGER)
+    if not 1 <= max_attempts <= MAX_ATTEMPTS:
+        raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_RANGE.format(maximum=MAX_ATTEMPTS))
     tasks_raw = raw.get("tasks")
     if not isinstance(tasks_raw, list) or not 2 <= len(tasks_raw) <= MAX_TASKS:
         raise SplitError(prompts.SPLIT_TASK_COUNT.format(maximum=MAX_TASKS))
@@ -173,13 +181,93 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
                     left_id=left_id, right_id=right_id, path=path
                 ))
 
-    return {"version": PROTOCOL_VERSION, "max_workers": max_workers, "tasks": tasks}
+    return {
+        "version": PROTOCOL_VERSION,
+        "max_workers": max_workers,
+        "max_attempts": max_attempts,
+        "tasks": tasks,
+    }
 
 
 def ready_tasks(plan: Mapping[str, Any], completed: Sequence[str]) -> List[Dict[str, Any]]:
     """Return tasks whose dependencies are complete, in plan order."""
     done = set(completed)
     return [task for task in plan["tasks"] if set(task["depends_on"]) <= done]
+
+
+def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Prioritize ready tasks on the longest remaining dependency chain.
+
+    Starting a task that unlocks a long chain earlier reduces idle time in later
+    waves. Ties retain the author's original plan order for deterministic runs.
+    """
+    tasks = list(plan.get("tasks") or [])
+    dependents: Dict[str, List[str]] = {str(task["id"]): [] for task in tasks}
+    for task in tasks:
+        for dependency in task.get("depends_on") or []:
+            if dependency in dependents:
+                dependents[dependency].append(str(task["id"]))
+
+    memo: Dict[str, int] = {}
+
+    def remaining(task_id: str) -> int:
+        if task_id not in memo:
+            memo[task_id] = 1 + max((remaining(child) for child in dependents[task_id]), default=0)
+        return memo[task_id]
+
+    positions = {str(task["id"]): index for index, task in enumerate(tasks)}
+    return sorted(
+        candidates,
+        key=lambda task: (-remaining(str(task["id"])), positions.get(str(task["id"]), len(positions))),
+    )
+
+
+def _attempt_budget(plan: Mapping[str, Any]) -> int:
+    """Return a safe retry budget; legacy or malformed queues retain one-shot behavior."""
+    value = plan.get("max_attempts", 1)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_ATTEMPTS:
+        return 1
+    return value
+
+
+def _attempt_count(item: Mapping[str, Any]) -> int:
+    """Read an attempt counter without letting a damaged queue break recovery."""
+    value = item.get("attempts", 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _mark_failed(item: Dict[str, Any], result: str, max_attempts: int) -> str:
+    """Retry a failed attempt while budget remains; otherwise make it terminal."""
+    message = str(result or "worker did not complete the task")[:MAX_TEXT]
+    now = time.time()
+    if _attempt_count(item) < max_attempts:
+        item.update(
+            status="pending", worker="", started_at=None, finished_at=None,
+            result="", last_error=message,
+        )
+        return "pending"
+    item.update(status="failed", result=message, last_error=message, finished_at=now)
+    return "failed"
+
+
+def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
+    """Requeue abandoned workers, or fail tasks whose retry budget is exhausted."""
+    tasks = state.get("tasks")
+    plan = state.get("plan")
+    if not isinstance(tasks, dict) or not isinstance(plan, dict):
+        raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
+    max_attempts = _attempt_budget(plan)
+    changed = False
+    for task_id, item in tasks.items():
+        if not isinstance(item, dict) or item.get("status") != "running":
+            continue
+        old_sid = str(item.get("worker") or "")
+        card = office.card(old_sid) if old_sid else {}
+        if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
+            reason = f"Worker session {old_sid or '(unknown)'} stopped before task completion."
+            _mark_failed(item, reason, max_attempts)
+            changed = True
+    return changed
 
 
 def _queue_path(office: mail.Office, parent_sid: str) -> Path:
@@ -232,8 +320,16 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
     with _locked(office, parent.sid, parent) as path:
         existing = _load(path) if path.exists() else {}
         if existing:
-            if existing.get("plan") == plan:
+            previous = existing.get("plan")
+            if previous == plan:
                 return existing
+            # Protocol v1 queues written before max_attempts was introduced
+            # remain resumable and keep their original one-shot failure policy.
+            if isinstance(previous, dict) and "max_attempts" not in previous:
+                comparable = dict(plan)
+                comparable.pop("max_attempts", None)
+                if previous == comparable:
+                    return existing
             raise SplitError(prompts.SPLIT_PARENT_PLAN_EXISTS)
         now = time.time()
         state = {
@@ -295,6 +391,7 @@ def _assignment(plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any]) 
         "depends_on": list(task["depends_on"]),
         "files": list(task["files"]),
         "attempt": int(item.get("attempts", 0)),
+        "retry_context": str(item.get("last_error") or "")[:MAX_TEXT],
     }
 
 
@@ -318,22 +415,23 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 return assignment
 
         # Reclaim work only after its session lease has expired or the session closed.
-        for item in tasks.values():
-            if item.get("status") != "running":
-                continue
-            old_sid = item.get("worker")
-            card = office.card(str(old_sid)) if old_sid else {}
-            if not old_sid or card.get("state") == "done" or not office.alive(str(old_sid), card):
-                item.update(status="pending", worker="", started_at=None)
-
+        _recover_lost_workers(office, state)
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        if len(running) >= int(plan.get("max_workers", 1)):
+        max_workers = plan.get("max_workers", 1)
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            max_workers = 1
+        if len(running) >= min(max_workers, MAX_WORKERS):
             _refresh_status(state)
             _save(office, path, state)
             return None
 
         by_id = {task["id"]: task for task in plan["tasks"]}
-        for task in plan["tasks"]:
+        pending_ready = [
+            task for task in plan["tasks"]
+            if tasks[task["id"]].get("status") == "pending"
+            and all(tasks[dep].get("status") == "completed" for dep in task["depends_on"])
+        ]
+        for task in _critical_first(plan, pending_ready):
             item = tasks[task["id"]]
             if item.get("status") != "pending":
                 continue
@@ -343,8 +441,9 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             if any(files & set(by_id[other_id]["files"])
                    for other_id, other in tasks.items() if other.get("status") == "running"):
                 continue
+            previous_attempts = _attempt_count(item)
             item.update(
-                status="running", worker=worker.sid, attempts=int(item.get("attempts", 0)) + 1,
+                status="running", worker=worker.sid, attempts=previous_attempts + 1,
                 started_at=time.time(),
             )
             _refresh_status(state)
@@ -354,7 +453,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 worker.beat(split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
                             split_assignment=assignment)
             except (OSError, mail.MailError) as exc:
-                item.update(status="pending", worker="", started_at=None)
+                item.update(status="pending", worker="", attempts=previous_attempts, started_at=None)
                 _refresh_status(state)
                 _save(office, path, state)
                 raise SplitError(prompts.SPLIT_ASSIGNMENT_SAVE_FAILED.format(error=exc)) from None
@@ -374,22 +473,27 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
         if not isinstance(tasks, dict) or task_id not in tasks:
             raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=task_id))
         item = tasks[task_id]
-        if item.get("status") == ("failed" if failed else "completed") and item.get("worker") == worker.sid:
+        if item.get("status") in ("failed", "completed") and item.get("worker") == worker.sid:
             return str(item["status"])
         if item.get("status") != "running" or item.get("worker") != worker.sid:
             raise SplitError(prompts.SPLIT_NOT_TASK_OWNER.format(session_id=worker.sid, task_id=task_id))
-        item.update(
-            status="failed" if failed else "completed",
-            result=str(result or "")[:MAX_TEXT],
-            finished_at=time.time(),
-        )
+        if failed:
+            plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+            max_attempts = _attempt_budget(plan)
+            outcome = _mark_failed(item, str(result or ""), max_attempts)
+        else:
+            item.update(
+                status="completed", result=str(result or "")[:MAX_TEXT],
+                last_error="", finished_at=time.time(),
+            )
+            outcome = "completed"
         _refresh_status(state)
         _save(office, path, state)
         try:
             worker.beat(split_team=None, split_task=None, split_files=None, split_assignment=None)
         except (OSError, mail.MailError):
             pass
-        return str(item["status"])
+        return outcome
 
 
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
@@ -420,13 +524,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         if not isinstance(plan, dict) or not isinstance(tasks, dict):
             raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
 
-        for item in tasks.values():
-            if item.get("status") != "running":
-                continue
-            old_sid = str(item.get("worker") or "")
-            card = office.card(old_sid) if old_sid else {}
-            if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
-                item.update(status="pending", worker="", started_at=None)
+        _recover_lost_workers(office, state)
         _refresh_status(state)
         _save(office, path, state)
 
@@ -436,7 +534,10 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         ready = [task for task in ready_tasks(plan, completed)
                  if tasks.get(task["id"], {}).get("status") == "pending"]
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        slots = max(0, int(plan.get("max_workers", 1)) - len(running))
+        max_workers = plan.get("max_workers", 1)
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            max_workers = 1
+        slots = max(0, min(max_workers, MAX_WORKERS) - len(running))
         workers = min(slots, len(ready))
         if not force and not workers and not running:
             return None

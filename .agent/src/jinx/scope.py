@@ -89,7 +89,7 @@ DEFAULT_MAX_CHILDREN = _env_limit("JINX_MAX_CHILDREN", 4)   # open runs that one
 DEFAULT_MAX_SESSIONS = _env_limit("JINX_MAX_SESSIONS", 12)  # open sessions in one project; 0 = unlimited
 SESSIONS_PER_CHILD = 3         # ... which grows with the room a run was given for its children: three sessions for each
 CEILING = {
-    "children": max(8, DEFAULT_MAX_CHILDREN) if DEFAULT_MAX_CHILDREN else 10**9,
+    "children": max(32, DEFAULT_MAX_CHILDREN) if DEFAULT_MAX_CHILDREN else 10**9,
     "depth": max(5, DEFAULT_MAX_DEPTH) if DEFAULT_MAX_DEPTH else 10**9,
 }    # the most that can be asked for; env raises the ceiling with the default
 EXIT_HOLDS = 1                 # rounds in which a run that is ready to end waits for its open children

@@ -1054,6 +1054,11 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
             facts.append(prompts.SPLIT_CONTEXT_FACT.format(context=context))
         facts.extend(prompts.SPLIT_ACCEPTANCE_FACT.format(criterion=item) for item in acceptance if isinstance(item, str))
         facts.append(prompts.SPLIT_PERMITTED_FILES_FACT.format(files=", ".join(str(path) for path in files) or "(none)"))
+        retry_context = str(assignment.get("retry_context") or "").strip()
+        if retry_context:
+            facts.append(prompts.SPLIT_RETRY_CONTEXT_FACT.format(
+                attempt=max(1, int(assignment.get("attempt", 1)) - 1), context=retry_context
+            ))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
     jinx["state"].update({

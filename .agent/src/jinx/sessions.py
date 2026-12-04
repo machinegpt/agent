@@ -527,6 +527,18 @@ def declare_scope(ctx: Context, protocol: Any) -> None:
         if not isinstance(protocol, dict) or "scope" not in protocol:
             return
         sized = scope.sized(protocol)
+        # A persisted split plan owns its concurrency contract. Do not let a
+        # smaller scope.children value silently prevent its workers from starting.
+        try:
+            queued = split.read_plan(ctx.office, ctx.sid)
+            queued_plan = queued.get("plan") if isinstance(queued, dict) else None
+            if queued.get("status") == "active" and isinstance(queued_plan, dict):
+                workers = int(queued_plan.get("max_workers", 1))
+                sized["children"] = max(
+                    sized.get("children", scope.children_allowed(ctx.session.card())), workers
+                )
+        except (OSError, ValueError, mail.MailError, split.SplitError):
+            pass
         if sized != (ctx.session.card().get("limits") or {}):
             ctx.session.beat(limits=sized)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
@@ -1235,7 +1247,14 @@ def _prepare_split_plan(ctx: Context) -> None:
         protocol = raw_state.get("protocol") if isinstance(raw_state, dict) else None
         raw_plan = protocol.get("split") if isinstance(protocol, dict) else None
         if raw_plan is not None:
-            split.create_plan(ctx.office, ctx.session, raw_plan)
+            plan = split.validate_plan(raw_plan)
+            split.create_plan(ctx.office, ctx.session, plan)
+            # Reserve enough child-session slots for the requested worker wave.
+            # An explicitly unlimited environment default already has sufficient room.
+            card = ctx.session.card()
+            current_children = scope.children_allowed(card)
+            if current_children < plan["max_workers"]:
+                ctx.session.beat(limits={"children": plan["max_workers"]})
     except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as e:
         note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % e
         if note not in ctx.pending_notes:
