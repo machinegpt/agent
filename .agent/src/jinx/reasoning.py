@@ -311,7 +311,12 @@ def approaches_similar(one: Any, other: Any) -> bool:
     right = _approach_text(other)
     if not left or not right:
         return bool(left) and left == right
-    sequence = difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
+    # SequenceMatcher is not symmetric; take the same conservative minimum
+    # as the runner so strategy clusters never depend on score-history order.
+    sequence = min(
+        difflib.SequenceMatcher(None, left, right, autojunk=False).ratio(),
+        difflib.SequenceMatcher(None, right, left, autojunk=False).ratio(),
+    )
     left_tokens, right_tokens = set(left.split()), set(right.split())
     union = left_tokens | right_tokens
     jaccard = len(left_tokens & right_tokens) / len(union) if union else 0.0
@@ -810,6 +815,9 @@ def render_skill_ladder(state_dump: str, rnd: int) -> str:
 def exit_blockers(
     scores: List[Any], min_rounds: int, rnd: int,
     last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> List[str]:
     """Every condition runner.check_exit applies, phrased as what is missing.
 
@@ -830,13 +838,18 @@ def exit_blockers(
     blockers: List[str] = []
     if rnd < min_rounds:
         blockers.append(text.exit_blocker_min_rounds(min_rounds, rnd))
+    if confirmation_pending:
+        blockers.append(text.exit_blocker_confirmation_pending(
+            confirmation_failed_round, confirmation_pass_round,
+        ))
     if not scores or len(scores) < 2:
         blockers.append(text.exit_blocker_evidence(len(scores or [])))
     if scores:
         if not _val(scores[-1], "all_pass", False):
             blockers.append(text.exit_blocker_not_all_pass())
         elif (
-            last_round_had_command is False and len(scores) >= 2
+            not confirmation_pending and last_round_had_command is False
+            and len(scores) >= 2
             and not bool(_val(scores[-2], "all_pass", False))
         ):
             blockers.append(text.exit_blocker_confirmation_command())
@@ -856,6 +869,9 @@ def exit_blockers(
 def render_exit_note(
     scores: List[Any], state: Dict[str, Any], min_rounds: int, rnd: int,
     last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> str:
     """Says why a run that looks finished will not be allowed to stop.
 
@@ -865,7 +881,10 @@ def render_exit_note(
     looks_done = bool(scores) and bool(_val(scores[-1], "all_pass", False))
     if not (looks_done or bool(state.get("exit_ready"))):
         return ""
-    blockers = exit_blockers(scores, min_rounds, rnd, last_round_had_command)
+    blockers = exit_blockers(
+        scores, min_rounds, rnd, last_round_had_command,
+        confirmation_pending, confirmation_failed_round, confirmation_pass_round,
+    )
     text = _prompts()
     if text is None or not blockers:
         return ""
@@ -1393,6 +1412,9 @@ def _similarity_probe() -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
         (g(["a", "b", "c", "d"]), g(["x", "y", "z", "w"])),
         ({"approach": "same name"}, {"approach": "same name"}),
         ({"approach": "one"}, {"approach": "two"}),
+        # SequenceMatcher used to put this pair on opposite sides of the
+        # threshold when its arguments were swapped.
+        ({"approach": "check parser tide"}, {"approach": "check parser diet"}),
         # One-sided containment must not merge a genuinely expanded method.
         ({"approach": "inspect parser"},
          {"approach": "inspect parser then replace it with a streaming parser"}),
@@ -1405,6 +1427,9 @@ def _similarity_probe() -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
 def _compare_exit(
     check_exit: Any, scores: List[Any], min_rounds: int, rnd: int,
     last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> bool:
     """True when the protected exit rule and the advisory mirror still agree.
 
@@ -1415,10 +1440,12 @@ def _compare_exit(
     """
     try:
         allowed = bool(check_exit(
-            scores, min_rounds, rnd, last_round_had_command=last_round_had_command
+            scores, min_rounds, rnd, last_round_had_command=last_round_had_command,
+            confirmation_pending=confirmation_pending,
         ))
         mirrored = not bool(exit_blockers(
-            scores, min_rounds, rnd, last_round_had_command
+            scores, min_rounds, rnd, last_round_had_command,
+            confirmation_pending, confirmation_failed_round, confirmation_pass_round,
         ))
     except Exception:
         return False
@@ -1426,9 +1453,18 @@ def _compare_exit(
 
 
 def _compare_similarity(similar: Any, left: Any, right: Any) -> bool:
-    """True when both similarity implementations return the same verdict."""
+    """True when both implementations agree and are order-independent."""
     try:
-        return bool(similar(left, right)) is approaches_similar(left, right)
+        forward = bool(similar(left, right))
+        reverse = bool(similar(right, left))
+        expected_forward = approaches_similar(left, right)
+        expected_reverse = approaches_similar(right, left)
+        return (
+            forward is expected_forward
+            and reverse is expected_reverse
+            and forward is reverse
+            and expected_forward is expected_reverse
+        )
     except Exception:
         return False
 
@@ -1449,6 +1485,14 @@ def _table_status(runner_mod: Any) -> Dict[str, bool]:
                 if not _compare_exit(check_exit, probe, p_min, p_rnd, had_command):
                     status["exit"] = False
                     break
+        if status["exit"]:
+            probe, p_min, p_rnd, _had_command = _confirmation_probe()[0]
+            if not _compare_exit(
+                check_exit, probe, p_min, p_rnd, last_round_had_command=True,
+                confirmation_pending=True, confirmation_failed_round=1,
+                confirmation_pass_round=2,
+            ):
+                status["exit"] = False
     similar = getattr(runner_mod, "_are_approaches_similar", None)
     if not callable(similar):
         status["similarity"] = False
@@ -1461,7 +1505,10 @@ def _table_status(runner_mod: Any) -> Dict[str, bool]:
 
 
 def _history_status(
-    runner_mod: Any, scores: List[Any], min_rounds: int, rnd: int
+    runner_mod: Any, scores: List[Any], min_rounds: int, rnd: int,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> Dict[str, bool]:
     """Mirror agreement on the score history that actually exists.
 
@@ -1479,7 +1526,12 @@ def _history_status(
     check_exit = getattr(runner_mod, "check_exit", None)
     if not callable(check_exit):
         status["exit"] = False
-    elif not _compare_exit(check_exit, scores, min_rounds, rnd):
+    elif not _compare_exit(
+        check_exit, scores, min_rounds, rnd,
+        confirmation_pending=confirmation_pending,
+        confirmation_failed_round=confirmation_failed_round,
+        confirmation_pass_round=confirmation_pass_round,
+    ):
         status["exit"] = False
 
     similar = getattr(runner_mod, "_are_approaches_similar", None)
@@ -1499,7 +1551,12 @@ def _history_status(
     return status
 
 
-def _mirror_status(scores: List[Any], min_rounds: int, rnd: int) -> Dict[str, bool]:
+def _mirror_status(
+    scores: List[Any], min_rounds: int, rnd: int,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
+) -> Dict[str, bool]:
     """Whether each advisory mirror still agrees with the brake logic it mirrors.
 
     A mirror is only as good as the last time somebody compared it, and the only
@@ -1514,7 +1571,10 @@ def _mirror_status(scores: List[Any], min_rounds: int, rnd: int) -> Dict[str, bo
     if runner_mod is None:
         return {"exit": True, "similarity": True}
     table = _table_status(runner_mod)
-    history = _history_status(runner_mod, scores or [], min_rounds, rnd)
+    history = _history_status(
+        runner_mod, scores or [], min_rounds, rnd, confirmation_pending,
+        confirmation_failed_round, confirmation_pass_round,
+    )
     return {key: table[key] and history[key] for key in table}
 
 
@@ -1533,6 +1593,9 @@ def render_notes(
     state_dump: str, header: str, min_rounds: int = 0, rnd: int = 0,
     max_chars: int = MAX_NOTE_CHARS,
     last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> str:
     """The bounded reasoning-note block, or '' when there is nothing to say.
 
@@ -1551,11 +1614,15 @@ def render_notes(
     text = _prompts()
     if text is None:
         return ""
-    status = _mirror_status(scores, min_rounds, rnd)
+    status = _mirror_status(
+        scores, min_rounds, rnd, confirmation_pending,
+        confirmation_failed_round, confirmation_pass_round,
+    )
     parts = (
         render_mirror_note(status),
         render_exit_note(
-            scores, state, min_rounds, rnd, last_round_had_command
+            scores, state, min_rounds, rnd, last_round_had_command,
+            confirmation_pending, confirmation_failed_round, confirmation_pass_round,
         ) if status["exit"] else "",
         render_confirm_note(scores),
         render_score_contradiction_note(scores),

@@ -151,8 +151,7 @@ tools:                                                      # tools.tool_schema(
         content: {type: string, description: The full content to write}
       required: [path, content]
 processed_tool_use_ids: [call_00, call_01]   # already-executed calls, for editor-side dedupe
-tool_result_cache:                          # memoized results, keyed by tool_use_id
-  call_00: "85 passed in 0.21s"
+tool_result_cache: {}                        # llm_generate does not dispatch/replay tool results
 retry: false                                  # true when reissued after a stale wait
 ```
 
@@ -178,13 +177,13 @@ calls:
   - id: call_123
     name: bash_exec
     params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: []
-tool_result_cache:
-  call_00: "85 passed in 0.21s"
-tool_execution_cache:
-  call_00: true
+processed_tool_use_ids: [call_00, call_01]   # earlier executed calls remain in the run ledger
+tool_result_cache: {}
+tool_execution_cache: {}
 retry: false
 ```
+
+`processed_tool_use_ids` is carried forward for host-side deduplication. The result and execution caches in a `tool_calls` request are filtered to the IDs in that request's `calls[]`, so the new `call_123` has empty caches on its first dispatch even though earlier IDs remain processed. After its result is durably recorded, a stale retry of the same request can carry `call_123` in both caches; the host must replay that result instead of running the side effect again. `llm_generate` requests carry an empty `tool_result_cache` and do not include `tool_execution_cache`.
 
 **Expected host response:**
 
@@ -1000,6 +999,8 @@ if __name__ == "__main__":
 Both request types carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. Hosts replaying a cached result must copy `executed: false` from `tool_execution_cache` into that result; otherwise a synthetic refusal could be mistaken for an executed command.
 
 This is what makes `processed_tool_use_ids` sufficient. The id list alone tells the host *that* a call already ran but not *what it returned*, so the only safe response was to skip the call and drop its output — losing the result the model needed. With the cache the host can replay the exact stored content under the same `tool_use_id` and the side effect is not repeated. Hosts should therefore check `tool_result_cache` first and fall back to `processed_tool_use_ids` only if a cache is unavailable, since a call may legitimately be re-requested later with a different parameter set.
+
+**Crash window:** this guarantee starts only after the host has durably saved the result. If it executes a side-effecting call and crashes before persisting that result, JINX has no cache entry to replay and a retry may execute the call again. Hosts should durably journal each result before acknowledging the batch, or make side-effecting tools idempotent (for example, with a stable idempotency key).
 
 ---
 

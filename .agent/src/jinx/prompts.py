@@ -1030,6 +1030,16 @@ def exit_blocker_confirmation_command() -> str:
     )
 
 
+def exit_blocker_confirmation_pending(failed_round: int, pass_round: int) -> str:
+    """A pending pass has not yet been verified after the last file edit."""
+    return (
+        "the pass in round %d follows failed round %d and is still provisional: "
+        "after the last file write, run a fresh relevant command/check in a later "
+        "round and record its actual result"
+        % (pass_round, failed_round)
+    )
+
+
 def exit_blocker_rung_open(rung: str) -> str:
     return (
         "the skill ladder is open (latest rung '%s'): a round whose fresh check of every phrase of"
@@ -1417,6 +1427,9 @@ def construct_round_prompt(
     lessons_text: str = "", adaptive: Optional[Dict[str, Any]] = None,
     split_capable: bool = False,
     last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+    confirmation_failed_round: int = 0,
+    confirmation_pass_round: int = 0,
 ) -> str:
     """Constructs the structured user prompt for a specific execution round in the cognitive loop.
 
@@ -1479,6 +1492,9 @@ def construct_round_prompt(
     notes = reasoning.render_notes(
         state_dump, REASONING_NOTES_HEADER, min_rounds=min_rounds, rnd=rnd,
         last_round_had_command=last_round_had_command,
+        confirmation_pending=confirmation_pending,
+        confirmation_failed_round=confirmation_failed_round,
+        confirmation_pass_round=confirmation_pass_round,
     )
     if notes:
         sections.append(notes)

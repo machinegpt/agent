@@ -397,7 +397,14 @@ def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
     left, right = _approach_text(entry1), _approach_text(entry2)
     if not left or not right:
         return 1.0 if left == right and bool(left) else 0.0
-    sequence = difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
+    # SequenceMatcher can produce different ratios when its arguments are
+    # swapped. Use the conservative minimum of both directions so clustering
+    # is a relation, not an artefact of score-history order. Exact matches
+    # still have a ratio of 1.0 in both directions.
+    sequence = min(
+        difflib.SequenceMatcher(None, left, right, autojunk=False).ratio(),
+        difflib.SequenceMatcher(None, right, left, autojunk=False).ratio(),
+    )
     left_tokens, right_tokens = set(left.split()), set(right.split())
     union = left_tokens | right_tokens
     jaccard = len(left_tokens & right_tokens) / len(union) if union else 0.0
@@ -859,9 +866,15 @@ def _clear_jinx_gate() -> None:
         pass
     _JINX_GATE_TOKEN = None
 def _remove_ipc_files() -> None:
-    """Removes the request, the response, the run state and the verdicts waiting for it, and nothing else."""
-    for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH, *_notice_files()):
-        p.unlink(missing_ok=True)
+    """Remove shared File-IPC files only when this process owns that protocol.
+
+    RPC runs have their own in-memory transport, but may share the same project
+    directory with a live File-IPC run. They must still clear their own gate
+    entry, but must never delete the other process's request/response/run-state.
+    """
+    if _IPC_OWNER:
+        for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH, *_notice_files()):
+            p.unlink(missing_ok=True)
     _clear_jinx_gate()
 
 
@@ -1084,10 +1097,14 @@ def _new_ledger() -> Dict[str, Any]:
         "no_state_streak": 0, "same_state_streak": 0,
         "recoveries": 0, "deadlock_signature": "", "deadlock_reference": "",
         "hard_cap": HARD_CAP, "terminal_cap": FINAL_HARD_CAP,
-        "write_retry_after": {}, "round_checks": 0,
+        "terminal_min_rounds": None,
+        "file_write_count": 0, "confirmed_file_write_count": 0,
+        "shell_write_generation": 0,
+        "write_retry_after": {}, "round_checks": 0, "round_file_writes": 0,
         "last_round_calls": 0, "last_round_checks": 0,
-        "last_round_novel": 0, "last_round_confirming": False,
-        "confirmation_pending_round": 0,
+        "last_round_novel": 0, "last_round_file_writes": 0,
+        "last_round_confirming": False,
+        "confirmation_pending_round": 0, "confirmed_fail_round": 0,
         "recovery_mode": False,
     }
 
@@ -1105,9 +1122,18 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
             "no_state_streak", "same_state_streak", "recoveries", "round_checks",
+            "round_file_writes", "confirmed_fail_round", "file_write_count",
+            "confirmed_file_write_count", "shell_write_generation",
         ):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else 0
+        # A corrupt/future confirmation marker must never waive a later failure.
+        ledger["confirmed_fail_round"] = min(
+            ledger["confirmed_fail_round"], ledger["last_fail"],
+        )
+        ledger["confirmed_file_write_count"] = min(
+            ledger["confirmed_file_write_count"], ledger["file_write_count"],
+        )
         for key in ("declared", "shown"):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else None
@@ -1122,10 +1148,29 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     hard_cap = raw.get("hard_cap") if isinstance(raw, dict) else None
     ledger["hard_cap"] = max(HARD_CAP, hard_cap) if is_count(hard_cap) else HARD_CAP
     min_rounds = run_state.get("min_rounds", DEFAULT_MIN_ROUNDS)
-    terminal_default = _terminal_cap_for(min_rounds) if is_count(min_rounds) else FINAL_HARD_CAP
+    terminal_min = raw.get("terminal_min_rounds") if isinstance(raw, dict) else None
+    if not is_count(terminal_min):
+        # Legacy run states did not retain the sizing value separately. Use the
+        # best available value once, then persist it; never derive a saved cap
+        # from the mutable exit floor on subsequent resumes.
+        terminal_min = min_rounds if is_count(min_rounds) else DEFAULT_MIN_ROUNDS
+    terminal_min = max(2, min(HARD_CAP - 1, terminal_min))
+    ledger["terminal_min_rounds"] = terminal_min
+    terminal_default = _terminal_cap_for(terminal_min)
     terminal_cap = raw.get("terminal_cap") if isinstance(raw, dict) else None
-    ledger["terminal_cap"] = max(terminal_default, terminal_cap) if is_count(terminal_cap) else terminal_default
-    for key in ("last_round_calls", "last_round_checks", "last_round_novel"):
+    # terminal_cap is immutable after the run starts. In particular, do not
+    # enlarge it because min_rounds now includes a later failure/confirmation
+    # floor written by write_llm_request.
+    maximum_terminal_cap = _terminal_cap_for(HARD_CAP - 1)
+    ledger["terminal_cap"] = (
+        terminal_cap
+        if (
+            is_count(terminal_cap)
+            and FINAL_HARD_CAP <= terminal_cap <= maximum_terminal_cap
+        )
+        else terminal_default
+    )
+    for key in ("last_round_calls", "last_round_checks", "last_round_novel", "last_round_file_writes"):
         value = raw.get(key) if isinstance(raw, dict) else None
         ledger[key] = value if is_count(value) and value >= 0 else 0
     last_confirming = raw.get("last_round_confirming") if isinstance(raw, dict) else False
@@ -1265,6 +1310,12 @@ def _record_tool_results(
             # File reads and writes are useful work, but they are not a fresh
             # execution check for a pass that follows a failed score.
             ledger["round_checks"] = ledger.get("round_checks", 0) + 1
+        elif call.get("name") == "file_write":
+            # A check in the same round as a write cannot prove the final file
+            # version: tool batches may be reordered or executed concurrently
+            # by the host. Require a later, write-free round for confirmation.
+            ledger["round_file_writes"] = ledger.get("round_file_writes", 0) + 1
+            ledger["file_write_count"] = ledger.get("file_write_count", 0) + 1
         key = _call_fingerprint(call.get("name"), call.get("params"))
         outcome = _digest(_result_text(result.get("content")))
         previous = seen.pop(key, None)
@@ -1283,6 +1334,27 @@ def _record_tool_results(
     while len(seen) > CALL_LEDGER_CAP:
         seen.pop(next(iter(seen)))
     return repeats
+
+
+def _record_shell_write_generation(ledger: Dict[str, Any], generation: Any) -> int:
+    """Fold observed shell mutations into the confirmation write watermark once.
+
+    The generation is stored in the session's round.yaml and this watermark is
+    stored in run_state. If the host crashes between the two writes, replay sees
+    the same generation and does not double-count it; if it crashes before the
+    ledger is durable, the larger generation remains available for the retry.
+    """
+    if not is_count(generation) or generation < 0:
+        return 0
+    previous = ledger.get("shell_write_generation", 0)
+    if not is_count(previous) or previous < 0:
+        previous = 0
+    delta = max(0, generation - previous)
+    if delta:
+        ledger["round_file_writes"] = ledger.get("round_file_writes", 0) + delta
+        ledger["file_write_count"] = ledger.get("file_write_count", 0) + delta
+    ledger["shell_write_generation"] = max(previous, generation)
+    return delta
 
 
 def _blocked_repeat_tool_call(ledger: Dict[str, Any], call: Dict[str, Any]) -> Optional[str]:
@@ -1358,6 +1430,7 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     ledger["last_round_calls"] = ledger["round_calls"]
     ledger["last_round_checks"] = ledger.get("round_checks", 0)
     ledger["last_round_novel"] = ledger["round_novel"]
+    ledger["last_round_file_writes"] = ledger.get("round_file_writes", 0)
     ledger["last_round_confirming"] = confirming
     if dead:
         ledger["dead"] += 1
@@ -1367,6 +1440,7 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     ledger["round_calls"] = 0
     ledger["round_checks"] = 0
     ledger["round_novel"] = 0
+    ledger["round_file_writes"] = 0
     return dead
 
 
@@ -1379,21 +1453,29 @@ def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> N
         ledger["confirmation_pending_round"] = 0
         return
 
-    if (
-        ledger.get("last_round_confirming")
-        and int(ledger.get("last_round_checks", 0) or 0) > 0
-    ):
+    last_fail = int(ledger.get("last_fail", 0) or 0)
+    confirmed_fail = int(ledger.get("confirmed_fail_round", 0) or 0)
+    file_write_count = int(ledger.get("file_write_count", 0) or 0)
+    confirmed_write_count = int(ledger.get("confirmed_file_write_count", 0) or 0)
+    has_fresh_check = (
+        int(ledger.get("last_round_checks", 0) or 0) > 0
+        and int(ledger.get("last_round_file_writes", 0) or 0) == 0
+    )
+    if ledger.get("last_round_confirming") and has_fresh_check:
+        # Remember both the failed score and the file-write generation that was
+        # checked. A later write invalidates this confirmation, but the same
+        # unchanged failure must not trigger it again on every passing round.
+        if last_fail:
+            ledger["confirmed_fail_round"] = max(confirmed_fail, last_fail)
+        ledger["confirmed_file_write_count"] = file_write_count
         ledger["confirmation_pending_round"] = 0
         return
 
-    if ledger.get("last_fail", 0) and rnd > ledger["last_fail"]:
-        already_confirmed = (
-            bool(ledger.get("last_round_confirming"))
-            and int(ledger.get("last_round_checks", 0) or 0) > 0
-        )
-        if already_confirmed:
-            ledger["confirmation_pending_round"] = 0
-        elif not ledger.get("confirmation_pending_round"):
+    needs_confirmation = bool(last_fail) and (
+        confirmed_fail < last_fail or confirmed_write_count < file_write_count
+    )
+    if needs_confirmation and rnd > last_fail:
+        if not ledger.get("confirmation_pending_round"):
             ledger["confirmation_pending_round"] = rnd
 
 
@@ -3031,6 +3113,9 @@ def _handle_llm_response(
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
         split_capable=(SESSION is not None and sessions.enabled()),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
+        confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
+        confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
+        confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -3124,6 +3209,14 @@ def _handle_tool_response(
     # the model is told so now, in the results it is about to read, rather than in
     # the next round's prompt after the loop of identical calls has been spent.
     round_ledger = _ledger_of(run_state)
+    if SESSION is not None:
+        # bash_exec is intentionally not assumed to be read-only. In a git
+        # working tree, sessions.after_batch observes the actual before/after
+        # file delta, so count a real shell mutation without misclassifying a
+        # read-only test command as a write.
+        _record_shell_write_generation(
+            round_ledger, SESSION.round.shell_write_generation,
+        )
     repeats = _record_tool_results(round_ledger, calls_by_id, results)
     if repeats:
         tool_results.append({"type": "text", "text": prompts.note_repeated_call(repeats)})
@@ -3132,6 +3225,7 @@ def _handle_tool_response(
         logger.warning("Tool depth limit reached. Forcing state recovery.")
         tool_results.append({"type": "text", "text": TOOL_DEPTH_CRITICAL_MSG})
         history.append({"role": "user", "content": tool_results})
+        run_state["rounds"] = round_ledger
         try:
             _write_llm_request_no_tools(history, rnd, run_state)
         except (IPCError, OSError, JinxError) as e:
@@ -3274,6 +3368,7 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
     # re-derived every round: it used to be resolved once, before the loop, so a
     # protocol change from the model never took effect here.
     round_ledger = _new_ledger()
+    round_ledger["terminal_min_rounds"] = min_rounds
     round_ledger["terminal_cap"] = _terminal_cap_for(min_rounds)
     adaptive: Optional[Dict[str, Any]] = None
     pending_notes: List[str] = []
@@ -3300,6 +3395,9 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
             adaptive=adaptive, lessons_text=knowledge_text,
             split_capable=False,
             last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
+            confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
+            confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
+            confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
         )
         round_ledger["shown"] = min_rounds
         round_ledger["applied_knowledge"] = list(

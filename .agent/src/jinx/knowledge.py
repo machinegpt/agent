@@ -582,6 +582,12 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
             logger.warning("Skipping invalid knowledge record in %s: %s", path, e)
             continue
         if record.id in by_id:
+            # A duplicate key is just as unsafe for a write as a malformed
+            # record: the in-memory mapping would otherwise silently discard
+            # one durable fact before the next atomic save.  Non-strict reads
+            # keep the last copy for diagnostics, but strict mutation loads
+            # must refuse the store.
+            skipped += 1
             logger.warning("Duplicate knowledge id %s in %s; keeping the last", record.id, path)
         by_id[record.id] = record
     records = list(by_id.values())
@@ -1206,6 +1212,33 @@ def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: st
     record.relations.append(edge)
 
 
+def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> None:
+    """Keep a record stale when a newly attached/copied dependency is stale.
+
+    ``_mark_stale`` handles the reverse direction (an upstream fact changes
+    after dependants already exist).  This check handles the other half of the
+    lifecycle: a new record, revision, upsert or link can point at an upstream
+    fact that was *already* superseded/retracted before the dependent existed.
+    Without it, a text-only revision of a stale record would incorrectly become
+    fresh while retaining the exact dependency that made its predecessor
+    stale.
+    """
+    for edge in record.relations:
+        if edge.predicate not in STALE_PREDICATES:
+            continue
+        dependency = _find(data, edge.target)
+        if dependency is None:
+            continue
+        if not dependency.state.stale and dependency.state.status not in ("superseded", "retracted"):
+            continue
+        reason = dependency.state.stale_reason or (
+            "dependency %s is %s" % (dependency.id, dependency.state.status)
+        )
+        record.state.stale = True
+        record.state.stale_reason = _clip(reason, 300)
+        return
+
+
 def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
     for key in ("project", "component"):
         av = _norm(a.context.get(key))
@@ -1325,6 +1358,7 @@ class KnowledgeStore:
             # superseded original and the revision coexist in the store.
             record.id = "%s_r%s" % (record.id[:100], os.urandom(3).hex())
         data.records.append(record)
+        _refresh_dependency_staleness(data, record)
         return record
 
     def _op_upsert(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -1357,7 +1391,33 @@ class KnowledgeStore:
                     merged.update(value)
                     base[key] = merged
                 elif key == "relations":
-                    base[key] = value
+                    # Upsert is a merge, not a graph replacement. Keep the
+                    # existing edges and append only new (predicate, target)
+                    # pairs; explicit relation edits belong to revise/link.
+                    state = list(base.get("relations") or [])
+                    incoming_edges = list(value) if isinstance(value, (list, tuple, set)) else [value]
+                    seen = set()
+                    merged_relations = []
+                    for edge_data in state + incoming_edges:
+                        edge = Relation.model_validate(edge_data)
+                        key_pair = (edge.predicate, edge.target)
+                        if key_pair in seen:
+                            continue
+                        seen.add(key_pair)
+                        merged_relations.append(edge.model_dump(mode="python"))
+                    base[key] = merged_relations[-MAX_RELATIONS:]
+                elif key in ("status", "confidence", "confirmations"):
+                    # Flat state fields are supported by KnowledgeRecord's
+                    # input validator.  Here they must override the stored
+                    # value, not be hidden by the existing nested state dict's
+                    # setdefault semantics.
+                    state = base.get("state")
+                    if isinstance(state, str):
+                        state = {"status": state}
+                    else:
+                        state = dict(state or {})
+                    state[key] = value
+                    base["state"] = state
                 else:
                     base[key] = value
             # Relations are cumulative knowledge: an upsert that omits them must
@@ -1368,6 +1428,8 @@ class KnowledgeStore:
             for field_name in ("type", "subject", "relation", "object", "body", "context", "tags", "relations"):
                 setattr(existing, field_name, getattr(incoming, field_name))
             existing.state.status = incoming.state.status
+            existing.state.stale = incoming.state.stale
+            existing.state.stale_reason = incoming.state.stale_reason
             existing.state.confidence = min(
                 1.0, max(existing.state.confidence, incoming.state.confidence) + 0.02
             )
@@ -1378,6 +1440,7 @@ class KnowledgeStore:
                     if prov_in.get(key):
                         setattr(existing.provenance, key, _clip(prov_in[key], 600 if key == "evidence" else 160))
             existing.provenance.updated_at = _now()
+            _refresh_dependency_staleness(data, existing)
             conflicts = _conflicts(data, existing)
             for other in conflicts:
                 _add_relation(existing, "contradicts", other.id, "possible: differing object")
@@ -1430,6 +1493,7 @@ class KnowledgeStore:
             raise ValueError("link: target is required")
         predicate = _slug(raw.get("predicate") or raw.get("relation") or "related_to", 32) or "related_to"
         _add_relation(record, predicate, target, _clip(raw.get("note"), 240))
+        _refresh_dependency_staleness(data, record)
         if predicate in SYMMETRIC_PREDICATES:
             other = _find(data, target)
             if other is not None:

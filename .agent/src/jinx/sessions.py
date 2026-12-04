@@ -1142,6 +1142,12 @@ def after_batch(ctx: Context) -> List[str]:
                 changed.append((p, before))
         if not changed:
             return []
+        # The runner's exit-confirmation ledger must know about shell writes as
+        # well as explicit file_write calls. Increment a monotonic generation
+        # only when the before/after tree comparison observes real changes;
+        # guessing from shell syntax would misclassify read-only checks.
+        rnd.shell_write_generation += 1
+        rnd._save()
         if len(changed) > SHELL_ADOPT_CAP:
             rnd.notes["shell_unrecorded"] = len(changed)       # said in the round's record: it is incomplete
             rnd._save()
@@ -1315,10 +1321,10 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     no-progress stop passes False so it cannot orphan children (in particular
     any held for exit).
     """
-    if completed and status == "exit":
-        # A handoff starts helpers for the hosts that have none. Only a run that ended on its own terms may do
-        # that: an aborted session (an error, a signal) frees its leases and closes, and starting new work
-        # while its card is still open is not its call to make.
+    if completed:
+        # Any orderly terminal stop (exit, deadlock or hard_cap) may leave live
+        # teammates behind. Hand off to an unfinished host before closing this
+        # session; aborted/error/signal exits still must not start new work.
         try:
             from . import barrier as _barrier
             _barrier.handoff(ctx)

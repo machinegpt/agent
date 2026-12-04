@@ -2129,6 +2129,14 @@ class Round:
         self.seen: Dict[str, Optional[str]] = dict(data.get("seen") or {})   # path -> blob id the model last read
         self.notes: Dict[str, Any] = dict(data.get("notes") or {})          # the flags of this round's files (see FLAGS)
         self.watch: bool = bool(data.get("watch", True))                    # attribute shell changes (see sessions.py)
+        raw_shell_generation = data.get("shell_write_generation", 0)
+        self.shell_write_generation: int = (
+            raw_shell_generation
+            if isinstance(raw_shell_generation, int)
+            and not isinstance(raw_shell_generation, bool)
+            and raw_shell_generation >= 0
+            else 0
+        )
         # While a batch with a shell command is out with the editor: when it began, what the tree looked like,
         # and the script (sessions.before_batch). Private to this session; the others only see ``shell`` on its card.
         self.shell: Optional[Dict[str, Any]] = data["shell"] if isinstance(data.get("shell"), dict) else None
@@ -2143,7 +2151,8 @@ class Round:
 
     def _save(self) -> None:
         data: Dict[str, Any] = {"started": self.started, "base": self.base, "seen": self.seen,
-                                "notes": self.notes, "watch": self.watch}
+                                "notes": self.notes, "watch": self.watch,
+                                "shell_write_generation": self.shell_write_generation}
         if self.head is not None:
             data["head"] = self.head
         if self.shell:
