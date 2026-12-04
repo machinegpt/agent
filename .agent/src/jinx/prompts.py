@@ -153,13 +153,14 @@ FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 # Recovery message for a response whose final state block could not be parsed.
 MISSING_STATE_WARNING: str = (
     "STATE NOT RECORDED: the prior reply had no parseable final ```yaml block, so no score, "
-    "fact or flag changed. A bare `No.`, refusal, or prose-only reply is not a valid response; "
-    "do not emit `No.`. Start from CURRENT STATE and end this reply with one block: "
+    "fact or flag changed. Start from CURRENT STATE and end this reply with one block: "
     "this round's score plus any complete `facts`, `debt` or `open` list. Spaces; quote "
     "`: ` and ` #`.\n\n"
-    "If blocked, do not repeat `No.`: output valid YAML with `all_pass: false`, "
-    "`exit_ready: false`, a concrete blocker in `open`, and the next concrete action; "
-    "set `deadlock: true` only with evidence under the protocol.\n\n"
+    "A refusal required by safety policy, permissions or a genuine capability limit is valid: "
+    "do not invent a workaround or retry a prohibited action. Preserve the blocker in `open`, "
+    "keep `all_pass: false` and `exit_ready: false`, and identify a permitted next action. "
+    "For an ordinary recoverable blocker, record the concrete blocker and continue with another "
+    "verifiable part of the task; set `deadlock: true` only with evidence under the protocol.\n\n"
 )
 
 # Recovery message for the per-round tool-call cap.
@@ -339,21 +340,19 @@ EXIT_NOOP_HOLD: str = (
     "`exit_ready: true` is honoured."
 )
 
-# Hard stop on a runaway no-progress loop. Sent once, when a run is ended rather
-# than re-prompted: no applied state block and no new evidence for several rounds
-# in a row, or no parseable state block at all. Filled with `rnd` (this round)
-# and `streak` (consecutive no-progress rounds).
-NO_PROGRESS_ABORT: str = (
-    "[JINX_DEADLOCK] no-progress loop aborted at round %(rnd)d after %(streak)d "
-    "consecutive round(s) without progress. The model kept repeating without a "
-    "parseable final ```yaml block, any new command/output, or any score "
-    "progress; the run is stopped instead of re-prompting forever. The run's "
-    "request/response/run-state files are removed, so this cannot be resumed in "
-    "place. Start a NEW task (`python .agent/jinx.py '<task>'`) carrying any "
-    "saved context; if a real external blocker is why nothing could be applied, "
-    "note it in the new task (`open`) and require exactly one valid final "
-    "```yaml block (schema in the round prompt)."
+# A no-progress loop is a recovery trigger, not a terminal condition. Filled with
+# the current round, the observed streak and the recovery attempt number.
+NO_PROGRESS_RECOVERY: str = (
+    "[JINX RECOVERY] The controller detected a stalled execution at round %(rnd)d "
+    "after %(streak)d no-progress round(s) (recovery attempt %(attempt)d). This is "
+    "not task completion and not a reason to terminate the agent or session. Do not "
+    "write another status-only message or rename the same approach. Re-read CURRENT "
+    "STATE and the latest tool output, choose a concrete operation that can change "
+    "an unmet requirement, and record only evidence actually obtained. Preserve "
+    "open work and continue the activity loop."
 )
+# Backward-compatible name for integrations that still import the old constant.
+NO_PROGRESS_ABORT: str = NO_PROGRESS_RECOVERY
 
 HARD_CAP_EXTENDED: str = (
     "HARD CAP reached at round %(rnd)d but goal is not reached; extending limit to %(cap)d. "
@@ -435,7 +434,7 @@ REASONING_PROTOCOL: str = """FAILED ROUND — set `cause` in this round's score 
   scope_misread: re-read the requirement
   prompt_wording: a prompt text misled you; rewrite it in prompts.py (refused: put the wording in `open`)
   unknown: add the reason after the label
-Approaches are compared by exact `approach` text: reuse it to retry a strategy, change it only for a new one. Optional `approach_graph` in a score entry: `nodes: [{id, type}]`, `edges: [{source, target, relation}]`; one incomplete node or edge discards the whole block, so send it complete or not at all.
+The controller compares complete `approach_graph` structures when available; without a graph it catches near-identical wording variants, so renaming the same operation does not create a new strategy. Reuse a stable `approach` label for retries; change it only when the file/component, mechanism, entry point or underlying hypothesis materially changes. Optional `approach_graph` in a score entry: `nodes: [{id, type}]`, `edges: [{source, target, relation}]`; one incomplete node or edge discards the whole block, so send it complete or not at all.
 """
 
 # ==============================================================================

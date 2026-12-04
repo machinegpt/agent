@@ -7,6 +7,7 @@
 # ==============================================================================
 """Cognitive loop orchestration, execution controller, and IDE-IPC layer for JINX."""
 
+import difflib
 import hashlib
 import json
 import logging
@@ -59,15 +60,9 @@ DEFAULT_MIN_ROUNDS: int = 10
 SIZING_ROUNDS: int = 2
 CONFIRM_ROUNDS: int = 1
 DEAD_ROUND_CAP: int = 4
-# Hard stop on a runaway no-progress loop. NO_STATE_CAP consecutive rounds with
-# no parseable applied state block end the run, and NO_PROGRESS_CAP consecutive
-# dead rounds (applied but no new evidence while work is due, see _finish_round)
-# end it instead of re-prompting forever. Both are checked only AFTER
-# _round_verdict, so a legitimately progressing or confirming round, or a
-# verdict=exit that hold_exit pauses for open children, is never killed as
-# no-progress. Without this, a model stuck emitting repetitive non-YAML junk
-# ("goal. no. _goal. no." style) is told "goal not reached; run continues" every
-# round, never counts a dead round, and even has the hard cap extended.
+# No-progress detection is a recovery trigger, not a terminal condition. It is
+# checked after the round verdict so verified completion still has priority.
+# Recovery counters live in the run ledger and survive File-IPC restarts.
 NO_PROGRESS_CAP: int = 4
 NO_STATE_CAP: int = 4
 # The skill ladder. Opt-in: runs that never sent skill are unchanged.
@@ -342,32 +337,52 @@ def _edge_keys(g: Dict[str, Any]) -> set:
         if isinstance(e, dict) and e.get("source") and e.get("target")
     }
 
+def _approach_text(entry: Any) -> str:
+    """Normalize the model-authored description for conservative near-duplicate checks."""
+    parts: List[str] = []
+    for key in ("approach", "plan", "hypothesis", "cause"):
+        value = _get_val(entry, key, "")
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    text = " ".join(parts).casefold()
+    text = _RESULT_NOISE.sub(" ", text)
+    text = re.sub(r"[^\w\u0400-\u04ff]+", " ", text, flags=re.UNICODE)
+    return " ".join(text.split())
+
+
+def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
+    """Conservative lexical similarity; this is not semantic understanding."""
+    left, right = _approach_text(entry1), _approach_text(entry2)
+    if not left or not right:
+        return 1.0 if left == right and bool(left) else 0.0
+    sequence = difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
+    left_tokens, right_tokens = set(left.split()), set(right.split())
+    union = left_tokens | right_tokens
+    jaccard = len(left_tokens & right_tokens) / len(union) if union else 0.0
+    containment = (
+        len(left_tokens & right_tokens) / min(len(left_tokens), len(right_tokens))
+        if left_tokens and right_tokens else 0.0
+    )
+    return max(sequence, jaccard, containment)
+
 
 def _are_approaches_similar(entry1: Any, entry2: Any) -> bool:
-    """Calculates semantic similarity between two approach graphs or falls back to text-matching."""
-    graph1 = _get_val(entry1, "approach_graph")
-    graph2 = _get_val(entry2, "approach_graph")
+    """Compare complete graphs first; otherwise catch near-identical prose variants."""
+    graph1 = _extract_graph_data(_get_val(entry1, "approach_graph"))
+    graph2 = _extract_graph_data(_get_val(entry2, "approach_graph"))
 
-    g1 = _extract_graph_data(graph1)
-    g2 = _extract_graph_data(graph2)
+    if graph1 and graph2:
+        nodes1, nodes2 = _node_ids(graph1), _node_ids(graph2)
+        edges1, edges2 = _edge_keys(graph1), _edge_keys(graph2)
+        if nodes1 or edges1 or nodes2 or edges2:
+            node_union, edge_union = nodes1 | nodes2, edges1 | edges2
+            node_sim = len(nodes1 & nodes2) / len(node_union) if node_union else None
+            edge_sim = len(edges1 & edges2) / len(edge_union) if edge_union else None
+            available = [value for value in (node_sim, edge_sim) if value is not None]
+            return bool(available) and (sum(available) / len(available)) >= 0.7
 
-    if not g1 or not g2:
-        return _get_val(entry1, "approach", "") == _get_val(entry2, "approach", "")
-
-    nodes1, nodes2 = _node_ids(g1), _node_ids(g2)
-    edges1, edges2 = _edge_keys(g1), _edge_keys(g2)
-    if not nodes1 and not edges1 and not nodes2 and not edges2:
-        return _get_val(entry1, "approach", "") == _get_val(entry2, "approach", "")
-    # Guard against division by zero when one side is entirely empty
-    node_sim = len(nodes1.intersection(nodes2)) / len(nodes1.union(nodes2)) if nodes1.union(nodes2) else None
-    edge_sim = len(edges1.intersection(edges2)) / len(edges1.union(edges2)) if edges1.union(edges2) else None
-    if node_sim is not None and edge_sim is not None:
-        return (0.5 * node_sim + 0.5 * edge_sim) >= 0.7
-    if node_sim is not None:
-        return node_sim >= 0.7
-    if edge_sim is not None:
-        return edge_sim >= 0.7
-    return False
+    # A wording-only change must not automatically create a new strategy cluster.
+    return _text_strategy_similarity(entry1, entry2) >= 0.88
 
 
 def _select_representative(cluster: List[Any], entry: Any) -> Any:
@@ -377,36 +392,50 @@ def _select_representative(cluster: List[Any], entry: Any) -> Any:
             return member
     return None
 
-
-def check_deadlock(scores: List[Any], min_rounds: int, rnd: int) -> bool:
-    """Determines if the cognitive loop is stuck in a deadlock."""
-    if rnd < min_rounds:
-        return False
-
+def _deadlock_signature(scores: List[Any]) -> str:
+    """Fingerprint stable representatives of the distinct failing strategy clusters."""
     failing_entries_by_req: Dict[str, List[Any]] = {}
     for entry in scores:
-        for req, passed in (_get_val(entry, "requirements") or {}).items():
+        requirements = _get_val(entry, "requirements") or {}
+        if not isinstance(requirements, dict):
+            continue
+        for req, passed in requirements.items():
             if not passed:
-                failing_entries_by_req.setdefault(req, []).append(entry)
+                failing_entries_by_req.setdefault(str(req), []).append(entry)
 
+    signatures: List[Tuple[str, List[str]]] = []
     for req, entries in failing_entries_by_req.items():
         clusters: List[List[Any]] = []
         for entry in entries:
-            matched_cluster = None
+            matched = None
             for cluster in clusters:
                 if _select_representative(cluster, entry) is not None:
-                    matched_cluster = cluster
+                    matched = cluster
                     break
-            if matched_cluster is not None:
-                matched_cluster.append(entry)
-            else:
+            if matched is None:
                 clusters.append([entry])
+            else:
+                matched.append(entry)
+        if len(clusters) < 3:
+            continue
+        representatives = []
+        for cluster in clusters:
+            representative = cluster[0]
+            text = _approach_text(representative)
+            if not text:
+                graph = _extract_graph_data(_get_val(representative, "approach_graph")) or {}
+                text = json.dumps(graph, sort_keys=True, ensure_ascii=False, default=str)
+            representatives.append(text)
+        signatures.append((req, sorted(representatives)))
 
-        if len(clusters) >= 3:
-            logger.warning("Deadlock on '%s': %d unique strategy clusters.", req, len(clusters))
-            return True
+    if not signatures:
+        return ""
+    return _digest(json.dumps(sorted(signatures), sort_keys=True, ensure_ascii=False))
 
-    return False
+
+def check_deadlock(scores: List[Any], min_rounds: int, rnd: int) -> bool:
+    """True when a failing requirement has at least three distinct strategy clusters."""
+    return rnd >= min_rounds and bool(_deadlock_signature(scores))
 
 
 def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
@@ -420,30 +449,64 @@ def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
         all_pass = all_pass and all(bool(v) for v in reqs.values())
     return True, all_pass
 
-
 def _no_progress_stalled(ledger: Dict[str, Any]) -> bool:
-    """True when the no-progress hard stop should end the run.
-
-    N consecutive rounds with no parseable applied state block (no_state_streak),
-    or N consecutive dead rounds (dead_streak), with N=NO_STATE_CAP/NO_PROGRESS_CAP.
-    Callers check this only AFTER `_round_verdict`, so a legitimately progressing
-    or confirming round, or a verdict=exit that hold_exit pauses for open
-    children, is never killed as no-progress. Shared by both transports
-    (file-IPC and JSON-RPC) so the two cannot drift apart.
-    """
+    """Whether the controller should inject recovery instructions instead of repeating."""
     return (
         ledger.get("no_state_streak", 0) >= NO_STATE_CAP
         or ledger.get("dead_streak", 0) >= NO_PROGRESS_CAP
+        or ledger.get("same_state_streak", 0) >= NO_PROGRESS_CAP
     )
 
 
-def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> None:
-    """Ends a stalled run. `_round_verdict` runs first so never a verdict=exit +
-    hold_exit case reaches here; `close_children=False` further guarantees the
-    no-progress stop does not orphan still-unfinished (incl. held) children."""
-    streak = max(ledger.get("no_state_streak", 0), ledger.get("dead_streak", 0))
-    print(prompts.NO_PROGRESS_ABORT % {"rnd": rnd, "streak": streak}, flush=True)
-    _finish_run("no_progress", close_children=False)
+_RECOVERY_GUIDANCE = {
+    1: (
+        "First recovery: stop writing status summaries. Read CURRENT STATE and the last "
+        "tool output, name the exact unmet requirement, and perform one concrete operation "
+        "that can change its status."
+    ),
+    2: (
+        "Second recovery: do not repeat the same investigation with different wording. "
+        "Change the file, mechanism, entry point or evidence source. When independent work "
+        "can be delegated and team mode is available, create a concrete split assignment."
+    ),
+    3: (
+        "Escalated recovery: identify the external dependency or missing capability. Send "
+        "a specific request to a teammate when possible; otherwise record the blocker in "
+        "open and work on another verifiable part. Do not fabricate progress or terminate "
+        "the session merely because this route is blocked."
+    ),
+}
+
+
+def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> str:
+    """Legacy name retained: schedule a recovery turn without ending the agent/session."""
+    streak = max(
+        int(ledger.get("no_state_streak", 0) or 0),
+        int(ledger.get("dead_streak", 0) or 0),
+        int(ledger.get("same_state_streak", 0) or 0),
+    )
+    recoveries = int(ledger.get("recoveries", 0) or 0) + 1
+    ledger["recoveries"] = recoveries
+    ledger["recovery_mode"] = True
+    stage = min(recoveries, 3)
+    ledger["recovery_stage"] = stage
+    ledger["no_state_streak"] = 0
+    ledger["same_state_streak"] = 0
+    ledger["dead_streak"] = 0
+    ledger["round_calls"] = 0
+    ledger["round_novel"] = 0
+    logger.warning("JINX entering recovery stage %d at round %d", stage, rnd)
+    return (
+        prompts.NO_PROGRESS_RECOVERY % {
+            "rnd": rnd, "streak": streak, "attempt": recoveries,
+        }
+        + "\n" + _RECOVERY_GUIDANCE[stage]
+    )
+
+
+def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
+    """A strategy deadlock is a signal to change route, not a reason to terminate."""
+    return _abort_no_progress(ledger, rnd)
 
 
 def _goal_unresolved(jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int) -> bool:
@@ -643,8 +706,8 @@ def _gate_paths(session_id: str) -> Tuple[str, str]:
         res = SESSION.response
     elif session_id:
         base = AGENT_DIR / "ipc" / "sessions" / session_id
-        req = base / REQUEST_NAME
-        res = base / RESPONSE_NAME
+        req = base / sessions.REQUEST_NAME
+        res = base / sessions.RESPONSE_NAME
     else:
         req = REQUEST_PATH
         res = RESPONSE_PATH
@@ -971,7 +1034,9 @@ def _new_ledger() -> Dict[str, Any]:
     return {
         "declared": None, "shown": None, "dead": 0, "dead_streak": 0,
         "last_fail": 0, "round_calls": 0, "round_novel": 0, "calls": {},
-        "no_state_streak": 0,
+        "no_state_streak": 0, "same_state_streak": 0,
+        "recoveries": 0, "deadlock_signature": "", "deadlock_reference": "",
+        "hard_cap": HARD_CAP, "recovery_mode": False,
     }
 
 
@@ -987,7 +1052,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(raw, dict):
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
-            "no_state_streak",
+            "no_state_streak", "same_state_streak", "recoveries",
         ):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else 0
@@ -1002,6 +1067,13 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
                     and isinstance(entry[0], str) and is_count(entry[1]) and is_count(entry[2])
                 ):
                     ledger["calls"][key] = [entry[0], entry[1], entry[2]]
+    hard_cap = raw.get("hard_cap") if isinstance(raw, dict) else None
+    ledger["hard_cap"] = max(HARD_CAP, hard_cap) if is_count(hard_cap) else HARD_CAP
+    recovery_mode = raw.get("recovery_mode") if isinstance(raw, dict) else False
+    ledger["recovery_mode"] = bool(recovery_mode)
+    for key in ("deadlock_signature", "deadlock_reference"):
+        value = raw.get(key) if isinstance(raw, dict) else ""
+        ledger[key] = value if isinstance(value, str) else ""
     run_state["rounds"] = ledger
     return ledger
 
@@ -1075,9 +1147,9 @@ def _record_tool_results(
 
     A result is *new* when its call was never seen, or was seen but returned
     something different. It is a *repeat* when the same call returned the same
-    outcome again, and it is reported once it has done so ``REPEAT_NOTICE_AFTER``
-    times. A result that cannot be matched to the call that produced it counts as
-    new: a round is only ever called dead on positive evidence, never for lack of it.
+    outcome again, and it is reported at the configured warning thresholds. A
+    result that cannot be matched to its originating call is unknown and does not
+    count as progress.
 
     Returns ``(label, times)`` for each call that has reached the threshold.
     """
@@ -1090,7 +1162,8 @@ def _record_tool_results(
         tool_use_id = result.get("tool_use_id")
         call = calls_by_id.get(tool_use_id) if isinstance(tool_use_id, str) else None
         if call is None:
-            ledger["round_novel"] += 1
+            # An unmatched result may be stale or outside the retained history.
+            # It is not evidence that the current strategy made progress.
             continue
         key = _call_fingerprint(call.get("name"), call.get("params"))
         outcome = _digest(_result_text(result.get("content")))
@@ -1103,11 +1176,39 @@ def _record_tool_results(
         seen[key] = [outcome, same, total]
         if same == 1:
             ledger["round_novel"] += 1
-        elif same >= REPEAT_NOTICE_AFTER:
+        elif same in (REPEAT_NOTICE_AFTER, prompts.REPEAT_CALL_HARD):
+            # Emit stable one-shot notices; a changing counter on every retry
+            # was itself creating needless prompt noise.
             repeats.append((_call_label(call), same))
     while len(seen) > CALL_LEDGER_CAP:
         seen.pop(next(iter(seen)))
     return repeats
+
+
+def _blocked_repeat_tool_call(ledger: Dict[str, Any], call: Dict[str, Any]) -> Optional[str]:
+    """Refuse only an identical file replacement after repeated identical outcomes.
+
+    Reads and shell commands remain available: the same test command may need to be
+    rerun after an edit, and the same file may have changed outside this session.
+    """
+    if call.get("name") != "file_write":
+        return None
+    key = _call_fingerprint(call.get("name"), call.get("params"))
+    entry = (ledger.get("calls") or {}).get(key)
+    if not (
+        isinstance(entry, list) and len(entry) == 3
+        and isinstance(entry[0], str) and is_count(entry[1])
+        and entry[1] >= prompts.REPEAT_CALL_HARD
+    ):
+        return None
+    label = _call_label(call)
+    return (
+        "TOOL CALL BLOCKED: %s has already returned the identical result %d times. "
+        "This invocation was not executed. Do not replay the same call unchanged; "
+        "change the underlying dependency or choose a materially different operation. "
+        "If the repeated result is still the only available evidence, record the blocker "
+        "and continue with another part of the task."
+    ) % (label, entry[1])
 
 
 def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any]) -> bool:
@@ -1223,25 +1324,64 @@ def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
     return floor, exit_floor
 
 
+def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, int, int, bool]:
+    """Return objective counts; wording and changing requirement labels are excluded."""
+    state = jinx.get("state") if isinstance(jinx, dict) else None
+    state = state if isinstance(state, dict) else {}
+    scores = state.get("scores") if isinstance(state.get("scores"), list) else []
+    has_scores, effective_all_pass = _latest_scores(scores)
+    latest = scores[-1] if scores else {}
+    requirements = _get_val(latest, "requirements", {}) or {}
+    if not isinstance(requirements, dict):
+        requirements = {}
+    failed = sum(1 for value in requirements.values() if not bool(value))
+    open_items = state.get("open") if isinstance(state.get("open"), list) else []
+    debt_items = state.get("debt") if isinstance(state.get("debt"), list) else []
+    open_count = sum(1 for item in open_items if str(item).strip())
+    debt_count = sum(1 for item in debt_items if str(item).strip())
+    return failed, open_count, debt_count, bool(has_scores and effective_all_pass)
+
+
+def _objective_progressed(
+    before: Tuple[int, int, int, bool], after: Tuple[int, int, int, bool]
+) -> bool:
+    """Only a non-regressing reduction in unresolved work counts as progress."""
+    before_failed, before_open, before_debt, before_verified = before
+    after_failed, after_open, after_debt, after_verified = after
+    did_not_regress = (
+        after_failed <= before_failed
+        and after_open <= before_open
+        and after_debt <= before_debt
+    )
+    reduced = (
+        after_failed < before_failed
+        or after_open < before_open
+        or after_debt < before_debt
+        or (after_verified and not before_verified)
+    )
+    return did_not_regress and reduced
+
+
+def _state_has_work_due(jinx: Dict[str, Any], scores: List[Any]) -> bool:
+    """Whether unresolved work exists, so idle clean rounds are not called stalled."""
+    state = jinx.get("state") if isinstance(jinx, dict) else None
+    state = state if isinstance(state, dict) else {}
+    open_items = state.get("open") if isinstance(state.get("open"), list) else []
+    debt_items = state.get("debt") if isinstance(state.get("debt"), list) else []
+    if any(str(item).strip() for item in open_items):
+        return True
+    if any(str(item).strip() for item in debt_items):
+        return True
+    has_scores, latest_all_pass = _latest_scores(scores)
+    return has_scores and not latest_all_pass
+
+
 def _close_round(
     jinx: Dict[str, Any], update: Optional[Dict[str, Any]], ledger: Dict[str, Any],
     min_override: Optional[int], rnd: int, diagnostics: List[str],
 ) -> Dict[str, Any]:
-    """Merges the reply's state block and re-derives the round count for the round that ended.
-
-    Shared by both transports so the rules cannot drift apart. The order matters:
-    the round is classified against the scores as they stood BEFORE this reply's
-    entry, because that is what decided whether work was due; only then is the
-    block merged, the sized count ratcheted and the floors recomputed.
-
-    It also tracks ``no_state_streak`` for the NO_STATE_CAP/NO_PROGRESS_CAP hard
-    stop: consecutive rounds with no parseable applied block (reset only by an
-    applied block), independent of tool activity, so a model that keeps repeating
-    cannot loop forever. Applied-but-noop rounds are already bounded by the
-    existing ``dead_streak`` (``_finish_round``); a legitimately applied,
-    progressing or confirming round keeps both streaks at 0, and `_round_verdict`
-    still gets its chance to exit/deadlock first.
-    """
+    """Merge state and measure progress from obligations/evidence, not fresh wording."""
+    before_signature = _progress_state_signature(jinx)
     dead = _finish_round(ledger, _scores_of(jinx))
     outcome: Dict[str, Any] = {}
     if update:
@@ -1255,12 +1395,31 @@ def _close_round(
     if applied:
         _note_round_result(ledger, scores, rnd)
     ledger["no_state_streak"] = 0 if applied else ledger.get("no_state_streak", 0) + 1
+
+    after_signature = _progress_state_signature(jinx)
+    state_improved = _objective_progressed(before_signature, after_signature)
+    if state_improved and dead:
+        # A measurable reduction in unresolved work supersedes the provisional
+        # no-new-tool verdict made before the state merge.
+        ledger["dead"] = max(0, ledger.get("dead", 0) - 1)
+        ledger["dead_streak"] = 0
+        dead = False
+
+    if state_improved:
+        ledger["same_state_streak"] = 0
+        ledger["recoveries"] = 0
+        ledger["recovery_mode"] = False
+    elif _state_has_work_due(jinx, scores):
+        ledger["same_state_streak"] = ledger.get("same_state_streak", 0) + 1
+    else:
+        ledger["same_state_streak"] = 0
+
     floor, exit_floor = _round_floors(base, ledger)
     return {
         "jinx": jinx, "outcome": outcome, "applied": applied, "scores": scores,
         "dead": dead, "base": base, "floor": floor, "exit_floor": exit_floor,
+        "hard_cap": ledger.get("hard_cap", HARD_CAP),
     }
-
 
 NOOP_MARKERS: Tuple[str, ...] = (
     "no-op", "noop", "_noop", "echo ok", "echo_ok", "no new evidence", "no new command",
@@ -1283,48 +1442,49 @@ def _noop_marker(score: Any) -> str:
 def _is_noop_score(score: Any) -> bool:
     """True for scores that claim completion without new verifiable work."""
     return bool(_noop_marker(score))
-
-
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
 ) -> str:
-    """``"exit"``, ``"deadlock"`` or ``""`` for a round whose block was accepted.
-
-    Exit needs ``exit_ready``, ``check_exit`` at the confirmed count and a round
-    that was not dead (a dead round is bounded by ``DEAD_ROUND_CAP``, after which
-    it is tolerated, so a task with nothing new left to run can still finish).
-    A deadlock needs the evidence ``check_deadlock`` looks for, or a claim made from
-    ``floor`` on. A claim made earlier is refused, its flag cleared and the model
-    told: stopping early is the one request the loop never grants on request alone.
-    """
+    """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
     if flags.get("exit_ready") and latest_noop and check_exit(scores, exit_floor, rnd):
-        # The exit is held and nothing else says so: the model would resend the same wording.
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
+
     if (
-        flags.get("exit_ready")
-        and not counted_dead
-        and not latest_noop
+        flags.get("exit_ready") and not counted_dead and not latest_noop
         and not _goal_unresolved(jinx, scores, exit_floor, rnd)
     ):
         return "exit"
+
     claim = bool(flags.get("deadlock"))
-    open_items = [str(x).strip() for x in ((jinx.get("state") or {}).get("open") or []) if str(x).strip()]
-    strategy_deadlock = check_deadlock(scores, floor, rnd)
-    if strategy_deadlock or (claim and rnd >= floor):
-        if _goal_unresolved(jinx, scores, exit_floor, rnd) and not (claim and open_items):
-            flags["deadlock"] = False
-            if claim:
-                write_jinx(jinx)
-            diagnostics.append(prompts.DEADLOCK_CONTINUE % {"rnd": rnd})
-            return ""
-        if not claim:
-            flags["deadlock"] = True
-            write_jinx(jinx)
+    strategy_signature = _deadlock_signature(scores) if rnd >= floor else ""
+    previous_signature = ledger.get("deadlock_signature", "")
+    new_strategy_deadlock = bool(strategy_signature) and strategy_signature != previous_signature
+    if new_strategy_deadlock:
+        ledger["deadlock_signature"] = strategy_signature
+
+    claim_reference = _approach_text(scores[-1]) if scores else ""
+    previous_reference = ledger.get("deadlock_reference", "")
+    claim_is_new = bool(
+        claim and rnd >= floor and claim_reference
+        and (
+            not previous_reference
+            or _text_strategy_similarity(
+                {"approach": previous_reference}, {"approach": claim_reference}
+            ) < 0.88
+        )
+    )
+    if claim_is_new:
+        ledger["deadlock_reference"] = claim_reference
+
+    if new_strategy_deadlock or claim_is_new:
+        flags["deadlock"] = False
+        write_jinx(jinx)
         return "deadlock"
+
     if claim:
         flags["deadlock"] = False
         write_jinx(jinx)
@@ -1725,8 +1885,8 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
     return []
 
 
-HISTORY_WINDOW: int = int(os.getenv("JINX_HISTORY_WINDOW", "6"))
-HISTORY_PERSIST_WINDOW: int = int(os.getenv("JINX_HISTORY_PERSIST_WINDOW", "8"))
+HISTORY_WINDOW: int = int(os.getenv("JINX_HISTORY_WINDOW", "10"))
+HISTORY_PERSIST_WINDOW: int = int(os.getenv("JINX_HISTORY_PERSIST_WINDOW", "16"))
 # A past tool call can carry a whole file (``file_write``), and the window ships it
 # again in every request until it scrolls out. Strings in the ``tool_use`` inputs of
 # the REQUEST window are cut to this many characters; 0 disables the cut. The run
@@ -1768,6 +1928,19 @@ def _has_unanswered_tool_use(msg: Dict[str, Any]) -> bool:
 
 _ROUND_PROMPT_RE = re.compile(r"(?:^|\n)ROUND (\d+)")
 _STATE_FENCE_RE = re.compile(r"```ya?ml[ \t]*\r?\n(.*?)```", re.DOTALL)
+
+def _request_window_indices(
+    history: List[Dict[str, Any]], max_messages: Optional[int] = None
+) -> List[int]:
+    """Return original history indices retained after tool-pair boundary checks."""
+    limit = HISTORY_WINDOW if max_messages is None else max_messages
+    start = 0 if limit <= 0 or len(history) <= limit else len(history) - limit
+    indices = list(range(start, len(history)))
+    while indices and _has_unanswered_tool_use(history[indices[-1]]):
+        indices.pop()
+    while indices and _has_orphan_tool_result(history[indices[0]]):
+        indices.pop(0)
+    return indices
 
 
 def _truncate_result_text(raw: str, cap: int) -> str:
@@ -1967,55 +2140,13 @@ def _abridge_history_window(messages: List[Dict[str, Any]]) -> List[Dict[str, An
         for message in elided
     ]
 
-
 def compact_history_for_request(
     history: List[Dict[str, Any]], max_messages: Optional[int] = None
 ) -> List[Dict[str, Any]]:
-    """Keeps only the most recent exchange, dropping orphaned tool blocks.
-
-    The window is advanced past a leading ``tool_result`` block so the model
-    never receives a result whose request is not in the window, and a trailing
-    ``tool_use`` is cut because its result does not exist yet. This is the window
-    that is sent; ``_persist_window`` bounds what is kept in the run state, which
-    is what keeps that file from growing without limit across a long task.
-    """
-    limit = HISTORY_WINDOW if max_messages is None else max_messages
-    if limit <= 0 or len(history) <= limit:
-        window = list(history)
-    else:
-        window = list(history[-limit:])
-    while window and _has_unanswered_tool_use(window[-1]):
-        window = window[:-1]
-    idx = 0
-    # Advance past every orphaned tool_result, including a window that consists of
-    # exactly one message: keeping the last element unconditionally would let a
-    # lone tool_result reach the API with no tool_use to answer.
-    while idx < len(window) and _has_orphan_tool_result(window[idx]):
-        idx += 1
-    window = window[idx:]
-
-    newest_round_index = -1
-    for index in range(len(window) - 1, -1, -1):
-        content = window[index].get("content")
-        if isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content):
-            newest_round_index = index
-            break
-
-    compacted: List[Dict[str, Any]] = []
-    for index, message in enumerate(window):
-        if not isinstance(message, dict):
-            compacted.append(message)
-            continue
-        copied = dict(message)
-        content = message.get("content")
-        if newest_round_index >= 0 and isinstance(content, str) and re.search(r"(?:^|\n)ROUND \d+", content) and index != newest_round_index:
-            match = re.search(r"(?:^|\n)ROUND (\d+)", content)
-            rnd = int(match.group(1)) if match else index
-            current_match = re.search(r"(?:^|\n)ROUND (\d+)", window[newest_round_index].get("content", ""))
-            current_rnd = int(current_match.group(1)) if current_match else index + 1
-            copied["content"] = prompts.ELIDED_ROUND_PROMPT % (rnd, current_rnd)
-        compacted.append(copied)
-    return _abridge_history_window(compacted)
+    """Keep a bounded, protocol-safe window and compact only after selecting it."""
+    indices = _request_window_indices(history, max_messages)
+    window = [history[index] for index in indices]
+    return _abridge_history_window(window)
 
 
 def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2098,18 +2229,12 @@ def summarize_dropped_history(
         notice = notice.replace(".agent/JINX.yaml", SESSION.rel(SESSION.manifest))
     return {"role": "user", "content": notice}
 
-
 def _request_messages(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The ``messages`` of an ``llm_generate`` request: the send window plus a notice.
-
-    Every such request is built here, the final no-tools one included, so the model
-    is always told how much earlier context it is not seeing. Inputs of past tool
-    calls are shortened (``_shrink_tool_inputs``). The notice is measured against
-    the send window and is never persisted.
-    """
+    """Build the model-visible window and accurately report messages it omitted."""
+    indices = _request_window_indices(history)
+    kept_indices = set(indices)
     send_window = compact_history_for_request(history)
-    kept = {id(m) for m in send_window}
-    dropped = [m for m in history if id(m) not in kept]
+    dropped = [message for index, message in enumerate(history) if index not in kept_indices]
     messages = _shrink_tool_inputs(send_window)
     notice = summarize_dropped_history(dropped, send_window)
     if notice:
@@ -2486,6 +2611,16 @@ def _handle_llm_response(
         if err:
             malformed_results.append(err)
             continue
+        repeat_ledger = _ledger_of(run_state)
+        repeat_reason = _blocked_repeat_tool_call(
+            repeat_ledger, {"name": name, "params": params}
+        )
+        if repeat_reason:
+            logger.warning("Blocked repeated inert tool call: %s", name)
+            refused_results.append(
+                {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
+            )
+            continue
         # Refuse a self-patch that would rewrite brake logic BEFORE dispatching
         # it. Undo-after-the-fact is not good enough here: the model must be told
         # it was refused, or it will keep re-attempting the same edit and read
@@ -2532,7 +2667,7 @@ def _handle_llm_response(
             next_depth = tool_depth + 1
             if next_depth >= TOOL_DEPTH_CAP:
                 logger.warning(
-                    "Tool depth limit reached while refusing self-patches. "
+                    "Tool depth limit reached while all proposed tool calls were refused or blocked. "
                     "Forcing state recovery."
                 )
                 run_state["tool_depth"] = next_depth
@@ -2544,7 +2679,7 @@ def _handle_llm_response(
                     _write_llm_request_no_tools(history, rnd, run_state)
                 except (IPCError, OSError, JinxError) as e:
                     logger.error(
-                        "IPC failure after refusing a self-patch: %s", e, exc_info=True
+                        "IPC failure after refusing or blocking tool calls: %s", e, exc_info=True
                     )
                     clean_up_ipc_files()
                     sys.exit(1)
@@ -2552,7 +2687,7 @@ def _handle_llm_response(
             try:
                 write_llm_request(history, rnd, next_depth, min_rounds)
             except (IPCError, OSError, JinxError) as e:
-                logger.error("IPC failure after refusing a self-patch: %s", e, exc_info=True)
+                logger.error("IPC failure after refusing or blocking tool calls: %s", e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
             return
@@ -2573,6 +2708,7 @@ def _handle_llm_response(
     update = parse_state_block(full_text)
     jinx = read_jinx()
     diagnostics: List[str] = []
+    force_recovery_handoff = False
     # The round count is recomputed every round, from the sized count and what the
     # runner saw this round (see _close_round). A --min override is kept in the run
     # state and still pins the sized count. Even a reply with no state block goes
@@ -2620,7 +2756,8 @@ def _handle_llm_response(
                 # of rounds: the model is told which in one line (scope.py). After that it ends, and they are
                 # closed with it. Not when no round is left to read the line in: the run would end as a hard
                 # cap (exit 2) although it did what it was asked, and an exit has to stay reachable.
-                held = sessions.hold_exit(SESSION) if SESSION is not None and rnd + 1 < HARD_CAP else None
+                current_hard_cap = max(HARD_CAP, int(round_ledger.get("hard_cap", HARD_CAP)))
+                held = sessions.hold_exit(SESSION) if SESSION is not None and rnd + 1 < current_hard_cap else None
                 if held is None:
                     print("[JINX_COMPLETE] Task resolved successfully!", flush=True)
                     _finish_run("exit")
@@ -2628,45 +2765,31 @@ def _handle_llm_response(
                 diagnostics.append(held)
 
             if verdict == "deadlock":
-                print("[JINX_DEADLOCK] Loop aborted due to strategy deadlock.", flush=True)
-                _finish_run("deadlock")
-                return
+                diagnostics.append(_recover_deadlock(round_ledger, rnd))
+                force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
         else:
             logger.warning(
                 "State block rejected; ignoring exit_ready/deadlock flags from the "
                 "rejected response and continuing to the next round."
             )
 
-    # No-progress hard stop. A parseable applied block resets no_state_streak and
-    # a non-dead round resets dead_streak (see _close_round/_finish_round); N
-    # consecutive rounds without progress end the run instead of re-prompting a
-    # stuck model forever. `_round_verdict` above has already had its chance to
-    # exit or deadlock; it runs first precisely so a verdict=exit (even when
-    # hold_exit pauses for open children) or a legitimately confirming/progressing
-    # round is never killed here. Like `_round_verdict`'s own deadlock, this ends
-    # the run; close_tree then closes still-unfinished children ORPHANED - but,
-    # by ordering, never a child held for exit (Major). Only repeated no-state /
-    # no-evidence rounds reach this point.
+    # A sustained no-progress streak schedules a recovery round instead of
+    # deleting the run or closing its children. The recovery ledger is persisted
+    # with the next request, so each process restart resumes the same escalation.
     if _no_progress_stalled(round_ledger):
-        _abort_no_progress(round_ledger, rnd)
-        return
+        diagnostics.append(_abort_no_progress(round_ledger, rnd))
+        force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
 
     # Transition to next round
     rnd += 1
-    if rnd >= HARD_CAP:
-        jinx = read_jinx()
-        scores = _scores_of(jinx)
-        # Reaching the cap with a run that is still making progress extends it;
-        # a stalled no-progress run has already returned above (NO_PROGRESS_CAP),
-        # so it can no longer re-read "goal not reached" up to HARD_CAP x4 rounds.
-        if _goal_unresolved(jinx, scores, max(min_rounds, rnd - 1), rnd - 1):
-            extended_cap = min(HARD_CAP * 4, max(HARD_CAP + 10, rnd + 10))
-            diagnostics.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd - 1, "cap": extended_cap})
-            globals()["HARD_CAP"] = extended_cap
-        else:
-            _finish_run("hard_cap")
-            logger.error("Cognitive loop exhausted HARD_CAP.")
-            sys.exit(2)
+    current_hard_cap = max(HARD_CAP, int(round_ledger.get("hard_cap", HARD_CAP)))
+    if rnd >= current_hard_cap:
+        # The cap is a rolling checkpoint, not a session-ending condition.
+        # Persist it in the ledger because File-IPC starts a fresh process per step.
+        extended_cap = current_hard_cap + max(10, current_hard_cap // 4)
+        round_ledger["hard_cap"] = extended_cap
+        diagnostics.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd - 1, "cap": extended_cap})
+        logger.warning("JINX rolling round checkpoint extended to %d", extended_cap)
 
     jinx = read_jinx()
     state_dump = Yaml.dump_to_string(jinx.get("state") or {})
@@ -2698,7 +2821,7 @@ def _handle_llm_response(
         write_llm_request(
             history, rnd, 0, min_rounds, applied_lessons=applied,
             applied_knowledge=list(run_state.get("applied_knowledge") or []),
-            rounds=round_ledger,
+            rounds=round_ledger, force_team=force_recovery_handoff,
         )
     except (IPCError, OSError, JinxError) as e:
         logger.error("IPC failure while writing next LLM request: %s", e, exc_info=True)
@@ -2910,7 +3033,7 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
 
     logger.info("Starting JINX loop (JSON-RPC). Task: '%s'. Min rounds: %d", task, min_rounds)
 
-    while rnd < HARD_CAP:
+    while rnd < int(round_ledger.get("hard_cap", HARD_CAP)):
         rnd += 1
         jinx = read_jinx()
         state_data = jinx.get("state") or {}
@@ -2954,9 +3077,11 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
                 calls_here: Dict[str, Dict[str, Any]] = {}
                 for block in content_blocks:
                     if block.get("type") == "tool_use":
-                        tool_results.append(_execute_rpc_tool(block))
+                        result = _execute_rpc_tool(block, round_ledger)
+                        tool_results.append(result)
                         call_id, call_name, call_params, call_err = _validate_tool_use_block(block)
-                        if call_err is None and call_id is not None:
+                        synthetic_block = str(result.get("content") or "").startswith("TOOL CALL BLOCKED:")
+                        if call_err is None and call_id is not None and not synthetic_block:
                             calls_here[call_id] = {
                                 "id": call_id, "name": call_name, "params": call_params,
                             }
@@ -3008,15 +3133,20 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
                     logger.info("Execution complete in round %d.", rnd)
                     break
                 if verdict == "deadlock":
-                    logger.warning("Deadlock in round %d.", rnd)
-                    break
+                    logger.warning("Strategy deadlock in round %d; entering recovery.", rnd)
+                    round_notes.append(_recover_deadlock(round_ledger, rnd))
         else:
             last_round_missing_state = True
-        # No-progress hard stop, same as file-IPC. `_round_verdict` above already
-        # had its chance to break on exit/deadlock; this is checked after it.
+        # No-progress invokes the same staged recovery as File-IPC; it does not
+        # return from the agent loop.
         if _no_progress_stalled(round_ledger):
-            _abort_no_progress(round_ledger, rnd)
-            return
+            round_notes.append(_abort_no_progress(round_ledger, rnd))
+        if rnd >= int(round_ledger.get("hard_cap", HARD_CAP)):
+            old_cap = int(round_ledger.get("hard_cap", HARD_CAP))
+            new_cap = old_cap + max(10, old_cap // 4)
+            round_ledger["hard_cap"] = new_cap
+            round_notes.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd, "cap": new_cap})
+            logger.warning("JINX RPC rolling round checkpoint extended to %d", new_cap)
         adaptive = _adaptive_info(
             jinx, closed["base"], round_ledger, floor, min_rounds, closed["dead"],
             rnd + 1, min_override,
@@ -3029,11 +3159,18 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
         sys.exit(2)
 
 
-def _execute_rpc_tool(block: Dict[str, Any]) -> Dict[str, Any]:
-    """Executes a single tool call in RPC mode."""
+def _execute_rpc_tool(
+    block: Dict[str, Any], ledger: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Executes a single tool call in RPC mode, honoring the repeat-call brake."""
     tool_use_id, name, params, err = _validate_tool_use_block(block)
     if err:
         return err
+    if ledger is not None:
+        repeat_reason = _blocked_repeat_tool_call(ledger, {"name": name, "params": params})
+        if repeat_reason:
+            logger.warning("Blocked repeated inert RPC tool call: %s", name)
+            return {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
     # Same brake-removal guard as the File-IPC path: a refused self-patch is
     # never dispatched to the editor.
     if name == "file_write" and isinstance(params, dict):
