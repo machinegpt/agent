@@ -13,7 +13,8 @@ There is no database and no server process. The file system is the broker, and
 four rules make it safe for any number of agents on one machine:
 
   1. ONE WRITER PER FILE. Shared state is a *set* of files, never one file that
-     several writers edit in place.
+     several writers edit in place. Session cards are the exception: their
+     read/modify/write is protected by a cross-process OS lock.
   2. PUBLISH BY LINK. A file is written completely under a hidden temporary name
      and only then given its final name in a single atomic step, so a reader can
      never see half a message.
@@ -26,6 +27,7 @@ Layout under the office root (JINX uses .agent/ipc/):
 
     sessions/<sid>/card.yaml          presence: task, room, round, what it is doing, files held and
                                       changed, heartbeat, a fingerprint of its editor (identity.py)
+    sessions/<sid>/.card.lock         serialises read/modify/write updates to the presence card
     sessions/<sid>/mail.yaml          what the session has been shown, and the drafts it has under way
     sessions/<sid>/round.yaml         the round in progress: what each file was when the session took it
     sessions/<sid>/inbox/{new,cur,bad}/   mail for <sid>: many writers, one reader
@@ -50,6 +52,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import islice
@@ -227,6 +230,7 @@ def _write_new(path: Path, data: bytes, fsync: bool = False) -> None:
 # transport, an embedding host). A fixed set, picked by the path's hash, serialises writers of the same path just as
 # well; two different paths that share a lock only wait for each other for the length of one small write.
 _ATOMIC_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
+_CARD_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
@@ -247,6 +251,55 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
             except BaseException:
                 _unlink(tmp)
                 raise
+
+
+@contextmanager
+def _exclusive_file_lock(path: Path, timeout: float = 5.0):
+    """A bounded cross-process lock for read/modify/write files such as session cards.
+
+    ``atomic_write`` prevents torn files, but its threading lock is process-local: two
+    sessions can still read the same old card and atomically replace one another's
+    unrelated fields. The lock file is deliberately persistent so a waiter never locks
+    an inode that another process has unlinked and replaced. A busy lock times out rather
+    than hanging a session forever; a lock that cannot be provided fails closed, because
+    proceeding unlocked would silently lose another session's card fields.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    held = False
+    deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except OSError as exc:
+                busy = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
+                if not busy:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out acquiring session card lock: {path}") from exc
+                time.sleep(0.02)
+        yield
+    finally:
+        try:
+            if held:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def _annotate(path: Path, note: str) -> None:
@@ -983,17 +1036,28 @@ class Session:
         return self.office.card(self.sid)
 
     def beat(self, **fields: Any) -> Dict[str, Any]:
-        """Refresh the heartbeat and merge fields into this session's card (single writer). A field given as None is removed."""
-        c = self.card()
-        for k, v in fields.items():
-            if v is None:
-                c.pop(k, None)
-            else:
-                c[k] = v
-        c["id"] = self.sid
-        c["hb"] = round(time.time(), 3)
-        atomic_write(self.dir / "card.yaml", dump_yaml(c), self.office.fsync)
-        return c
+        """Refresh this session card without losing concurrent updates from another process.
+
+        Most card writes come from the session's own step, but handoff and recovery
+        paths can update a peer's card from a different process. Serialize the entire
+        read/merge/write transaction; an atomic replace alone only prevents torn YAML.
+        A field given as None is removed.
+        """
+        card_path = self.dir / "card.yaml"
+        lock_key = os.path.normcase(str(card_path.resolve()))
+        local_lock = _CARD_WRITE_LOCKS[hash(lock_key) % len(_CARD_WRITE_LOCKS)]
+        with local_lock:
+            with _exclusive_file_lock(self.dir / ".card.lock"):
+                c = self.card()
+                for k, v in fields.items():
+                    if v is None:
+                        c.pop(k, None)
+                    else:
+                        c[k] = v
+                c["id"] = self.sid
+                c["hb"] = round(time.time(), 3)
+                atomic_write(card_path, dump_yaml(c), self.office.fsync)
+                return c
 
     def close(self, **fields: Any) -> None:
         """Release every lease and mark the session done. ``fields`` go on the card with it: how it ended and who
