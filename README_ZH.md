@@ -181,6 +181,8 @@ calls:
 processed_tool_use_ids: []
 tool_result_cache:
   call_00: "85 passed in 0.21s"
+tool_execution_cache:
+  call_00: true
 retry: false
 ```
 
@@ -191,6 +193,8 @@ results:
   - tool_use_id: call_123
     content: "59 passed in 0.14s"
 ```
+
+工具结果还可以携带执行元数据：`executed: false`、`blocked: true`、`synthetic: true`，或 `status: blocked|refused|denied` 表示宿主没有实际分派该命令。这些字段必须与 `content` 分开：拒绝文本仍会传给模型，但不会被计为已执行的命令或验证。不要根据输出文本前缀判断拒绝，因为真实命令也可能打印相同文本。为保持向后兼容，缺少这些字段时仍默认视为已执行；因此宿主在未运行工具而自行生成拒绝结果时，应明确设置 `executed: false`。实际运行后返回错误的命令仍算已执行。
 
 #### 运行状态契约 —— `jinx_run_state.yaml`
 
@@ -918,11 +922,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # 重放已记忆化的结果，而不是重复产生副作用。仅有调用 ID 并不够：
         # 缓存中保存的是该调用实际返回的内容。
         cache = request.get("tool_result_cache") or {}
-        done: List[Dict[str, str]] = []
+        execution_cache = request.get("tool_execution_cache") or {}
+        done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                done.append({"tool_use_id": cid, "content": cache[cid]})
+                result = {"tool_use_id": cid, "content": cache[cid]}
+                if execution_cache.get(cid) is False:
+                    result["executed"] = False
+                done.append(result)
                 continue
             done.append({
                 "tool_use_id": cid,
@@ -974,9 +982,9 @@ if __name__ == "__main__":
 | `type` | 从请求中读取 | 写入响应 |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
-| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` |
+| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` 及可选执行元数据（`executed`、`blocked`、`synthetic`、`status`） |
 
-两种请求类型都带有 `tool_result_cache`，即 `tool_use_id` 到该调用实际返回结果的映射。运行器会记录收到的每一个结果并持久化该映射（上限为 `JINX_TOOL_RESULT_CACHE_CAP`，默认 **64**，超出时淘汰最旧的条目），因此后续请求 —— 包括等待超时后以 `retry: true` 重新下发的请求 —— 都可以直接从记忆中作答。
+两种请求类型都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项；否则合成拒绝结果可能被误认为已执行的命令。
 
 这正是 `processed_tool_use_ids` 得以成立的原因。ID 列表只能告诉宿主某个调用*已经*执行过，却无法告诉它*返回了什么*，于是唯一安全的做法是跳过该调用并丢弃其输出 —— 连模型需要的结果也一并丢失。有了缓存，宿主可以在同一个 `tool_use_id` 下原样重放已保存的内容，副作用不会重复发生。因此宿主应优先检查 `tool_result_cache`，仅在缓存不可用时才回退到 `processed_tool_use_ids`，因为同一个调用之后可能以不同参数被重新请求。
 

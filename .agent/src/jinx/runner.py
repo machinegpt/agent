@@ -35,6 +35,8 @@ from . import evidence, knowledge, learning, memory, selfpatch, sessions
 logger = logging.getLogger("jinx.runner")
 
 HARD_CAP: int = 40
+FINAL_HARD_CAP: int = max(HARD_CAP, int(os.getenv("JINX_FINAL_HARD_CAP", "120")))
+REPEAT_WRITE_COOLDOWN_S: int = max(1, int(os.getenv("JINX_REPEAT_WRITE_COOLDOWN_S", "30")))
 TOOL_DEPTH_CAP: int = 20
 
 # Adaptive round count.
@@ -254,15 +256,27 @@ def _clean_block(block: Any) -> Dict[str, Any]:
     return block
 
 
-def check_exit(scores: List[Dict[str, Any]], min_rounds: int, rnd: int) -> bool:
-    """Evaluates whether the cognitive loop is ready to terminate."""
-    if rnd < min_rounds:
+def check_exit(
+    scores: List[Dict[str, Any]], min_rounds: int, rnd: int,
+    *, last_round_had_command: Optional[bool] = None,
+    confirmation_pending: bool = False,
+) -> bool:
+    """Evaluate exit conditions, including a real command for post-failure confirmation."""
+    if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
         return False
 
     has_scores, latest_all_pass = _latest_scores(scores)
     if not has_scores or not latest_all_pass:
+        return False
+    # A pass directly after a failed score is only a confirmation when the
+    # current round actually executed a tool/check. Editing debt or rewriting
+    # the score without running the proof is not a confirmation.
+    if (
+        last_round_had_command is False and len(scores) >= 2
+        and not bool(_get_val(scores[-2], "all_pass", False))
+    ):
         return False
 
     if len(scores) >= 4:
@@ -338,16 +352,44 @@ def _edge_keys(g: Dict[str, Any]) -> set:
     }
 
 def _approach_text(entry: Any) -> str:
-    """Normalize the model-authored description for conservative near-duplicate checks."""
-    parts: List[str] = []
-    for key in ("approach", "plan", "hypothesis", "cause"):
-        value = _get_val(entry, key, "")
-        if isinstance(value, str) and value.strip():
-            parts.append(value)
-    text = " ".join(parts).casefold()
+    """Return the durable strategy description, excluding fields later abridged from history.
+
+    ``plan``, ``hypothesis`` and ``cause`` are intentionally not identity fields:
+    score compaction drops them from older rounds, which otherwise changes a
+    historical strategy's signature and can manufacture a new deadlock cluster.
+    """
+    value = _get_val(entry, "approach", "")
+    text = value.casefold() if isinstance(value, str) else str(value or "").casefold()
     text = _RESULT_NOISE.sub(" ", text)
     text = re.sub(r"[^\w\u0400-\u04ff]+", " ", text, flags=re.UNICODE)
     return " ".join(text.split())
+
+
+def _approach_graph_signature(graph: Any) -> str:
+    """Canonical signature for a strategy graph, independent of list ordering."""
+    data = _extract_graph_data(graph) or {}
+    nodes = sorted(
+        (str(node.get("id", "")).strip().casefold(), str(node.get("type", "")).strip().casefold())
+        for node in data.get("nodes", []) if isinstance(node, dict) and node.get("id")
+    ) if isinstance(data.get("nodes"), list) else []
+    edges = sorted(
+        (str(edge.get("source", "")).strip().casefold(),
+         str(edge.get("relation", "")).strip().casefold(),
+         str(edge.get("target", "")).strip().casefold())
+        for edge in data.get("edges", [])
+        if isinstance(edge, dict) and edge.get("source") and edge.get("target")
+    ) if isinstance(data.get("edges"), list) else []
+    if not nodes and not edges:
+        return ""
+    return json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _approach_signature(entry: Any) -> str:
+    graph = _approach_graph_signature(_get_val(entry, "approach_graph"))
+    if graph:
+        return "graph:" + graph
+    text = _approach_text(entry)
+    return "text:" + text if text else "text:unspecified"
 
 
 def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
@@ -359,11 +401,13 @@ def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
     left_tokens, right_tokens = set(left.split()), set(right.split())
     union = left_tokens | right_tokens
     jaccard = len(left_tokens & right_tokens) / len(union) if union else 0.0
-    containment = (
-        len(left_tokens & right_tokens) / min(len(left_tokens), len(right_tokens))
-        if left_tokens and right_tokens else 0.0
-    )
-    return max(sequence, jaccard, containment)
+    overlap = len(left_tokens & right_tokens)
+    left_coverage = overlap / len(left_tokens) if left_tokens else 0.0
+    right_coverage = overlap / len(right_tokens) if right_tokens else 0.0
+    # Symmetric containment is deliberately conservative: "inspect parser"
+    # must not absorb "inspect parser then replace it with a streaming parser".
+    mutual_coverage = min(left_coverage, right_coverage)
+    return max(sequence, jaccard, mutual_coverage)
 
 
 def _are_approaches_similar(entry1: Any, entry2: Any) -> bool:
@@ -420,12 +464,9 @@ def _deadlock_signature(scores: List[Any]) -> str:
             continue
         representatives = []
         for cluster in clusters:
-            representative = cluster[0]
-            text = _approach_text(representative)
-            if not text:
-                graph = _extract_graph_data(_get_val(representative, "approach_graph")) or {}
-                text = json.dumps(graph, sort_keys=True, ensure_ascii=False, default=str)
-            representatives.append(text)
+            # This signature must survive score compaction: the durable approach
+            # / graph are retained, unlike plan, hypothesis and cause.
+            representatives.append(_approach_signature(cluster[0]))
         signatures.append((req, sorted(representatives)))
 
     if not signatures:
@@ -458,26 +499,6 @@ def _no_progress_stalled(ledger: Dict[str, Any]) -> bool:
     )
 
 
-_RECOVERY_GUIDANCE = {
-    1: (
-        "First recovery: stop writing status summaries. Read CURRENT STATE and the last "
-        "tool output, name the exact unmet requirement, and perform one concrete operation "
-        "that can change its status."
-    ),
-    2: (
-        "Second recovery: do not repeat the same investigation with different wording. "
-        "Change the file, mechanism, entry point or evidence source. When independent work "
-        "can be delegated and team mode is available, create a concrete split assignment."
-    ),
-    3: (
-        "Escalated recovery: identify the external dependency or missing capability. Send "
-        "a specific request to a teammate when possible; otherwise record the blocker in "
-        "open and work on another verifiable part. Do not fabricate progress or terminate "
-        "the session merely because this route is blocked."
-    ),
-}
-
-
 def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> str:
     """Legacy name retained: schedule a recovery turn without ending the agent/session."""
     streak = max(
@@ -500,7 +521,7 @@ def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> str:
         prompts.NO_PROGRESS_RECOVERY % {
             "rnd": rnd, "streak": streak, "attempt": recoveries,
         }
-        + "\n" + _RECOVERY_GUIDANCE[stage]
+        + "\n" + prompts.NO_PROGRESS_RECOVERY_STAGES[stage]
     )
 
 
@@ -509,7 +530,10 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
     return _abort_no_progress(ledger, rnd)
 
 
-def _goal_unresolved(jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int) -> bool:
+def _goal_unresolved(
+    jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
+    ledger: Optional[Dict[str, Any]] = None,
+) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
     if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
@@ -517,13 +541,20 @@ def _goal_unresolved(jinx: Dict[str, Any], scores: List[Any], exit_floor: int, r
     has_scores, latest_all_pass = _latest_scores(scores)
     if not has_scores or not latest_all_pass:
         return True
-    if not check_exit(scores, exit_floor, rnd):
+    command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
+    pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
+    if not check_exit(
+        scores, exit_floor, rnd, last_round_had_command=command_evidence,
+        confirmation_pending=pending_confirmation,
+    ):
         return True
     return False
 
 
-def get_tool_result_from_editor(tool_use_id: str, name: str, params: Dict[str, Any]) -> Tuple[str, bool, bool]:
-    """Dispatches tool invocation via JSON-RPC and awaits result from stdin."""
+def _get_tool_result_from_editor_with_status(
+    tool_use_id: str, name: str, params: Dict[str, Any]
+) -> Tuple[str, bool, bool, bool]:
+    """Dispatch a tool and retain host execution metadata separately from output."""
     payload = {"jinx_command": name, "tool_use_id": tool_use_id, "params": params}
     try:
         print(json.dumps(payload), flush=True)
@@ -531,7 +562,6 @@ def get_tool_result_from_editor(tool_use_id: str, name: str, params: Dict[str, A
         logger.error("Failed to transmit tool payload: %s", e)
         raise IPCError(f"Failed to transmit tool payload: {e}") from e
 
-    # Await stdin with timeout to avoid indefinite blocking when editor doesn't reply.
     try:
         line = _read_stdin_with_retries(IPC_TIMEOUT, IPC_RETRIES, IPC_BACKOFF)
         if line is None:
@@ -540,16 +570,31 @@ def get_tool_result_from_editor(tool_use_id: str, name: str, params: Dict[str, A
             response = json.loads(line)
         except json.JSONDecodeError as e:
             raise IPCError(f"Malformed JSON from editor: {e}") from e
-        if not isinstance(response, dict):          # valid JSON that is a list, a number, a string or null
+        if not isinstance(response, dict):
             raise IPCError(f"Editor response is not a JSON object: {type(response).__name__}")
 
         status = response.get("status", "")
         is_error = "error" in response or (isinstance(status, str) and "error" in status.lower())
         output = response.get("output") if "output" in response else (response.get("content") if "content" in response else (response.get("error") if "error" in response else str(response)))
         was_sliced = bool(response.get("sliced") or response.get("is_sliced"))
-        return str(output), was_sliced, is_error
+        # Execution is protocol metadata, never guessed from stdout/stderr. A
+        # command is considered executed by default for old hosts; hosts that
+        # synthesize a refusal should explicitly return executed: false (or
+        # blocked: true / status: blocked).
+        executed = _tool_result_was_executed(response)
+        return str(output), was_sliced, is_error, executed
     except OSError as e:
         raise IPCError(f"Error receiving input: {e}") from e
+
+
+def get_tool_result_from_editor(
+    tool_use_id: str, name: str, params: Dict[str, Any]
+) -> Tuple[str, bool, bool]:
+    """Backward-compatible result API; execution metadata is consumed internally."""
+    output, was_sliced, is_error, _executed = _get_tool_result_from_editor_with_status(
+        tool_use_id, name, params
+    )
+    return output, was_sliced, is_error
 
 
 def request_llm_from_editor(
@@ -986,14 +1031,16 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
             assignment = {}
     facts: List[str] = []
     if assignment:
-        task = f"Split task {assignment.get('id')}: {assignment.get('description')}"
+        task = prompts.SPLIT_TASK_LABEL.format(
+            task_id=assignment.get("id"), description=assignment.get("description")
+        )
         context = str(assignment.get("context") or "").strip()
         acceptance = assignment.get("acceptance") if isinstance(assignment.get("acceptance"), list) else []
         files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
         if context:
-            facts.append(f"Task context: {context}")
-        facts.extend(f"Acceptance criterion: {item}" for item in acceptance if isinstance(item, str))
-        facts.append("Permitted write files: " + (", ".join(str(path) for path in files) or "(none)"))
+            facts.append(prompts.SPLIT_CONTEXT_FACT.format(context=context))
+        facts.extend(prompts.SPLIT_ACCEPTANCE_FACT.format(criterion=item) for item in acceptance if isinstance(item, str))
+        facts.append(prompts.SPLIT_PERMITTED_FILES_FACT.format(files=", ".join(str(path) for path in files) or "(none)"))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
     jinx["state"].update({
@@ -1036,7 +1083,12 @@ def _new_ledger() -> Dict[str, Any]:
         "last_fail": 0, "round_calls": 0, "round_novel": 0, "calls": {},
         "no_state_streak": 0, "same_state_streak": 0,
         "recoveries": 0, "deadlock_signature": "", "deadlock_reference": "",
-        "hard_cap": HARD_CAP, "recovery_mode": False,
+        "hard_cap": HARD_CAP, "terminal_cap": FINAL_HARD_CAP,
+        "write_retry_after": {}, "round_checks": 0,
+        "last_round_calls": 0, "last_round_checks": 0,
+        "last_round_novel": 0, "last_round_confirming": False,
+        "confirmation_pending_round": 0,
+        "recovery_mode": False,
     }
 
 
@@ -1052,7 +1104,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(raw, dict):
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
-            "no_state_streak", "same_state_streak", "recoveries",
+            "no_state_streak", "same_state_streak", "recoveries", "round_checks",
         ):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else 0
@@ -1069,6 +1121,22 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
                     ledger["calls"][key] = [entry[0], entry[1], entry[2]]
     hard_cap = raw.get("hard_cap") if isinstance(raw, dict) else None
     ledger["hard_cap"] = max(HARD_CAP, hard_cap) if is_count(hard_cap) else HARD_CAP
+    min_rounds = run_state.get("min_rounds", DEFAULT_MIN_ROUNDS)
+    terminal_default = _terminal_cap_for(min_rounds) if is_count(min_rounds) else FINAL_HARD_CAP
+    terminal_cap = raw.get("terminal_cap") if isinstance(raw, dict) else None
+    ledger["terminal_cap"] = max(terminal_default, terminal_cap) if is_count(terminal_cap) else terminal_default
+    for key in ("last_round_calls", "last_round_checks", "last_round_novel"):
+        value = raw.get(key) if isinstance(raw, dict) else None
+        ledger[key] = value if is_count(value) and value >= 0 else 0
+    last_confirming = raw.get("last_round_confirming") if isinstance(raw, dict) else False
+    ledger["last_round_confirming"] = bool(last_confirming)
+    pending_round = raw.get("confirmation_pending_round") if isinstance(raw, dict) else None
+    ledger["confirmation_pending_round"] = pending_round if is_count(pending_round) and pending_round > 0 else 0
+    retry_after = raw.get("write_retry_after") if isinstance(raw, dict) else None
+    if isinstance(retry_after, dict):
+        for key, value in list(retry_after.items())[-CALL_LEDGER_CAP:]:
+            if isinstance(key, str) and isinstance(value, (int, float)) and value > 0:
+                ledger["write_retry_after"][key] = float(value)
     recovery_mode = raw.get("recovery_mode") if isinstance(raw, dict) else False
     ledger["recovery_mode"] = bool(recovery_mode)
     for key in ("deadlock_signature", "deadlock_reference"):
@@ -1076,6 +1144,12 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         ledger[key] = value if isinstance(value, str) else ""
     run_state["rounds"] = ledger
     return ledger
+
+
+def _terminal_cap_for(min_rounds: int) -> int:
+    """Return the immutable terminal cap, leaving room for dead-round and pass confirmation floors."""
+    configured_floor = max(2, int(min_rounds)) + DEAD_ROUND_CAP + CONFIRM_ROUNDS + 1
+    return max(FINAL_HARD_CAP, configured_floor)
 
 
 def _digest(text: str) -> str:
@@ -1120,6 +1194,24 @@ def _call_label(call: Dict[str, Any]) -> str:
     return "%s `%s`" % (name, detail) if detail else name
 
 
+def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
+    """Read explicit host execution metadata without inspecting result text.
+
+    Newer editor bridges may report ``executed: false`` or ``blocked: true``
+    when a tool request was synthetically refused. Older bridges omit these
+    fields; those results remain treated as executed for backward compatibility.
+    A command's stdout is never parsed for refusal-looking prefixes.
+    """
+    if result.get("executed") is False or result.get("blocked") is True or result.get("synthetic") is True:
+        return False
+    status = result.get("status")
+    if isinstance(status, str) and status.strip().casefold() in {
+        "blocked", "refused", "denied", "not_executed", "not-executed",
+    }:
+        return False
+    return True
+
+
 def _tool_calls_in(history: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Every well-formed ``tool_use`` block in the history window, keyed by its id.
 
@@ -1156,15 +1248,23 @@ def _record_tool_results(
     repeats: List[Tuple[str, int]] = []
     seen = ledger["calls"]
     for result in results or []:
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or not _tool_result_was_executed(result):
+            # A synthetic refusal remains in the model-visible history, but it
+            # is not evidence that a command ran. Keep this check here as well
+            # as at the transport boundary so future callers cannot accidentally
+            # count a blocked result by passing an unfiltered call map.
             continue
-        ledger["round_calls"] += 1
         tool_use_id = result.get("tool_use_id")
         call = calls_by_id.get(tool_use_id) if isinstance(tool_use_id, str) else None
         if call is None:
-            # An unmatched result may be stale or outside the retained history.
-            # It is not evidence that the current strategy made progress.
+            # Stale/unmatched results remain in history for the model but are
+            # not attributed to an executed command.
             continue
+        ledger["round_calls"] += 1
+        if call.get("name") == "bash_exec":
+            # File reads and writes are useful work, but they are not a fresh
+            # execution check for a pass that follows a failed score.
+            ledger["round_checks"] = ledger.get("round_checks", 0) + 1
         key = _call_fingerprint(call.get("name"), call.get("params"))
         outcome = _digest(_result_text(result.get("content")))
         previous = seen.pop(key, None)
@@ -1186,10 +1286,11 @@ def _record_tool_results(
 
 
 def _blocked_repeat_tool_call(ledger: Dict[str, Any], call: Dict[str, Any]) -> Optional[str]:
-    """Refuse only an identical file replacement after repeated identical outcomes.
+    """Pause an inert identical file_write briefly, then allow a guarded retry.
 
-    Reads and shell commands remain available: the same test command may need to be
-    rerun after an edit, and the same file may have changed outside this session.
+    This is not a permanent deny-list. A host denial, expired lease or external
+    precondition can change while the parameters remain identical. Every allowed
+    retry still passes the normal session, permission and self-patch guards.
     """
     if call.get("name") != "file_write":
         return None
@@ -1201,58 +1302,99 @@ def _blocked_repeat_tool_call(ledger: Dict[str, Any], call: Dict[str, Any]) -> O
         and entry[1] >= prompts.REPEAT_CALL_HARD
     ):
         return None
-    label = _call_label(call)
-    return (
-        "TOOL CALL BLOCKED: %s has already returned the identical result %d times. "
-        "This invocation was not executed. Do not replay the same call unchanged; "
-        "change the underlying dependency or choose a materially different operation. "
-        "If the repeated result is still the only available evidence, record the blocker "
-        "and continue with another part of the task."
-    ) % (label, entry[1])
+
+    now = time.time()
+    retry_after = ledger.setdefault("write_retry_after", {})
+    allowed_at = retry_after.get(key)
+    if isinstance(allowed_at, (int, float)) and now >= float(allowed_at):
+        # Reset only the consecutive-identical count. Keep the last digest and
+        # lifetime total so later attempts remain observable in diagnostics.
+        entry[1] = 0
+        retry_after.pop(key, None)
+        return None
+    if not isinstance(allowed_at, (int, float)):
+        allowed_at = now + REPEAT_WRITE_COOLDOWN_S
+        retry_after[key] = allowed_at
+        while len(retry_after) > CALL_LEDGER_CAP:
+            retry_after.pop(next(iter(retry_after)))
+
+    return prompts.REPEAT_WRITE_BLOCKED % (
+        _call_label(call), entry[1], REPEAT_WRITE_COOLDOWN_S,
+    )
 
 
-def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any]) -> bool:
-    """Closes the tool tally of the round that just ended; True when it was dead.
+def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> bool:
+    """Close this round's tool tally and preserve any outstanding pass confirmation.
 
-    A round is dead when work was due and none was done. Work is due in two
-    situations: the last recorded round failed (a *fixing* round, dead if nothing
-    NEW was run, edited or read: the same commands returning the same results are
-    a model going through the motions), or the last round passed straight after a
-    failure (a *confirming* round, dead only if it ran no command at all, so that
-    re-running the project's own tests still counts as confirming). Round 1 and
-    rounds after a clean pass are never dead: nothing was owed.
-
-    The tally is reset here, so the next round starts counting from zero.
+    A failed score makes the next round a fixing round: it is dead if no new tool
+    result was produced. Once a pass follows a failure, a *later* round must run
+    at least one real command/check. That confirmation remains pending across
+    further no-command rounds; reducing debt or rewriting state cannot discharge it.
     """
     fixing = bool(prior_scores) and not _get_val(prior_scores[-1], "all_pass", False)
-    confirming = (
-        not fixing and len(prior_scores) >= 2
+    pending_round = int(ledger.get("confirmation_pending_round", 0) or 0)
+
+    # Reconstruct the pending marker for a run state created before this field was
+    # introduced. Use the runner's prior round if the model omitted a valid round.
+    if (
+        not pending_round and len(prior_scores) >= 2
+        and _get_val(prior_scores[-1], "all_pass", False)
         and not _get_val(prior_scores[-2], "all_pass", False)
-    )
+    ):
+        score_round = _get_val(prior_scores[-1], "round", None)
+        pending_round = score_round if is_count(score_round) and score_round > 0 else max(1, rnd - 1)
+        ledger["confirmation_pending_round"] = pending_round
+
+    confirming = bool(pending_round and rnd > pending_round)
     if fixing:
         dead = ledger["round_novel"] == 0
     elif confirming:
-        dead = ledger["round_calls"] == 0
+        # Reads/writes are not a test. Require a shell command/check, and also a
+        # valid state/score update below, before the pending pass can be confirmed.
+        dead = ledger.get("round_checks", 0) == 0
     else:
         dead = False
+
+    ledger["last_round_calls"] = ledger["round_calls"]
+    ledger["last_round_checks"] = ledger.get("round_checks", 0)
+    ledger["last_round_novel"] = ledger["round_novel"]
+    ledger["last_round_confirming"] = confirming
     if dead:
         ledger["dead"] += 1
         ledger["dead_streak"] += 1
     else:
         ledger["dead_streak"] = 0
     ledger["round_calls"] = 0
+    ledger["round_checks"] = 0
     ledger["round_novel"] = 0
     return dead
 
 
 def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> None:
-    """Records the round a failure happened in, by the runner's own round counter.
-
-    The model's ``round`` numbers are not used: they are written by the model, and
-    the confirming round has to be measured from the failure the runner saw.
-    """
-    if scores and not _get_val(scores[-1], "all_pass", False):
+    """Track failures and the first pass that follows each failure."""
+    if not scores:
+        return
+    if not _get_val(scores[-1], "all_pass", False):
         ledger["last_fail"] = rnd
+        ledger["confirmation_pending_round"] = 0
+        return
+
+    if (
+        ledger.get("last_round_confirming")
+        and int(ledger.get("last_round_checks", 0) or 0) > 0
+    ):
+        ledger["confirmation_pending_round"] = 0
+        return
+
+    if ledger.get("last_fail", 0) and rnd > ledger["last_fail"]:
+        already_confirmed = (
+            bool(ledger.get("last_round_confirming"))
+            and int(ledger.get("last_round_checks", 0) or 0) > 0
+        )
+        if already_confirmed:
+            ledger["confirmation_pending_round"] = 0
+        elif not ledger.get("confirmation_pending_round"):
+            ledger["confirmation_pending_round"] = rnd
 
 
 def _declared_base(
@@ -1313,14 +1455,15 @@ def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
     definition, a run that is still failing, so a floor that moved with every failure
     would put it forever out of reach.
 
-    The extra rounds are capped at ``HARD_CAP - 1`` so an exit is always reachable,
-    and the result is never below ``base``, so a pinned ``--min`` is never undercut.
+    Confirmation is never clamped to the original checkpoint: when a failure
+    happens near a checkpoint, its fresh verification may legitimately fall in
+    the next checkpoint. The immutable terminal cap decides whether enough room
+    remained; a pass before this floor is never accepted as confirmed.
     """
-    ceiling = max(base, HARD_CAP - 1)
-    floor = min(base + min(ledger["dead"], DEAD_ROUND_CAP), ceiling)
+    floor = max(base, base + min(ledger["dead"], DEAD_ROUND_CAP))
     exit_floor = floor
     if ledger["last_fail"]:
-        exit_floor = max(floor, min(ledger["last_fail"] + 1 + CONFIRM_ROUNDS, ceiling))
+        exit_floor = max(floor, ledger["last_fail"] + 1 + CONFIRM_ROUNDS)
     return floor, exit_floor
 
 
@@ -1376,13 +1519,26 @@ def _state_has_work_due(jinx: Dict[str, Any], scores: List[Any]) -> bool:
     return has_scores and not latest_all_pass
 
 
+def _advance_round_checkpoint(ledger: Dict[str, Any], rnd: int) -> Tuple[bool, Optional[str]]:
+    """Advance a rolling checkpoint without moving the immutable terminal cap."""
+    terminal = max(HARD_CAP, int(ledger.get("terminal_cap", FINAL_HARD_CAP)))
+    checkpoint = max(HARD_CAP, int(ledger.get("hard_cap", HARD_CAP)))
+    if rnd >= terminal:
+        return True, prompts.HARD_CAP_REACHED % {"rnd": rnd}
+    if rnd >= checkpoint and checkpoint < terminal:
+        next_checkpoint = min(terminal, checkpoint + max(10, checkpoint // 4))
+        ledger["hard_cap"] = next_checkpoint
+        return False, prompts.HARD_CAP_EXTENDED % {"rnd": rnd, "cap": next_checkpoint}
+    return False, None
+
+
 def _close_round(
     jinx: Dict[str, Any], update: Optional[Dict[str, Any]], ledger: Dict[str, Any],
     min_override: Optional[int], rnd: int, diagnostics: List[str],
 ) -> Dict[str, Any]:
     """Merge state and measure progress from obligations/evidence, not fresh wording."""
     before_signature = _progress_state_signature(jinx)
-    dead = _finish_round(ledger, _scores_of(jinx))
+    dead = _finish_round(ledger, _scores_of(jinx), rnd)
     outcome: Dict[str, Any] = {}
     if update:
         jinx = merge_state(jinx, update, diagnostics=diagnostics, outcome=outcome)
@@ -1398,9 +1554,13 @@ def _close_round(
 
     after_signature = _progress_state_signature(jinx)
     state_improved = _objective_progressed(before_signature, after_signature)
-    if state_improved and dead:
-        # A measurable reduction in unresolved work supersedes the provisional
-        # no-new-tool verdict made before the state merge.
+    confirming_without_command = (
+        bool(ledger.get("last_round_confirming"))
+        and int(ledger.get("last_round_checks", 0) or 0) == 0
+    )
+    if state_improved and dead and not confirming_without_command:
+        # State improvements can make a fixing round productive, but they cannot
+        # replace the fresh command required to confirm a pass after a failure.
         ledger["dead"] = max(0, ledger.get("dead", 0) - 1)
         ledger["dead_streak"] = 0
         dead = False
@@ -1449,13 +1609,23 @@ def _round_verdict(
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
+    confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
-    if flags.get("exit_ready") and latest_noop and check_exit(scores, exit_floor, rnd):
+    if flags.get("exit_ready") and confirmation_pending:
+        diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
+            "failed_round": ledger.get("last_fail", "?"),
+            "pass_round": ledger.get("confirmation_pending_round", "?"),
+        })
+    if flags.get("exit_ready") and latest_noop and check_exit(
+        scores, exit_floor, rnd,
+        last_round_had_command=bool(ledger.get("last_round_checks", 0)),
+        confirmation_pending=confirmation_pending,
+    ):
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
 
     if (
         flags.get("exit_ready") and not counted_dead and not latest_noop
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
     ):
         return "exit"
 
@@ -2290,6 +2460,42 @@ def _tool_result_cache_for_calls(
     return {tool_id: result for tool_id, result in cache.items() if tool_id in call_ids}
 
 
+def _clean_tool_execution_cache(value: Any) -> Dict[str, bool]:
+    """Validate the small execution-status cache loaded from untrusted run state."""
+    if not isinstance(value, dict):
+        return {}
+    return {key: flag for key, flag in value.items() if isinstance(key, str) and isinstance(flag, bool)}
+
+
+def _update_tool_execution_cache(
+    cache: Optional[Dict[str, bool]], results: List[Dict[str, Any]]
+) -> Dict[str, bool]:
+    """Persist whether each cached tool result came from an executed call."""
+    merged = _clean_tool_execution_cache(cache)
+    for result in results or []:
+        if not isinstance(result, dict):
+            continue
+        tool_id = result.get("tool_use_id")
+        if not isinstance(tool_id, str) or not tool_id:
+            continue
+        merged.pop(tool_id, None)
+        merged[tool_id] = _tool_result_was_executed(result)
+    while len(merged) > TOOL_RESULT_CACHE_CAP:
+        merged.pop(next(iter(merged)))
+    return merged
+
+
+def _tool_execution_cache_for_calls(
+    cache: Dict[str, bool], tool_calls: List[Dict[str, Any]]
+) -> Dict[str, bool]:
+    """Keep execution metadata only for the tool calls in this request batch."""
+    call_ids = {
+        call.get("id") for call in tool_calls
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    return {tool_id: executed for tool_id, executed in cache.items() if tool_id in call_ids}
+
+
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
@@ -2327,6 +2533,7 @@ def write_llm_request(
 
     processed_ids: List[str] = carried.get("processed_tool_use_ids", []) or []
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
+    execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
     override = min_override if min_override is not None else carried.get("min_override")
 
     request_payload = None
@@ -2378,6 +2585,7 @@ def write_llm_request(
         "waiting_for": waiting_state, "min_rounds": min_rounds,
         "processed_tool_use_ids": processed_ids,
         "tool_result_cache": result_cache,
+        "tool_execution_cache": execution_cache,
         # Carried, not recomputed: this function rebuilds the run state from an
         # explicit key list, so anything a caller stashed in the in-memory dict
         # (such as the lessons shown this round) would otherwise be silently
@@ -2460,6 +2668,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
         ledger = _ledger_of(run_state)
+        ledger["terminal_cap"] = _terminal_cap_for(min_rounds)
         ledger["shown"] = min_rounds
         lessons_text, applied = _inject_lessons(run_state)
         applied_knowledge = list(run_state.get("applied_knowledge") or [])
@@ -2611,16 +2820,6 @@ def _handle_llm_response(
         if err:
             malformed_results.append(err)
             continue
-        repeat_ledger = _ledger_of(run_state)
-        repeat_reason = _blocked_repeat_tool_call(
-            repeat_ledger, {"name": name, "params": params}
-        )
-        if repeat_reason:
-            logger.warning("Blocked repeated inert tool call: %s", name)
-            refused_results.append(
-                {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
-            )
-            continue
         # Refuse a self-patch that would rewrite brake logic BEFORE dispatching
         # it. Undo-after-the-fact is not good enough here: the model must be told
         # it was refused, or it will keep re-attempting the same edit and read
@@ -2649,6 +2848,18 @@ def _handle_llm_response(
                     {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
                 )
                 continue
+        # Repeat throttling comes after every normal write guard. Even a paused
+        # retry must re-check protected paths and the current session lease.
+        repeat_ledger = _ledger_of(run_state)
+        repeat_reason = _blocked_repeat_tool_call(
+            repeat_ledger, {"name": name, "params": params}
+        )
+        if repeat_reason:
+            logger.warning("Temporarily paused repeated inert tool call: %s", name)
+            refused_results.append(
+                {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
+            )
+            continue
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
 
     if malformed_results:
@@ -2685,7 +2896,10 @@ def _handle_llm_response(
                     sys.exit(1)
                 return
             try:
-                write_llm_request(history, rnd, next_depth, min_rounds)
+                write_llm_request(
+                    history, rnd, next_depth, min_rounds,
+                    rounds=_ledger_of(run_state),
+                )
             except (IPCError, OSError, JinxError) as e:
                 logger.error("IPC failure after refusing or blocking tool calls: %s", e, exc_info=True)
                 clean_up_ipc_files()
@@ -2756,8 +2970,10 @@ def _handle_llm_response(
                 # of rounds: the model is told which in one line (scope.py). After that it ends, and they are
                 # closed with it. Not when no round is left to read the line in: the run would end as a hard
                 # cap (exit 2) although it did what it was asked, and an exit has to stay reachable.
-                current_hard_cap = max(HARD_CAP, int(round_ledger.get("hard_cap", HARD_CAP)))
-                held = sessions.hold_exit(SESSION) if SESSION is not None and rnd + 1 < current_hard_cap else None
+                # Check child readiness even on the last permitted round. If a
+                # child is still open, keep the parent unfinished; the terminal
+                # cap must not turn a skipped wait into a false successful exit.
+                held = sessions.hold_exit(SESSION) if SESSION is not None else None
                 if held is None:
                     print("[JINX_COMPLETE] Task resolved successfully!", flush=True)
                     _finish_run("exit")
@@ -2773,6 +2989,14 @@ def _handle_llm_response(
                 "rejected response and continuing to the next round."
             )
 
+    if round_ledger.get("confirmation_pending_round"):
+        note = prompts.CONFIRMATION_COMMAND_REQUIRED % {
+            "failed_round": round_ledger.get("last_fail", "?"),
+            "pass_round": round_ledger.get("confirmation_pending_round", "?"),
+        }
+        if note not in diagnostics:
+            diagnostics.append(note)
+
     # A sustained no-progress streak schedules a recovery round instead of
     # deleting the run or closing its children. The recovery ledger is persisted
     # with the next request, so each process restart resumes the same escalation.
@@ -2780,16 +3004,20 @@ def _handle_llm_response(
         diagnostics.append(_abort_no_progress(round_ledger, rnd))
         force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
 
-    # Transition to next round
+    # A real successful verdict was processed above. The final cap is a safety
+    # boundary shared by both transports; a checkpoint may roll forward only up
+    # to that immutable limit and can never turn an unconfirmed pass into success.
+    terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
+    if terminal_reached:
+        print(terminal_notice or prompts.HARD_CAP_REACHED % {"rnd": rnd}, flush=True)
+        logger.error("Final run limit (%d rounds) exhausted with unfinished work.", rnd)
+        _finish_run("hard_cap")
+        sys.exit(2)
+    if terminal_notice:
+        diagnostics.append(terminal_notice)
+        logger.warning("JINX round checkpoint now %d (terminal cap %d)",
+                       round_ledger.get("hard_cap", HARD_CAP), round_ledger.get("terminal_cap", FINAL_HARD_CAP))
     rnd += 1
-    current_hard_cap = max(HARD_CAP, int(round_ledger.get("hard_cap", HARD_CAP)))
-    if rnd >= current_hard_cap:
-        # The cap is a rolling checkpoint, not a session-ending condition.
-        # Persist it in the ledger because File-IPC starts a fresh process per step.
-        extended_cap = current_hard_cap + max(10, current_hard_cap // 4)
-        round_ledger["hard_cap"] = extended_cap
-        diagnostics.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd - 1, "cap": extended_cap})
-        logger.warning("JINX rolling round checkpoint extended to %d", extended_cap)
 
     jinx = read_jinx()
     state_dump = Yaml.dump_to_string(jinx.get("state") or {})
@@ -2802,6 +3030,7 @@ def _handle_llm_response(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
         split_capable=(SESSION is not None and sessions.enabled()),
+        last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -2834,7 +3063,7 @@ def _handle_team_response(
     rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any]
 ) -> None:
     """Accept a host team handoff response and continue from the durable queue state."""
-    summary = sessions.split_status(SESSION) if SESSION is not None else "Split worker results are unavailable."
+    summary = sessions.split_status(SESSION) if SESSION is not None else prompts.SESSION_SPLIT_RESULTS_UNAVAILABLE
     if isinstance(response_data, dict) and response_data.get("summary"):
         summary += "\nHost summary: " + str(response_data["summary"])[:2000]
     history.append({"role": "user", "content": summary})
@@ -2870,14 +3099,22 @@ def _handle_tool_response(
         # conclusion on those results rather than as an instruction preceding them.
         tool_results.append({"type": "text", "text": feedback})
 
-    calls_by_id = _tool_calls_in(history)
+    all_calls_by_id = _tool_calls_in(history)
+    # The model still receives every tool result, including a synthetic refusal.
+    # Only explicitly executed host calls contribute command/progress evidence.
+    calls_by_id = {
+        r["tool_use_id"]: all_calls_by_id[r["tool_use_id"]]
+        for r in results
+        if _tool_result_was_executed(r)
+        and isinstance(r.get("tool_use_id"), str)
+        and r["tool_use_id"] in all_calls_by_id
+    }
     if SESSION is not None:
-        # The lease on a path is checked before a write and again after it. If it was lost
-        # in between (it ran out and another session took the file), the write may have
-        # overwritten that session's work; say so, and tell that session.
+        # A refused write did not touch the path and must not enter post-write lease checks.
         answered = [
             calls_by_id[r["tool_use_id"]] for r in results
-            if isinstance(r.get("tool_use_id"), str) and r["tool_use_id"] in calls_by_id
+            if _tool_result_was_executed(r)
+            and isinstance(r.get("tool_use_id"), str) and r["tool_use_id"] in calls_by_id
         ]
         for note in sessions.check_writes(SESSION, answered) + sessions.after_batch(SESSION):
             tool_results.append({"type": "text", "text": note})
@@ -2922,6 +3159,9 @@ def _handle_tool_response(
         run_state["tool_result_cache"] = _update_tool_result_cache(
             run_state.get("tool_result_cache"), results
         )
+        run_state["tool_execution_cache"] = _update_tool_execution_cache(
+            run_state.get("tool_execution_cache"), results
+        )
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
         except JinxError:
@@ -2948,11 +3188,16 @@ def _write_tool_request(
         run_state.get("tool_result_cache"), []
     )
     result_cache = _tool_result_cache_for_calls(result_cache, tool_calls)
+    execution_cache = _tool_execution_cache_for_calls(
+        _clean_tool_execution_cache(run_state.get("tool_execution_cache")), tool_calls
+    )
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,
         "processed_tool_use_ids": processed_ids,
-        "tool_result_cache": result_cache, "retry": bool(retry)
+        "tool_result_cache": result_cache,
+        "tool_execution_cache": execution_cache,
+        "retry": bool(retry)
     }
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
@@ -2966,6 +3211,7 @@ def _write_tool_request(
         "history": _persist_window(history),
         "waiting_for": "tool_calls", "updated_at": time.time(),
         "tool_result_cache": result_cache,
+        "tool_execution_cache": execution_cache,
     })
     try:
         Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
@@ -3028,12 +3274,13 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
     # re-derived every round: it used to be resolved once, before the loop, so a
     # protocol change from the model never took effect here.
     round_ledger = _new_ledger()
+    round_ledger["terminal_cap"] = _terminal_cap_for(min_rounds)
     adaptive: Optional[Dict[str, Any]] = None
     pending_notes: List[str] = []
 
     logger.info("Starting JINX loop (JSON-RPC). Task: '%s'. Min rounds: %d", task, min_rounds)
 
-    while rnd < int(round_ledger.get("hard_cap", HARD_CAP)):
+    while rnd < int(round_ledger.get("terminal_cap", FINAL_HARD_CAP)):
         rnd += 1
         jinx = read_jinx()
         state_data = jinx.get("state") or {}
@@ -3052,6 +3299,7 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
             state_dump=state_dump, missing_state=last_round_missing_state,
             adaptive=adaptive, lessons_text=knowledge_text,
             split_capable=False,
+            last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         )
         round_ledger["shown"] = min_rounds
         round_ledger["applied_knowledge"] = list(
@@ -3077,11 +3325,10 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
                 calls_here: Dict[str, Dict[str, Any]] = {}
                 for block in content_blocks:
                     if block.get("type") == "tool_use":
-                        result = _execute_rpc_tool(block, round_ledger)
+                        result, executed = _execute_rpc_tool_with_status(block, round_ledger)
                         tool_results.append(result)
                         call_id, call_name, call_params, call_err = _validate_tool_use_block(block)
-                        synthetic_block = str(result.get("content") or "").startswith("TOOL CALL BLOCKED:")
-                        if call_err is None and call_id is not None and not synthetic_block:
+                        if call_err is None and call_id is not None and executed:
                             calls_here[call_id] = {
                                 "id": call_id, "name": call_name, "params": call_params,
                             }
@@ -3138,15 +3385,25 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
         else:
             last_round_missing_state = True
         # No-progress invokes the same staged recovery as File-IPC; it does not
-        # return from the agent loop.
+        # return from the agent loop. An unverified pass remains pending until a
+        # later round actually executes a command/check.
+        if round_ledger.get("confirmation_pending_round"):
+            round_notes.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
+                "failed_round": round_ledger.get("last_fail", "?"),
+                "pass_round": round_ledger.get("confirmation_pending_round", "?"),
+            })
         if _no_progress_stalled(round_ledger):
             round_notes.append(_abort_no_progress(round_ledger, rnd))
-        if rnd >= int(round_ledger.get("hard_cap", HARD_CAP)):
-            old_cap = int(round_ledger.get("hard_cap", HARD_CAP))
-            new_cap = old_cap + max(10, old_cap // 4)
-            round_ledger["hard_cap"] = new_cap
-            round_notes.append(prompts.HARD_CAP_EXTENDED % {"rnd": rnd, "cap": new_cap})
-            logger.warning("JINX RPC rolling round checkpoint extended to %d", new_cap)
+        terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
+        if terminal_reached:
+            print(terminal_notice or prompts.HARD_CAP_REACHED % {"rnd": rnd}, flush=True)
+            logger.error("Final RPC run limit (%d rounds) exhausted with unfinished work.", rnd)
+            _finish_run("hard_cap")
+            sys.exit(2)
+        if terminal_notice:
+            round_notes.append(terminal_notice)
+            logger.warning("JINX RPC checkpoint now %d (terminal cap %d)",
+                           round_ledger.get("hard_cap", HARD_CAP), round_ledger.get("terminal_cap", FINAL_HARD_CAP))
         adaptive = _adaptive_info(
             jinx, closed["base"], round_ledger, floor, min_rounds, closed["dead"],
             rnd + 1, min_override,
@@ -3159,31 +3416,46 @@ def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file"
         sys.exit(2)
 
 
-def _execute_rpc_tool(
+def _execute_rpc_tool_with_status(
     block: Dict[str, Any], ledger: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """Executes a single tool call in RPC mode, honoring the repeat-call brake."""
+) -> Tuple[Dict[str, Any], bool]:
+    """Execute a tool and return its model-visible result plus an internal executed flag.
+
+    The flag is never serialized into the tool result. It prevents normal command
+    output (even text beginning with ``TOOL CALL BLOCKED:``) from being confused
+    with a synthetic refusal when round progress is tallied.
+    """
     tool_use_id, name, params, err = _validate_tool_use_block(block)
     if err:
-        return err
-    if ledger is not None:
-        repeat_reason = _blocked_repeat_tool_call(ledger, {"name": name, "params": params})
-        if repeat_reason:
-            logger.warning("Blocked repeated inert RPC tool call: %s", name)
-            return {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
-    # Same brake-removal guard as the File-IPC path: a refused self-patch is
-    # never dispatched to the editor.
+        return err, False
     if name == "file_write" and isinstance(params, dict):
         reason = selfpatch.guard_tool_call(
             str(params.get("path") or ""), str(params.get("content") or "")
         )
         if reason:
             logger.warning("Refused protected self-patch in RPC mode: %s", params.get("path"))
-            return {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
-    result_content, was_sliced, is_error = get_tool_result_from_editor(tool_use_id, name, params)
+            return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}, False)
+    # The repeat brake is deliberately after the regular self-patch guard; any
+    # retry must be checked against the current protected-file policy first.
+    if ledger is not None:
+        repeat_reason = _blocked_repeat_tool_call(ledger, {"name": name, "params": params})
+        if repeat_reason:
+            logger.warning("Temporarily paused repeated inert RPC tool call: %s", name)
+            return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}, False)
+    result_content, was_sliced, is_error, executed = _get_tool_result_from_editor_with_status(
+        tool_use_id, name, params
+    )
     if name == "file_read" and not is_error and not was_sliced:
         result_content = _slice_file_content(result_content, params)
-    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": result_content}
+    return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": result_content}, executed)
+
+
+def _execute_rpc_tool(
+    block: Dict[str, Any], ledger: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Backward-compatible result-only wrapper for RPC tool execution."""
+    result, _executed = _execute_rpc_tool_with_status(block, ledger)
+    return result
 
 
 def _slice_file_content(result_content: str, params: Dict[str, Any]) -> str:

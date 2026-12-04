@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import mail
+from . import mail, prompts
 
 MAX_OUT = 12_000                # characters printed without --full
 MAX_FULL = 400_000              # ... and with it: a diff nobody can read is no help either
@@ -467,7 +467,7 @@ def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = No
     if opened:
         out["open"] = opened
     out["more"] = f"{cmd} --peek {host} --diff"
-    out["mail"] = "to: room reaches the host (it was told you joined) and everybody else in the team"
+    out["mail"] = prompts.TEAM_BRIEFING_MAIL_NOTE
     return out
 
 

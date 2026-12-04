@@ -76,23 +76,6 @@ _SAFE_SPLIT_SHELL = re.compile(
     r"Get-Content\b|cat\b|type\b)[^;&|<>\x60$\r\n]*$", re.IGNORECASE
 )
 
-REFUSE_IPC_WRITE = (
-    "%s belongs to JINX (mail, claims and session state) and is not edited by hand. To send a "
-    "message, write a draft to %s/<name>.yaml with: to, kind, summary [, needs, re, body]."
-)
-FRAMEWORK_BUSY = (
-    "JINX's own source can only be edited while no other session is running; running now: %s. "
-    "Finish the rest of the task first, or change code outside .agent/src/jinx."
-)
-LOST_WRITE = (
-    "%s was written, but session %s took the path over while the write was pending (your lease had "
-    "lapsed), so the write may have overwritten their work. Read the file again before relying on it."
-)
-SHELL_DESTRUCTIVE = (
-    "This command would discard uncommitted changes in the whole working tree, and other JINX sessions "
-    "are editing it right now (%s). Undo only the files you changed yourself (`git checkout -- <path>`), "
-    "or wait until the others have finished."
-)
 class SessionError(Exception):
     """A problem with the way the session was asked for; the message is for the person at the CLI."""
 
@@ -251,7 +234,7 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
     """
     active = _active(office)
     if not active:
-        raise SessionError("Cannot start new session without a task description.")
+        raise SessionError(prompts.SESSION_TASK_REQUIRED)
     if len(active) == 1:
         return office.session(active[0])
     marks = {s: [str(t) for t in (office.card(s).get("who") or [])] for s in active}
@@ -278,12 +261,11 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     """A new session that joins ``host`` to help: same team, its own files, a briefing about the host."""
     hcard = office.card(host) if mail._SID_RE.match(host) else {}
     if not hcard:
-        raise SessionError(f"no session {host!r} to join; unfinished: {_unfinished(office) or 'none'}")
+        raise SessionError(prompts.SESSION_JOIN_MISSING.format(session=host, unfinished=_unfinished(office) or "none"))
     if hcard.get("state") == "done":
-        raise SessionError(f"session {host} has finished; `{office.cmd} --peek {host}` shows what it did. "
-                           "Start your own session with a task instead.")
+        raise SessionError(prompts.SESSION_JOIN_CLOSED.format(session=host, command=office.cmd))
     if session_id and (office.sessions_dir / session_id).exists():
-        raise SessionError(f"session {session_id} already exists; leave --session out to start a new one")
+        raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or f"Help session {host}: {hcard.get('task') or ''}".strip()
     with scope.admission(office):
         scope.admit(office, scope.cards_of(office), text, None)  # a helper is no child, but it is one more open session
@@ -344,7 +326,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
     session that is closed and ``scope.Busy`` for one that another call is advancing.
     """
     if split_worker and (not task or not parent or join):
-        raise SessionError("--split-worker needs a new task started with --parent.")
+        raise SessionError(prompts.SESSION_SPLIT_PARENT_REQUIRED)
     try:
         office = _office()
     except (OSError, mail.MailError) as e:
@@ -358,9 +340,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
         elif task:
             if session_id and (office.sessions_dir / session_id).exists():
                 if not ambient:
-                    raise SessionError(
-                        f"session {session_id} already exists; resume it without a task, or start a new one "
-                        f"by leaving --session out")
+                    raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
                 logger.info("JINX_SESSION=%s names a session that exists; the task starts a new one", session_id)
                 session_id = None
             with scope.admission(office):        # launches that start together are counted and given a card one by one
@@ -374,7 +354,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                 parent_sid = str(ctx.session.card().get("parent") or "")
                 if not parent_sid:
                     ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
-                    raise SessionError("--split-worker requires a valid parent session.")
+                    raise SessionError(prompts.SESSION_SPLIT_PARENT_INVALID)
                 try:
                     assignment = split.claim_next(office, parent_sid, ctx.session)
                 except split.SplitError as e:
@@ -382,7 +362,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     raise SessionError(f"Cannot claim a split task: {e}") from e
                 if assignment is None:
                     ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
-                    raise SessionError("No ready split task is available for this worker.")
+                    raise SessionError(prompts.SESSION_SPLIT_NO_READY_TASK)
                 ctx.split_team = parent_sid
                 ctx.split_task = str(assignment["id"])
                 ctx.split_files = list(assignment["files"])
@@ -440,9 +420,9 @@ def _require_open(ctx: Context) -> None:
         # Do not lose an editor response just because the session was closed/orphaned before `commit_digest`.
         ctx.response.parent.mkdir(parents=True, exist_ok=True)
         ctx.response.write_bytes(pending_response)
-    raise scope.Closed(
-        f"session {ctx.sid} is closed ({scope.how_ended(ended)}), so there is nothing to resume. "
-        f"`{ctx.office.cmd} --peek {ctx.sid}` shows what it did; start a new session with a task.")
+    raise scope.Closed(prompts.SESSION_CLOSED.format(
+        session=ctx.sid, ended=scope.how_ended(ended), command=ctx.office.cmd,
+    ))
 
 
 def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
@@ -736,7 +716,7 @@ def commit_digest(ctx: Context) -> None:
 def _note_outbox(ctx: Context, name: str, ok: bool, why: str) -> None:
     """A draft that was refused is reported to the model once, with the reason, next to the digest."""
     if not ok:
-        ctx.pending_notes.append(f"{name} was not sent: {why}")
+        ctx.pending_notes.append(prompts.SESSION_OUTBOX_NOT_SENT % (name, why))
 
 
 def _auto_nudge_awaiting(ctx: Context) -> None:
@@ -770,13 +750,13 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             live = [t for t in targets if isinstance(t, str) and ctx.office.alive(t)]
             if not live:
                 continue
-            summary = f"REMINDER: awaiting reply to {mid}"
+            summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=mid)
             body = {
                 "STATUS": "waiting",
                 "DONE": f"Asked {mid}: {str(info.get('summary',''))[:120]}",
-                "NOW": "Continuing other work without blocking",
-                "BLOCKED": "No reply yet",
-                "NEXT": f"Reply to {mid} with compact STATUS/DONE/NOW/BLOCKED/NEXT/FILES/EVIDENCE or RESOLVED.",
+                "NOW": prompts.MAIL_REMINDER_NOW,
+                "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
+                "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
                 "FILES": "none",
                 "EVIDENCE": f"awaiting since {sent}, reminders={reminders}",
             }
@@ -931,12 +911,11 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
             plan = split.read_plan(ctx.office, ctx.split_team)
             item = (plan.get("tasks") or {}).get(ctx.split_task)
             if not isinstance(item, dict) or item.get("status") != "running" or item.get("worker") != ctx.sid:
-                return f"Split worker {ctx.split_task} no longer owns this running task."
+                return prompts.SESSION_SPLIT_NO_LONGER_OWNER % ctx.split_task
         except (OSError, mail.MailError, split.SplitError):
-            return f"Split worker {ctx.split_task} cannot verify ownership of this task."
+            return prompts.SESSION_SPLIT_OWNER_UNKNOWN % ctx.split_task
         if rel is None or rel not in set(ctx.split_files):
-            return (f"Split worker {ctx.split_task} may write only its assigned files: "
-                    f"{', '.join(ctx.split_files) or '(none)'}.")
+            return prompts.SESSION_SPLIT_WRITE_SCOPE % (ctx.split_task, ", ".join(ctx.split_files) or "(none)")
     if rel is None:
         return None                                   # outside the project: nobody else is coordinated there
     try:
@@ -946,7 +925,7 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
             outbox = ctx.outbox_rel
             if Path(rel).parent.as_posix() == outbox and rel.endswith(".yaml"):
                 return None                           # a mail draft: the one thing the model may write here
-            return REFUSE_IPC_WRITE % (rel, outbox)
+            return prompts.SESSION_REFUSE_IPC_WRITE % (rel, outbox)
         if name == "file_read":
             ctx.round.note_read(rel)
             return None
@@ -965,8 +944,7 @@ def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
     """Why a write was refused, and for a file somebody else holds, how to reach the holder and see its work."""
     text = res.explain()
     if res.holder and res.reason != "stale":
-        text += (f" (message: file_write {ctx.outbox_rel}/<name>.yaml with to: {res.holder}, kind: ask, summary: ...; "
-                 f"its work: {ctx.office.cmd} --peek {res.holder})")
+        text += prompts.SESSION_WRITE_LEASE_MESSAGE % (ctx.outbox_rel, res.holder, ctx.office.cmd, res.holder)
     return text
 
 
@@ -976,7 +954,7 @@ def _framework_refusal(ctx: Context) -> Optional[str]:
         return None
     others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
     if others:
-        return FRAMEWORK_BUSY % ", ".join(others)
+        return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
     res = ctx.session.claim(FRAMEWORK_CLAIM)
     if not res.ok:
         return res.explain()
@@ -1005,22 +983,19 @@ def screen_shell(ctx: Context, script: Any) -> Optional[str]:
     """Refuses a shell command that would wipe the other sessions' uncommitted work; None lets it through."""
     if ctx.split_task:
         if not isinstance(script, str):
-            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
-                    "use file_write for files assigned to this task.")
+            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         stripped = script.strip()
         if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
-            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
-                    "use file_write for files assigned to this task.")
+            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
-            return (f"Split worker {ctx.split_task} may use shell only for read-only inspection; "
-                    "use file_write for files assigned to this task.")
+            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
     if not isinstance(script, str) or not _DESTRUCTIVE_GIT.search(script):
         return None
     try:
         others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
     except OSError:
         return None
-    return SHELL_DESTRUCTIVE % ", ".join(others) if others else None
+    return prompts.SESSION_SHELL_DESTRUCTIVE % ", ".join(others) if others else None
 
 
 def _own_prefixes(ctx: Context) -> List[str]:
@@ -1232,10 +1207,10 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
                 continue
             info = ctx.session.claim_info(rel) or {}
             holder = str(info.get("owner") or "another session")
-            notes.append(LOST_WRITE % (rel, holder))
+            notes.append(prompts.SESSION_LOST_WRITE % (rel, holder))
             if holder.startswith("s"):
                 try:
-                    ctx.session.send(holder, "conflict", f"{rel}: my write may have overwritten yours",
+                    ctx.session.send(holder, "conflict", prompts.SESSION_CONFLICT_MAIL_SUMMARY.format(path=rel),
                                      body={"path": rel}, needs="reply")
                 except (mail.MailError, OSError):
                     pass
@@ -1256,7 +1231,7 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             split.create_plan(ctx.office, ctx.session, raw_plan)
     except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as e:
-        note = f"Split plan was not dispatched: {e}"
+        note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % e
         if note not in ctx.pending_notes:
             ctx.pending_notes.append(note)
         logger.warning(note)
@@ -1279,10 +1254,10 @@ def split_status(ctx: Context) -> str:
         tasks = state.get("tasks") if isinstance(state, dict) else {}
         lines = [f"{task_id}: {item.get('status')} — {str(item.get('result') or '')[:500]}"
                  for task_id, item in (tasks or {}).items() if isinstance(item, dict)]
-        return "Split worker results:\n" + ("\n".join(lines) if lines else "no task results recorded")
+        return prompts.SESSION_SPLIT_RESULTS % ("\n".join(lines) if lines else prompts.SESSION_SPLIT_RESULTS_EMPTY)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
         logger.warning("Could not read split status for %s: %s", ctx.sid, e)
-        return f"Split worker status is unavailable: {e}"
+        return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % e
 
 
 def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[str, Any]] = None) -> Optional[Path]:
@@ -1340,7 +1315,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     no-progress stop passes False so it cannot orphan children (in particular
     any held for exit).
     """
-    if completed:
+    if completed and status == "exit":
         # A handoff starts helpers for the hosts that have none. Only a run that ended on its own terms may do
         # that: an aborted session (an error, a signal) frees its leases and closes, and starting new work
         # while its card is still open is not its call to make.

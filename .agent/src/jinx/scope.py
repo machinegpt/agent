@@ -40,9 +40,9 @@ rules (all enforced here, in code)
     * a child that nobody has driven for a long time, whose parent is gone too, is closed as ``lost`` instead of
       staying "unfinished" for a week (:func:`reap`).
 
-Nothing here adds a word to a prompt. The model reads a sentence from this module only when a rule actually acts on
-it: as the output of the command that was refused (which says how to ask for more room, where there is more), or as
-one line of the round in which an exit is held back.
+This module decides when a model-facing notice is needed, but the wording of every such notice is defined in
+``prompts.py``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
+line of the round in which an exit is held back.
 
 The module needs nothing but ``mail.py``, so ``jinx.py --close`` runs without the runner, as ``--peek`` does.
 """
@@ -60,7 +60,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Op
 
 import yaml
 
-from . import mail
+from . import mail, prompts
 
 logger = logging.getLogger("jinx.scope")
 
@@ -420,10 +420,9 @@ def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, fla
     if flag:
         card = cards.get(flag)
         if not card:
-            raise Refused(f"--parent {flag}: there is no such session")
+            raise Refused(prompts.SCOPE_PARENT_MISSING.format(parent=flag))
         if card.get("state") == "done":
-            raise Refused(f"--parent {flag}: that session is closed ({how_ended(card)}); "
-                          "a run inside another needs the other one to be open")
+            raise Refused(prompts.SCOPE_PARENT_CLOSED.format(parent=flag, ended=how_ended(card)))
         return Link(flag, "flag")
     if env:
         card = cards.get(env)
@@ -448,40 +447,47 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
             ceiling = CEILING["depth"]
             ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
             by = f", as {who} asked" if who else ""
-            text = (f"nested too deep: this run would be level {depth} inside {' > '.join(reversed(ancestors))} "
-                    f"(the deepest allowed is {level}{by}). Do this part in the session you are in instead of "
-                    "starting another run.")
-            if (ceiling >= 10**9 or depth <= ceiling) and who in (None, link.parent):          # the run that was refused can change it
-                text += (f" If it really needs that level, declare `protocol: {{scope: {{depth: {depth}}}}}` in your "
-                         f"next state block (up to {ceiling_note}), or set JINX_MAX_DEPTH=0 for unlimited.")
+            guidance = ""
+            if (ceiling >= 10**9 or depth <= ceiling) and who in (None, link.parent):
+                guidance = (
+                    f" If it really needs that level, declare `protocol: {{scope: {{depth: {depth}}}}}` in your "
+                    f"next state block (up to {ceiling_note}), or set JINX_MAX_DEPTH=0 for unlimited."
+                )
+            text = prompts.SCOPE_NESTED_TOO_DEEP.format(
+                depth=depth, ancestors=" > ".join(reversed(ancestors)), level=level,
+                by=by, guidance=guidance,
+            )
             raise Refused(text)
         key = task_key(_card_task(task))
         if key:
             for anc in ancestors:
                 if task_key(cards[anc].get("task")) == key:
-                    raise Refused(
-                        f"{anc} runs this same task and its tool call started this one: a nested run of it would "
-                        "start itself again without end. Do the work in this session, or give the nested run a "
-                        "smaller task than its parent's.")
+                    raise Refused(prompts.SCOPE_RECURSIVE_TASK.format(parent=anc))
         kids = children(office, cards, link.parent, now)
         room = children_allowed(parent)
         if room < 10**9 and len(kids) >= room:
             ceiling = CEILING["children"]
             ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
-            text = (f"{link.parent} already has {len(kids)} open child runs ({', '.join(kids)}; the limit is {room}). "
-                    "Let one of them finish before starting another.")
+            guidance = ""
             if ceiling >= 10**9 or room < ceiling:
-                text += (" If the task needs more at once, declare `protocol: {scope: {children: <n>}}` in your next "
-                         f"state block (up to {ceiling_note}), or set JINX_MAX_CHILDREN=0 for unlimited.")
+                guidance = (
+                    " If the task needs more at once, declare `protocol: {scope: {children: <n>}}` in your next "
+                    f"state block (up to {ceiling_note}), or set JINX_MAX_CHILDREN=0 for unlimited."
+                )
+            text = prompts.SCOPE_CHILD_LIMIT.format(
+                parent=link.parent, count=len(kids), children=', '.join(kids),
+                limit=room, guidance=guidance,
+            )
             raise Refused(text)
         fields = {"parent": link.parent, "root": ancestors[-1], "depth": depth, "via": link.via}
     live = sorted(s for s, c in cards.items() if state_of(office, s, c, now) == OPEN)
     room = sessions_allowed(cards.get(link.parent) if link is not None else None)
     if room < 10**9 and len(live) >= room:
-        raise Refused(
-            f"{len(live)} sessions are open in this project (the limit is {room}): "
-            f"{', '.join(live[:8])}{' ...' if len(live) > 8 else ''}. Finish some of them, or close abandoned ones "
-            f"with `{cmd} --close <id> --force`, or raise the limit with JINX_MAX_SESSIONS=0 for unlimited.")
+        raise Refused(prompts.SCOPE_SESSION_LIMIT.format(
+            count=len(live), limit=room,
+            sessions=', '.join(live[:8]) + (' ...' if len(live) > 8 else ''),
+            command=cmd,
+        ))
     return fields
 
 
@@ -718,8 +724,7 @@ def hold_note(office: mail.Office, kids: Sequence[str]) -> str:
     shown = "; ".join(f'{k} ("{mail._short(office.card(k).get("task"), 30)}")' for k in kids[:3])
     if len(kids) > 3:
         shown += f"; +{len(kids) - 3} more"
-    return (f"[scope] Runs you started are still open: {shown}. Take each to its end "
-            f"({office.cmd} --session <id>) before you finish: what is open when this run ends is closed with it.")
+    return prompts.SCOPE_HOLD_NOTE % {"shown": shown, "cmd": office.cmd}
 
 
 # --------------------------------------------------------------------------- JINX_SESSIONS=0: one shared set of files
@@ -750,9 +755,7 @@ def shared_refusal(run_state: Path, task: str, lease_s: float, force: bool, cmd:
         return None
     if age >= lease_s:
         return None
-    return (f"a run in the shared files is waiting for its tool batch (issued {int(age)} s ago), and a new task would "
-            "replace it. A run inside a run needs sessions: leave JINX_SESSIONS=0 out. To end the open run and "
-            f"start this task in its place: `{cmd} --close --force`, then the same command again.")
+    return prompts.SCOPE_SHARED_RUN_REFUSAL % {"age": int(age), "cmd": cmd}
 
 
 # --------------------------------------------------------------------------- jinx.py --close
@@ -785,8 +788,7 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     if _sessions_off():
         return _close_shared(agent_dir, ids, args.force, cmd)
     if not ids:
-        print(f"[JINX_REFUSED] name the session to close: `{cmd} --close <id> [<id> ...] [--force]`; "
-              f"`{cmd} --peek` lists the sessions")
+        print(prompts.SCOPE_CLOSE_USAGE.format(command=cmd))
         return 1
     if not (ipc / "sessions").is_dir():
         print("no JINX sessions yet")
@@ -810,9 +812,11 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
         now = time.time()
         alive = [s for s in [sid] + unfinished_descendants(cards, sid) if state_of(office, s, cards[s], now) == OPEN]
         if alive and not args.force:
-            print(f"[JINX_REFUSED] {', '.join(alive)} still run{'s' if len(alive) == 1 else ''} (heard from within "
-                  f"the last {int(_num(card.get('lease_s')) or mail.DEFAULT_LEASE_S)} s); closing takes the run away "
-                  f"from its editor. To do it anyway: `{cmd} --close {sid} --force`")
+            print(prompts.SCOPE_CLOSE_ACTIVE_REFUSAL.format(
+                sessions=', '.join(alive), plural='s' if len(alive) == 1 else '',
+                lease=int(_num(card.get('lease_s')) or mail.DEFAULT_LEASE_S),
+                command=cmd, session=sid,
+            ))
             code = 1
             continue
         closed, busy = close_tree(office, sid, ended=CANCELLED, by="user")
@@ -828,7 +832,7 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
 def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) -> int:
     """``--close`` with ``JINX_SESSIONS=0``: end the one shared run."""
     if ids:
-        print("[JINX_REFUSED] JINX_SESSIONS=0: there is one shared run and no session ids; use `--close` alone")
+        print(prompts.SCOPE_CLOSE_SHARED_IDS)
         return 1
     files = [agent_dir / name for name in _BATCH_FILES]
     if not any(f.exists() for f in files):
@@ -841,8 +845,7 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
         age = float("inf")
     lease = _env_int("JINX_LEASE_S", mail.DEFAULT_LEASE_S, 30)
     if state.get("waiting_for") == "tool_calls" and age < lease and not force:
-        print(f"[JINX_REFUSED] the shared run is waiting for a tool batch issued {int(age)} s ago; closing it takes "
-              f"the run away from its editor. To do it anyway: `{cmd} --close --force`")
+        print(prompts.SCOPE_CLOSE_SHARED_PENDING.format(age=int(age), command=cmd))
         return 1
     for f in files:
         _remove(f)

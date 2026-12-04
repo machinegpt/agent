@@ -181,6 +181,8 @@ calls:
 processed_tool_use_ids: []
 tool_result_cache:
   call_00: "85 passed in 0.21s"
+tool_execution_cache:
+  call_00: true
 retry: false
 ```
 
@@ -293,7 +295,9 @@ The legacy transport is preserved for hosts that prefer a single long-lived chil
 {"output": "Success"}
 ```
 
-A response is treated as an error when it carries an `error` key or a `status` string containing `error`. The optional `sliced` / `is_sliced` boolean tells JINX that the host already applied the `start_line` / `end_line` window; when it is absent or false, JINX slices the payload itself. Reads are served by a single background stdin reader thread feeding a shared queue, so timeouts never desynchronize the stream.
+A response is treated as an error when it carries an `error` key or a `status` string containing `error`. The optional `sliced` / `is_sliced` boolean tells JINX that the host already applied the `start_line` / `end_line` window; when it is absent or false, JINX slices the payload itself.
+
+Tool responses may also carry execution metadata: `executed: false`, `blocked: true`, `synthetic: true`, or a `status` of `blocked`, `refused`, or `denied` means the host did not dispatch the command. Keep that metadata separate from `output` / `content`: JINX still passes the refusal text to the model, but does not count it as a command or verification. Do not infer this from an output prefix, because a real command may print the same text. For backward compatibility, a response without these fields is treated as an executed command; hosts should therefore set `executed: false` whenever they synthesize a refusal without running the requested tool. A command that actually ran and returned an error is still an executed command. Reads are served by a single background stdin reader thread feeding a shared queue, so timeouts never desynchronize the stream.
 
 ### 1.3 Several Sessions in One Project
 
@@ -931,11 +935,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # Replay memoized results instead of repeating the side effect. A call id
         # alone is not enough: the cache carries what the call actually produced.
         cache = request.get("tool_result_cache") or {}
-        done: List[Dict[str, str]] = []
+        execution_cache = request.get("tool_execution_cache") or {}
+        done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                done.append({"tool_use_id": cid, "content": cache[cid]})
+                result = {"tool_use_id": cid, "content": cache[cid]}
+                if execution_cache.get(cid) is False:
+                    result["executed"] = False
+                done.append(result)
                 continue
             done.append({
                 "tool_use_id": cid,
@@ -987,9 +995,9 @@ if __name__ == "__main__":
 | `type` | Read from request | Write to response |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:` list of `text` / `tool_use` blocks |
-| `tool_calls` | `calls[]` with `id`, `name`, `params` | `results[]` with `tool_use_id`, `content` |
+| `tool_calls` | `calls[]` with `id`, `name`, `params` | `results[]` with `tool_use_id`, `content`, and optional execution metadata (`executed`, `blocked`, `synthetic`, `status`) |
 
-Both request types carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. The runner records every result it receives and persists the map (bounded by `JINX_TOOL_RESULT_CACHE_CAP`, default **64**, oldest evicted), so a later request — including a `retry: true` reissue after a stale wait — can be answered from memory.
+Both request types carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. Hosts replaying a cached result must copy `executed: false` from `tool_execution_cache` into that result; otherwise a synthetic refusal could be mistaken for an executed command.
 
 This is what makes `processed_tool_use_ids` sufficient. The id list alone tells the host *that* a call already ran but not *what it returned*, so the only safe response was to skip the call and drop its output — losing the result the model needed. With the cache the host can replay the exact stored content under the same `tool_use_id` and the side effect is not repeated. Hosts should therefore check `tool_result_cache` first and fall back to `processed_tool_use_ids` only if a cache is unavailable, since a call may legitimately be re-requested later with a different parameter set.
 
