@@ -73,7 +73,7 @@ JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命�
 
 > **多个编辑器同时工作。** 默认情况下，每次运行都在自己的*会话*中，拥有这些文件（以及 `JINX.yaml`）各自的一份，位于 `.agent/ipc/sessions/<sid>/` 下，因此同一项目中的两个编辑器不再互相覆盖对方的请求和响应。每次调用都会打印一行 `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]`，给出确切的路径、下一步要运行的确切命令，以及有多少个其他会话在运行。设置 `JINX_SESSIONS=0` 即可恢复本节所述的 `.agent/` 中那一套共享文件（此时同样会打印该行，其中 `id=-`）。没有打印该行的调用没有启动运行：原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（退出码依次为 `3`、`3` 和 `1`；见 §1.3「嵌套运行」）。参见 §1.3。
 
-`stdout` 仅输出便于阅读的进度标记（`[JINX_WAITING]`、`[JINX_COMPLETE]`、`[JINX_DEADLOCK]`）；所有结构化诊断信息均通过 `jinx.cli` / `jinx.runner` 日志器输出到 `stderr`。
+`stdout` 仅输出便于阅读的进度标记（`[JINX_WAITING]`、`[JINX_COMPLETE]`、`[JINX_DEADLOCK]`、`[JINX_QUESTION]`）；所有结构化诊断信息均通过 `jinx.cli` / `jinx.runner` 日志器输出到 `stderr`。
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
@@ -119,7 +119,7 @@ type: llm_generate
 system: "You are JINX, a single-agent cognitive loop..."   # prompts.SYSTEM_PROMPT
 messages:                                                   # 已裁剪的历史记录，详见下文
   - role: user
-    content: "ROUND 1 (at least 10 rounds required before exit is considered)\nCURRENT STATE:\n..."
+    content: "ROUND 1 (at least 3 rounds required before exit is considered)\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema()；触发深度上限恢复时为 []
   - name: bash_exec
     description: Execute a bash or shell script in the environment.
@@ -247,7 +247,7 @@ history:                       # 最近消息的有界窗口
 字段的情况下重写运行状态。因此宿主应把请求中的 `processed_tool_use_ids` 视为权威来源，而运行状态中
 的副本仅用于在等待超时时重新下发请求的场景下恢复上下文。
 
-`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载这个窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型绝不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个彼此独立的尺寸：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**)，而每个 `llm_generate` 请求只发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **10**）。被丢弃的消息永远不会被回读——退出判定与死锁检测读取的是 `JINX.yaml` 中的评分历史，而工具调度只需要最近的调用——因此 run state 大小固定，不再随轮数增长。窗口被截断时，提示词中会附上一行说明，告知有多少条消息被省略，避免模型把窗口误认为整个会话。
+`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载这个窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型绝不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个彼此独立的尺寸：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**)，而每个 `llm_generate` 请求只发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **3**）。被丢弃的消息永远不会被回读——退出判定与死锁检测读取的是 `JINX.yaml` 中的评分历史，而工具调度只需要最近的调用——因此 run state 大小固定，不再随轮数增长。窗口被截断时，提示词中会附上一行说明，告知有多少条消息被省略，避免模型把窗口误认为整个会话。
 
 #### 等待超时后的恢复机制
 
@@ -502,14 +502,14 @@ flowchart LR
 4. **阶段 IV：多条件收敛与退出**
    每轮结束后，JINX 更新度量指标并检查退出或死锁条件：
    * **退出条件**（`check_exit`）：当前轮次必须 `>=` 当前生效的轮数（见下文*自适应轮数*），必须至少存在 2 条评分记录，且 **最后一条** 记录的 `all_pass` 必须为 `true`。一旦记录数达到 4 条或更多，最近 3 轮的最优 `pass_count` 不得高于此前所有记录的最优 `pass_count` —— 仍在改进中的循环不允许退出。此外，运行器会拒绝在*死轮*上退出（见下文）。
-   * **死锁条件**（`check_deadlock`）：轮次必须 `>=` 轮数下限，且某个需求必须在 **至少 3 个语义上不同的策略簇** 上失败。模型亦可自行声明 `deadlock: true`（只有用户才能解除的阻塞），但这样的声明只从轮数下限起才算数：更早的声明会被拒绝、其标志被清除并告知模型 —— 因为"死锁"是疲惫的模型最廉价的收工方式。
+   * **死锁条件**（`check_deadlock`）：策略死锁要求轮次 `>=` 轮数下限，并且某个需求必须在 **至少 3 个语义上不同的策略簇** 中失败。显式 `user_question` 走单独路径：当技能明确要求回答，或缺少无法安全推断的用户专属事实时，必须将同一个问题同时写入 sticky `open`，相关评分保持失败，并设置 `deadlock: true`。运行器会立即输出 `[JINX_QUESTION]` 并以阻塞状态结束（不是成功）；此路径不必等待轮数下限。其他由模型声明的死锁仍只有达到轮数下限后才会被接受。
    * **滚动检查点与终止上限。** `HARD_CAP=40` 是第一个滚动检查点，并非最终终止上限。如果到达检查点时工作尚未完成，运行器会将下一个检查点增加 `max(10, checkpoint // 4)`，但不会移动不可变的终止上限。默认终止上限为 `FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）；如果配置的最低轮数加上有界的 dead-round 与通过确认轮次预留空间后仍需要更多轮次，运行器可以进一步提高该上限。达到终止上限后，进程会在清理 IPC 后以状态码 `2` 退出。检查点延长不是运行失败，也不会单独结束会话。
    * **工具深度上限**：单轮内最多串联 20 次工具调用（`TOOL_DEPTH_CAP`）。一旦突破，JINX 会注入恢复指令并发出一次 `tools: []` 的最终 `llm_generate`，强制要求输出状态块而非被截断。
 
-   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **10**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
+   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **3**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
 
    **自适应轮数。** 循环要求多少轮，会在每一轮之后根据模型自己的估算以及运行器亲自观察到的情况重新计算，并且**只升不降**：疲惫或赶时间的模型没有任何办法把循环变短，而偷懒恰恰只在这个方向上划算。每个轮次提示的标签（`ROUND n (at least m rounds ...)`）都会显示当前生效的轮数。
-   * **估算。** 模型通过 `protocol.loop.min` 估算循环长度。在它估算之前，默认值（**10**)生效。它在第 1 或第 2 轮发送的第一个值会按原样采纳（一句话的问题不需要十轮）；此后，新值只能抬高轮数，而晚于第 2 轮才发送的第一个值不能低于已配置或默认的轮数。数值会被限制在 `[2, HARD_CAP - 1]` 内。`--min N` 把估算固定为恰好 `N`；下面的规则仍然叠加其上。
+   * **估算。** 模型通过 `protocol.loop.min` 估算循环长度。在它估算之前，默认值（**3**)生效。它在第 1 或第 2 轮发送的第一个值会按原样采纳（一句话的问题不需要十轮）；此后，新值只能抬高轮数，而晚于第 2 轮才发送的第一个值不能低于已配置或默认的轮数。数值会被限制在 `[2, HARD_CAP - 1]` 内。`--min N` 把估算固定为恰好 `N`；下面的规则仍然叠加其上。
    * **死轮。** 当本该做的工作没有做时，该轮为*死轮*：在失败轮之后，没有运行、编辑或读取任何新内容（相同命令返回相同结果视为什么都没做）；在失败之后的通过轮里，一条命令也没有运行。死轮会让轮数加一（最多 `DEAD_ROUND_CAP` = 4 次），且不能结束运行；超过上限后则予以容忍，使无事可做的任务仍能完成。
    * **确认轮。** 紧接在失败轮之后的通过，必须再经一轮重新验证（`CONFIRM_ROUNDS` = 1）才能结束运行。它只作用于退出，绝不作用于死锁下限：持续失败的运行不应该有能力把死锁推到遥不可及的地方。
    * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。措辞随连续次数升级，并且只要求*换一种*做法；没有任何提示会给出停止的出路。
@@ -528,7 +528,7 @@ flowchart TD
 
     A["LLM 响应文本"]:::start --> B["parse_state_block()"]:::process
     B --> C{"扫描 yaml/yml 围栏块<br/>(从最后一个开始)"}:::decision
-    C -->|"候选结果是字典"| D{"含有 'state:' 映射<br/>或强标识键？<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
+    C -->|"候选结果是字典"| D{"含有 'state:' 映射<br/>或强标识键？<br/>(scores, facts, debt, resolved,<br/>user_question, exit_ready, deadlock)"}:::decision
     D -->|"是"| E["返回解析出的字典 (update)"]:::process
     D -->|"否"| C
     C -->|"无匹配可解析"| F["返回 None<br/>(状态保持不变)"]:::danger
@@ -650,6 +650,8 @@ state:
             relation: tests
   debt: []
   open: []
+  resolved: []                # 已确认完成的旧 open/debt 条目原文
+  user_question: null         # 必须由用户回答的问题；以 [JINX_QUESTION] 输出
   lessons:                    # 可选的持久规则；默认写入 .agent/lessons/（旧版路径：JINX_SCOPED_LESSONS=0）
     - text: "在写入状态块前先验证解析结果"
       kind: rule
@@ -682,11 +684,11 @@ scores:
     detail: "RS256 key loading still fails on rotated keys"   # → approach
 ```
 
-两者都会在 Pydantic 校验之前自动归一化为完整结构（`requirements: {task_complete: <bool>}`、`pass_count`、`all_pass`、`approach`），因此模型过于简略的回复也绝不会被拒绝。`round` 默认为 `0`，`approach` 默认为 `"unspecified"`；`task`、`facts`、`debt`、`open` 会被模型所发送的内容整体替换，而值为 `None` 的键则被忽略，使局部更新能够保留清单的其余部分。
+两者都会在 Pydantic 校验之前自动归一化为完整结构（`requirements: {task_complete: <bool>}`、`pass_count`、`all_pass`、`approach`），因此模型过于简略的回复也绝不会被拒绝。`round` 默认为 `0`，`approach` 默认为 `"unspecified"`；`task` 与 `facts` 会被模型所发送的内容替换；`open` 和 `debt` 则是 sticky 未完成义务列表，省略字段或发送空列表都不会删除已有事项。只有在证据确认完成后，将原有事项的完整文本写入 `resolved` 才能关闭它。对于必须由用户提供的信息，`user_question` 必须包含问题，同一文本也必须出现在 `open` 中，并设置 `deadlock: true` 且保持相关评分失败；运行器会输出 `[JINX_QUESTION]` 并以阻塞状态结束，不会伪装成成功。值为 `None` 的键会被忽略，使局部更新能够保留清单的其余部分。
 
 例外是 `scores`：它**按轮号合并**而非整体替换（`merge_scores`）。已存在 `round` 的条目会覆盖该条目，而回复中缺失的轮次会保留在磁盘上。因此模型只需发送当前轮次；完整重发依然有效，只会在原处覆盖。合并后按 `round` 升序排列，没有整数 `round` 的条目按位置编键，不会在保存与读取中丢失。这消除了此前「回复漏掉某轮就静默删除该轮」的缺陷，也正是提示词得以不再要求每轮回显全部历史的原因。
 
-两个工作列表在写入时会被限长。`facts`、`debt`、`open` 中含义相近的重复项会合并为一条——比较时忽略大小写、标点与空白，因此 `"Doesn't work."` 与 `"doesnt work"` 视为同一条事实——而 `facts` 上限为 `JINX_FACTS_CAP`（默认 **60**），超出时优先丢弃最旧的条目，因为该列表每轮都要重发，否则会成为最主要的每轮开销。`facts` 仍然是*替换*而非累加，这样模型才能撤回后来被证伪的判断。
+两个工作列表在写入时会被限长。`facts`、`debt`、`open` 中含义相近的重复项会合并为一条——比较时忽略大小写、标点与空白，因此 `"Doesn't work."` 与 `"doesnt work"` 视为同一条事实——而 `facts` 上限为 `JINX_FACTS_CAP`（默认 **60**），超出时优先丢弃最旧的条目，因为该列表每轮都要重发，否则会成为最主要的每轮开销。`facts` 仍然是*替换*而非累加，这样模型才能撤回后来被证伪的判断。`open` 和 `debt` 则刻意保持 *sticky*：省略字段或空列表不能清除未完成工作；只有在证据证明事项已完成后，模型才可在 `resolved` 中重复列出该事项的完整原文。
 
 当状态块校验失败时，先前的状态会被保留，拒绝原因会追加到下一轮的提示词中，而不再只是写进日志后丢弃。被拒绝的块现在会告知模型其块已被拒绝、具体的校验错误是什么，以及常见原因（标量值中未加引号的 `:` 或 `#`、用制表符缩进、键多嵌套了一层）——此前的静默拒绝与「模型什么都没做」在表现上完全无法区分。
 
@@ -1132,14 +1134,14 @@ if __name__ == "__main__":
 ### 暂停处理与死锁干预
 JINX 在触达协议上限时会自动停止执行，以请求人工介入。
 * **死锁触发**：
-  若同一需求在 3 个语义不同的策略簇上失败（从轮数下限起），或模型声称遇到只有用户才能解除的阻塞（同样只从轮数下限起；更早的声明会被拒绝，循环继续），清单中的 `deadlock` 会被强制置为 `true`，输出 `[JINX_DEADLOCK]`，IPC 文件被删除，进程以代码 `0` 退出（循环是主动终止，而非出错 —— 可通过清单将其与成功的 `[JINX_COMPLETE]` 区分开）。
+  若同一需求在 3 个语义不同的策略簇上失败（从轮数下限起），运行会以策略死锁结束。必须由用户提供的信息通过独立路径传递：设置 `user_question`、将同一文本写入 `open` 并设置 `deadlock: true`；运行器会立即输出 `[JINX_QUESTION]` 并以阻塞状态结束，而非报告成功。其他由模型声明的阻塞仍只有达到轮数下限后才会被接受；更早的声明会被拒绝，循环继续。
 * **终止上限触发**：
   第 40 轮只是第一个滚动检查点。默认终止上限为 120；`JINX_FINAL_HARD_CAP` 配置终止上限的基准值，运行器还会为最低轮数、dead-round 恢复和通过确认预留额外空间。只有达到终止上限才会以状态码 `2` 退出；IPC 文件会被清理。
 * **手动纠正工作流**：
   1. 检查 `.agent/JINX.yaml`，定位失败的需求与方案历史。
   2. 手动修复代码中的阻塞问题，或修正环境配置（数据库种子数据、测试夹具、工具可用性）。
   3. 如有需要，可手工编辑 `JINX.yaml` 中的 `state` 属性（facts、debt、未解决事项）。
-  4. 从 CLI 重新启动。（启用会话时，§1.3，请使用 `[JINX_SESSION]` 行中的 `resume=` 命令恢复；只要恰有一个会话未完成，或运行时能认出调用方编辑器，不带参数的重启也能工作。）直接执行 `/jinx` **只有在 `jinx_run_state.yaml` 仍然存在时才会恢复运行** —— 该文件正是标记一次运行尚未完结的标志。它会在 `[JINX_COMPLETE]`、`[JINX_DEADLOCK]` 以及达到硬上限时被删除，因此运行一旦结束，直接重启会以代码 `1` 退出并提示「Cannot start new session without a task description」，而不会恢复循环。`JINX.yaml` 本身*不会*被删除，仍可作为审计记录读取；但一旦传入任务就会调用 `_init_new_session`，将 `facts`、`scores`、`debt` 与 `open` 全部重置 —— 于是新任务从干净状态开始，先前的评估记录会从清单中消失。若要继续被中断的工作，请保留 run-state，并选择先排除故障原因再无参数重启，或先手动编辑清单。
+  4. 从 CLI 重新启动。（启用会话时，§1.3，请使用 `[JINX_SESSION]` 行中的 `resume=` 命令恢复；只要恰有一个会话未完成，或运行时能认出调用方编辑器，不带参数的重启也能工作。）直接执行 `/jinx` **只有在 `jinx_run_state.yaml` 仍然存在时才会恢复运行** —— 该文件正是标记一次运行尚未完结的标志。它会在 `[JINX_COMPLETE]`、`[JINX_DEADLOCK]` 以及达到硬上限时被删除，因此运行一旦结束，直接重启会以代码 `1` 退出并提示「Cannot start new session without a task description」，而不会恢复循环。`JINX.yaml` 本身*不会*被删除，仍可作为审计记录读取；但一旦传入任务就会调用 `_init_new_session`，将 `facts`、`scores`、`debt`、`open` 与 `user_question` 全部重置 —— 于是新任务从干净状态开始，先前的评估记录会从清单中消失。若要继续被中断的工作，请保留 run-state，并选择先排除故障原因再无参数重启，或先手动编辑清单。
 
 ### 会话验证与提交
 当循环满足全部退出条件时，JINX 输出 `[JINX_COMPLETE] Task resolved successfully!` 并以代码 `0` 退出。

@@ -75,7 +75,7 @@ Three files make up the transport, all resolved relative to the `.agent/` direct
 
 > **Several editors at once.** By default each run lives in a *session* with its own copy of these files (and of `JINX.yaml`) under `.agent/ipc/sessions/<sid>/`, so two editors in one project no longer overwrite each other's request and response. Every call prints a `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]` line with the exact paths, the exact command to run next and how many other sessions are running. Set `JINX_SESSIONS=0` to use the single shared files in `.agent/` exactly as described in this section (the line is printed then too, with `id=-`). A call that prints no such line did not start a run: the reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (exit `3`, `3` and `1`; §1.3, *Runs inside runs*). See §1.3.
 
-`stdout` carries only human-readable progress markers (`[JINX_WAITING]`, `[JINX_COMPLETE]`, `[JINX_DEADLOCK]`); all structured diagnostics go to `stderr` via the `jinx.cli` / `jinx.runner` loggers.
+`stdout` carries only human-readable progress markers (`[JINX_WAITING]`, `[JINX_COMPLETE]`, `[JINX_DEADLOCK]`, `[JINX_QUESTION]`); all structured diagnostics go to `stderr` via the `jinx.cli` / `jinx.runner` loggers.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
@@ -121,7 +121,7 @@ type: llm_generate
 system: "You are JINX, a single-agent cognitive loop..."   # prompts.SYSTEM_PROMPT
 messages:                                                   # compacted history, see below
   - role: user
-    content: "ROUND 1 (at least 10 rounds required before exit is considered)\nCURRENT STATE:\n..."
+    content: "ROUND 1 (at least 3 rounds required before exit is considered)\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema(); [] on depth-cap recovery
   - name: bash_exec
     description: Execute a bash or shell script in the environment.
@@ -513,14 +513,14 @@ flowchart LR
 4. **Phase IV: Multi-Criteria Convergence & Exit**
    After each round, JINX updates the metrics and checks for exit or deadlock conditions:
    * **Exit Condition** (`check_exit`): the current round must be `>=` the round count in force (see *Adaptive round count* below), at least 2 score entries must exist, and the **latest** entry must have `all_pass: true`. Once 4 or more entries exist, the best `pass_count` of the last 3 rounds must not exceed the best `pass_count` of everything before them — a still-improving loop is not allowed to exit. The runner additionally refuses an exit from a *dead round* (below).
-   * **Deadlock Condition** (`check_deadlock`): the round must be `>=` the round floor, and some requirement must have failed across at least **3 semantically distinct strategy clusters**. The model may also declare `deadlock: true` itself (a blocker only the user can remove), but such a claim counts only from the round floor on: an earlier claim is refused, its flag is cleared and the model is told, because "deadlock" is the cheapest way for a tired model to stop.
+   * **Deadlock Condition** (`check_deadlock`): a strategy deadlock requires the round to be `>=` the round floor and some requirement to have failed across at least **3 semantically distinct strategy clusters**. An explicit `user_question` is a separate path: when a skill requires an answer or an essential user-owned fact is unavailable, the exact question must also be present in sticky `open`, the relevant score must remain failed, and `deadlock: true` must be set. The runner immediately emits `[JINX_QUESTION]` and ends as blocked (not successful); this does not wait for the round floor. Other model-declared deadlocks still count only from the floor on.
    * **Rolling checkpoint and terminal cap.** `HARD_CAP=40` is the first rolling checkpoint, not the terminal limit. If work remains at a checkpoint, the runner advances the next checkpoint by `max(10, checkpoint // 4)` without moving the immutable terminal cap. The default terminal cap is `FINAL_HARD_CAP=120` (`JINX_FINAL_HARD_CAP`); the runner may raise it further when the configured minimum-round floor plus the bounded dead-round and confirmation reserves requires additional room. Reaching the terminal cap exits with status `2` after IPC cleanup. A checkpoint extension is not a failed run and does not itself terminate the session.
    * **Tool Depth Cap**: a single round may chain at most 20 tool calls (`TOOL_DEPTH_CAP`). On breach JINX injects a recovery instruction and issues one final `llm_generate` with `tools: []`, forcing a state block instead of a truncation.
 
-   `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **10**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. Legacy `protocol.scope` values may remain in older manifests, but they are ignored; child-session count, project-session count and nesting depth are not sized by the model.
+   `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **3**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. Legacy `protocol.scope` values may remain in older manifests, but they are ignored; child-session count, project-session count and nesting depth are not sized by the model.
 
    **Adaptive round count.** How many rounds the loop requires is recomputed after every round, from the model's own sizing and from what the runner itself observed, and it **only ever goes up**: a model that is tired or hurried has no way to make the loop shorter, which is the one direction in which laziness pays. The label of every round prompt (`ROUND n (at least m rounds ...)`) shows the count in force.
-   * **Sizing.** The model sizes the loop with `protocol.loop.min`. Until it does, the default (**10**) applies. The first value it sends in round 1 or 2 is taken as sent (a one-line question does not need ten rounds); afterwards a value can only raise the count, and a first value sent later than round 2 cannot go below the configured or default count. Values are clamped to `[2, HARD_CAP - 1]`. `--min N` pins the sizing to exactly `N`; the rules below still apply on top of it.
+   * **Sizing.** The model sizes the loop with `protocol.loop.min`. Until it does, the default (**3**) applies. The first value it sends in round 1 or 2 is taken as sent (a one-line question does not need ten rounds); afterwards a value can only raise the count, and a first value sent later than round 2 cannot go below the configured or default count. Values are clamped to `[2, HARD_CAP - 1]`. `--min N` pins the sizing to exactly `N`; the rules below still apply on top of it.
    * **Dead rounds.** A round is *dead* when work was due and none was done: after a failed round, nothing new was run, edited or read (the same commands returning the same results count as nothing); after a pass that followed a failure, no command at all was run. A dead round adds one round to the count (at most `DEAD_ROUND_CAP` = 4) and cannot end the run; past the cap it is tolerated, so a task with nothing left to run can still finish.
    * **Confirming round.** A pass right after a failed round has to be re-verified by one more round (`CONFIRM_ROUNDS` = 1) before it can end the run. It applies to an exit only, never to the deadlock floor: a run that keeps failing must not be able to push a deadlock out of reach.
    * **Repeats.** The same tool call returning the same result 3 times gets a `REPEATED CALL` notice appended to those very results (at 5 it forbids the call until something it depends on changed), and the same `approach` restated with no further requirement passing gets a `REPEATED ATTEMPT` note in the next prompt. The wording escalates with the streak and only ever asks for a *different* approach; no notice offers a way to stop.
@@ -539,7 +539,7 @@ flowchart TD
 
     A["LLM Response Text"]:::start --> B["parse_state_block()"]:::process
     B --> C{"Scan fenced yaml/yml blocks<br/>(last match first)"}:::decision
-    C -->|"Candidate is a dict"| D{"Has a 'state:' mapping<br/>OR a strong marker key?<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
+    C -->|"Candidate is a dict"| D{"Has a 'state:' mapping<br/>OR a strong marker key?<br/>(scores, facts, debt, resolved,<br/>user_question, exit_ready, deadlock)"}:::decision
     D -->|"Yes"| E["Return parsed dict (update)"]:::process
     D -->|"No"| C
     C -->|"No match parses"| F["Return None<br/>(state unchanged)"]:::danger
@@ -563,7 +563,7 @@ flowchart TD
     S -->|"No"| U["rnd += 1, issue next request"]:::success
 ```
 
-`task` and `open` are deliberately **excluded** from the strong-marker set: they are common English words, and treating them as evidence would make the parser hijack unrelated YAML examples embedded in the model's reasoning.
+`task` and `open` are deliberately **excluded** from the strong-marker set: they are common English words, and treating them as evidence would make the parser hijack unrelated YAML examples embedded in the model's reasoning. `resolved` and `user_question` are included because they are explicit state-only fields.
 
 ### Cognitive Process Sequence Flow
 
@@ -661,6 +661,8 @@ state:
             relation: tests
   debt: []
   open: []
+  resolved: []                # exact prior open/debt entries proven complete
+  user_question: null         # required user-owned answer, surfaced as [JINX_QUESTION]
   lessons:                    # optional durable rules; default writes go to .agent/lessons/ (legacy path: JINX_SCOPED_LESSONS=0)
     - text: "verify the parse before writing a state block"
       kind: rule
@@ -695,11 +697,11 @@ scores:
     detail: "RS256 key loading still fails on rotated keys"   # → approach
 ```
 
-Both are auto-normalized to the full schema (`requirements: {task_complete: <bool>}`, `pass_count`, `all_pass`, `approach`) before Pydantic validation, so a terse model reply can never be rejected. `round` defaults to `0` and `approach` to `"unspecified"`; `task`, `facts`, `debt`, and `open` are replaced wholesale by whatever the model sends, while `None`-valued keys are ignored so partial updates preserve the rest of the manifest.
+Both are auto-normalized to the full schema (`requirements: {task_complete: <bool>}`, `pass_count`, `all_pass`, `approach`) before Pydantic validation, so a terse model reply can never be rejected. `round` defaults to `0` and `approach` to `"unspecified"`; `task` and `facts` are replaced wholesale by whatever the model sends, while `open` and `debt` are sticky obligation registers and are cleared only by listing the exact prior text in `resolved`. For a genuinely required user-owned input, `user_question` must repeat the question in `open` and set `deadlock: true`; the runtime emits `[JINX_QUESTION]` and stops as blocked, never as successful. `None`-valued keys are ignored so partial updates preserve the rest of the manifest.
 
 `scores` is the exception: it is **merged by round number** rather than replaced (`merge_scores`). An entry whose `round` already exists replaces that stored entry, and rounds absent from the reply are preserved on disk. The model therefore only has to send the current round, while a full re-send remains valid and simply overwrites in place. Merged order is ascending by `round`, and entries without an integer `round` are keyed positionally so they survive the round trip. This removes the previous failure mode where a reply that omitted a round silently deleted it, and it is what lets the prompt stop demanding a full history echo every round.
 
-Two working lists are kept bounded on write. Near-duplicate entries in `facts`, `debt`, and `open` collapse into one — comparison ignores case, punctuation, and whitespace, so `"Doesn't work."` and `"doesnt work"` are the same fact — and `facts` is capped at `JINX_FACTS_CAP` (default **60**) with the oldest entries dropped first, because that list is re-sent every round and is otherwise the dominant per-round cost. Facts stay *replaced* rather than accumulated, so the model can still retract a belief it has since disproved.
+Near-duplicate entries in `facts`, `debt`, and `open` collapse into one — comparison ignores case, punctuation, and whitespace, so `"Doesn't work."` and `"doesnt work"` are the same item. `facts` is capped at `JINX_FACTS_CAP` (default **60**) with the oldest entries dropped first, because it is re-sent every round and is otherwise the dominant per-round cost. Facts stay *replaced* rather than accumulated, so the model can retract a belief it has disproved. `open` and `debt` are deliberately *sticky*: an omitted or empty list cannot erase unfinished work; the model must repeat the exact prior item in `resolved` after evidence proves it complete.
 
 When a state block fails validation the previous state is kept and the reason is appended to the next round's prompt instead of being logged and discarded. A rejected block now tells the model that its block was rejected, what the validation error was, and the usual causes (an unquoted `:` or `#` inside a scalar, a tab used for indentation, a key nested one level too deep) — silent rejection previously looked identical to a model that had simply done nothing.
 
@@ -730,7 +732,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`tools.py`** (Tool Schema Registry):
   Returns the declarative tool schemas (`bash_exec`, `file_read` with optional `start_line`/`end_line`, `file_write`) shipped in every `llm_generate` request. It performs no I/O.
 * **`learning.py`** (Legacy Single-File Lesson Ledger and Compatibility Backend):
-  Implements the legacy single-file lesson ledger and its compatibility helpers. `facts`/`debt`/`open` are per-run working memory and are deliberately bounded, while durable lessons survive task boundaries. In the default `JINX_SCOPED_LESSONS=1` mode, the `memory.py` facade delegates new writes and outcome feedback to `scoped_learning.py`; existing `.agent/lessons.yaml` entries remain a compatibility source for prompt rendering. Setting `JINX_SCOPED_LESSONS=0` selects this module's original single-ledger write path (`JINX_LESSONS_PATH`). Key responsibilities:
+  Implements the legacy single-file lesson ledger and its compatibility helpers. `facts`/`debt`/`open` are per-run working memory; `facts` is capped, while `open`/`debt` persist until explicitly resolved. Durable lessons survive task boundaries. In the default `JINX_SCOPED_LESSONS=1` mode, the `memory.py` facade delegates new writes and outcome feedback to `scoped_learning.py`; existing `.agent/lessons.yaml` entries remain a compatibility source for prompt rendering. Setting `JINX_SCOPED_LESSONS=0` selects this module's original single-ledger write path (`JINX_LESSONS_PATH`). Key responsibilities:
   * `add_lessons` — additive and deduplicating: a re-stated rule increments a `seen` counter instead of appending a copy, so a model that restates its rules every round cannot grow the file. Bounded by `JINX_LESSONS_CAP`.
   * `render_lessons` — injects a bounded `LEARNED RULES` block. Bounded by **both** a count (`JINX_LESSONS_INJECT_LIMIT`) and a character budget (`JINX_LESSONS_BUDGET_CHARS`), because characters are what actually cost tokens. Returns the keys of the lessons shown, which is what makes credit assignment possible.
   * `record_outcome` — each round credits or blames the lessons it was actually shown, by whether that round passed. A rule that keeps failing sinks and stops being injected, so the store self-prunes instead of growing. Without this the ledger would be a write-only log.
@@ -813,11 +815,11 @@ JINX can improve itself, but "self-improvement" covers two very different things
 
 ### 4a.1 Durable Lessons — bounded, scoped behavioural memory
 
-The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** and deliberately bounded to keep per-round cost predictable — `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds. Those fields are reset for a new task; they are not the project's persistent memory. Scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.
+The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** — `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds; unfinished `open`/`debt` entries remain until explicitly resolved. Those fields are reset for a new task; they are not the project's persistent memory. Scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.
 
 The `lessons` field in the state block fixes that. Lessons are:
 
-* **Additive.** Unlike `facts`/`debt`/`open`, which are *replaced* by whatever the model sends each round, lessons are merged. Send only new ones.
+* **Additive.** Unlike `facts` (which is *replaced*) and `open`/`debt` (which are sticky until acknowledged in `resolved`), lessons are merged. Send only new ones.
 * **Durable and scoped.** In the default mode (`JINX_SCOPED_LESSONS=1`), new entries are written to `.agent/lessons/sessions/<sid>.yaml`; cross-session promotions are stored in `.agent/lessons/project.yaml` and `.agent/lessons/core.yaml`, with bounded shard files under `.agent/lessons/index/`. The session, project and core layers have independent caps. The legacy `.agent/lessons.yaml` remains a compatibility source in prompt rendering; it is not silently renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to use the legacy single-ledger implementation.
 * **Promoted by independent use.** A session lesson is indexed by the sessions that produced it. By default it is promoted to the project layer after being observed in 3 distinct sessions and to the core layer after 10 distinct sessions. These thresholds are configurable; promotion is not based merely on repeating a phrase in one session.
 * **Relevant and credit-assigned.** The injector ranks entries against the current task, prefers the more specific session/project/core scope, and enforces both an item limit and a character budget. Lessons actually injected are credited or blamed according to the round outcome. Rules with negative evidence stop being injected rather than being presented as reliable guidance.
@@ -1146,7 +1148,7 @@ During execution, the developer does not need to actively manage the loop. Progr
 ### Handling Pause and Deadlock Interventions
 JINX halts execution automatically when protocol limits are hit, requesting human oversight.
 * **Deadlock Triggering**:
-  If the same requirement fails across 3 semantically distinct strategy clusters (from the round floor on), or the model claims a blocker only the user can remove (also only from the round floor on; an earlier claim is refused and the loop goes on), `deadlock` is forced to `true` in the manifest, `[JINX_DEADLOCK]` is printed, IPC files are removed, and the process exits `0` (the loop terminated deliberately, not by error — inspect the manifest to distinguish it from a successful `[JINX_COMPLETE]`).
+  If the same requirement fails across 3 semantically distinct strategy clusters (from the round floor on), the run ends as a strategy deadlock. A required input is surfaced separately through `user_question` + the same text in `open` + `deadlock: true`; this prints `[JINX_QUESTION]` immediately and ends as blocked, not successful. Other model-declared blockers are accepted only from the round floor on; earlier claims are refused and the loop continues.
 * **Terminal Cap Triggering**:
   Round 40 is only the first rolling checkpoint. The default terminal cap is 120; `JINX_FINAL_HARD_CAP` configures the base terminal cap, and the runner preserves extra room for the minimum-round floor, dead-round recovery and pass confirmation. Only reaching that terminal cap exits `2`; IPC files are removed.
 * **Manual Correction Workflow**:
