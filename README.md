@@ -163,10 +163,8 @@ tools:                                                      # tools.tool_schema(
       required:
         - path
         - content
-processed_tool_use_ids:  # already-executed calls, for editor-side dedupe
-  - call_00
-  - call_01
 tool_result_cache: {}                        # llm_generate does not dispatch/replay tool results
+processed_tool_use_ids: []                    # run-wide history is not sent here
 retry: false                                  # true when reissued after a stale wait
 ```
 
@@ -194,15 +192,13 @@ calls:
     name: bash_exec
     params:
       script: pytest tests/test_state.py
-processed_tool_use_ids:  # earlier executed calls remain in the run ledger
-  - call_00
-  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
+processed_tool_use_ids: []              # only IDs matching calls[] are included
 retry: false
 ```
 
-`processed_tool_use_ids` is carried forward for host-side deduplication. The result and execution caches in a `tool_calls` request are filtered to the IDs in that request's `calls[]`, so the new `call_123` has empty caches on its first dispatch even though earlier IDs remain processed. After its result is durably recorded, a stale retry of the same request can carry `call_123` in both caches; the host must replay that result instead of running the side effect again. `llm_generate` requests carry an empty `tool_result_cache` and do not include `tool_execution_cache`.
+`llm_generate` keeps `processed_tool_use_ids` as an empty list for protocol compatibility: model generation does not dispatch tools. A `tool_calls` request carries only processed IDs that match its own `calls[]` (or an empty list for a fresh batch), together with matching cached results and execution flags. This keeps unrelated run-wide IDs out of every request while preserving deduplication for the batch being retried. `llm_generate` requests carry an empty `tool_result_cache` and do not include `tool_execution_cache`.
 
 **Expected host response:**
 
@@ -224,9 +220,7 @@ rounds:  # optional adaptive round ledger, see Phase IV
   dead: 1
   last_fail: 3
 updated_at: 1758901234.5       # epoch seconds, written on every state change
-processed_tool_use_ids:  # optional, see below
-  - call_00
-  - call_01
+processed_tool_use_ids: '["call_00","call_01"]'  # compact JSON scalar in private run state
 history:                       # bounded window of recent messages
   - role: user
     content: "ROUND 7 ..."
@@ -239,15 +233,15 @@ history:                       # bounded window of recent messages
 On resume the runner requires exactly five keys — `rnd`, `tool_depth`, `history`, `waiting_for` and
 `min_rounds` — and treats their absence as an invalid run state. `updated_at` is stamped on every
 write and drives stale-wait detection. `rounds` is the optional adaptive round ledger (a handful of
-integers plus a call memory capped at 48 entries, so the run state stays flat however long the task
-runs). It is validated on read: an older, truncated or hand-edited run state simply yields an empty
-ledger instead of a crash.
+integers plus a call memory capped at 24 entries. Each call entry is stored as one compact scalar
+instead of a three-line YAML list; the reader still accepts the previous list format, so existing runs
+migrate on their next write. The ledger remains bounded however long the task runs.
 
-`processed_tool_use_ids` is **optional and transient**. The runner appends each executed `tool_use_id`
-to it after a tool response is processed, and reads it back when building the next request, but a
-fresh `llm_generate` request rewrites the run state without the field. Hosts should therefore treat
-the request's `processed_tool_use_ids` as the authoritative signal, and only use the run-state copy to
-recover context for a stale retry.
+`processed_tool_use_ids` is **optional and transient**. The run state retains executed IDs (bounded by
+`JINX_TOOL_RESULT_CACHE_CAP`) as a minified JSON scalar, while the reader still accepts the older YAML-list
+format. The runner does not send this accumulated list with `llm_generate`; for `tool_calls`, it sends only
+IDs that match the current batch. The round-call ledger is also written in a compact scalar format and
+legacy list entries migrate on the next state write.
 
 `history` is a **bounded window**, not the whole transcript. The loop survives process boundaries
 because each round reloads this window, and the window is advanced past a leading `tool_result` block
@@ -262,7 +256,7 @@ not mistake the window for the whole session.
 
 #### Stale-Wait Recovery
 
-If `jinx_run_state.yaml` exists but `jinx_response.yaml` does not, the host failed to answer. JINX then calls `_is_run_state_stale()`: a run is stale only when **both** `updated_at` and the mtimes of `jinx_run_state.yaml` / `jinx_request.yaml` are older than `JINX_BACKGROUND_WAIT_TIMEOUT` (default `30` s). A stale run reissues the same request with `retry: true` and an expanded `processed_tool_use_ids` list so the host can return stored results instead of re-executing side effects; a non-stale run exits `1` and waits for the host to retry.
+If `jinx_run_state.yaml` exists but `jinx_response.yaml` does not, the host failed to answer. JINX then calls `_is_run_state_stale()`: a run is stale only when **both** `updated_at` and the mtimes of `jinx_run_state.yaml` / `jinx_request.yaml` are older than `JINX_BACKGROUND_WAIT_TIMEOUT` (default `30` s). A stale `tool_calls` run reissues the same batch with `retry: true` and only the matching processed IDs, so the host can return stored results instead of re-executing side effects; a non-stale run exits `1` and waits for the host to retry.
 
 #### Cleanup and Signals
 

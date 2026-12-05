@@ -161,10 +161,8 @@ tools:                                                      # tools.tool_schema(
       required:
         - path
         - content
-processed_tool_use_ids:  # 已执行的调用 ID，供编辑器侧去重
-  - call_00
-  - call_01
 tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
+processed_tool_use_ids: []                    # 不发送累计的运行期 ID 历史
 retry: false                                  # 因等待超时而重新下发时为 true
 ```
 
@@ -192,15 +190,13 @@ calls:
     name: bash_exec
     params:
       script: pytest tests/test_state.py
-processed_tool_use_ids:  # ledger 中保留较早已执行的调用
-  - call_00
-  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
+processed_tool_use_ids: []              # 仅包含与当前 calls[] 匹配的 ID
 retry: false
 ```
 
-`processed_tool_use_ids` 会继续携带较早已执行的调用 ID。不过，`tool_calls` 中的两个缓存只保留当前 `calls[]` 所含 ID 的条目：新的 `call_123` 尚未缓存，因此首次发送时两个缓存都为空。结果被可靠持久化后，若同一过期请求再次下发，`call_123` 可能同时出现在两个缓存中；此时宿主必须重放结果，而不能再次执行副作用。`llm_generate` 请求只携带空的 `tool_result_cache`，且不包含 `tool_execution_cache`。
+`llm_generate` 为保持协议兼容而保留空的 `processed_tool_use_ids` 列表：模型生成阶段不会分派工具。`tool_calls` 只携带与自身 `calls[]` 匹配的已处理 ID（新批次为空列表），以及对应的缓存结果和执行标记。这样无需在每个请求中重复传输整个运行期 ID 历史，同时保留当前批次的去重能力。`llm_generate` 请求携带空的 `tool_result_cache`，且不包含 `tool_execution_cache`。
 
 **宿主应返回的响应：**
 
@@ -224,9 +220,7 @@ rounds:  # 可选的自适应轮数账本，见阶段 IV
   dead: 1
   last_fail: 3
 updated_at: 1758901234.5       # epoch 秒，每次状态变更都会更新
-processed_tool_use_ids:  # 可选字段，详见下文
-  - call_00
-  - call_01
+processed_tool_use_ids: '["call_00","call_01"]'  # 私有运行状态中的紧凑 JSON 标量
 history:                       # 最近消息的有界窗口
   - role: user
     content: "ROUND 7 ..."
@@ -238,20 +232,20 @@ history:                       # 最近消息的有界窗口
 
 恢复运行时，运行器恰好要求五个键 —— `rnd`、`tool_depth`、`history`、`waiting_for` 与 `min_rounds` ——
 缺少其中任何一个都会被判定为无效的运行状态。`updated_at` 在每次写入时都会打上时间戳，并用于判定
-等待是否超时。`rounds` 是可选的自适应轮数账本（几个整数加上最多 48 条的调用记忆，因此无论任务运行
-多久，运行状态都保持固定大小）。它在读取时会被校验：旧的、被截断的或手工编辑过的运行状态只会得到
-一个空账本，而不会崩溃。
+等待是否超时。`rounds` 是可选的自适应轮数账本（少量整数以及最多 24 条调用记录）。每条调用记录在磁盘上
+使用一个紧凑标量，而不是三行 YAML 列表。读取时仍兼容旧列表格式，因此现有会话会在下次写入状态时
+自动迁移。
 
-`processed_tool_use_ids` 是**可选且临时**的字段。运行器在处理工具结果后，会把每个已执行的
-`tool_use_id` 追加到该字段，并在构建下一个请求时将其读回；但新的 `llm_generate` 请求会在不包含该
-字段的情况下重写运行状态。因此宿主应把请求中的 `processed_tool_use_ids` 视为权威来源，而运行状态中
-的副本仅用于在等待超时时重新下发请求的场景下恢复上下文。
+`processed_tool_use_ids` 是**可选且临时**的字段。运行状态会以紧凑 JSON 标量保留已处理的 ID
+（数量不超过 `JINX_TOOL_RESULT_CACHE_CAP`），同时仍兼容旧的 YAML 列表格式。累计列表不会随
+`llm_generate` 发送；对于 `tool_calls`，只发送与当前批次 ID 匹配的条目。`rounds` 调用账本也会以
+紧凑标量格式写入，旧条目会在下一次状态写入时自动迁移。
 
 `history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载这个窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型绝不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个彼此独立的尺寸：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**)，而每个 `llm_generate` 请求只发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **10**）。被丢弃的消息永远不会被回读——退出判定与死锁检测读取的是 `JINX.yaml` 中的评分历史，而工具调度只需要最近的调用——因此 run state 大小固定，不再随轮数增长。窗口被截断时，提示词中会附上一行说明，告知有多少条消息被省略，避免模型把窗口误认为整个会话。
 
 #### 等待超时后的恢复机制
 
-若 `jinx_run_state.yaml` 存在而 `jinx_response.yaml` 不存在，说明宿主未能应答。此时 JINX 调用 `_is_run_state_stale()`：只有当 `updated_at` 与 `jinx_run_state.yaml` / `jinx_request.yaml` 的修改时间 **同时** 超过 `JINX_BACKGROUND_WAIT_TIMEOUT`（默认 `30` 秒）时，才判定为超时。超时的运行会以 `retry: true` 重新下发同一请求，并附带扩充后的 `processed_tool_use_ids`，使宿主返回已保存的结果而非重复产生副作用；未超时的运行则以退出码 `1` 结束，等待宿主重试。
+若 `jinx_run_state.yaml` 存在而 `jinx_response.yaml` 不存在，说明宿主未能应答。此时 JINX 调用 `_is_run_state_stale()`：只有当 `updated_at` 与 `jinx_run_state.yaml` / `jinx_request.yaml` 的修改时间 **同时** 超过 `JINX_BACKGROUND_WAIT_TIMEOUT`（默认 `30` 秒）时，才判定为超时。超时的 `tool_calls` 请求会以 `retry: true` 重新下发同一批调用，并只附带匹配的已处理 ID，使宿主返回已保存的结果而非重复产生副作用；未超时的运行则以退出码 `1` 结束，等待宿主重试。
 
 #### 清理与信号处理
 

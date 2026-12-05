@@ -9,6 +9,7 @@
 
 import difflib
 import hashlib
+import json
 import logging
 import os
 import re
@@ -73,7 +74,7 @@ LADDER_CAP: int = int(os.getenv("JINX_LADDER_CAP", "12"))
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
 REPEAT_NOTICE_AFTER: int = 3
-CALL_LEDGER_CAP: int = 48
+CALL_LEDGER_CAP: int = 24
 
 # IPC configuration (can be overridden via environment)
 BACKGROUND_WAIT_TIMEOUT = int(os.getenv("JINX_BACKGROUND_WAIT_TIMEOUT", "30"))
@@ -1268,6 +1269,14 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         calls = raw.get("calls")
         if isinstance(calls, dict):
             for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
+                # New run states store each call's three values in one scalar
+                # ("result-digest/repeat-count/total-count"). Accept the old
+                # three-item YAML list as well, so existing sessions migrate
+                # automatically on their next state write.
+                if isinstance(entry, str):
+                    parts = entry.split("/", 2)
+                    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                        entry = [parts[0], int(parts[1]), int(parts[2])]
                 if (
                     isinstance(key, str) and isinstance(entry, list) and len(entry) == 3
                     and isinstance(entry[0], str) and is_count(entry[1]) and is_count(entry[2])
@@ -1317,6 +1326,93 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         ledger[key] = value if isinstance(value, str) else ""
     run_state["rounds"] = ledger
     return ledger
+
+
+def _normalise_processed_tool_ids(value: Any) -> List[str]:
+    """Read the legacy YAML list or the compact JSON scalar used on disk."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, list):
+        return []
+    result: List[str] = []
+    seen = set()
+    for tool_id in value:
+        if isinstance(tool_id, str) and tool_id and tool_id not in seen:
+            result.append(tool_id)
+            seen.add(tool_id)
+    return result[-TOOL_RESULT_CACHE_CAP:]
+
+
+def _run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a storage copy with the repetitive call ledger encoded compactly.
+
+    The in-memory ledger stays a normal mapping of fingerprint to
+    ``[result_digest, repeat_count, total_count]``. On disk, each entry is one
+    scalar instead of a three-line YAML sequence. ``_ledger_of`` accepts both
+    layouts, making the migration backwards-compatible and automatic.
+    """
+    stored = dict(run_state)
+    if "processed_tool_use_ids" in stored:
+        # This is private run-state, not the host IPC schema. A minified JSON
+        # scalar avoids one YAML list item per ID; readers accept legacy lists.
+        stored["processed_tool_use_ids"] = json.dumps(
+            _normalise_processed_tool_ids(stored.get("processed_tool_use_ids")),
+            ensure_ascii=False, separators=(",", ":"),
+        )
+    raw_rounds = run_state.get("rounds")
+    if not isinstance(raw_rounds, dict):
+        return stored
+
+    rounds = dict(raw_rounds)
+    calls = rounds.get("calls")
+    if isinstance(calls, dict):
+        compact: Dict[str, str] = {}
+        for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
+            if (
+                isinstance(key, str) and isinstance(entry, (list, tuple))
+                and len(entry) == 3 and isinstance(entry[0], str)
+                and is_count(entry[1]) and is_count(entry[2])
+            ):
+                compact[key] = "%s/%d/%d" % (entry[0], entry[1], entry[2])
+            elif isinstance(key, str) and isinstance(entry, str):
+                # Preserve an already compact entry when a caller persists a
+                # state that has not passed through _ledger_of yet.
+                parts = entry.split("/", 2)
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    compact[key] = entry
+        rounds["calls"] = compact
+    stored["rounds"] = rounds
+    return stored
+
+
+def _persist_run_state(run_state: Dict[str, Any]) -> None:
+    """Atomically persist run state using the compact on-disk representation."""
+    Yaml.safe_atomic_write(RUN_STATE_PATH, _run_state_for_storage(run_state))
+
+
+def _processed_ids_for_calls(
+    processed_ids: Any, tool_calls: List[Dict[str, Any]],
+) -> List[str]:
+    """Keep only processed IDs that are actually present in this tool batch.
+
+    A stale retry reissues the same batch, so its IDs remain available for safe
+    deduplication. Fresh batches do not need the accumulated run-wide history.
+    """
+    processed_ids = _normalise_processed_tool_ids(processed_ids)
+    call_ids = {
+        call.get("id") for call in tool_calls
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    result: List[str] = []
+    seen = set()
+    for tool_id in processed_ids:
+        if isinstance(tool_id, str) and tool_id in call_ids and tool_id not in seen:
+            result.append(tool_id)
+            seen.add(tool_id)
+    return result
 
 
 def _terminal_cap_for(min_rounds: int) -> int:
@@ -2813,7 +2909,7 @@ def write_llm_request(
     except Exception:
         carried = {}
 
-    processed_ids: List[str] = carried.get("processed_tool_use_ids", []) or []
+    processed_ids = _normalise_processed_tool_ids(carried.get("processed_tool_use_ids", []))
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
     override = min_override if min_override is not None else carried.get("min_override")
@@ -2853,7 +2949,9 @@ def write_llm_request(
         request_payload = {
             "type": "llm_generate", "system": SYSTEM_PROMPT,
             "messages": messages, "tools": tool_schema(),
-            "processed_tool_use_ids": processed_ids,
+            # Keep the optional protocol field stable, but never send the
+            # accumulated run-wide history with a model-generation request.
+            "processed_tool_use_ids": [],
             "tool_result_cache": {}, "retry": bool(retry)
         }
     try:
@@ -2903,7 +3001,7 @@ def write_llm_request(
     if feedback:
         run_state["self_patch_feedback"] = feedback
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -3000,6 +3098,10 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             run_state = load_yaml_document(f) or {}
         if not isinstance(run_state, dict):
             raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
+        if "processed_tool_use_ids" in run_state:
+            run_state["processed_tool_use_ids"] = _normalise_processed_tool_ids(
+                run_state.get("processed_tool_use_ids")
+            )
     except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
         logger.error("Failed to load run state: %s", e)
         clean_up_ipc_files()
@@ -3659,13 +3761,13 @@ def _handle_tool_response(
     # a call ran but not what it produced, so a retry could only skip it and lose
     # the output; with the cache the retry can be answered from memory.
     try:
-        processed = run_state.get("processed_tool_use_ids", []) or []
+        processed = _normalise_processed_tool_ids(run_state.get("processed_tool_use_ids", []))
         for r in results:
             tid = r.get("tool_use_id")
             if isinstance(tid, str) and tid not in processed:
                 processed.append(tid)
-        # Bounded like the result cache beside it: only the latest batch can be retried, and the list is written
-        # into the run state and re-sent with every request, so unbounded it grows with every call of the run.
+        # Keep a bounded history for reused IDs. It is stored as a compact JSON
+        # scalar and only IDs matching the next tool batch are sent over IPC.
         if len(processed) > TOOL_RESULT_CACHE_CAP:
             del processed[: len(processed) - TOOL_RESULT_CACHE_CAP]
         run_state["processed_tool_use_ids"] = processed
@@ -3676,7 +3778,7 @@ def _handle_tool_response(
             run_state.get("tool_execution_cache"), results
         )
         try:
-            Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+            _persist_run_state(run_state)
         except JinxError:
             logger.warning("Failed to persist tool result cache to run state.")
     except Exception:
@@ -3696,7 +3798,9 @@ def _write_tool_request(
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""
-    processed_ids: List[str] = run_state.get("processed_tool_use_ids", []) or []
+    processed_ids = _processed_ids_for_calls(
+        run_state.get("processed_tool_use_ids", []), tool_calls,
+    )
     result_cache: Dict[str, str] = _update_tool_result_cache(
         run_state.get("tool_result_cache"), []
     )
@@ -3707,11 +3811,13 @@ def _write_tool_request(
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,
-        "processed_tool_use_ids": processed_ids,
         "tool_result_cache": result_cache,
         "tool_execution_cache": execution_cache,
         "retry": bool(retry)
     }
+    # The full run ledger can contain dozens of old IDs. Only IDs belonging to
+    # this batch can affect deduplication or a stale retry of this request.
+    request_payload["processed_tool_use_ids"] = processed_ids
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
@@ -3727,7 +3833,7 @@ def _write_tool_request(
         "tool_execution_cache": execution_cache,
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -3757,7 +3863,7 @@ def _write_llm_request_no_tools(
         "updated_at": time.time()
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
