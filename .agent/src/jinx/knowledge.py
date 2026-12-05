@@ -49,15 +49,10 @@ import yaml
 from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import selfpatch
+from . import prompts, selfpatch
 from .state import AGENT_DIR, atomic_write_yaml
 
-try:
-    from .prompts import SHARED_KNOWLEDGE_HEADER
-except ImportError:
-    # Keep the knowledge module usable with JINX revisions that do not yet
-    # define a dedicated prompt header for retrieved shared knowledge.
-    SHARED_KNOWLEDGE_HEADER = "## Shared project knowledge (retrieved records)"
+SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
 
 logger = logging.getLogger("jinx.knowledge")
 
@@ -231,7 +226,7 @@ class Relation(BaseModel):
     def _valid_target(cls, value: Any) -> str:
         text = _clip(value, 120)
         if not text:
-            raise ValueError("relation target cannot be empty")
+            raise ValueError(prompts.KNOWLEDGE_RELATION_TARGET_EMPTY)
         return text
 
     @field_validator("note", mode="before")
@@ -281,7 +276,7 @@ class KnowledgeState(BaseModel):
     def _status(cls, value: Any) -> str:
         name = str(value or "active").strip().lower()
         if name not in VALID_STATUSES:
-            raise ValueError("status must be one of: %s" % ", ".join(VALID_STATUSES))
+            raise ValueError(prompts.KNOWLEDGE_STATUS_INVALID.format(statuses=", ".join(VALID_STATUSES)))
         return name
 
     @field_validator("confidence", mode="before")
@@ -464,9 +459,9 @@ class KnowledgeRecord(BaseModel):
         else:
             self.id = _clean_id(self.id)
         if not (self.subject or self.body):
-            raise ValueError("a knowledge record needs a subject or a body")
+            raise ValueError(prompts.KNOWLEDGE_RECORD_CONTENT_REQUIRED)
         if self.subject and self.relation and not self.object:
-            raise ValueError("a relation needs an object when a subject is present")
+            raise ValueError(prompts.KNOWLEDGE_RELATION_OBJECT_REQUIRED)
         # Deduplicate edges by (predicate, target); keep the first note.
         seen: set = set()
         edges: List[Relation] = []
@@ -560,13 +555,13 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
         return StoreData()
     except (OSError, yaml.YAMLError, ValueError) as e:
         if strict:
-            raise KnowledgeError("cannot read knowledge store %s: %s" % (path, e)) from e
-        logger.error("Failed to read knowledge store at %s: %s", path, e)
+            raise KnowledgeError(prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)) from e
+        logger.error(prompts.KNOWLEDGE_LOG_READ_FAILED, path, e)
         return StoreData()
     if raw is None:
         return StoreData()
     if not isinstance(raw, dict):
-        message = "knowledge store %s is not a mapping" % path
+        message = prompts.KNOWLEDGE_STORE_NOT_MAPPING.format(path=path)
         if strict:
             raise KnowledgeError(message)
         logger.error(message)
@@ -580,7 +575,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
             record = KnowledgeRecord.model_validate(item)
         except Exception as e:
             skipped += 1
-            logger.warning("Skipping invalid knowledge record in %s: %s", path, e)
+            logger.warning(prompts.KNOWLEDGE_LOG_INVALID_RECORD, path, e)
             continue
         if record.id in by_id:
             # A duplicate key is just as unsafe for a write as a malformed
@@ -589,7 +584,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
             # keep the last copy for diagnostics, but strict mutation loads
             # must refuse the store.
             skipped += 1
-            logger.warning("Duplicate knowledge id %s in %s; keeping the last", record.id, path)
+            logger.warning(prompts.KNOWLEDGE_LOG_DUPLICATE_ID, record.id, path)
         by_id[record.id] = record
     records = list(by_id.values())
 
@@ -598,14 +593,10 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     # path rather than silently shrink the project's durable memory.
     if skipped and strict:
         raise KnowledgeError(
-            "knowledge store %s has %d invalid record(s); refusing to load for write"
-            % (path, skipped)
+            prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=skipped)
         )
     if skipped:
-        logger.error(
-            "knowledge store %s loaded with %d invalid record(s) skipped; writes blocked until fixed",
-            path, skipped,
-        )
+        logger.error(prompts.KNOWLEDGE_LOG_INVALID_SKIPPED, path, skipped)
 
     history = raw.get("history")
     if not isinstance(history, list):
@@ -1466,7 +1457,7 @@ class KnowledgeStore:
     def _op_confirm(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
         record = _find(data, str(raw.get("id") or ""))
         if record is None:
-            raise ValueError("confirm: unknown id %r" % raw.get("id"))
+            raise ValueError(prompts.KNOWLEDGE_CONFIRM_UNKNOWN.format(id=raw.get("id")))
         try:
             delta = float(raw.get("confidence_delta", raw.get("delta", 0.05)))
         except (TypeError, ValueError):
@@ -1488,10 +1479,10 @@ class KnowledgeStore:
         target_id = raw.get("to") or raw.get("target")
         record = _find(data, str(source_id or ""))
         if record is None:
-            raise ValueError("link: unknown source id %r" % source_id)
+            raise ValueError(prompts.KNOWLEDGE_LINK_SOURCE_UNKNOWN.format(id=source_id))
         target = str(target_id or "").strip()
         if not target:
-            raise ValueError("link: target is required")
+            raise ValueError(prompts.KNOWLEDGE_LINK_TARGET_REQUIRED)
         predicate = _slug(raw.get("predicate") or raw.get("relation") or "related_to", 32) or "related_to"
         _add_relation(record, predicate, target, _clip(raw.get("note"), 240))
         _refresh_dependency_staleness(data, record)
@@ -1507,7 +1498,7 @@ class KnowledgeStore:
     def _op_supersede(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
         old = _find(data, str(raw.get("id") or raw.get("old") or raw.get("old_id") or ""))
         if old is None:
-            raise ValueError("supersede: unknown id %r" % (raw.get("id") or raw.get("old")))
+            raise ValueError(prompts.KNOWLEDGE_SUPERSEDE_UNKNOWN.format(id=(raw.get("id") or raw.get("old"))))
         new_id = raw.get("by") or raw.get("new") or raw.get("new_id")
         new: Optional[KnowledgeRecord] = _find(data, str(new_id or "")) if new_id else None
         if new is None and isinstance(raw.get("record"), dict):
@@ -1515,9 +1506,9 @@ class KnowledgeStore:
             payload.setdefault("revision_of", old.id)
             new = self._new_record(data, payload)
         if new is None:
-            raise ValueError("supersede: provide an existing `by` id or a new `record`")
+            raise ValueError(prompts.KNOWLEDGE_SUPERSEDE_TARGET_REQUIRED)
         if new.id == old.id:
-            raise ValueError("supersede: a record cannot supersede itself (%s)" % old.id)
+            raise ValueError(prompts.KNOWLEDGE_SUPERSEDE_SELF.format(id=old.id))
         old.state.status = "superseded"
         old.superseded_by = new.id
         old.provenance.updated_at = _now()
@@ -1530,7 +1521,7 @@ class KnowledgeStore:
     def _op_revise(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
         old = _find(data, str(raw.get("id") or ""))
         if old is None:
-            raise ValueError("revise: unknown id %r" % raw.get("id"))
+            raise ValueError(prompts.KNOWLEDGE_REVISE_UNKNOWN.format(id=raw.get("id")))
         changes = raw.get("changes") if isinstance(raw.get("changes"), dict) else {}
         payload: Dict[str, Any] = {
             "type": old.type, "subject": old.subject, "relation": old.relation,
@@ -1560,7 +1551,7 @@ class KnowledgeStore:
     def _op_retract(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
         record = _find(data, str(raw.get("id") or ""))
         if record is None:
-            raise ValueError("retract: unknown id %r" % raw.get("id"))
+            raise ValueError(prompts.KNOWLEDGE_RETRACT_UNKNOWN.format(id=raw.get("id")))
         reason = _clip(raw.get("reason"), 600) or "retracted"
         record.state.status = "retracted"
         record.provenance.evidence = _clip(
@@ -1575,12 +1566,12 @@ class KnowledgeStore:
         a = _find(data, str(raw.get("a") or raw.get("id_a") or ""))
         b = _find(data, str(raw.get("b") or raw.get("id_b") or ""))
         if a is None or b is None:
-            raise ValueError("resolve: both `a` and `b` must be existing ids")
+            raise ValueError(prompts.KNOWLEDGE_RESOLVE_IDS_REQUIRED)
         if a.id == b.id:
-            raise ValueError("resolve: `a` and `b` must name two different records")
+            raise ValueError(prompts.KNOWLEDGE_RESOLVE_DISTINCT_REQUIRED)
         keep = _find(data, str(raw.get("keep") or ""))
         if keep not in (a, b):
-            raise ValueError("resolve: `keep` must name `a` or `b`")
+            raise ValueError(prompts.KNOWLEDGE_RESOLVE_KEEP_INVALID)
         loser = b if keep is a else a
         reason = _clip(raw.get("reason"), 600) or "resolved in favour of %s" % keep.id
         loser.state.status = "retracted"
@@ -1600,7 +1591,7 @@ class KnowledgeStore:
     def _op_archive(self, data: StoreData, raw: Dict[str, Any]) -> Dict[str, Any]:
         record = _find(data, str(raw.get("id") or ""))
         if record is None:
-            raise ValueError("archive: unknown id %r" % raw.get("id"))
+            raise ValueError(prompts.KNOWLEDGE_ARCHIVE_UNKNOWN.format(id=raw.get("id")))
         record.state.status = "archived"
         record.provenance.updated_at = _now()
         _history(data, "archive", record.id, self.actor, self.session)
@@ -1608,7 +1599,7 @@ class KnowledgeStore:
 
     def _apply_one(self, data: StoreData, raw: Any) -> Dict[str, Any]:
         if not isinstance(raw, dict):
-            raise ValueError("operation must be a mapping")
+            raise ValueError(prompts.KNOWLEDGE_OPERATION_MAPPING_REQUIRED)
         op = str(raw.get("op") or raw.get("action") or "").strip().lower()
         if not op:
             op = "upsert" if (raw.get("subject") or raw.get("body")) else ""
@@ -1624,7 +1615,7 @@ class KnowledgeStore:
         }
         handler = handlers.get(op)
         if handler is None:
-            raise ValueError("unknown knowledge op %r (expected upsert, confirm, link, supersede, revise, retract, resolve, archive)" % op)
+            raise ValueError(prompts.KNOWLEDGE_OPERATION_UNKNOWN.format(op=op))
         result = handler(data, raw)
         result["op"] = op
         return result
@@ -1648,7 +1639,7 @@ class KnowledgeStore:
         if isinstance(ops, dict):
             ops = [ops]
         if not isinstance(ops, list):
-            summary["errors"].append({"index": 0, "op": "", "error": "expected a list of operations"})
+            summary["errors"].append({"index": 0, "op": "", "error": prompts.KNOWLEDGE_EXPECTED_OPERATIONS})
             return summary
         if not ops:
             return summary
@@ -1657,7 +1648,7 @@ class KnowledgeStore:
                 data = _load(self.path, strict=True)
                 if getattr(data, "_load_skipped", 0):
                     raise KnowledgeError(
-                        "refusing to write: store has invalid records that would be lost on save"
+                        prompts.KNOWLEDGE_WRITE_INVALID_RECORDS
                     )
                 pending: List[Dict[str, Any]] = []
                 for index, raw in enumerate(ops):
@@ -1776,10 +1767,10 @@ def _read_ops(path: str) -> Any:
                 return data[key]
         if data.get("op"):
             return [data]
-        raise KnowledgeError("the file must contain a `knowledge:`/`ops:` list or one operation mapping")
+        raise KnowledgeError(prompts.KNOWLEDGE_FILE_OPERATIONS_REQUIRED)
     if isinstance(data, list):
         return data
-    raise KnowledgeError("the file must contain a YAML list or a mapping with `knowledge:`")
+    raise KnowledgeError(prompts.KNOWLEDGE_FILE_YAML_REQUIRED)
 
 
 def _print_yaml(value: Any) -> None:
@@ -1830,7 +1821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # Match the lessons/self-patch toggles: a disabled layer is a hard
             # refusal, not a silent no-op that reports success.
             if not ENABLED:
-                msg = "knowledge store is disabled (JINX_KNOWLEDGE=0); refusing to apply"
+                msg = prompts.KNOWLEDGE_CLI_DISABLED
                 if args.yaml:
                     _print_yaml({
                         "enabled": False, "applied": [], "errors": [
@@ -1845,13 +1836,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.yaml:
                 _print_yaml(result)
             else:
-                print("applied: %s" % (", ".join(result["applied"]) or "none"))
+                print(prompts.KNOWLEDGE_CLI_APPLIED.format(items=", ".join(result["applied"]) or "none"))
                 if result["conflicts"]:
-                    print("possible contradictions: %s" % ", ".join(result["conflicts"]))
+                    print(prompts.KNOWLEDGE_CLI_CONTRADICTIONS.format(items=", ".join(result["conflicts"])))
                 if result["stale"]:
-                    print("marked stale: %s" % ", ".join(result["stale"]))
+                    print(prompts.KNOWLEDGE_CLI_STALE.format(items=", ".join(result["stale"])))
                 for error in result["errors"]:
-                    print("REJECTED [%s] %s: %s" % (error["index"], error["op"], error["error"]), file=sys.stderr)
+                    print(prompts.KNOWLEDGE_CLI_REJECTED.format(index=error["index"], operation=error["op"], error=error["error"]), file=sys.stderr)
             return 0 if result["applied"] or not result["errors"] else 1
         if args.command == "search":
             hits = search(
@@ -1871,27 +1862,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ])
             else:
                 for hit in hits:
-                    print("%.2f  %s  [%s/%s]  %s  (%s)" % (
-                        hit.score, hit.record.id, hit.record.type,
-                        hit.record.state.status, hit.record.statement,
-                        ", ".join(hit.reasons[:4]),
+                    print(prompts.KNOWLEDGE_CLI_SEARCH_ROW.format(
+                        score=hit.score, id=hit.record.id, type=hit.record.type,
+                        status=hit.record.state.status, statement=hit.record.statement,
+                        reasons=", ".join(hit.reasons[:4]),
                     ))
             return 0
         if args.command == "get":
             record = store.get(args.id)
             if record is None:
-                print("no record %s" % args.id, file=sys.stderr)
+                print(prompts.KNOWLEDGE_CLI_NO_RECORD.format(id=args.id), file=sys.stderr)
                 return 1
             print(yaml.safe_dump(record.model_dump(mode="python"), allow_unicode=True, sort_keys=False), end="")
             return 0
         if args.command == "render":
             rendered = render_for_task(store, " ".join(args.query), limit=args.limit, budget=args.budget)
-            print(rendered.get("text") or "(no relevant knowledge)", end="")
+            print(rendered.get("text") or prompts.KNOWLEDGE_CLI_NO_RELEVANT, end="")
             if rendered.get("text"):
                 print()
-            print("\n# applied: %s; omitted: %s" % (
-                ", ".join(rendered.get("applied") or []) or "none",
-                rendered.get("omitted", 0),
+            print(prompts.KNOWLEDGE_CLI_RENDER_APPLIED.format(
+                applied=", ".join(rendered.get("applied") or []) or "none",
+                omitted=rendered.get("omitted", 0),
             ))
             return 0
         if args.command == "stats":
@@ -1901,7 +1892,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(store.path)
             return 0
     except (KnowledgeError, OSError, yaml.YAMLError) as e:
-        print("knowledge: %s" % e, file=sys.stderr)
+        print(prompts.KNOWLEDGE_CLI_ERROR.format(error=e), file=sys.stderr)
         return 1
     return 1
 

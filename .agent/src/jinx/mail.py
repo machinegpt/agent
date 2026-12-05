@@ -69,7 +69,7 @@ logger = logging.getLogger("jinx.mail")
 PROTOCOL = 1
 MAX_YAML_BYTES = 64 * 1024      # one message; anything larger travels as a .mbox/file reference
 MAX_SUMMARY = 160               # the one line other agents see in their digest
-MAX_UNREAD = 500                # per inbox; beyond this the sender gets MailboxFull, nothing is dropped silently
+MAX_UNREAD = None               # unlimited by default; an explicit Office(max_unread=...) may opt into backpressure
 TMP_MAX_AGE_S = 600             # leaked temporary files older than this are swept
 DEFAULT_LEASE_S = 900           # a session counts as alive this long after its last heartbeat
 DEFAULT_TTL_S = 3600            # an unread message older than this is discarded
@@ -104,8 +104,8 @@ class InvalidMail(MailError):
 
 
 # --------------------------------------------------------------------------- small helpers
-_SID_RE = re.compile(r"^[a-z][a-z0-9]{2,15}$")
-_MSGID_RE = re.compile(r"^[a-z][a-z0-9]{2,15}-[0-9]{1,9}$")
+_SID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}$")
+_MSGID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}-[0-9]{1,9}$")
 _CLAIM_FILE_RE = re.compile(r"^[0-9]{8}\.yaml$")
 _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
 
@@ -285,7 +285,7 @@ def _exclusive_file_lock(path: Path, timeout: float = 5.0):
                 if not busy:
                     raise
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"timed out acquiring session card lock: {path}") from exc
+                    raise TimeoutError(prompts.MAIL_SESSION_CARD_LOCK_TIMEOUT.format(path=path)) from exc
                 time.sleep(0.02)
         yield
     finally:
@@ -481,7 +481,7 @@ class Draft(BaseModel):
     so an agent cannot send as somebody else and never has to invent an id."""
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    to: List[str] = Field(min_length=1, max_length=64)
+    to: List[str] = Field(min_length=1)
     kind: Literal["tell", "ask", "reply", "patch", "conflict", "ack", "nack"]
     summary: str = Field(min_length=1, max_length=MAX_SUMMARY)
     needs: Literal["none", "ack", "reply"] = "none"
@@ -549,7 +549,7 @@ class Envelope(BaseModel):
     @classmethod
     def _id_ok(cls, v: str) -> str:
         if not _MSGID_RE.match(v):
-            raise ValueError(f"bad message id {v!r}")
+            raise ValueError(prompts.MAIL_BAD_MESSAGE_ID.format(message_id=v))
         return v
 
     def to_dict(self) -> Dict[str, Any]:
@@ -616,7 +616,7 @@ class Message:
 class Receipt:
     id: str
     delivered: List[str] = field(default_factory=list)
-    full: List[str] = field(default_factory=list)    # inbox at MAX_UNREAD: NOT delivered, the sender must react
+    full: List[str] = field(default_factory=list)    # only when an operator explicitly configures an inbox cap
     stale: List[str] = field(default_factory=list)   # delivered, but that session's heartbeat has expired
 
 
@@ -708,10 +708,10 @@ def jinx_command(agent: str = ".agent") -> str:
 
 
 class Office:
-    def __init__(self, root: "str | Path", fsync: bool = False, max_unread: int = MAX_UNREAD,
+    def __init__(self, root: "str | Path", fsync: bool = False, max_unread: Optional[int] = MAX_UNREAD,
                  label: Optional[str] = None, cmd: Optional[str] = None):
         """``root``: the folder of the post office (made if it is missing). ``fsync``: flush every write to disk.
-        ``max_unread``: how many unread letters one inbox holds before the sender is told it is full. ``label``: how
+        ``max_unread``: optional operator-configured inbox backpressure (unlimited by default). ``label``: how
         ``root`` is written in text the model reads. ``cmd``: the command that runs JINX, as the model should write it
         (by default ``jinx_command()``)."""
         self.root = Path(root)
@@ -735,15 +735,15 @@ class Office:
         ``who`` is the fingerprint of the editor that starts it (see identity.py). ``extra`` are more fields of
         its first card (the lineage of a run that was started inside another one, see scope.py): they are there
         from the first moment the session exists, never added later."""
-        for _ in range(200):
-            cand = sid or "s" + secrets.token_hex(2)   # starts with a letter: YAML can never read it as a number
+        while True:
+            cand = sid or "s" + secrets.token_hex(12)  # 96 random bits; starts with a letter and remains YAML-safe
             if not _SID_RE.match(cand):
-                raise ValueError(f"bad session id {cand!r}")
+                raise ValueError(prompts.MAIL_BAD_SESSION_ID.format(session_id=cand))
             try:
                 os.mkdir(self.sessions_dir / cand)      # atomic: exactly one creator wins
             except FileExistsError:
                 if sid:
-                    raise MailError(f"session {sid} already exists") from None
+                    raise MailError(prompts.MAIL_SESSION_EXISTS.format(session_id=sid)) from None
                 continue
             s = Session(self, cand)
             s._make_dirs()
@@ -751,11 +751,10 @@ class Office:
                    round=0, holds={}, seq=0, pid=os.getpid(), started=utc_iso(), room=room or cand,
                    who=list(who or []), who_n=1 if who else 0, **(extra or {}))
             return s
-        raise MailError("could not allocate a session id")
 
     def session(self, sid: str) -> "Session":
         if not _SID_RE.match(sid) or not (self.sessions_dir / sid).is_dir():
-            raise UnknownSession(f"no session {sid!r}")
+            raise UnknownSession(prompts.MAIL_SESSION_UNKNOWN.format(session_id=sid))
         return Session(self, sid)
 
     def session_ids(self) -> List[str]:
@@ -771,9 +770,9 @@ class Office:
         try:
             data = load_yaml(path.read_text("utf-8", errors="replace"))
         except (OSError, InvalidMail) as exc:
-            raise InvalidMail("cannot safely update existing session card %s: %s" % (sid, exc)) from exc
+            raise InvalidMail(prompts.MAIL_SESSION_CARD_UPDATE_FAILED.format(session_id=sid, error=exc)) from exc
         if not isinstance(data, dict):
-            raise InvalidMail("existing session card %s is not a YAML mapping" % sid)
+            raise InvalidMail(prompts.MAIL_SESSION_CARD_MAPPING.format(session_id=sid))
         return data
 
     def card(self, sid: str) -> Dict[str, Any]:
@@ -899,10 +898,12 @@ def _files(d: Path) -> List[Path]:
         return []
 
 
-def _count_capped(d: Path, cap: int) -> int:
+def _count_capped(d: Path, cap: Optional[int]) -> int:
+    """Count an inbox, optionally stopping at an explicitly configured cap."""
     try:
         with os.scandir(d) as it:
-            return sum(1 for _ in islice(it, cap))
+            source = it if cap is None else islice(it, max(0, cap))
+            return sum(1 for _ in source)
     except FileNotFoundError:
         return 0
 
@@ -961,24 +962,26 @@ def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", par
     holds = sorted((p.get("holds") or {}).keys())
     touched = touched_of(p)
     both = sorted((set(holds) | set(touched)) & mine)
-    head = f"r{int(p.get('round') or 0)}"
+    head = prompts.MAIL_PEER_ROUND.format(round=int(p.get("round") or 0))
     if reader and p.get("parent") == reader:
-        head += " child"
+        head += prompts.MAIL_PEER_CHILD
     elif parent and p.get("id") == parent:
-        head += " parent"
+        head += prompts.MAIL_PEER_PARENT
     if p.get("editor"):
-        head += f" ({_short(p['editor'], 16)})"
-    bits = [f"{head} {_short(p.get('doing') or p.get('task'), DOING_CHARS)}".rstrip()]
+        head += prompts.MAIL_PEER_EDITOR.format(editor=_short(p["editor"], 16))
+    bits = [prompts.MAIL_PEER_DOING.format(
+        head=head, doing=_short(p.get("doing") or p.get("task"), DOING_CHARS)
+    ).rstrip()]
     only = [f for f in holds if f not in both]
     if only:
-        bits.append("holds " + _names(only))
+        bits.append(prompts.MAIL_PEER_HOLDS.format(files=_names(only)))
     elif not holds and touched:
         last = max(touched.values())
         fresh = [f for f, r in touched.items() if r == last and f not in both]
         if fresh:
-            bits.append("changed " + _names(fresh))
+            bits.append(prompts.MAIL_PEER_CHANGED.format(files=_names(fresh)))
     if both:
-        bits.append("on your files: " + _names(both))
+        bits.append(prompts.MAIL_PEER_ON_FILES.format(files=_names(both)))
     return "; ".join(bits)
 
 
@@ -1185,7 +1188,9 @@ class Session:
                 if retry and (_has_id(inbox / "new", msg_id) or _has_id(inbox / "cur", msg_id)):
                     receipt.delivered.append(r)
                     continue
-                if _count_capped(inbox / "new", self.office.max_unread) >= self.office.max_unread:
+                if self.office.max_unread is not None and _count_capped(
+                    inbox / "new", self.office.max_unread
+                ) >= self.office.max_unread:
                     receipt.full.append(r)
                     continue
                 name = f"{self._stamp():019d}-{msg_id}.yaml"
@@ -1660,11 +1665,12 @@ class Session:
         """
         c = self.office.card(sid)
         if not c:
-            return f"{sid} gone"
-        state = closed_word(c) if c.get("state") == "done" else "stopped (no heartbeat)"
+            return prompts.MAIL_GONE_SESSION.format(session=sid, state=prompts.MAIL_STATE_GONE, changed="")
+        state = closed_word(c) if c.get("state") == "done" else prompts.MAIL_STATE_STOPPED
         newest_first = sorted(reversed(list(touched_of(c).items())), key=lambda kv: -kv[1])
         files = _names([f for f, _ in newest_first])
-        return f"{sid} {state}" + (f"; changed {files}" if files else "")
+        changed = prompts.MAIL_GONE_CHANGED.format(files=files) if files else ""
+        return prompts.MAIL_GONE_SESSION.format(session=sid, state=state, changed=changed)
 
     def commit_digest(self, d: Digest) -> None:
         """Call once the digest has been put in front of the model.
@@ -1779,7 +1785,7 @@ class Session:
                 self._remember_hold(p, nxt)
                 return ClaimResult(True, p, nxt, prev=(top[1] if top else None))
             _unlink(d / f"{nxt:08d}.yaml")    # a higher generation exists: ours is void
-        raise MailError(f"could not settle the claim on {p} (heavy contention)")
+        raise MailError(prompts.MAIL_CLAIM_CONTENTION.format(path=p))
 
     @staticmethod
     def _prune(d: Path, below: int) -> None:
@@ -1863,7 +1869,9 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
     r = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
                        capture_output=True, env=merged_env, input=input)
     if check and r.returncode != 0:
-        raise MailError(f"git {' '.join(args[:3])} failed: {r.stderr.decode(errors='replace').strip()[:300]}")
+        raise MailError(prompts.MAIL_GIT_COMMAND_FAILED.format(
+            command=" ".join(args[:3]), error=r.stderr.decode(errors="replace").strip()[:300]
+        ))
     return r
 
 
@@ -2142,7 +2150,7 @@ def dirty_files(repo: "str | Path", skip: Sequence[str] = (), *, store: bool = T
     """
     r = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", check=False)
     if r.returncode != 0:
-        raise MailError("git status failed: " + r.stderr.decode(errors="replace").strip()[:200])
+        raise MailError(prompts.MAIL_GIT_STATUS_FAILED.format(error=r.stderr.decode(errors="replace").strip()[:200]))
     out: Dict[str, Entry] = {}
     for rec in r.stdout.split(b"\0"):
         if len(rec) < 4:
@@ -2164,7 +2172,7 @@ def tree_from_entries(repo: "str | Path", tmp_dir: "str | Path",
         r = subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], input=records,
                            env=env, capture_output=True)
         if r.returncode != 0:
-            raise MailError(f"git update-index failed: {r.stderr.decode(errors='replace').strip()[:300]}")
+            raise MailError(prompts.MAIL_GIT_UPDATE_INDEX_FAILED.format(error=r.stderr.decode(errors="replace").strip()[:300]))
         return _git(repo, "write-tree", env=env).stdout.decode().strip()
     finally:
         _unlink(tmp_index)
@@ -2265,7 +2273,7 @@ class Round:
     def set_round(self, round_number: int) -> None:
         """Bind this process to its current work round and discard stale read permission."""
         if isinstance(round_number, bool) or not isinstance(round_number, int) or round_number < 0:
-            raise ValueError("round number must be a non-negative integer")
+            raise ValueError(prompts.MAIL_ROUND_NUMBER_INVALID)
         self.current_round = round_number
         self.preflight_read = self.preflight_read_round == round_number
         if not self.preflight_read and self.preflight_read_round is not None:

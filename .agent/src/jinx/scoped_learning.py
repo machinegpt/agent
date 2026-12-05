@@ -10,7 +10,7 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from jinx.state import AGENT_DIR, atomic_write_yaml
-from jinx import learning, selfpatch
+from jinx import learning, prompts, selfpatch
 
 logger = logging.getLogger("jinx.scoped_learning")
 
@@ -68,10 +68,10 @@ def _read(path: Path) -> List[Dict[str, Any]]:
     except FileNotFoundError:
         return []
     except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
-        raise ScopedLearningError("refusing to overwrite unreadable lesson file %s: %s" % (path, exc)) from exc
+        raise ScopedLearningError(prompts.SCOPED_LESSON_READ_FAILED.format(path=path, error=exc)) from exc
     raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else None
     if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
-        raise ScopedLearningError("refusing to overwrite lesson file with an invalid schema: %s" % path)
+        raise ScopedLearningError(prompts.SCOPED_LESSON_SCHEMA_INVALID.format(path=path))
     return raw
 
 
@@ -82,10 +82,10 @@ def _read_index(path: Path) -> Dict[str, Any]:
     except FileNotFoundError:
         return {}
     except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
-        raise ScopedLearningError("refusing to overwrite unreadable lesson index %s: %s" % (path, exc)) from exc
+        raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_READ_FAILED.format(path=path, error=exc)) from exc
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, dict):
-        raise ScopedLearningError("refusing to overwrite lesson index with an invalid schema: %s" % path)
+        raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
     return entries
 
 

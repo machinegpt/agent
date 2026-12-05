@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import mail, team
+from . import mail, prompts, team
 
 logger = logging.getLogger("jinx.export")
 
@@ -405,48 +405,46 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
     if not (ipc / "sessions").is_dir():
-        print("no JINX sessions yet")
+        print(prompts.EXPORT_NO_SESSIONS)
         return 0
     try:
         label = Path(os.path.relpath(ipc, root)).as_posix()
         rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
-        print(f"cannot read {ipc}: {e}")
+        print(prompts.EXPORT_CANNOT_READ.format(ipc=ipc, error=e))
         return 1
     named = [s for s in (args.export or []) if s not in ("all", "*")]
     missing = [s for s in named if team.session_dir(office, s) is None]
     if missing:
-        print(f"no session {', '.join(missing)} (known: {', '.join(office.session_ids()) or 'none'})")
+        print(prompts.EXPORT_SESSION_UNKNOWN.format(missing=", ".join(missing), known=", ".join(office.session_ids()) or "none"))
         return 1
     sids = named or office.session_ids()
     out_dir = Path(args.out).resolve() if args.out else agent_dir / EXPORT_DIR
     try:
         res = build(office, root, sids, out_dir)
     except (OSError, mail.MailError) as e:
-        print(f"could not export: {e}")
+        print(prompts.EXPORT_BUILD_FAILED.format(error=e))
         return 1
     if not res.rounds and not res.skipped:
-        print("no round has changed a file yet" if not named else f"no round of {', '.join(named)} has changed a file yet")
+        print(prompts.EXPORT_NO_ROUNDS if not named else prompts.EXPORT_NO_NAMED_ROUNDS.format(sessions=", ".join(named)))
         return 0
     if res.mbox:
         print(line(res, root))
         base = f" (on a checkout of {res.head[:10]})" if res.head else ""
-        print(f"commit it, one commit per round: {apply_command(res, root)}{base}")
+        print(prompts.EXPORT_COMMIT_INSTRUCTIONS.format(command=apply_command(res, root), base=base))
         if res.applies == "yes":
-            print("it applies to HEAD as it is now (checked on a copy of the index; nothing was changed)")
+            print(prompts.EXPORT_APPLIES_HEAD)
         elif res.applies == "already":
-            print("HEAD already holds these changes; the file is for another checkout")
+            print(prompts.EXPORT_HEAD_ALREADY_HAS)
         else:
-            print(f"check: {res.detail or res.applies}")
+            print(prompts.EXPORT_CHECK.format(result=res.detail or res.applies))
         dirty = uncommitted(root, res.rounds)
         if dirty:
-            print(f"note: this working tree already holds uncommitted changes to {len(dirty)} of these files "
-                  f"(for example {dirty[0]}), and `git am` does not overwrite those. Apply the series on a clean "
-                  f"checkout{' of ' + res.head[:10] if res.head else ''} (another clone, or `git worktree add`), "
-                  "or commit this working tree as it is.")
+            print(prompts.EXPORT_DIRTY_TREE_NOTE.format(
+                count=len(dirty), example=dirty[0], head=(" of " + res.head[:10]) if res.head else ""))
     for s in res.skipped:
-        print(f"left out: round {s['round']} of {s['session']}: {s['why']}")
+        print(prompts.EXPORT_LEFT_OUT.format(round=s["round"], session=s["session"], reason=s["why"]))
     return 0 if res.clean else 1
 
 
@@ -459,5 +457,5 @@ def auto(office: mail.Office, root: Path, sid: str, out_dir: Path) -> str:
         res = build(office, root, [sid], out_dir)
         return line(res, root)
     except Exception as e:                          # noqa: BLE001 - best effort by design
-        logger.warning("Could not export the rounds of %s: %s", sid, e)
+        logger.warning(prompts.EXPORT_LOG_FAILED, sid, e)
         return ""

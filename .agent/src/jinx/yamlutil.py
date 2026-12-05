@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Optional, Type
 
+from . import prompts
+
 import yaml
 
 
@@ -43,7 +45,7 @@ def _reject_nonempty_flow_collections(raw: str) -> None:
             continue
         following = next(tokens, None)
         if not isinstance(following, end_type):
-            raise yaml.YAMLError("Use block-style YAML mappings and sequences")
+            raise yaml.YAMLError(prompts.YAML_BLOCK_STYLE_REQUIRED)
 
 
 def load_yaml_document(
@@ -56,7 +58,7 @@ def load_yaml_document(
     elif isinstance(raw, str):
         raw = raw.lstrip("\ufeff")
     else:
-        raise TypeError("YAML input must be text, bytes, or a readable stream")
+        raise TypeError(prompts.YAML_INPUT_TYPE_REQUIRED)
 
     if not allow_flow:
         _reject_nonempty_flow_collections(raw)

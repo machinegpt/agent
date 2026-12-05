@@ -27,12 +27,10 @@ lineage
     A launch that cannot be linked is an ordinary, unrelated session, as it always was.
 
 rules (all enforced here, in code)
-    * a child that would be too deep, would repeat the task of one of its ancestors, or would be one too many for its
-      parent is refused, and so is any launch once too many sessions are open at all (:func:`admit`). How many is
-      too many is for the editor to say, as it sizes its rounds (:func:`sized`): nobody has to set a number, and the
-      code bounds what can be asked for;
-    * two calls never advance one session at the same moment (:func:`step_lock`), and launches that start together are
-      counted one at a time (:func:`admission`);
+    * recursive repetition of an ancestor task is refused; there is no runtime ceiling on child count,
+      nesting depth or project-wide session count;
+    * two calls never advance one session at the same moment (:func:`step_lock`), and launches that start together publish
+      their session cards one at a time (:func:`admission`);
     * a run that is ready to end waits (a bounded number of rounds) for the children that are still open, and when it
       ends, the children that are left are closed with it (:func:`close_tree`): no scope outlives the one it was
       started in. A child that a call was advancing at that moment, or that was admitted a moment before, finds out
@@ -55,6 +53,7 @@ import logging
 import os
 import re
 import time
+import math
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -66,45 +65,22 @@ from . import mail, prompts
 
 logger = logging.getLogger("jinx.scope")
 
-def _env_limit(name: str, default: int) -> int:
-    """A non-negative integer limit from the environment. 0 means unlimited (no cap enforced by code).
-
-    A value that is not a whole, non-negative number is ignored in favour of ``default``. ``int(float(x))``
-    truncated "0.5" and "-0.5" to 0, and 0 means "no limit", so a decimal or a minus sign silently removed
-    the cap instead of being rejected.
-    """
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        value = float(raw)
-        whole = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if whole < 0 or whole != value:
-        return default
-    return whole
-
-
-DEFAULT_MAX_DEPTH = _env_limit("JINX_MAX_DEPTH", 3)          # runs inside runs: the first run is level 0
-DEFAULT_MAX_CHILDREN = _env_limit("JINX_MAX_CHILDREN", 4)   # open runs that one run has started
-DEFAULT_MAX_SESSIONS = _env_limit("JINX_MAX_SESSIONS", 12)  # open sessions in one project; 0 = unlimited
-SESSIONS_PER_CHILD = 3         # ... which grows with the room a run was given for its children: three sessions for each
-CEILING = {
-    "children": max(32, DEFAULT_MAX_CHILDREN) if DEFAULT_MAX_CHILDREN else 10**9,
-    "depth": max(5, DEFAULT_MAX_DEPTH) if DEFAULT_MAX_DEPTH else 10**9,
-}    # the most that can be asked for; env raises the ceiling with the default
-EXIT_HOLDS = 1                 # rounds in which a run that is ready to end waits for its open children
-REAP_AFTER_S = 3600.0          # a child nobody has driven this long (and at least four leases) may be closed as lost
-TASK_KEY_MIN = 12              # letters and digits a task needs before it can be recognised inside a script
-TASK_KEY_LEN = 60              # ... and how many of them are compared
-REQUEST_READ_CAP = 2_000_000   # bytes of a request that are read to look for a launch in it
-LOCK_NAME = ".step.lock"       # the lock file of one session, inside its directory
-ADMIT_LOCK = ".admit.lock"     # in the sessions folder: launches are counted and given their cards one at a time
-ADMIT_WAIT_S = 10.0            # how long a launch waits for its turn; after that it goes on without the lock
+# Runtime session counts and nesting depth deliberately have no hard-coded,
+# environment, or protocol-declared ceiling. These compatibility fields remain
+# readable for old cards but cannot reject a child launch.
+DEFAULT_MAX_DEPTH = 0
+DEFAULT_MAX_CHILDREN = 0
+DEFAULT_MAX_SESSIONS = 0
+CEILING = {"children": math.inf, "depth": math.inf}
+EXIT_HOLDS = 1
+REAP_AFTER_S = 3600.0
+TASK_KEY_MIN = 12
+TASK_KEY_LEN = 60
+REQUEST_READ_CAP = 2_000_000
+LOCK_NAME = ".step.lock"
+ADMIT_LOCK = ".admit.lock"
 
 OPEN, LOST, CLOSED, GONE = "open", "lost", "closed", "gone"
-
 COMPLETE, DEADLOCK, HARD_CAP, ABORTED, CANCELLED, ORPHANED = (
     "complete", "deadlock", "hard_cap", "aborted", "cancelled", "orphaned")
 
@@ -127,99 +103,30 @@ class Busy(Exception):
         self.sid = sid
 
 
-def _env_int(name: str, default: int, floor: int) -> int:
-    """An integer setting of the environment that the rest of JINX already has (the lease of a session)."""
-    try:
-        return max(floor, int(float(os.environ.get(name, default))))
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
 # --------------------------------------------------------------------------- how much room a run needs
-# The rounds of a run are sized by the model (``protocol.loop.min``), because nobody else knows what the task needs and
-# a person who set the number would more likely get it wrong. The room a run needs for the runs it starts is the same
-# kind of number and is treated the same way: the defaults above apply until the model says otherwise, what it says is
-# read from the state block it sends (only once the whole block has validated), and the code bounds it.
-def _count(value: Any) -> Optional[int]:
-    """``value`` when it is a plain integer (``bool`` is an ``int`` in Python and is not a count), else None."""
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
+# These compatibility helpers intentionally report unlimited capacity. Older
+# cards and protocol.scope declarations are tolerated but cannot reintroduce a
+# finite runtime limit.
 def sized(protocol: Any) -> Dict[str, int]:
-    """What the model asked for in ``protocol.scope`` of its state block, as numbers that can be trusted.
-
-    ``children`` is how many runs it may keep open at once, ``depth`` how many levels of runs may be nested, counted as
-    :func:`admit` counts them (the first run is level 0). Anything that is not a plain integer is ignored and an
-    integer out of range is brought into ``[1, CEILING]``, so a model that asks for no limit at all gets the ceiling and
-    no more. ``{}`` when it asked for nothing.
-    """
-    raw = protocol.get("scope") if isinstance(protocol, dict) else None
-    out: Dict[str, int] = {}
-    if isinstance(raw, dict):
-        for key, top in CEILING.items():
-            value = _count(raw.get(key))
-            if value is not None:
-                out[key] = max(1, min(value, top))
-    return out
+    """Legacy protocol.scope fields are ignored: JINX imposes no numeric swarm ceilings."""
+    return {}
 
 
 def asked(card: Dict[str, Any], key: str) -> Optional[int]:
-    """What the run of ``card`` asked for under ``key`` (``children`` or ``depth``), None when it asked for nothing.
-
-    Read the way a card is always read: a damaged or hand-edited one gives None, never an error.
-    """
-    limits = card.get("limits")
-    value = _count(limits.get(key)) if isinstance(limits, dict) else None
-    return None if value is None else max(1, min(value, CEILING[key]))
+    """Old card limits are informational only and never restrict a new session."""
+    return None
 
 
-def children_allowed(card: Dict[str, Any]) -> int:
-    """How many open runs the run of ``card`` may have started: what it asked for, else the default.
-
-    0 (from ``JINX_MAX_CHILDREN=0``) means unlimited.
-    """
-    asked_n = asked(card, "children")
-    if asked_n is not None:
-        return asked_n
-    # DEFAULT_MAX_CHILDREN == 0 → unlimited
-    return 10**9 if DEFAULT_MAX_CHILDREN == 0 else DEFAULT_MAX_CHILDREN
+def children_allowed(card: Dict[str, Any]) -> float:
+    return math.inf
 
 
-def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) -> Tuple[int, Optional[str]]:
-    """``(level, who)``: the deepest level at which a run may be started below ``ancestors`` (the parent first).
-
-    A run that asked for a depth bounds the runs below it by it, so the lowest of what the runs around the new one asked
-    for counts; when none of them asked, it is the default and ``who`` is None.
-
-    0 (from ``JINX_MAX_DEPTH=0``) means unlimited.
-    """
-    default = 10**9 if DEFAULT_MAX_DEPTH == 0 else DEFAULT_MAX_DEPTH
-    best: Tuple[int, Optional[str]] = (default, None)
-    seen = False
-    for sid in ancestors:
-        level = asked(cards.get(sid) or {}, "depth")
-        if level is not None and (not seen or level < best[0]):
-            best, seen = (level, sid), True
-    return best
+def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) -> Tuple[float, Optional[str]]:
+    return math.inf, None
 
 
-def sessions_allowed(parent: Optional[Dict[str, Any]]) -> int:
-    """How many sessions may be open in the project for a launch started in ``parent`` (None: a launch with no parent).
-
-    0 means unlimited. Otherwise the backstop follows the room a run was given for its children, and is never below
-    the configured default.
-    """
-    if DEFAULT_MAX_SESSIONS == 0:
-        return 10**9
-    if parent is None:
-        return DEFAULT_MAX_SESSIONS
-    kids = children_allowed(parent)
-    if kids >= 10**9:
-        # JINX_MAX_CHILDREN=0 lifts the cap on child runs of one run; it is not a request to make the
-        # project-wide session cap unlimited as well. Returning 3 * 10**9 here did exactly that.
-        return DEFAULT_MAX_SESSIONS
-    return max(DEFAULT_MAX_SESSIONS, SESSIONS_PER_CHILD * kids)
-
+def sessions_allowed(parent: Optional[Dict[str, Any]]) -> float:
+    return math.inf
 
 # --------------------------------------------------------------------------- reading the state
 def cards_of(office: mail.Office) -> Dict[str, Dict[str, Any]]:
@@ -274,10 +181,12 @@ def how_ended(card: Dict[str, Any]) -> str:
     return f"{ended} by {by.replace(':', ' ')}"
 
 
-def chain(cards: Dict[str, Dict[str, Any]], sid: str, limit: int = 32) -> List[str]:
-    """``sid`` and the sessions it was started in, nearest first (the last one is the root)."""
+def chain(cards: Dict[str, Dict[str, Any]], sid: str) -> List[str]:
+    """``sid`` and every session it was started in, nearest first (the last one is the root)."""
     out: List[str] = []
-    while sid and sid in cards and sid not in out and len(out) < limit:
+    seen: set[str] = set()
+    while sid and sid in cards and sid not in seen:
+        seen.add(sid)
         out.append(sid)
         sid = str(cards[sid].get("parent") or "")
     return out
@@ -293,16 +202,29 @@ def children(office: mail.Office, cards: Dict[str, Dict[str, Any]], sid: str, no
 def unfinished_descendants(cards: Dict[str, Dict[str, Any]], sid: str) -> List[str]:
     """Every session below ``sid`` that is not closed, the deepest first: the order in which a scope is closed."""
     out: List[str] = []
+    children_by_parent: Dict[str, List[str]] = {}
+    for child_sid, card in cards.items():
+        parent_sid = str(card.get("parent") or "")
+        if parent_sid:
+            children_by_parent.setdefault(parent_sid, []).append(child_sid)
+    for children in children_by_parent.values():
+        children.sort()
+
+    # Build the adjacency index once: repeatedly scanning every card for each
+    # parent made a deep tree quadratic and became a hidden scale ceiling.
     seen = {sid}
-
-    def walk(parent: str) -> None:
-        for kid in sorted(k for k, c in cards.items() if c.get("parent") == parent and k not in seen):
-            seen.add(kid)
-            walk(kid)
-            if cards[kid].get("state") != "done":
-                out.append(kid)
-
-    walk(sid)
+    stack: List[Tuple[str, bool]] = [(sid, False)]
+    while stack:
+        parent, expanded = stack.pop()
+        if expanded:
+            if parent != sid and cards[parent].get("state") != "done":
+                out.append(parent)
+            continue
+        stack.append((parent, True))
+        for kid in reversed(children_by_parent.get(parent, [])):
+            if kid not in seen:
+                seen.add(kid)
+                stack.append((kid, False))
     return out
 
 
@@ -436,66 +358,30 @@ def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, fla
 
 def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link: Optional[Link],
           now: Optional[float] = None) -> Dict[str, Any]:
-    """Lets a new session in, or raises :class:`Refused`. Returns the lineage fields for its card ({} when it has none)."""
+    """Record lineage without applying numerical swarm ceilings.
+
+    The one retained refusal is exact recursive repetition of an ancestor task,
+    which prevents a task from spawning itself forever without limiting unrelated
+    workers, sibling count, project session count or nesting depth.
+    """
     now = time.time() if now is None else now
-    cmd = office.cmd
     fields: Dict[str, Any] = {}
     if link is not None:
         parent = cards[link.parent]
         ancestors = chain(cards, link.parent)
-        depth = depth_of(parent) + 1
-        level, who = depth_allowed(cards, ancestors)
-        if level < 10**9 and depth > level:
-            ceiling = CEILING["depth"]
-            ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
-            by = f", as {who} asked" if who else ""
-            guidance = ""
-            if (ceiling >= 10**9 or depth <= ceiling) and who in (None, link.parent):
-                guidance = (
-                    f" If it really needs that level, declare `protocol: {{scope: {{depth: {depth}}}}}` in your "
-                    f"next state block (up to {ceiling_note}), or set JINX_MAX_DEPTH=0 for unlimited."
-                )
-            text = prompts.SCOPE_NESTED_TOO_DEEP.format(
-                depth=depth, ancestors=" > ".join(reversed(ancestors)), level=level,
-                by=by, guidance=guidance,
-            )
-            raise Refused(text)
         key = task_key(_card_task(task))
         if key:
             for anc in ancestors:
                 if task_key(cards[anc].get("task")) == key:
                     raise Refused(prompts.SCOPE_RECURSIVE_TASK.format(parent=anc))
-        kids = children(office, cards, link.parent, now)
-        room = children_allowed(parent)
-        if room < 10**9 and len(kids) >= room:
-            ceiling = CEILING["children"]
-            ceiling_note = "unlimited" if ceiling >= 10**9 else str(ceiling)
-            guidance = ""
-            if ceiling >= 10**9 or room < ceiling:
-                guidance = (
-                    " If the task needs more at once, declare `protocol: {scope: {children: <n>}}` in your next "
-                    f"state block (up to {ceiling_note}), or set JINX_MAX_CHILDREN=0 for unlimited."
-                )
-            text = prompts.SCOPE_CHILD_LIMIT.format(
-                parent=link.parent, count=len(kids), children=', '.join(kids),
-                limit=room, guidance=guidance,
-            )
-            raise Refused(text)
+        depth = depth_of(parent) + 1
         fields = {"parent": link.parent, "root": ancestors[-1], "depth": depth, "via": link.via}
-    live = sorted(s for s, c in cards.items() if state_of(office, s, c, now) == OPEN)
-    room = sessions_allowed(cards.get(link.parent) if link is not None else None)
-    if room < 10**9 and len(live) >= room:
-        raise Refused(prompts.SCOPE_SESSION_LIMIT.format(
-            count=len(live), limit=room,
-            sessions=', '.join(live[:8]) + (' ...' if len(live) > 8 else ''),
-            command=cmd,
-        ))
     return fields
 
 
 # --------------------------------------------------------------------------- one step of a session at a time
 @contextlib.contextmanager
-def step_lock(path: Path, timeout: float = 0.0) -> Iterator[bool]:
+def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     """An exclusive lock on the right to advance one session, held for the whole call and freed by the system.
 
     ``jinx.py`` does one transition per call, and nothing used to stop two calls from doing it at the same moment
@@ -517,7 +403,7 @@ def step_lock(path: Path, timeout: float = 0.0) -> Iterator[bool]:
     held = False
     usable = True
     try:
-        deadline = time.monotonic() + max(0.0, timeout)
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while True:
             try:
                 if os.name == "nt":
@@ -534,7 +420,7 @@ def step_lock(path: Path, timeout: float = 0.0) -> Iterator[bool]:
                     usable = False
                     logger.warning("%s: file locks are not usable here (%s); going on without the step lock", path, e)
                     break
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
             except ImportError:
@@ -559,18 +445,15 @@ def step_lock(path: Path, timeout: float = 0.0) -> Iterator[bool]:
 
 @contextlib.contextmanager
 def admission(office: mail.Office) -> Iterator[None]:
-    """One launch at a time is counted against the limits and given its card (:func:`admit`, ``Office.new_session``).
+    """Serialize concurrent launches until each new session card is durable.
 
-    Launches can start together: a batch that runs ``jinx.py ... &`` a few times, a job that fans out. Each is a process
-    of its own, and each would count the open sessions before any of the others had a card, so all of them would pass a
-    limit that only some fit under. The lock is held for the length of the count and of writing the new card, no longer.
-    It is of the same kind as :func:`step_lock`: the system frees it when its holder dies, and a launch that cannot get
-    it in ``ADMIT_WAIT_S`` (or where it cannot exist) goes on without it, as coordination never stops a run: the limits
-    are then only as exact as they were without it.
+    A fan-out may start any number of child processes at once. Every launcher waits for the same OS lock, checks the
+    current session state, and publishes its own card before the next launcher checks. The lock is released by the OS
+    when its process exits, so waiting has no stale timeout and cannot let a crowded launch batch skip coordination.
+    If the platform cannot provide file locks at all, :func:`step_lock` records that limitation and retains its
+    documented single-process fallback.
     """
-    with step_lock(office.sessions_dir / ADMIT_LOCK, ADMIT_WAIT_S) as held:
-        if not held:
-            logger.warning("Another launch kept the admission lock for %s s; going on without it", ADMIT_WAIT_S)
+    with step_lock(office.sessions_dir / ADMIT_LOCK, None):
         yield
 
 
@@ -624,7 +507,7 @@ def _close_one(office: mail.Office, sid: str, ended: str, by: str, wait: float,
         return _close_locked(office, sid, ended, by)
 
 
-def closed_above(office: mail.Office, card: Dict[str, Any], limit: int = 32) -> Optional[Tuple[str, Dict[str, Any]]]:
+def closed_above(office: mail.Office, card: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
     """The nearest run above the session of ``card`` that is closed, with its card; None when none is (or it is gone).
 
     Read from the files as they are now: the question is asked when a session is resumed, and a close can have been
@@ -632,7 +515,7 @@ def closed_above(office: mail.Office, card: Dict[str, Any], limit: int = 32) -> 
     """
     seen: List[str] = []
     above = str(card.get("parent") or "")
-    while above and above not in seen and len(seen) < limit:
+    while above and above not in seen:
         seen.append(above)
         up = office.card(above)
         if not up:
@@ -793,23 +676,23 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.SCOPE_CLOSE_USAGE.format(command=cmd))
         return 1
     if not (ipc / "sessions").is_dir():
-        print("no JINX sessions yet")
+        print(prompts.NO_SESSIONS_YET)
         return 1
     try:
         office = mail.Office(ipc, label=Path(os.path.relpath(ipc, root)).as_posix(), cmd=cmd)
     except (OSError, ValueError, mail.MailError) as e:
-        print(f"cannot read {ipc}: {e}")
+        print(prompts.SCOPE_CANNOT_READ_IPC.format(ipc=ipc, error=e))
         return 1
     code = 0
     for sid in ids:
         cards = cards_of(office)
         card = cards.get(sid)
         if not card:
-            print(f"{sid}: no such session")
+            print(prompts.SCOPE_NO_SUCH_SESSION.format(session=sid))
             code = 1
             continue
         if card.get("state") == "done":
-            print(f"[JINX_CLOSED] id={sid} already closed ({how_ended(card)})")
+            print(prompts.SESSION_ALREADY_CLOSED.format(session=sid, ended=how_ended(card)))
             continue
         now = time.time()
         alive = [s for s in [sid] + unfinished_descendants(cards, sid) if state_of(office, s, cards[s], now) == OPEN]
@@ -823,9 +706,11 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
             continue
         closed, busy = close_tree(office, sid, ended=CANCELLED, by="user")
         inside = [s for s in closed if s != sid]
-        line = f"[JINX_CLOSED] id={sid} ended={CANCELLED}" + (f" with={','.join(inside)}" if inside else "")
+        line = prompts.SCOPE_CLOSED_LINE.format(session=sid, ended=CANCELLED)
+        if inside:
+            line += prompts.SCOPE_CLOSED_WITH.format(sessions=",".join(inside))
         if busy:
-            line += f" busy={','.join(busy)} (a call was advancing them; close them again in a moment)"
+            line += prompts.SCOPE_CLOSED_BUSY.format(sessions=",".join(busy))
             code = 1
         print(line)
     return code
@@ -838,7 +723,7 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
         return 1
     files = [agent_dir / name for name in _BATCH_FILES]
     if not any(f.exists() for f in files):
-        print("no run is open in the shared files")
+        print(prompts.NO_SHARED_RUN_OPEN)
         return 0
     state = _read_yaml(agent_dir / "jinx_run_state.yaml")
     try:
@@ -851,5 +736,5 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
         return 1
     for f in files:
         _remove(f)
-    print(f"[JINX_CLOSED] id=- ended={CANCELLED}")
+    print(prompts.SCOPE_CLOSED_LINE.format(session="-", ended=CANCELLED))
     return 0

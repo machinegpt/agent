@@ -135,7 +135,7 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
             temp_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise OSError(f"Atomic write failure on {path.name}: {e}") from e
+        raise OSError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
 
 class GraphNode(BaseModel):

@@ -121,8 +121,7 @@ def find_kit() -> Kit:
     if LICENSE_FILES[0] not in kit.licenses:
         missing.append(LICENSE_FILES[0])
     if missing:
-        raise InstallError("this copy of JINX has no " + ", ".join(missing) + " to install from: "
-                           "install the whole repository (pip install git+https://github.com/machinegpt/agent)")
+        raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing=", ".join(missing)))
     return kit
 
 
@@ -394,7 +393,7 @@ def merge_block(path: Path, block: str, pattern: "re.Pattern[str]", what: str, r
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise InstallError(f"{path.name} is not UTF-8 text ({e.reason}): add the JINX {what} to it by hand") from e
+        raise InstallError(prompts.INSTALL_TEXT_NOT_UTF8.format(name=path.name, reason=e.reason, what=what)) from e
     bom = "﻿" if text.startswith("﻿") else ""
     plain = text[len(bom):].replace("\r\n", "\n")
     found = pattern.search(plain)
@@ -480,9 +479,9 @@ def _block(source: Path, pattern: "re.Pattern[str]", what: str) -> str:
     try:
         m = pattern.search(source.read_text(encoding="utf-8").replace("\r\n", "\n"))
     except OSError as e:
-        raise InstallError(f"cannot read the JINX {what} ({e})") from e
+        raise InstallError(prompts.INSTALL_SOURCE_READ_FAILED.format(what=what, error=e)) from e
     if not m:
-        raise InstallError(f"{source} has no JINX {what} block between its markers")
+        raise InstallError(prompts.INSTALL_SOURCE_MARKERS_MISSING.format(source=source, what=what))
     return m.group(0)
 
 

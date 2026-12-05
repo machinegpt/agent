@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 
-from . import export, mail, runner, scope, sessions, team, wait
+from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
 
 # Setup a dedicated stderr logger for internal CLI logs
@@ -65,8 +65,8 @@ def main() -> None:
         const="*",
         default=None,
         metavar="SESSION",
-        help="Look at the other sessions without joining: with no id, one line per session; with an id, "
-             "what it does and which rounds changed which files. Changes nothing."
+        help="Look at the other sessions without joining: with no id, a compact roster; add --all for every "
+             "working, silent and finished session; with an id, see its task and changes. Changes nothing."
     )
     parser.add_argument(
         "--parent",
@@ -74,7 +74,7 @@ def main() -> None:
         metavar="SESSION",
         help="Start a new session as a run inside another one: this call is made from a tool call of SESSION. JINX "
              "finds that out by itself when it can (JINX_PARENT in the environment does the same); this says it "
-             "when it cannot. A run inside a run is bounded in depth and number, and is closed with its parent."
+             "when it cannot. Nesting and child count have no runtime ceiling by default; a child is closed with its parent."
     )
     parser.add_argument("--split-worker", action="store_true",
                         help="Claim the next ready task from the --parent session's validated split plan.")
@@ -89,6 +89,7 @@ def main() -> None:
     parser.add_argument("--force", action="store_true",
                         help="With --close: close a session that is still alive. With JINX_SESSIONS=0 and a task: "
                              "replace the run that is waiting for its tool batch.")
+    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
     parser.add_argument("--diff", action="store_true", help="With --peek <id>: also show the changes themselves.")
     parser.add_argument("--full", action="store_true",
                         help="With --peek <id>: no line limits (the output is still cut at 400,000 characters).")
@@ -134,7 +135,7 @@ def main() -> None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
     if args.await_reply:
         if not sessions.enabled():
-            logger.error("--wait needs several-session mode (JINX_SESSIONS is not 0).")
+            logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)
         sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
 
@@ -142,10 +143,10 @@ def main() -> None:
 
     for option, value in (("--join", args.join), ("--parent", args.parent)):
         if value and not sessions.enabled():
-            logger.error("%s needs several-session mode, with JINX_SESSIONS not set to 0.", option)
+            logger.error(prompts.CLI_OPTION_NEEDS_SESSIONS, option)
             sys.exit(1)
     if args.split_worker and (not args.parent or not task_str or args.join or not sessions.enabled()):
-        logger.error("--split-worker needs a task, --parent, and multi-session file IPC.")
+        logger.error(prompts.CLI_SPLIT_NEEDS_SESSIONS)
         sys.exit(1)
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
@@ -160,15 +161,14 @@ def main() -> None:
                     parent=args.parent, ambient=not args.session and bool(os.environ.get("JINX_SESSION")),
                     hold=stack, split_worker=args.split_worker)
             except scope.Refused as e:
-                print(f"[JINX_REFUSED] {e}", flush=True)         # no [JINX_SESSION] line: no run was started
+                print(prompts.CLI_REFUSED_PREFIX + str(e), flush=True)         # no [JINX_SESSION] line: no run was started
                 sys.exit(3)
             except scope.Busy as e:
                 # Taken before anything is written to the session, so this call has changed nothing.
-                print(f"[JINX_BUSY] session {e.sid} is being advanced by another call right now. Wait a few "
-                      f"seconds and run the same command again; do not start a second one meanwhile.", flush=True)
+                print(prompts.CLI_SESSION_BUSY.format(session=e.sid), flush=True)
                 sys.exit(3)
             except scope.Closed as e:
-                print(f"[JINX_CLOSED] {e}", flush=True)
+                print(prompts.CLI_CLOSED_PREFIX + str(e), flush=True)
                 sys.exit(1)
             except sessions.SessionError as e:
                 logger.error("%s", e)
@@ -178,7 +178,7 @@ def main() -> None:
         else:
             why = sessions.shared_refusal(runner.RUN_STATE_PATH, task_str, args.force)
             if why:
-                print(f"[JINX_REFUSED] {why}", flush=True)       # before the [JINX_SESSION] line: no run was started
+                print(prompts.CLI_REFUSED_PREFIX + str(why), flush=True)       # before the [JINX_SESSION] line: no run was started
                 sys.exit(3)
             print(sessions.describe_shared(), flush=True)    # JINX_SESSIONS=0: the line is there in every mode
 
@@ -192,7 +192,7 @@ def main() -> None:
                 task_str = ""
 
         if not task_str and not is_resuming:
-            logger.error("No task argument provided. Please specify a task description.")
+            logger.error(prompts.CLI_TASK_REQUIRED)
             sys.exit(1)
 
         try:

@@ -20,11 +20,8 @@ from . import mail, prompts
 
 
 PROTOCOL_VERSION = 1
-MAX_TASKS = 32
-MAX_WORKERS = 32
-DEFAULT_MAX_WORKERS = 4
-MAX_ATTEMPTS = 3
 DEFAULT_MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 3
 MAX_CRITERIA = 20
 MAX_TEXT = 8_000
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -75,7 +72,7 @@ def _path(value: Any) -> str:
 def validate_plan(raw: Any) -> Dict[str, Any]:
     """Validate and normalize a complete split plan before any task is created.
 
-    Plan shape: {version: 1, max_workers: 1..32, max_attempts: 1..3,
+    Plan shape: {version: 1, max_attempts: 1..3,
     tasks: [{id, description, acceptance: [str], depends_on: [id],
     files: [project-relative path], context?: str}]}.
     """
@@ -84,20 +81,18 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
     version = raw.get("version", PROTOCOL_VERSION)
     if version != PROTOCOL_VERSION or isinstance(version, bool):
         raise SplitError(prompts.SPLIT_PLAN_VERSION.format(version=version))
-    max_workers = raw.get("max_workers", DEFAULT_MAX_WORKERS)
-    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
-        raise SplitError(prompts.SPLIT_MAX_WORKERS_INTEGER)
-    if not 1 <= max_workers <= MAX_WORKERS:
-        raise SplitError(prompts.SPLIT_MAX_WORKERS_RANGE.format(maximum=MAX_WORKERS))
+    tasks_raw = raw.get("tasks")
+    if not isinstance(tasks_raw, list) or len(tasks_raw) < 2:
+        raise SplitError(prompts.SPLIT_TASK_COUNT)
+
+    # Legacy max_workers fields are deliberately ignored. A fixed per-plan
+    # throttle would reintroduce a ceiling on otherwise independent work.
+    # Concurrency follows the ready tasks and their exclusive file ownership.
     max_attempts = raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
         raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_INTEGER)
     if not 1 <= max_attempts <= MAX_ATTEMPTS:
         raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_RANGE.format(maximum=MAX_ATTEMPTS))
-    tasks_raw = raw.get("tasks")
-    if not isinstance(tasks_raw, list) or not 2 <= len(tasks_raw) <= MAX_TASKS:
-        raise SplitError(prompts.SPLIT_TASK_COUNT.format(maximum=MAX_TASKS))
-
     tasks: List[Dict[str, Any]] = []
     ids: set[str] = set()
     for index, item in enumerate(tasks_raw):
@@ -150,42 +145,55 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
             if dep == task["id"]:
                 raise SplitError(prompts.SPLIT_SELF_DEPENDENCY.format(task_id=task["id"]))
 
-    # Compute transitive ancestry and reject cycles before checking ownership.
-    ancestors: Dict[str, set[str]] = {}
-    visiting: set[str] = set()
+    # Topological validation is iterative so a large/deep plan cannot hit Python's recursion limit.
+    dependents: Dict[str, List[str]] = {task_id: [] for task_id in by_id}
+    indegree = {task_id: len(task["depends_on"]) for task_id, task in by_id.items()}
+    for task_id, task in by_id.items():
+        for dep in task["depends_on"]:
+            dependents[dep].append(task_id)
+    ready = [task_id for task_id, degree in indegree.items() if degree == 0]
+    topological: List[str] = []
+    while ready:
+        current = ready.pop()
+        topological.append(current)
+        for child in dependents[current]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+    if len(topological) != len(by_id):
+        raise SplitError(prompts.SPLIT_DEPENDENCY_CYCLE)
+    topological_rank = {task_id: index for index, task_id in enumerate(topological)}
 
-    def collect(task_id: str) -> set[str]:
-        if task_id in ancestors:
-            return ancestors[task_id]
-        if task_id in visiting:
-            raise SplitError(prompts.SPLIT_DEPENDENCY_CYCLE)
-        visiting.add(task_id)
-        found: set[str] = set()
-        for dep in by_id[task_id]["depends_on"]:
-            found.add(dep)
-            found.update(collect(dep))
-        visiting.remove(task_id)
-        ancestors[task_id] = found
-        return found
+    def depends_on(task_id: str, ancestor_id: str) -> bool:
+        """Iterative reachability; called only for tasks sharing an owned path."""
+        pending = list(by_id[task_id]["depends_on"])
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current == ancestor_id:
+                return True
+            if current not in seen:
+                seen.add(current)
+                pending.extend(by_id[current]["depends_on"])
+        return False
 
-    for task_id in by_id:
-        collect(task_id)
-
-    ordered = list(by_id)
-    for i, left_id in enumerate(ordered):
-        left = by_id[left_id]
-        for right_id in ordered[i + 1:]:
-            right = by_id[right_id]
-            overlap = set(left["files"]) & set(right["files"])
-            if overlap and left_id not in ancestors[right_id] and right_id not in ancestors[left_id]:
-                path = sorted(overlap)[0]
+    owners_by_path: Dict[str, List[str]] = {}
+    for task_id, task in by_id.items():
+        for owned_path in task["files"]:
+            owners_by_path.setdefault(owned_path, []).append(task_id)
+    for owned_path, owners in owners_by_path.items():
+        # In a valid ordering, owners of one path form a chain. Checking adjacent
+        # owners in topological order is sufficient (reachability is transitive)
+        # and avoids quadratic pair checks for long serial task plans.
+        ordered = sorted(owners, key=topological_rank.__getitem__)
+        for left_id, right_id in zip(ordered, ordered[1:]):
+            if not depends_on(right_id, left_id):
                 raise SplitError(prompts.SPLIT_OVERLAPPING_OWNERSHIP.format(
-                    left_id=left_id, right_id=right_id, path=path
+                    left_id=left_id, right_id=right_id, path=owned_path
                 ))
 
     return {
         "version": PROTOCOL_VERSION,
-        "max_workers": max_workers,
         "max_attempts": max_attempts,
         "tasks": tasks,
     }
@@ -210,17 +218,31 @@ def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]
             if dependency in dependents:
                 dependents[dependency].append(str(task["id"]))
 
-    memo: Dict[str, int] = {}
+    # Compute a topological order iteratively. A model may produce a long chain;
+    # recursive memoization would fail at Python's recursion limit even though
+    # the plan itself is valid.
+    indegree = {str(task["id"]): len(task.get("depends_on") or []) for task in tasks}
+    ready = [task_id for task_id, degree in indegree.items() if degree == 0]
+    topological: List[str] = []
+    while ready:
+        current = ready.pop()
+        topological.append(current)
+        for child in dependents[current]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
 
-    def remaining(task_id: str) -> int:
-        if task_id not in memo:
-            memo[task_id] = 1 + max((remaining(child) for child in dependents[task_id]), default=0)
-        return memo[task_id]
+    # The plan is validated before reaching the scheduler. Retain a deterministic
+    # fallback for a damaged persisted plan rather than recursing or crashing.
+    remaining: Dict[str, int] = {task_id: 1 for task_id in dependents}
+    if len(topological) == len(tasks):
+        for task_id in reversed(topological):
+            remaining[task_id] = 1 + max((remaining[child] for child in dependents[task_id]), default=0)
 
     positions = {str(task["id"]): index for index, task in enumerate(tasks)}
     return sorted(
         candidates,
-        key=lambda task: (-remaining(str(task["id"])), positions.get(str(task["id"]), len(positions))),
+        key=lambda task: (-remaining.get(str(task["id"]), 1), positions.get(str(task["id"]), len(positions))),
     )
 
 
@@ -240,7 +262,7 @@ def _attempt_count(item: Mapping[str, Any]) -> int:
 
 def _mark_failed(item: Dict[str, Any], result: str, max_attempts: int) -> str:
     """Retry a failed attempt while budget remains; otherwise make it terminal."""
-    message = str(result or "worker did not complete the task")[:MAX_TEXT]
+    message = str(result or prompts.SPLIT_WORKER_NO_RESULT)[:MAX_TEXT]
     now = time.time()
     if _attempt_count(item) < max_attempts:
         item.update(
@@ -266,7 +288,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
         old_sid = str(item.get("worker") or "")
         card = office.card(old_sid) if old_sid else {}
         if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
-            reason = f"Worker session {old_sid or '(unknown)'} stopped before task completion."
+            reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
             _mark_failed(item, reason, max_attempts)
             changed = True
     return changed
@@ -362,18 +384,29 @@ def read_plan(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
 
 def _refresh_status(state: Dict[str, Any]) -> None:
     tasks = state["tasks"]
-    changed = True
-    by_id = {task["id"]: task for task in state["plan"]["tasks"]}
-    while changed:
-        changed = False
-        for task_id, item in tasks.items():
-            if item["status"] != "pending":
+    plan_tasks = state["plan"]["tasks"]
+    dependents: Dict[str, List[str]] = {task["id"]: [] for task in plan_tasks}
+    for task in plan_tasks:
+        for dependency in task["depends_on"]:
+            dependents[dependency].append(task["id"])
+
+    # Propagate failure through the DAG once. The former repeated full scan was
+    # quadratic for a long dependency chain and became a hidden scale ceiling.
+    pending = [task_id for task_id, item in tasks.items()
+               if item.get("status") in ("failed", "blocked")]
+    seen = set(pending)
+    failed_at = time.time()
+    while pending:
+        failed_id = pending.pop()
+        for child_id in dependents.get(failed_id, []):
+            child = tasks[child_id]
+            if child.get("status") != "pending":
                 continue
-            if any(tasks[dep]["status"] in ("failed", "blocked")
-                   for dep in by_id[task_id]["depends_on"]):
-                item["status"] = "blocked"
-                item["finished_at"] = time.time()
-                changed = True
+            child["status"] = "blocked"
+            child["finished_at"] = failed_at
+            if child_id not in seen:
+                seen.add(child_id)
+                pending.append(child_id)
     if all(item["status"] in _TERMINAL for item in tasks.values()):
         state["status"] = "completed" if all(
             item["status"] == "completed" for item in tasks.values()
@@ -419,10 +452,10 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         # Reclaim work only after its session lease has expired or the session closed.
         _recover_lost_workers(office, state)
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        max_workers = plan.get("max_workers", 1)
-        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
-            max_workers = 1
-        if len(running) >= min(max_workers, MAX_WORKERS):
+        # Do not honor legacy max_workers from a persisted queue: old values
+        # such as 1 or 32 are not a swarm limit in the current runtime.
+        worker_capacity = len(plan.get("tasks") or [])
+        if len(running) >= worker_capacity:
             _refresh_status(state)
             _save(office, path, state)
             return None
@@ -536,10 +569,8 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         ready = [task for task in ready_tasks(plan, completed)
                  if tasks.get(task["id"], {}).get("status") == "pending"]
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        max_workers = plan.get("max_workers", 1)
-        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
-            max_workers = 1
-        slots = max(0, min(max_workers, MAX_WORKERS) - len(running))
+        # One worker may own each task; no configured worker ceiling applies.
+        slots = max(0, len(plan.get("tasks") or []) - len(running))
         workers = min(slots, len(ready))
         if not force and not workers and not running:
             return None

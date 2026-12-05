@@ -129,7 +129,7 @@ class Yaml:
             )
             return raw if raw.endswith('\n') or not raw else raw + '\n'
         except Exception as e:
-            raise SerializationError(f"Failed to serialize YAML string: {e}") from e
+            raise SerializationError(prompts.RUNNER_YAML_SERIALIZE_FAILED.format(error=e)) from e
 
     @staticmethod
     def safe_atomic_write(path: Path, data: Any, width: int = sys.maxsize) -> None:
@@ -153,7 +153,7 @@ class Yaml:
                     temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise IPCError(f"Atomic write failure on {path.name}: {e}") from e
+            raise IPCError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
     @staticmethod
     def load_from_file(path: Path) -> Any:
@@ -162,7 +162,7 @@ class Yaml:
             with open(path, "r", encoding="utf-8") as f:
                 return load_yaml_document(f)
         except Exception as e:
-            raise SerializationError(f"Failed to load YAML file at {path}: {e}") from e
+            raise SerializationError(prompts.RUNNER_YAML_LOAD_FAILED.format(path=path, error=e)) from e
 
 
 def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
@@ -2603,7 +2603,7 @@ def write_llm_request(
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
-        raise IPCError(f"Failed to write request: {e}") from e
+        raise IPCError(prompts.RUNNER_REQUEST_WRITE_FAILED.format(error=e)) from e
     _write_jinx_gate(waiting_state)
 
     run_state = {
@@ -2643,7 +2643,7 @@ def write_llm_request(
     try:
         Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
     except JinxError as e:
-        raise IPCError(f"Failed to write run state: {e}") from e
+        raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
     # Only now is the digest in front of the editor: file the mail it showed as read. A crash
     # before this line means the same mail is shown again, never that it is lost.
@@ -2652,7 +2652,7 @@ def write_llm_request(
         sessions.commit_digest(SESSION)
 
     waiting_label = "team handoff" if waiting_state == "team" else "LLM completion"
-    print(f"[JINX_WAITING] Requesting {waiting_label} for Round {rnd}...", flush=True)
+    print(prompts.RUN_WAITING.format(label=waiting_label, round=rnd), flush=True)
 
 
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
@@ -2707,8 +2707,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
         )
-        from .skill_registry import prompt_context as _skill_prompt_context
-        user_msg += "\n\n" + _skill_prompt_context(str(getattr(SESSION, "sid", "") or "single"))
+        user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
         try:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
@@ -2727,7 +2726,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         with open(RUN_STATE_PATH, "r", encoding="utf-8") as f:
             run_state = load_yaml_document(f) or {}
         if not isinstance(run_state, dict):
-            raise ValueError("the run state is not a mapping")
+            raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
     except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
         logger.error("Failed to load run state: %s", e)
         clean_up_ipc_files()
@@ -2954,10 +2953,7 @@ def _handle_llm_response(
             # without ever reaching the cap that would break it out.
             next_depth = tool_depth + 1
             if next_depth >= TOOL_DEPTH_CAP:
-                logger.warning(
-                    "Tool depth limit reached while all proposed tool calls were refused or blocked. "
-                    "Forcing state recovery."
-                )
+                logger.warning(prompts.TOOL_DEPTH_RECOVERY)
                 run_state["tool_depth"] = next_depth
                 history.append({
                     "role": "user",
@@ -3015,7 +3011,7 @@ def _handle_llm_response(
         said = scores if closed["applied"] else []
         sessions.round_closed(SESSION, rnd, _round_summary(said), _round_evidence(said))
         if closed["applied"]:
-            # The room the model asks for the runs inside this one (protocol.scope, as it sizes its rounds).
+            # Discard obsolete numeric scope metadata from older manifests; it no longer limits child launches.
             sessions.declare_scope(SESSION, jinx.get("protocol"))
     if update:
         outcome: Dict[str, Any] = closed["outcome"]
@@ -3052,7 +3048,7 @@ def _handle_llm_response(
                 # cap must not turn a skipped wait into a false successful exit.
                 held = sessions.hold_exit(SESSION) if SESSION is not None else None
                 if held is None:
-                    print("[JINX_COMPLETE] Task resolved successfully!", flush=True)
+                    print(prompts.RUN_COMPLETE, flush=True)
                     _finish_run("exit")
                     return
                 diagnostics.append(held)
@@ -3112,8 +3108,7 @@ def _handle_llm_response(
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
         confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
     )
-    from .skill_registry import prompt_context as _skill_prompt_context
-    user_msg += "\n\n" + _skill_prompt_context(str(getattr(SESSION, "sid", "") or "single"))
+    user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
     round_ledger["shown"] = min_rounds
     if diagnostics:
         _seen_diag = set()
@@ -3316,7 +3311,7 @@ def _write_tool_request(
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
         # Propagate as IPCError so callers can clean up IPC files.
-        raise IPCError(f"Failed to write tool_calls request: {e}") from e
+        raise IPCError(prompts.RUNNER_TOOL_REQUEST_WRITE_FAILED.format(error=e)) from e
     _write_jinx_gate("tool_calls")
 
     run_state.update({
@@ -3329,12 +3324,12 @@ def _write_tool_request(
     try:
         Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
     except JinxError as e:
-        raise IPCError(f"Failed to write run state: {e}") from e
+        raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
     if SESSION is not None:
         sessions.mark_waiting(SESSION, "tool_calls")        # a run can be started inside this one from now on
 
-    print(f"[JINX_WAITING] Requesting tool execution for Round {rnd}...", flush=True)
+    print(prompts.RUN_WAITING_TOOLS.format(round=rnd), flush=True)
 
 
 def _write_llm_request_no_tools(
@@ -3348,7 +3343,7 @@ def _write_llm_request_no_tools(
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
-        raise IPCError(f"Failed to write final summary request: {e}") from e
+        raise IPCError(prompts.RUNNER_FINAL_REQUEST_WRITE_FAILED.format(error=e)) from e
     _write_jinx_gate("llm_generate")
 
     run_state.update({
@@ -3359,12 +3354,12 @@ def _write_llm_request_no_tools(
     try:
         Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
     except JinxError as e:
-        raise IPCError(f"Failed to write run state: {e}") from e
+        raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
     if SESSION is not None:
         sessions.mark_waiting(SESSION, "llm_generate")
 
-    print(f"[JINX_WAITING] Requesting final summary for Round {rnd}...", flush=True)
+    print(prompts.RUN_WAITING_SUMMARY.format(round=rnd), flush=True)
 
 
 def run(task: Optional[str], min_override: Optional[int]) -> None:

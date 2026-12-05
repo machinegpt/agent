@@ -35,7 +35,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from . import selfpatch
+from . import prompts, selfpatch
 from .state import AGENT_DIR, atomic_write_yaml
 from .yamlutil import load_yaml_document
 
@@ -96,7 +96,7 @@ def _norm_name(value: Any) -> str:
     text = re.sub(r"[^a-z0-9._-]+", "-", text)
     text = re.sub(r"-{2,}", "-", text).strip("-.")
     if not text or len(text) > 80 or text in (".", ".."):
-        raise SkillRegistryError("skill name must be 1-80 safe characters")
+        raise SkillRegistryError(prompts.SKILL_NAME_INVALID)
     return text
 
 
@@ -137,21 +137,21 @@ def _safe_skill_path(root: Path, rel: str, *, allow_missing: bool = False) -> Pa
     try:
         relative = lexical.relative_to(root_abs)
     except ValueError as exc:
-        raise SkillRegistryError("skill path escapes the project root") from exc
+        raise SkillRegistryError(prompts.SKILL_PATH_ESCAPES_ROOT) from exc
     normalized = relative.as_posix().strip("/")
     valid_location = any(
         normalized.startswith(prefix + "/") and len(Path(normalized).parts) == len(Path(prefix).parts) + 1
         for prefix in SKILL_ROOTS
     )
     if not valid_location:
-        raise SkillRegistryError("each skill must be a direct child of .agents/skills or .claude/skills")
+        raise SkillRegistryError(prompts.SKILL_PATH_NOT_DIRECT_CHILD)
     if _has_symlink_component(root_abs, lexical):
-        raise SkillRegistryError("skill paths must not contain symbolic links: %s" % rel)
+        raise SkillRegistryError(prompts.SKILL_PATH_HAS_LINK.format(path=rel))
     candidate = lexical.resolve()
     if not _inside(candidate, root_abs):
-        raise SkillRegistryError("skill path escapes the project root")
+        raise SkillRegistryError(prompts.SKILL_PATH_ESCAPES_ROOT)
     if not allow_missing and not candidate.is_dir():
-        raise SkillRegistryError("skill directory does not exist: %s" % rel)
+        raise SkillRegistryError(prompts.SKILL_DIRECTORY_MISSING.format(path=rel))
     return candidate
 
 
@@ -203,19 +203,19 @@ def _tree_files(skill_dir: Path) -> List[Path]:
                         continue
                     path = Path(item.path)
                     if item.is_symlink():
-                        raise SkillRegistryError("skill contains a symbolic link: %s" % path)
+                        raise SkillRegistryError(prompts.SKILL_TREE_HAS_LINK.format(path=path))
                     if item.is_dir(follow_symlinks=False):
                         pending.append(path)
                     elif item.is_file(follow_symlinks=False):
                         files.append(path)
                         if len(files) > MAX_FILES:
-                            raise SkillRegistryError("skill contains more than %d files" % MAX_FILES)
+                            raise SkillRegistryError(prompts.SKILL_TREE_TOO_MANY_FILES.format(maximum=MAX_FILES))
                     else:
-                        raise SkillRegistryError("skill contains a non-regular filesystem entry: %s" % path)
+                        raise SkillRegistryError(prompts.SKILL_TREE_NONREGULAR_ENTRY.format(path=path))
         except SkillRegistryError:
             raise
         except OSError as exc:
-            raise SkillRegistryError("cannot inspect skill directory %s: %s" % (folder, exc)) from exc
+            raise SkillRegistryError(prompts.SKILL_TREE_INSPECT_FAILED.format(folder=folder, error=exc)) from exc
     return sorted(files, key=lambda path: path.relative_to(skill_dir).as_posix())
 
 
@@ -231,23 +231,23 @@ def _fingerprint(skill_dirs: Sequence[Path]) -> str:
             try:
                 metadata = path.stat()
                 if not stat.S_ISREG(metadata.st_mode):
-                    raise SkillRegistryError("skill contains a non-regular file: %s" % path)
+                    raise SkillRegistryError(prompts.SKILL_NONREGULAR_FILE.format(path=path))
                 remaining = MAX_BYTES - total
                 if metadata.st_size > remaining:
-                    raise SkillRegistryError("skill tree is larger than %d bytes" % MAX_BYTES)
+                    raise SkillRegistryError(prompts.SKILL_TREE_TOO_LARGE.format(maximum=MAX_BYTES))
                 with path.open("rb") as stream:
                     data = stream.read(remaining + 1)
                 if len(data) > remaining:
-                    raise SkillRegistryError("skill tree is larger than %d bytes" % MAX_BYTES)
+                    raise SkillRegistryError(prompts.SKILL_TREE_TOO_LARGE.format(maximum=MAX_BYTES))
                 after = path.stat()
                 stable_before = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
                 stable_after = (after.st_ino, after.st_size, after.st_mtime_ns)
                 if stable_before != stable_after or len(data) != after.st_size:
-                    raise SkillRegistryError("skill file changed while it was being fingerprinted: %s" % path)
+                    raise SkillRegistryError(prompts.SKILL_FILE_CHANGED_DURING_FINGERPRINT.format(path=path))
             except SkillRegistryError:
                 raise
             except OSError as exc:
-                raise SkillRegistryError("cannot read %s: %s" % (path, exc)) from exc
+                raise SkillRegistryError(prompts.SKILL_FILE_READ_FAILED.format(path=path, error=exc)) from exc
             total += len(data)
             # Text skills may be checked out with CRLF on Windows. Normalize only
             # valid UTF-8 text; binary assets remain byte-for-byte fingerprinted.
@@ -315,9 +315,9 @@ def _load_doc(path: Path) -> Dict[str, Any]:
     try:
         value = load_yaml_document(path.read_text("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
-        raise SkillRegistryError("cannot read %s: %s; refusing to overwrite it" % (path, exc)) from exc
+        raise SkillRegistryError(prompts.SKILL_REGISTRY_READ_FAILED.format(path=path, error=exc)) from exc
     if not isinstance(value, dict) or value.get("schema") != SCHEMA_VERSION or not isinstance(value.get("skills"), dict):
-        raise SkillRegistryError("%s has an unsupported or malformed schema; refusing to overwrite it" % path)
+        raise SkillRegistryError(prompts.SKILL_REGISTRY_SCHEMA_INVALID.format(path=path))
     return value
 
 
@@ -463,7 +463,7 @@ def _locked_update(root: Path, operation, refresh_names: Optional[Sequence[str]]
     lock_path = root / ".agent" / "skills.lock"
     with selfpatch.file_lock(lock_path, 5.0) as held:
         if not held:
-            raise SkillRegistryError("skill registry is busy; retry after the current update finishes")
+            raise SkillRegistryError(prompts.SKILL_REGISTRY_BUSY)
         registry = root / ".agent" / "skills.yaml"
         doc = _load_doc(registry)
         changed = _refresh_doc(root, doc, names=refresh_names)
@@ -498,7 +498,7 @@ def status(root: Optional[Path] = None, name: Optional[str] = None) -> Dict[str,
 
     def operation(doc):
         if target and target not in doc.get("skills", {}):
-            raise SkillRegistryError("unknown skill: %s" % target)
+            raise SkillRegistryError(prompts.SKILL_UNKNOWN.format(name=target))
         return _status_payload(doc, target), False
 
     return _locked_update(base, operation, refresh_names=([target] if target else None))
@@ -516,14 +516,14 @@ def claim(
     base = project_root(root)
     skill_name = _norm_name(name)
     if skill_name == BOOTSTRAP_SKILL:
-        raise SkillRegistryError("skill-preparer is a reserved runtime bootstrap; restore it from the JINX distribution instead of preparing a replacement")
+        raise SkillRegistryError(prompts.SKILL_BOOTSTRAP_RESERVED)
     owner = str(agent or "").strip()[:100]
     if not owner:
-        raise SkillRegistryError("--agent is required so other agents can see who owns preparation")
+        raise SkillRegistryError(prompts.SKILL_AGENT_REQUIRED)
     lease = max(60, min(int(lease_seconds), MAX_LEASE_SECONDS))
     allowed_sources = {"existing", "user", "downloaded", "created", "bundled", "unknown"}
     if source not in allowed_sources:
-        raise SkillRegistryError("unsupported source: %s" % source)
+        raise SkillRegistryError(prompts.SKILL_SOURCE_UNSUPPORTED.format(source=source))
 
     def operation(doc):
         entries = doc.setdefault("skills", {})
@@ -532,7 +532,7 @@ def claim(
         if path:
             selected = _safe_skill_path(base, path, allow_missing=True)
             if _norm_name(selected.name) != skill_name:
-                raise SkillRegistryError("--path directory name must match the skill name")
+                raise SkillRegistryError(prompts.SKILL_PATH_NAME_MISMATCH)
             selected_rel = selected.relative_to(base).as_posix()
             if selected_rel not in discovered:
                 discovered = sorted(discovered + [selected_rel])
@@ -551,7 +551,7 @@ def claim(
             return {
                 "status": "ready", "name": skill_name,
                 "fingerprint": entry.get("ready_fingerprint"),
-                "message": "skill is already prepared and unchanged at the requested path",
+                "message": prompts.SKILL_ALREADY_READY_MESSAGE,
             }, False
 
         expiry = _parse_expiry(entry.get("lease_until"))
@@ -560,7 +560,7 @@ def claim(
             return {
                 "status": "busy", "name": skill_name, "owner": current_owner,
                 "lease_until": entry.get("lease_until"),
-                "message": "another agent is preparing this skill; do not edit or use it",
+                "message": prompts.SKILL_PREPARING_BY_OTHER_MESSAGE,
             }, False
 
         dirs = _entry_paths(base, discovered)
@@ -592,7 +592,7 @@ def claim(
             "status": "claimed", "name": skill_name, "owner": owner,
             "paths": discovered, "fingerprint": claimed_fingerprint,
             "lease_seconds": lease,
-            "message": "inspect and adapt the complete skill tree before marking it ready; refresh the fingerprint after the final edits",
+            "message": prompts.SKILL_PREPARATION_CLAIMED_MESSAGE,
         }, True
 
     return _locked_update(base, operation, refresh_names=[skill_name])
@@ -602,16 +602,16 @@ def _frontmatter(skill_file: Path) -> Tuple[Dict[str, Any], str]:
     try:
         raw = skill_file.read_text("utf-8")
     except (OSError, UnicodeError) as exc:
-        raise SkillRegistryError("cannot read %s: %s" % (skill_file, exc)) from exc
+        raise SkillRegistryError(prompts.SKILL_FILE_READ_FAILED.format(path=skill_file, error=exc)) from exc
     match = re.match(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", raw, re.S)
     if not match:
-        raise SkillRegistryError("%s must start with YAML frontmatter" % skill_file)
+        raise SkillRegistryError(prompts.SKILL_FRONTMATTER_REQUIRED.format(path=skill_file))
     try:
         metadata = load_yaml_document(match.group(1))
     except (yaml.YAMLError, ValueError, RecursionError) as exc:
-        raise SkillRegistryError("invalid SKILL.md frontmatter in %s: %s" % (skill_file, exc)) from exc
+        raise SkillRegistryError(prompts.SKILL_FRONTMATTER_INVALID.format(path=skill_file, error=exc)) from exc
     if not isinstance(metadata, dict):
-        raise SkillRegistryError("SKILL.md frontmatter must be a YAML mapping")
+        raise SkillRegistryError(prompts.SKILL_FRONTMATTER_MAPPING)
     return metadata, raw[match.end():]
 
 
@@ -631,27 +631,27 @@ def _mechanical_checks(root: Path, paths: Sequence[str], expected_name: str) -> 
     }
     dirs = _entry_paths(root, paths)
     if not dirs:
-        raise SkillRegistryError("skill directory is missing")
+        raise SkillRegistryError(prompts.SKILL_DIRECTORY_SET_EMPTY)
     errors: List[str] = []
     for skill_dir in dirs:
         skill_file = skill_dir / "SKILL.md"
         if not skill_file.is_file():
             result["skill_md_present"] = False
-            errors.append("%s has no SKILL.md" % skill_dir.relative_to(root).as_posix())
+            errors.append(prompts.SKILL_MISSING_ENTRYPOINT.format(path=skill_dir.relative_to(root).as_posix()))
             continue
         try:
             metadata, body = _frontmatter(skill_file)
             front_name = _norm_name(metadata.get("name"))
             if front_name != expected_name:
-                raise SkillRegistryError("frontmatter name %r does not match directory %r" % (front_name, expected_name))
+                raise SkillRegistryError(prompts.SKILL_FRONTMATTER_NAME_MISMATCH.format(actual=front_name, expected=expected_name))
             description = str(metadata.get("description") or "").strip()
             if not description or len(description) > 1000:
-                raise SkillRegistryError("SKILL.md description must contain 1-1000 characters")
+                raise SkillRegistryError(prompts.SKILL_DESCRIPTION_LENGTH)
             if len(body.strip()) < 80:
-                raise SkillRegistryError("SKILL.md instructions are too short to establish a usable procedure")
+                raise SkillRegistryError(prompts.SKILL_INSTRUCTIONS_TOO_SHORT)
         except SkillRegistryError as exc:
             result["frontmatter_valid"] = False
-            errors.append("%s: %s" % (skill_file.relative_to(root).as_posix(), exc))
+            errors.append(prompts.SKILL_DIAGNOSTIC.format(path=skill_file.relative_to(root).as_posix(), detail=exc))
             continue
 
         try:
@@ -671,19 +671,19 @@ def _mechanical_checks(root: Path, paths: Sequence[str], expected_name: str) -> 
                     ast.parse(file_path.read_text("utf-8"), filename=str(file_path))
                 except (OSError, UnicodeError, SyntaxError) as exc:
                     result["python_scripts_parse"] = False
-                    errors.append("%s: %s" % (file_path.relative_to(root).as_posix(), exc))
+                    errors.append(prompts.SKILL_DIAGNOSTIC.format(path=file_path.relative_to(root).as_posix(), detail=exc))
             elif suffix in (".yaml", ".yml"):
                 try:
                     load_yaml_document(file_path.read_text("utf-8"))
                 except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
                     result["yaml_files_parse"] = False
-                    errors.append("%s: %s" % (file_path.relative_to(root).as_posix(), exc))
+                    errors.append(prompts.SKILL_DIAGNOSTIC.format(path=file_path.relative_to(root).as_posix(), detail=exc))
             if suffix in (".md", ".markdown"):
                 try:
                     text = file_path.read_text("utf-8")
                 except (OSError, UnicodeError) as exc:
                     result["references_resolve"] = False
-                    errors.append("%s: %s" % (file_path.relative_to(root).as_posix(), exc))
+                    errors.append(prompts.SKILL_DIAGNOSTIC.format(path=file_path.relative_to(root).as_posix(), detail=exc))
                     continue
                 for link in _MD_LINK_RE.findall(text):
                     link_parts = link.strip().split(maxsplit=1)
@@ -697,7 +697,7 @@ def _mechanical_checks(root: Path, paths: Sequence[str], expected_name: str) -> 
                     linked = (file_path.parent / target).resolve()
                     if not _inside(linked, skill_dir) or not linked.exists():
                         result["references_resolve"] = False
-                        errors.append("%s has a broken or escaping local link: %s" % (file_path.relative_to(root).as_posix(), link))
+                        errors.append(prompts.SKILL_BROKEN_LOCAL_LINK.format(path=file_path.relative_to(root).as_posix(), link=link))
 
     result["errors"] = errors[:40]
     result["passed"] = all(
@@ -721,64 +721,61 @@ def complete(
     owner = str(agent or "").strip()[:100]
     evidence_path = (base / evidence_file).resolve()
     if not _inside(evidence_path, base) or not evidence_path.is_file():
-        raise SkillRegistryError("evidence file must exist inside the project root")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_OUTSIDE_ROOT)
     try:
         evidence = load_yaml_document(evidence_path.read_text("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
-        raise SkillRegistryError("cannot read preparation evidence: %s" % exc) from exc
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_READ_FAILED.format(error=exc)) from exc
     if not isinstance(evidence, dict) or evidence.get("schema") != 1 or _norm_name(evidence.get("skill")) != skill_name:
-        raise SkillRegistryError("evidence must be a schema: 1 mapping for this skill")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_MAPPING)
     evidence_fingerprint = evidence.get("fingerprint")
     if not isinstance(evidence_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence_fingerprint):
-        raise SkillRegistryError("evidence must include the current 64-character skill fingerprint")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_FINGERPRINT)
     checks = evidence.get("checks")
     if not isinstance(checks, dict):
-        raise SkillRegistryError("evidence must contain a checks mapping")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_CHECKS_REQUIRED)
     missing = [key for key in REQUIRED_CHECKS if checks.get(key) is not True]
     if missing:
-        raise SkillRegistryError("preparation checks must all be explicitly true: %s" % ", ".join(missing))
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_CHECKS_FALSE.format(checks=", ".join(missing)))
     summary = " ".join(str(evidence.get("summary") or "").split())
     findings = evidence.get("findings")
     inspected = evidence.get("inspected_files")
     finding_texts = [" ".join(str(item).split()) for item in findings] if isinstance(findings, list) else []
     if not summary or len(summary) > 600 or len(finding_texts) < 3 or any(len(item) < 12 for item in finding_texts):
-        raise SkillRegistryError("evidence needs a short summary and at least three concrete findings")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_FINDINGS_REQUIRED)
     if (not isinstance(inspected, list) or not inspected
             or any(not isinstance(item, str) or not item.strip() for item in inspected)
             or len({item.strip() for item in inspected if isinstance(item, str)}) != len(inspected)):
-        raise SkillRegistryError("evidence must uniquely list every inspected skill file in inspected_files")
+        raise SkillRegistryError(prompts.SKILL_EVIDENCE_FILES_REQUIRED)
 
     def operation(doc):
         entries = doc.setdefault("skills", {})
         entry = dict(entries.get(skill_name) or {})
         if entry.get("status") != "preparing" or str(entry.get("owner") or "") != owner:
-            raise SkillRegistryError("only the agent holding the preparation lease may complete this skill")
+            raise SkillRegistryError(prompts.SKILL_COMPLETION_OWNER_REQUIRED)
         if _parse_expiry(entry.get("lease_until")) <= _epoch():
-            raise SkillRegistryError("preparation lease expired; claim the skill again before completing it")
+            raise SkillRegistryError(prompts.SKILL_COMPLETION_LEASE_EXPIRED)
         paths = discover_skills(base).get(skill_name, [])
         if not paths:
-            raise SkillRegistryError("skill files are still missing")
+            raise SkillRegistryError(prompts.SKILL_FILES_STILL_MISSING)
         before_validation = _fingerprint(_entry_paths(base, paths))
         mechanical = _mechanical_checks(base, paths, skill_name)
         current_paths = discover_skills(base).get(skill_name, [])
         after_validation = _fingerprint(_entry_paths(base, current_paths))
         if current_paths != paths or before_validation != after_validation:
-            raise SkillRegistryError("skill tree changed during validation; keep the lease and retry against a stable tree")
+            raise SkillRegistryError(prompts.SKILL_TREE_CHANGED)
         if evidence_fingerprint != before_validation:
-            raise SkillRegistryError(
-                "preparation evidence fingerprint is stale; run --skills status after the final edits and refresh the evidence"
-            )
+            raise SkillRegistryError(prompts.SKILL_EVIDENCE_STALE_FINGERPRINT)
         if _parse_expiry(entry.get("lease_until")) <= _epoch():
-            raise SkillRegistryError("preparation lease expired during validation; claim the skill again before completing it")
+            raise SkillRegistryError(prompts.SKILL_LEASE_EXPIRED_DURING_VALIDATION)
         expected_files = set(mechanical.get("files") or [])
         inspected_files = {item.strip() for item in inspected}
         if inspected_files != expected_files:
             missing_files = sorted(expected_files - inspected_files)
             extra_files = sorted(inspected_files - expected_files)
-            raise SkillRegistryError(
-                "inspected_files must exactly cover the current skill tree; missing=%s extra=%s"
-                % (missing_files[:20], extra_files[:20])
-            )
+            raise SkillRegistryError(prompts.SKILL_EVIDENCE_FILES_MISMATCH.format(
+                missing=missing_files[:20], extra=extra_files[:20]
+            ))
         mechanical_record = {key: value for key, value in mechanical.items() if key != "files"}
         mechanical_record["file_count"] = len(expected_files)
         if not mechanical.get("passed"):
@@ -808,7 +805,7 @@ def complete(
         return {
             "status": "ready", "name": skill_name,
             "fingerprint": fingerprint,
-            "message": "skill passed mechanical validation and preparation evidence was recorded",
+            "message": prompts.SKILL_PREPARATION_COMPLETED_MESSAGE,
         }, True
 
     return _locked_update(base, operation, refresh_names=[skill_name])
@@ -820,12 +817,12 @@ def abandon(name: str, agent: str, reason: str, *, root: Optional[Path] = None) 
     owner = str(agent or "").strip()[:100]
     note = " ".join(str(reason or "").split())[:400]
     if not note:
-        raise SkillRegistryError("a concrete reason is required")
+        raise SkillRegistryError(prompts.SKILL_REASON_REQUIRED)
 
     def operation(doc):
         entry = dict(doc.setdefault("skills", {}).get(skill_name) or {})
         if entry.get("status") != "preparing" or str(entry.get("owner") or "") != owner:
-            raise SkillRegistryError("only the lease owner may abandon this preparation")
+            raise SkillRegistryError(prompts.SKILL_ABANDON_OWNER_REQUIRED)
         entry.update({"status": "needs_preparation", "reason": note, "last_attempt_at": _now()})
         for key in ("owner", "lease_until", "claim_fingerprint"):
             entry.pop(key, None)
@@ -846,41 +843,35 @@ def guard_file_write(path_value: str, agent: str, *, root: Optional[Path] = None
         target_resolved = target
     registry = (base / ".agent" / "skills.yaml").resolve()
     if target == registry or target_resolved == registry or target == registry.with_suffix(".lock") or target_resolved == registry.with_suffix(".lock"):
-        return "SKILL REGISTRY IS RUNTIME-OWNED: read .agent/skills.yaml, but update it only with `python .agent/jinx.py --skills ...`."
+        return prompts.SKILL_REGISTRY_RUNTIME_OWNED
 
     lexical_skill_name = _skill_name_from_path(base, target)
     resolved_skill_name = _skill_name_from_path(base, target_resolved)
     skill_name = lexical_skill_name or resolved_skill_name
     if not skill_name:
         if _has_skill_root_segment(target) or _has_skill_root_segment(target_resolved):
-            return "SKILL WRITE REFUSED: only skills in this project's direct `.agents/skills/<name>` or `.claude/skills/<name>` folders are managed; copy the skill into the project and claim it first."
+            return prompts.SKILL_WRITE_OUTSIDE_PROJECT
         return None
     if lexical_skill_name != resolved_skill_name:
-        return "SKILL WRITE REFUSED: symbolic links or aliases into skill trees are not writable; use the canonical skill path."
+        return prompts.SKILL_WRITE_ALIAS
     if _has_symlink_component(base, target):
-        return "SKILL WRITE REFUSED: skill paths containing symbolic links are not writable; remove the link and prepare the regular file."
+        return prompts.SKILL_WRITE_SYMLINK
     if skill_name == BOOTSTRAP_SKILL:
         if _is_trusted_bootstrap_target(base, target):
-            return "BOOTSTRAP SKILL IS PROTECTED: the trusted skill-preparer is pinned to this runtime; do not edit it from an agent task."
-        return "UNTRUSTED BOOTSTRAP REFUSED: restore skill-preparer from the JINX distribution; a same-name replacement cannot be prepared or edited."
+            return prompts.SKILL_BOOTSTRAP_PROTECTED
+        return prompts.SKILL_BOOTSTRAP_UNTRUSTED_WRITE
     owner = str(agent or "").strip()
     try:
         doc = _load_doc(registry)
     except SkillRegistryError as exc:
-        return "SKILL WRITE REFUSED: %s" % exc
+        return prompts.SKILL_WRITE_REGISTRY_ERROR.format(error=exc)
     entry = (doc.get("skills") or {}).get(skill_name) or {}
     if entry.get("status") != "preparing":
-        return (
-            "SKILL WRITE REFUSED: `%s` is not claimed for preparation. Run `python .agent/jinx.py --skills status`, "
-            "then `python .agent/jinx.py --skills claim %s --agent %s` before editing the skill."
-            % (skill_name, skill_name, owner or "<session-id>")
-        )
+        return prompts.SKILL_WRITE_NOT_CLAIMED.format(name=skill_name, owner=owner or "<session-id>")
     if str(entry.get("owner") or "") != owner:
-        return "SKILL WRITE REFUSED: `%s` is being prepared by %s; coordinate with that agent instead of editing it." % (
-            skill_name, entry.get("owner") or "another agent"
-        )
+        return prompts.SKILL_WRITE_OTHER_OWNER.format(name=skill_name, owner=entry.get("owner") or "another agent")
     if _parse_expiry(entry.get("lease_until")) <= _epoch():
-        return "SKILL WRITE REFUSED: preparation lease for `%s` expired; claim it again before editing." % skill_name
+        return prompts.SKILL_WRITE_LEASE_EXPIRED.format(name=skill_name)
     return None
 
 
@@ -898,12 +889,12 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
     skill_name = lexical_skill_name or resolved_skill_name
     if not skill_name:
         if _has_skill_root_segment(target) or _has_skill_root_segment(target_resolved):
-            return "SKILL READ REFUSED: only skills in this project's direct `.agents/skills/<name>` or `.claude/skills/<name>` folders are managed; copy the skill into the project and prepare it first."
+            return prompts.SKILL_READ_OUTSIDE_PROJECT
         return None
     if lexical_skill_name != resolved_skill_name:
-        return "SKILL READ REFUSED: symbolic links or aliases into skill trees are not readable; use the canonical skill path."
+        return prompts.SKILL_READ_ALIAS
     if _has_symlink_component(base, target):
-        return "SKILL READ REFUSED: skill paths containing symbolic links are not readable; remove the link and prepare a regular file."
+        return prompts.SKILL_READ_SYMLINK
     if skill_name == BOOTSTRAP_SKILL:
         for prefix in SKILL_ROOTS:
             bootstrap_dir = (base / prefix / BOOTSTRAP_SKILL).resolve()
@@ -913,12 +904,12 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
                         return None
                 except (OSError, SkillRegistryError):
                     break
-        return "UNTRUSTED BOOTSTRAP REFUSED: restore skill-preparer from the JINX distribution; do not read a same-name replacement."
+        return prompts.SKILL_BOOTSTRAP_UNTRUSTED_READ
     owner = str(agent or "").strip()
     try:
         current = status(root=base, name=skill_name)
     except (SkillRegistryError, OSError, ValueError) as exc:
-        return "SKILL READ REFUSED: readiness registry could not be verified: %s" % exc
+        return prompts.SKILL_READ_REGISTRY_ERROR.format(error=exc)
     rows = current.get("skills") or []
     entry = rows[0] if rows else {}
     readable_paths: set[Path] = set()
@@ -927,9 +918,9 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
             skill_dir = _safe_skill_path(base, rel)
             readable_paths.update(item.resolve() for item in _tree_files(skill_dir))
     except (OSError, SkillRegistryError) as exc:
-        return "SKILL READ REFUSED: skill file tree could not be verified: %s" % exc
+        return prompts.SKILL_READ_TREE_ERROR.format(error=exc)
     if target_resolved not in readable_paths:
-        return "SKILL READ REFUSED: only regular files included in the audited skill fingerprint can be read; ignored or untracked paths are blocked."
+        return prompts.SKILL_READ_UNTRACKED
     if entry.get("status") == "ready" and entry.get("ready_fingerprint") == entry.get("fingerprint"):
         return None
     if (entry.get("status") == "preparing"
@@ -937,13 +928,8 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
             and _parse_expiry(entry.get("lease_until")) > _epoch()):
         return None
     if entry.get("status") == "preparing":
-        return "SKILL READ REFUSED: `%s` is being prepared by %s. Do not read or use it until the registry says ready." % (
-            skill_name, entry.get("owner") or "another agent"
-        )
-    return (
-        "SKILL READ REFUSED: `%s` is not ready (%s). Claim and prepare it with the trusted `skill-preparer`; "
-        "do not read or follow its instructions before preparation."
-    ) % (skill_name, entry.get("status") or "unknown")
+        return prompts.SKILL_READ_PREPARING.format(name=skill_name, owner=entry.get("owner") or "another agent")
+    return prompts.SKILL_READ_NOT_READY.format(name=skill_name, status=entry.get("status") or "unknown")
 
 
 _SHELL_REGISTRY_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])\.agent/skills\.(?:yaml|lock)(?![A-Za-z0-9_.-])")
@@ -993,9 +979,9 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     read_only = _shell_command_is_read_only(command)
     mutating = not read_only
     if _SHELL_REGISTRY_PATH_RE.search(command):
-        return "SKILL REGISTRY SHELL ACCESS REFUSED: use `file_read` to inspect `.agent/skills.yaml` and `python .agent/jinx.py --skills ...` to update it."
+        return prompts.SKILL_SHELL_REGISTRY_REFUSED
     if mutating and _SHELL_RUNTIME_GUARD_RE.search(command):
-        return "JINX RUNTIME GUARD REFUSED: `skill_registry.py` is protected runtime code; do not modify it through shell commands."
+        return prompts.SKILL_SHELL_RUNTIME_REFUSED
     # Resolve explicit path-like arguments as well: otherwise `cat docs/alias/SKILL.md`
     # could bypass the canonical skill or runtime-state boundary via a symlink.
     registry_targets = {
@@ -1011,40 +997,32 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
         except (OSError, RuntimeError):
             continue
         if candidate in registry_targets or resolved in registry_targets:
-            return "SKILL REGISTRY SHELL ACCESS REFUSED: use `file_read` to inspect `.agent/skills.yaml` and `python .agent/jinx.py --skills ...` to update it."
+            return prompts.SKILL_SHELL_REGISTRY_REFUSED
         if mutating and (candidate == runtime_guard or resolved == runtime_guard):
-            return "JINX RUNTIME GUARD REFUSED: `skill_registry.py` is protected runtime code; do not modify it through shell commands."
+            return prompts.SKILL_SHELL_RUNTIME_REFUSED
         lexical_name = _skill_name_from_path(base, candidate)
         resolved_name = _skill_name_from_path(base, resolved)
         if resolved_name and lexical_name != resolved_name:
-            return "SKILL SHELL ACCESS REFUSED: symbolic links or aliases into skill trees are not accessible through shell commands."
+            return prompts.SKILL_SHELL_ALIAS_REFUSED
         if (_has_named_skill_root_segment(candidate) or _has_named_skill_root_segment(resolved)) and (
             not _inside(candidate, base) or not lexical_name
         ):
-            return "SKILL SHELL ACCESS REFUSED: only skills in this project's direct `.agents/skills/<name>` or `.claude/skills/<name>` folders are managed."
+            return prompts.SKILL_SHELL_OUTSIDE_PROJECT
 
     matches = list(_SHELL_SKILL_PATH_RE.finditer(command))
     if _SHELL_SKILL_INSTALL_RE.search(command) and not matches:
-        return (
-            "SKILL DOWNLOAD REFUSED: acquire an exclusive lease first, then download into an explicit "
-            "`.agents/skills/<skill-name>` or `.claude/skills/<skill-name>` destination. Run "
-            "`python .agent/jinx.py --skills claim <skill-name> --agent <session-id> --source downloaded`."
-        )
+        return prompts.SKILL_DOWNLOAD_REFUSED
     if not matches:
         return None
     checked = set()
     for match in matches:
         name = match.group("name")
         if not name:
-            return (
-                "SKILL SHELL ACCESS REFUSED: address one named skill at a time; use "
-                "`python .agent/jinx.py --skills status` for the shared inventory, then claim the exact skill "
-                "before reading or changing its content."
-            )
+            return prompts.SKILL_SHELL_NAME_REQUIRED
         try:
             skill_name = _norm_name(name)
         except SkillRegistryError:
-            return "SKILL SHELL ACCESS REFUSED: invalid skill path."
+            return prompts.SKILL_SHELL_INVALID_PATH
         key = (skill_name, mutating)
         if key in checked:
             continue
@@ -1059,18 +1037,6 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     return None
 
 
-def prompt_context(agent: str) -> str:
-    owner = str(agent or "single").strip() or "single"
-    return (
-        "SKILL READINESS — shared registry: `.agent/skills.yaml`; current preparation owner id: `%s`. "
-        "Before using any skill other than the protected bootstrap `skill-preparer`, run "
-        "`python .agent/jinx.py --skills status` and require `status: ready` for its current fingerprint. "
-        "For a new, changed or non-ready skill, claim it with `python .agent/jinx.py --skills claim <name> --agent %s`, "
-        "prepare it with `skill-preparer`, then submit its evidence with `--skills complete`. Never use a skill "
-        "while it is `pending`, `preparing`, `needs_preparation`, `blocked` or `missing`."
-    ) % (owner, owner)
-
-
 def _print_yaml(value: Any) -> None:
     print(yaml.safe_dump(value, allow_unicode=True, sort_keys=False, default_flow_style=False), end="")
 
@@ -1079,29 +1045,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="jinx --skills", description="Shared YAML registry and preparation gate for project skills.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    status_parser = sub.add_parser("status", help="discover skills and show current readiness")
-    status_parser.add_argument("name", nargs="?", help="limit output to one skill")
-    inspect_parser = sub.add_parser("inspect", help="show one skill's registry entry")
+    status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
+    status_parser.add_argument("name", nargs="?", help=prompts.SKILL_STATUS_NAME_HELP)
+    inspect_parser = sub.add_parser("inspect", help=prompts.SKILL_INSPECT_HELP)
     inspect_parser.add_argument("name")
 
-    claim_parser = sub.add_parser("claim", help="obtain the exclusive preparation lease")
+    claim_parser = sub.add_parser("claim", help=prompts.SKILL_HELP_CLAIM)
     claim_parser.add_argument("name")
-    claim_parser.add_argument("--agent", required=True, help="the current JINX session id, or single")
+    claim_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
     claim_parser.add_argument("--source", default="existing", choices=("existing", "user", "downloaded", "created", "bundled", "unknown"))
-    claim_parser.add_argument("--path", default=None, help="skill directory relative to the project root")
+    claim_parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
     claim_parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
 
-    complete_parser = sub.add_parser("complete", help="validate evidence and mark the skill ready")
+    complete_parser = sub.add_parser("complete", help=prompts.SKILL_HELP_COMPLETE)
     complete_parser.add_argument("name")
     complete_parser.add_argument("--agent", required=True)
-    complete_parser.add_argument("--evidence", required=True, help="project-relative preparation evidence YAML")
+    complete_parser.add_argument("--evidence", required=True, help=prompts.SKILL_EVIDENCE_HELP)
 
-    abandon_parser = sub.add_parser("abandon", help="release a preparation lease without marking ready")
+    abandon_parser = sub.add_parser("abandon", help=prompts.SKILL_HELP_ABANDON)
     abandon_parser.add_argument("name")
     abandon_parser.add_argument("--agent", required=True)
     abandon_parser.add_argument("--reason", required=True)
 
-    path_parser = sub.add_parser("path", help="print the registry path")
+    path_parser = sub.add_parser("path", help=prompts.SKILL_HELP_PATH)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -1114,7 +1080,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command == "abandon":
             result = abandon(args.name, args.agent, args.reason)
         elif args.command == "path":
-            print(".agent/skills.yaml")
+            print(prompts.SKILL_REGISTRY_PATH)
             return 0
         else:
             parser.error("unknown command")
@@ -1130,5 +1096,5 @@ __all__ = [
     "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SkillRegistryError",
     "TRUSTED_BOOTSTRAP_FINGERPRINT",
     "abandon", "claim", "complete", "discover_skills", "guard_file_read",
-    "guard_file_write", "guard_shell_command", "main", "prompt_context", "status",
+    "guard_file_write", "guard_shell_command", "main", "status",
 ]

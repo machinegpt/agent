@@ -280,7 +280,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning("Could not prepare the briefing about %s: %s", host, e)
     try:
-        sess.send(host, "tell", f"{sess.sid} joined your work to help: {mail._short(text, 100)}")
+        sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
     except (OSError, mail.MailError) as e:
         logger.warning("Could not tell %s that %s joined: %s", host, sess.sid, e)
     return ctx
@@ -289,8 +289,9 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
 def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str, Any]:
     """The lineage fields for the card of a new session (``parent``, ``root``, ``depth``, ``via``); {} for an independent one.
 
-    Raises ``scope.Refused`` when the launch is not allowed (too deep, a task that repeats an ancestor's, too many
-    children or open sessions). ``parent`` is ``--parent``; ``JINX_PARENT`` is read here too (see scope.resolve_parent).
+    Raises ``scope.Refused`` only when the launch repeats an ancestor task and would recurse indefinitely. Child count,
+    nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``; ``JINX_PARENT`` is
+    read here too (see scope.resolve_parent).
     """
     cards = scope.cards_of(office)
     link = scope.resolve_parent(office, cards, flag=parent, env=(os.environ.get("JINX_PARENT") or "").strip() or None,
@@ -332,7 +333,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
     try:
         office = _office()
     except (OSError, mail.MailError) as e:
-        raise SessionError(f"cannot open {ipc_dir()}: {e}") from e
+        raise SessionError(prompts.SESSION_IPC_OPEN_FAILED.format(ipc_dir=ipc_dir(), error=e)) from e
     who = identity.fingerprint()
     fresh = True
     try:
@@ -345,7 +346,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
                 logger.info("JINX_SESSION=%s names a session that exists; the task starts a new one", session_id)
                 session_id = None
-            with scope.admission(office):        # launches that start together are counted and given a card one by one
+            with scope.admission(office):        # serialize card publication; admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent)
                 sess = office.new_session(task, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
                                           lease_s=_lease(), who=who, extra=extra)
@@ -361,7 +362,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     assignment = split.claim_next(office, parent_sid, ctx.session)
                 except split.SplitError as e:
                     ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
-                    raise SessionError(f"Cannot claim a split task: {e}") from e
+                    raise SessionError(prompts.SESSION_SPLIT_CLAIM_FAILED.format(error=e)) from e
                 if assignment is None:
                     ctx.session.close(ended=scope.ABORTED, closed_by="self", closed_at=mail.utc_iso())
                     raise SessionError(prompts.SESSION_SPLIT_NO_READY_TASK)
@@ -376,7 +377,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     sess = office.session(session_id)
                 except mail.MailError as e:
                     # Do not silently turn an explicit resume into a different helper session.
-                    raise SessionError(f"{e}; unfinished sessions: {_unfinished(office) or 'none'}") from e
+                    raise SessionError(prompts.SESSION_RESUME_FAILED.format(error=e, unfinished=_unfinished(office) or "none")) from e
                 ctx = Context(office, sess)
                 _hold(ctx, hold)
                 try:
@@ -474,8 +475,9 @@ def _resume_command(ctx: Context) -> str:
 def describe(ctx: Context) -> str:
     """The one line every invocation prints, so the editor always has the exact paths, and how many others run."""
     resume = ctx.resume_cmd or f"{ctx.office.cmd} --session {ctx.sid}"
-    line = '[JINX_SESSION] id=%s request=%s response=%s resume="%s"' % (
-        ctx.sid, ctx.rel(ctx.request), ctx.rel(ctx.response), resume)
+    line = prompts.SESSION_LINE.format(
+        session=ctx.sid, request=ctx.rel(ctx.request), response=ctx.rel(ctx.response), resume=resume
+    )
     line += f" others={ctx.others}" if ctx.others else ""
     # A run that was started inside another one says which, so that the editor knows whose tool call it is serving.
     return line + (f" parent={ctx.parent} depth={ctx.depth}" if ctx.parent else "")
@@ -491,8 +493,9 @@ def describe_shared() -> str:
         agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
     except ValueError:
         agent = str(AGENT_DIR)
-    return '[JINX_SESSION] id=- request=%s/%s response=%s/%s resume="%s"' % (
-        agent, REQUEST_NAME, agent, RESPONSE_NAME, mail.jinx_command(agent))
+    return prompts.SESSION_LINE_SHARED.format(
+        agent=agent, request=REQUEST_NAME, response=RESPONSE_NAME, resume=mail.jinx_command(agent)
+    )
 
 
 def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
@@ -536,21 +539,10 @@ def declare_scope(ctx: Context, protocol: Any) -> None:
     try:
         if not isinstance(protocol, dict) or "scope" not in protocol:
             return
-        sized = scope.sized(protocol)
-        # A persisted split plan owns its concurrency contract. Do not let a
-        # smaller scope.children value silently prevent its workers from starting.
-        try:
-            queued = split.read_plan(ctx.office, ctx.sid)
-            queued_plan = queued.get("plan") if isinstance(queued, dict) else None
-            if queued.get("status") == "active" and isinstance(queued_plan, dict):
-                workers = int(queued_plan.get("max_workers", 1))
-                sized["children"] = max(
-                    sized.get("children", scope.children_allowed(ctx.session.card())), workers
-                )
-        except (OSError, ValueError, mail.MailError, split.SplitError):
-            pass
-        if sized != (ctx.session.card().get("limits") or {}):
-            ctx.session.beat(limits=sized)
+        # Retain compatibility with older state blocks, but never store a
+        # numeric scope that could be mistaken for an enforced worker ceiling.
+        if (ctx.session.card().get("limits") or {}) != {}:
+            ctx.session.beat(limits={})
     except (OSError, ValueError, TypeError, mail.MailError) as e:
         logger.warning("Could not record the room session %s asked for: %s", ctx.sid, e)
 
@@ -849,14 +841,14 @@ def await_reply(ctx: Context, target: Optional[str] = None, timeout: float = 600
         timeout_s = max(0.0, float(timeout))
         poll_s = min(30.0, max(0.2, float(poll)))
     except (TypeError, ValueError):
-        print("[JINX_AWAIT] timeout and poll must be numbers", flush=True)
+        print(prompts.WAIT_TIMEOUT_POLL_NUMBERS, flush=True)
         return 1
     flush_outbox(ctx)
     state = ctx.session._mail_state()
     awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
     if not target:
         if not awaiting:
-            print("[JINX_AWAIT] no unanswered ask to wait for; pass --for <message-id>", flush=True)
+            print(prompts.WAIT_NO_UNANSWERED_ASK, flush=True)
             return 1
         entries = []
         for mid, info in awaiting.items():
@@ -868,25 +860,25 @@ def await_reply(ctx: Context, target: Optional[str] = None, timeout: float = 600
                 sent = 0.0
             entries.append((sent, str(mid)))
         if not entries:
-            print("[JINX_AWAIT] the awaiting mail state has no usable message id", flush=True)
+            print(prompts.WAIT_NO_USABLE_MESSAGE_ID, flush=True)
             return 1
         target = sorted(entries)[-1][1]
     if not isinstance(target, str) or not re.fullmatch(r"[a-z][a-z0-9]{3,7}-\d+", target):
-        print(f"[JINX_AWAIT] bad message id {target!r}", flush=True)
+        print(prompts.WAIT_BAD_MESSAGE_ID.format(message_id=target), flush=True)
         return 1
     deadline = time.time() + timeout_s
-    print(f"[JINX_AWAIT] waiting for reply to {target} (timeout {int(timeout_s)}s)", flush=True)
+    print(prompts.WAIT_START.format(message_id=target, timeout=int(timeout_s)), flush=True)
     while True:
         found = _find_replies(ctx.session, target)
         if found:
             for _path, env in found:
-                print(f"[JINX_REPLY] id={env.id} re={env.re} from={env.frm} kind={env.kind} summary={env.summary}", flush=True)
+                print(prompts.WAIT_REPLY.format(id=env.id, reply_to=env.re, sender=env.frm, kind=env.kind, summary=env.summary), flush=True)
                 if env.body not in (None, "", {}, []):
                     print(mail.dump_yaml({"body": env.body}).rstrip(), flush=True)
             return 0
         now = time.time()
         if now >= deadline:
-            print(f"[JINX_AWAIT_TIMEOUT] no reply to {target} within {int(timeout_s)}s", flush=True)
+            print(prompts.WAIT_REPLY_TIMEOUT.format(message_id=target, timeout=int(timeout_s)), flush=True)
             return 2
         try:
             ctx.session.beat()
@@ -1312,12 +1304,6 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             plan = split.validate_plan(raw_plan)
             split.create_plan(ctx.office, ctx.session, plan)
-            # Reserve enough child-session slots for the requested worker wave.
-            # An explicitly unlimited environment default already has sufficient room.
-            card = ctx.session.card()
-            current_children = scope.children_allowed(card)
-            if current_children < plan["max_workers"]:
-                ctx.session.beat(limits={"children": plan["max_workers"]})
     except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as e:
         note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % e
         if note not in ctx.pending_notes:
@@ -1431,7 +1417,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             refs = [mail.patch_ref(ctx.office, p) for p in changed[-5:]]
             task = mail._short(card.get("task"), 60)
             body: Dict[str, Any] = {"status": status, "rounds": card.get("round"), "changed_rounds": len(changed)}
-            ctx.session.send("room", "tell", f"{status}: {task}", body=body, refs=refs)
+            ctx.session.send("room", "tell", prompts.TEAM_FINISHED_SUMMARY.format(status=status, task=task), body=body, refs=refs)
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning("Could not announce the end of the session: %s", e)
     exported = ""

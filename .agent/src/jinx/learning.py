@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, List, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
+from . import prompts
 
 from .state import AGENT_DIR, atomic_write_yaml
 from . import selfpatch
@@ -353,14 +354,14 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
         raw = data
     else:
         if raise_on_error:
-            raise ValueError(f"Expected lesson list or mapping in {path}")
+            raise ValueError(prompts.LESSONS_EXPECTED_LIST_OR_MAPPING.format(path=path))
         return []
     if not isinstance(raw, list):
         if raise_on_error:
-            raise ValueError(f"Expected lessons list in {path}")
+            raise ValueError(prompts.LESSONS_EXPECTED_LIST.format(path=path))
         return []
     if raise_on_error and any(not isinstance(item, dict) for item in raw):
-        raise ValueError(f"Expected lesson mappings in {path}")
+        raise ValueError(prompts.LESSONS_EXPECTED_MAPPINGS.format(path=path))
     return [item for item in raw if isinstance(item, dict)]
 
 

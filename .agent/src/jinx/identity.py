@@ -30,6 +30,8 @@ explicit ``--session <id>`` always works.
 import os
 import subprocess
 import sys
+
+from . import prompts
 import zlib
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -41,8 +43,6 @@ HINT_ENV = (
     "ITERM_SESSION_ID", "TERM_SESSION_ID", "WT_SESSION", "SSH_TTY",
     "VSCODE_IPC_HOOK_CLI", "CURSOR_TRACE_ID",
 )
-MAX_ANCESTORS = 16         # a fingerprint is a short list: a deep process tree is cut above this
-MAX_ENV = 8
 ENV_VALUE_CAP = 60
 
 
@@ -80,7 +80,7 @@ def ancestors(pid: int) -> List[Tuple[int, int]]:
     out: List[Tuple[int, int]] = []
     seen = {pid}
     node = reader(pid)
-    while node is not None and len(out) < MAX_ANCESTORS:
+    while node is not None:
         ppid = node[0]
         if ppid <= 1 or ppid in seen:
             break
@@ -110,7 +110,7 @@ def fingerprint(pid: Optional[int] = None) -> List[str]:
         val = os.environ.get(name, "").strip()
         if val:
             env.append(f"e{name}={val[:ENV_VALUE_CAP]}")
-    return toks + env[:MAX_ENV]
+    return toks + env
 
 
 def refine(old: Sequence[str], now: Sequence[str], seen: int) -> Tuple[List[str], int]:
@@ -152,4 +152,4 @@ def identify(caller: Iterable[str], candidates: Dict[str, Sequence[str]]) -> Tup
 
 
 if __name__ == "__main__":        # python identity.py: what this process would be recognised by
-    print("\n".join(fingerprint()) or "(no fingerprint)", file=sys.stdout)
+    print("\n".join(fingerprint()) or prompts.IDENTITY_NO_FINGERPRINT, file=sys.stdout)
