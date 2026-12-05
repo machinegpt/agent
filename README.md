@@ -251,8 +251,8 @@ recover context for a stale retry.
 because each round reloads this window, and the window is advanced past a leading `tool_result` block
 and trimmed of a trailing dangling `tool_use` block so the model never receives an orphan tool result
 (`compact_history_for_request`). Two independent sizes apply: the run state keeps the newest
-`JINX_HISTORY_PERSIST_WINDOW` messages (default **8**), while each `llm_generate` request ships only the
-newest `JINX_HISTORY_WINDOW` (default **6**). Nothing ever reads the discarded messages back — exit and
+`JINX_HISTORY_PERSIST_WINDOW` messages (default **16**), while each `llm_generate` request ships only the
+newest `JINX_HISTORY_WINDOW` (default **10**). Nothing ever reads the discarded messages back — exit and
 deadlock detection read the score history in `JINX.yaml`, and tool dispatch only needs the most recent
 calls — so the run state stays a fixed size instead of growing with every round. When a window is
 truncated, the prompt carries a one-line note saying how many messages were elided, so the model does
@@ -268,11 +268,11 @@ If `jinx_run_state.yaml` exists but `jinx_response.yaml` does not, the host fail
 
 ### 1.2 YAML-Only Runtime
 
-Only the file-based transport is supported. The host reads `.agent/jinx_request.yaml`, performs the requested operation, and writes `.agent/jinx_response.yaml`; JINX persists its continuation state in `.agent/jinx_run_state.yaml`. With sessions enabled, each session has its own copies under `.agent/ipc/sessions/<sid>/`. All structured data uses block-style YAML. There is no alternate stream protocol.
+Only the file-based transport is supported. The host reads `.agent/jinx_request.yaml`, performs the requested operation, and writes `.agent/jinx_response.yaml`; JINX persists its continuation state in `.agent/jinx_run_state.yaml`. With sessions enabled, each session has its own copies under `.agent/ipc/sessions/<sid>/`. New IPC documents and normal runtime writes use block-style YAML, and the strict loader rejects duplicate mapping keys and non-empty flow-style collections. A small number of explicitly designated legacy readers accept older flow-style YAML for compatibility; that exception does not change the write format. The installer also has a narrow migration rule: if `.agent/.installed.yaml` is absent, it may read a prior `.agent/.installed.json` as legacy input and write the YAML manifest, but it never writes JSON. There is no alternate stream protocol, JSON-RPC transport or `--ipc` transport switch.
 
 #### Skill preparation and readiness
 
-Every project task skill, except the trusted bootstrap `skill-preparer`, must pass a shared preparation cycle before use. The `/jinx` editor command is a launch entrypoint, not a task skill, and is outside this registry. The runtime discovers project skills under `.agents/skills/` and `.claude/skills/`, stores their lifecycle in `.agent/skills.yaml`, and makes the same registry visible to every session. Skills installed only in a user's global editor directory must be copied into one of these project folders before JINX can manage them. New, user-provided, downloaded or modified skills start as `needs_preparation`; the presence of `SKILL.md` alone never authorizes use. An agent must claim a skill before reading or editing its contents. JINX gates `file_read` and `file_write`, and screens explicit shell access/download commands for skill paths.
+Every project task skill, except the trusted bootstrap `skill-preparer`, must pass a shared preparation cycle before use. The `/jinx` editor command is a launch entrypoint, not a task skill, and is outside this registry. The runtime discovers project skills under `.agents/skills/` and `.claude/skills/`, stores their lifecycle in `.agent/skills.yaml`, and makes the same registry visible to every session. Skills installed only in a user's global editor directory must be copied into one of these project folders before JINX can manage them. Registry states are `needs_preparation`, `preparing`, `ready`, `blocked` and `missing`: new, user-provided, downloaded or modified skills start as `needs_preparation`; an active claim moves one to `preparing`; a matching validated fingerprint is required for `ready`; failed mechanical validation produces `blocked`; and an absent directory is `missing`. The presence of `SKILL.md` alone never authorizes use. An agent must claim a skill before reading or editing its contents. JINX gates `file_read` and `file_write`, and screens explicit shell access/download commands for skill paths.
 
 Before using a skill, an agent runs `python .agent/jinx.py --skills status`. Preparation requires an exclusive lease from `python .agent/jinx.py --skills claim <name> --agent <session-id>`, a full audit and JINX adaptation with `skill-preparer`, and a YAML evidence report submitted through `--skills complete`. The report lists every inspected file and the runtime compares that inventory with the actual tree before independently validating frontmatter, local links, Python/YAML files and tree limits. It then records a SHA-256 fingerprint that includes normalized file contents and relative paths. Any subsequent content change automatically revokes readiness; permission bits and checkout line endings do not affect the fingerprint. The registry is runtime-owned; direct edits to `.agent/skills.yaml` and edits to skill files without an active lease are refused. Other agents can see who holds an unfinished preparation and must not use or edit that skill.
 
@@ -297,7 +297,7 @@ Several editors can drive JINX in the same project at the same time (two Claude 
 | `claims/<key>/NNNNNNNN.yaml` | Write leases on paths: one numbered generation file per change of owner |
 | `archive/<sid>-<time>/` | A finished session (or one silent for a long time) is moved here seven days after its last heartbeat, when a later session starts; its round files stay readable |
 
-Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, and so are `.agent/export/` (the output of `--export`, below) and the `notices/` folders (verdicts of the self-patch preflight that wait for the next prompt: one inside each session's directory, and `.agent/notices/` when `JINX_SESSIONS=0`); none of them counts as a change made by a round. The durable lesson ledger `.agent/lessons.yaml` stays shared and is updated under a file lock, so concurrent sessions do not lose each other's lessons.
+Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, and so are `.agent/export/` (the output of `--export`, below) and the `notices/` folders (verdicts of the self-patch preflight that wait for the next prompt: one inside each session's directory, and `.agent/notices/` when `JINX_SESSIONS=0`); none of them counts as a change made by a round. In the default scoped-learning mode, lessons are stored across `.agent/lessons/sessions/<sid>.yaml`, `.agent/lessons/project.yaml`, `.agent/lessons/core.yaml` and bounded shards under `.agent/lessons/index/`; every file is independently locked and atomically replaced. The legacy `.agent/lessons.yaml` remains readable for compatibility, but new lesson writes go to the scoped store unless `JINX_SCOPED_LESSONS=0` selects the legacy single-ledger path.
 
 **Launching and resuming.** Every agent starts JINX the same way, `/jinx "<task>"`. The runtime gives each launch a session of its own and an id (`s7f3a`) that is unique to it and is what mail, leases and round files use, so an agent does not have to track or remember which session it is. Every call prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `.agent/jinx_request.yaml` and `.agent/jinx_response.yaml`), so the mode is never to be guessed from a missing line: a call that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
 
@@ -394,7 +394,7 @@ A session whose run ends on its own terms (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]` 
 
 **Shell commands.** A `bash_exec` changes files without saying which. Around every batch that contains one, the runner compares the working tree before and after and attributes the new changes to the round that ran the command. When another session's shell batch overlapped in time, only the files the script names are attributed and the rest is listed as `shell_unattributed`. A change to a file that another session holds gives the editor a conflict note and the holder a `conflict` message, except for a pure append (a log line, a list item), which is not a conflict.
 
-**Synchronisation.** Mail and leases need nothing but the file system. A file is written completely under a hidden temporary name (`.<pid>.<random>.tmp`; leftovers older than ten minutes are swept) and then renamed or hard-linked to its final name, and a message is consumed by rename, so no process ever holds a lock across a wait. Two shared files are the exception, because several sessions update them in place: the lesson ledger (`.agent/lessons.yaml`) and the self-patch baseline are guarded by an operating-system file lock (`flock`, `msvcrt.locking` on Windows) on `.agent/lessons.yaml.lock` and `.agent/.selfpatch.lock`. Such a lock is released by the system when its holder dies, so there is no stale lock to break. When another session keeps it for the whole timeout (5 s for the ledger, 30 s for the baseline), that cycle is skipped, never run unlocked: the lesson update of that round is not written (nobody's data is lost), and the self-patch check waits for the next round. A lock that cannot exist at all (a file system without file locks, a lock file the user cannot open) is not "held by somebody": JINX warns (once per process and lock file) and goes on without it, as a single session would. The step lock of a session (`sessions/<sid>/.step.lock`, held for the length of one call; see *Runs inside runs*) is of the same kind and is treated the same way, except that a call that finds it held does not wait: it stops with `[JINX_BUSY]`. The admission lock of the sessions folder (`sessions/.admit.lock`, held until a launch has published its card) is of the same kind too: every concurrent launcher waits without a timeout for its turn, so a burst cannot bypass roster coordination. A file system without hard links (some network and FAT shares) gets a copy in place of the link, and then a lease generation can be seen half written for the length of one small write; a reader treats an unreadable generation as a lease that nobody holds.
+**Synchronisation.** Mail and leases need nothing but the file system. A file is written completely under a hidden temporary name (`.<pid>.<random>.tmp`; leftovers older than ten minutes are swept) and then renamed or hard-linked to its final name, and a message is consumed by rename, so no process ever holds a lock across a wait. The self-patch baseline is a shared file and is protected by an operating-system file lock (`flock`, `msvcrt.locking` on Windows) at `.agent/.selfpatch.lock`. In the default scoped-learning mode, session, project, core and index-shard YAML files under `.agent/lessons/` are each protected by their own sibling `.lock` file; writes are atomic and a contended update is skipped rather than performed without the lock. The legacy single ledger (`.agent/lessons.yaml`, lock `.agent/lessons.yaml.lock`) is updated only when `JINX_SCOPED_LESSONS=0`; in scoped mode it is a compatibility read source, not the destination for new lessons. The operating system releases these locks when their holder dies, so there is no stale lock to break. A lesson-file lock has a 5 s acquisition timeout and the self-patch baseline lock has a 30 s timeout; if another session holds the lock for the whole interval, that update/check is deferred and never run unlocked. A lock that cannot exist at all (a file system without file locks, a lock file the user cannot open) is not "held by somebody": JINX warns (once per process and lock file) and goes on without it, as a single session would. The step lock of a session (`sessions/<sid>/.step.lock`, held for the length of one call; see *Runs inside runs*) is of the same kind and is treated the same way, except that a call that finds it held does not wait: it stops with `[JINX_BUSY]`. The admission lock of the sessions folder (`sessions/.admit.lock`, held until a launch has published its card) is of the same kind too: every concurrent launcher waits without a timeout for its turn, so a burst cannot bypass roster coordination. A file system without hard links (some network and FAT shares) gets a copy in place of the link, and then a lease generation can be seen half written for the length of one small write; a reader treats an unreadable generation as a lease that nobody holds.
 
 **Known limits.**
 * A shell command is *noticed*, not *blocked*: leases protect `file_write`, not `bash_exec`. Two shell commands (or a shell command and a `file_write`) that rewrite one file at the same moment can lose an update: the later write wins, as it would without JINX. The overlap is reported (a conflict note, `shell_unattributed` in the round files), but JINX cannot give the lost text back.
@@ -410,6 +410,51 @@ A session whose run ends on its own terms (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]` 
 * Round files record the working tree, not intentions: a session that loses its lease mid-round gets a round flagged with `lost_claims`.
 * A shell command that changes files *and* commits them in the same command (`sed -i … && git commit -am …`) leaves no uncommitted difference for JINX to compare, so its change is in the history but not in the round files. A commit made by a command of its own, after the edits, loses nothing.
 * A round file is evidence, not a guarantee: the series of a session applies to the `head` it names, and to a later `HEAD` only while the files it changes are unchanged, or while `git am --3way` can merge them (it merges on the blobs a patch names, which only the repository the session ran in is sure to have); `--export` says which it found (`check=`).
+
+---
+
+## 1.4 Operational Commands and Runtime Surfaces
+
+The editor-facing `/jinx` skill is a launch adapter; the commands below are the runtime interface behind it. They are handled before a normal cognitive-loop step when applicable, so administrative inspection does not accidentally start a new task.
+
+| Command | Purpose and operational notes |
+| :--- | :--- |
+| `/jinx --peek` / `/jinx --peek --all` | Show the compact session board, or every active, silent and finished session. |
+| `/jinx --peek <sid> [--diff] [--full]` | Inspect one session's rounds and changes. `--diff` includes the actual patch content; `--full` lifts ordinary line limits but the output remains bounded. This operation is read-only. |
+| `/jinx --export [<sid> ...] [--out DIR]` | Collect completed session rounds into a `.mbox` plus a YAML manifest under `.agent/export/` by default. It does not modify the working tree; `git am --3way` can apply the exported series. |
+| `/jinx --close <sid> [...] [--force]` | Close sessions and their nested runs without starting a task. A live session requires `--force`; this is an explicit cancellation, not a successful completion. |
+| `/jinx --wait [--for MSGID] [--from SID] [--kind any\|tell\|ask\|reply]` | Wait for matching session mail without a hand-written polling loop. `--timeout 0` means wait indefinitely; `--poll` / `--interval` controls the polling interval. Waiting requires sessions to be enabled. |
+| `/jinx --skills <subcommand>` | Inspect and administer the shared project-skill preparation registry; see the skill lifecycle below. |
+| `/jinx --knowledge <subcommand>` | Query or update the shared project knowledge store; see §4b. |
+
+For `--wait`, `--ack` consumes the matched message and clears the corresponding await entry; `--no-ack` leaves it unread. `--remind` enables bounded reminders to live recipients. `--close-finished` may terminalize an await when its target session has ended, but a terminal no-reply is explicitly **not** approval. `--wait` is unavailable with `JINX_SESSIONS=0`.
+
+The skill registry is accessed through these commands (the output is YAML):
+
+```bash
+python .agent/jinx.py --skills status
+python .agent/jinx.py --skills status <skill-name>
+python .agent/jinx.py --skills inspect <skill-name>
+python .agent/jinx.py --skills claim <skill-name> --agent <session-id>
+python .agent/jinx.py --skills complete <skill-name> --agent <session-id> --evidence .agent/skill-evidence/<skill-name>.yaml
+python .agent/jinx.py --skills abandon <skill-name> --agent <session-id> --reason "reason"
+python .agent/jinx.py --skills path
+```
+
+`claim` supports `--source existing|user|downloaded|created|bundled|unknown`, an optional `--path`, and a bounded `--lease` in seconds (default 1,800; minimum 60; maximum 3,600). A claim is an exclusive preparation lease, not permission to skip the audit. `complete` accepts a YAML evidence document that enumerates every inspected file and reports nine mandatory checks: `purpose_preserved`, `task_agnostic`, `jinx_workflow_compatible`, `multi_agent_safe`, `portable_paths_and_commands`, `references_reviewed`, `scripts_safety_reviewed`, `context_efficient` and `side_effects_safe`. The registry independently validates the report and the current tree; the inspected tree is limited to 400 files and 12 MiB, and symlinks or non-regular entries are refused. `.git`, `__pycache__`, `.venv` and `node_modules` are excluded from the fingerprinted tree. `abandon` releases the preparation claim with an auditable reason. The registry is runtime-owned: do not hand-edit `.agent/skills.yaml`.
+
+The shared knowledge commands are separate from a normal run and persist to `.agent/knowledge/store.yaml` by default:
+
+```bash
+python .agent/jinx.py --knowledge path
+python .agent/jinx.py --knowledge stats
+python .agent/jinx.py --knowledge search "session recovery" --project agent --component ipc --yaml
+python .agent/jinx.py --knowledge get <record-id>
+python .agent/jinx.py --knowledge render "YAML IPC recovery" --limit 8 --budget 1800
+python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --yaml
+```
+
+`search` accepts repeatable `--type`, `--status` and `--tag` filters as well as `--project`, `--component` and `--limit`. `render` previews the bounded knowledge block that would be injected for a task; it does not change the store. `apply` reads a YAML list of operations from `--file` (or standard input when `--file -`), validates each operation, and reports rejected operations without silently discarding the existing store. The supported operation families are `upsert`, `confirm`, `link`, `supersede`, `revise`, `retract`, `resolve` and `archive`; `add` and `record` alias `upsert`, `relate` aliases `link`, `revision` aliases `revise`, and `resolve_conflict` aliases `resolve`.
 
 ---
 
@@ -443,7 +488,7 @@ flowchart LR
         G{"7. Check Loop Convergence"}:::sub
         G -->|All Pass| H["Success Exit"]:::pass
         G -->|Failed Approaches >= 3| I["Deadlock Trigger"]:::fail
-        G -->|Rounds >= 40| J["Hard Cap Trigger"]:::fail
+        G -->|Rounds >= terminal cap| J["Terminal Cap Trigger"]:::fail
     end
     style P4 fill:#0d1117,stroke:#30363d,color:#e6edf3
 
@@ -467,7 +512,7 @@ flowchart LR
    After each round, JINX updates the metrics and checks for exit or deadlock conditions:
    * **Exit Condition** (`check_exit`): the current round must be `>=` the round count in force (see *Adaptive round count* below), at least 2 score entries must exist, and the **latest** entry must have `all_pass: true`. Once 4 or more entries exist, the best `pass_count` of the last 3 rounds must not exceed the best `pass_count` of everything before them — a still-improving loop is not allowed to exit. The runner additionally refuses an exit from a *dead round* (below).
    * **Deadlock Condition** (`check_deadlock`): the round must be `>=` the round floor, and some requirement must have failed across at least **3 semantically distinct strategy clusters**. The model may also declare `deadlock: true` itself (a blocker only the user can remove), but such a claim counts only from the round floor on: an earlier claim is refused, its flag is cleared and the model is told, because "deadlock" is the cheapest way for a tired model to stop.
-   * **Hard Cap**: the execution loop is strictly capped at 40 rounds (`HARD_CAP`); the process then exits with status `2` to prevent unbounded token consumption.
+   * **Rolling checkpoint and terminal cap.** `HARD_CAP=40` is the first rolling checkpoint, not the terminal limit. If work remains at a checkpoint, the runner advances the next checkpoint by `max(10, checkpoint // 4)` without moving the immutable terminal cap. The default terminal cap is `FINAL_HARD_CAP=120` (`JINX_FINAL_HARD_CAP`); the runner may raise it further when the configured minimum-round floor plus the bounded dead-round and confirmation reserves requires additional room. Reaching the terminal cap exits with status `2` after IPC cleanup. A checkpoint extension is not a failed run and does not itself terminate the session.
    * **Tool Depth Cap**: a single round may chain at most 20 tool calls (`TOOL_DEPTH_CAP`). On breach JINX injects a recovery instruction and issues one final `llm_generate` with `tools: []`, forcing a state block instead of a truncation.
 
    `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **10**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. Legacy `protocol.scope` values may remain in older manifests, but they are ignored; child-session count, project-session count and nesting depth are not sized by the model.
@@ -477,7 +522,7 @@ flowchart LR
    * **Dead rounds.** A round is *dead* when work was due and none was done: after a failed round, nothing new was run, edited or read (the same commands returning the same results count as nothing); after a pass that followed a failure, no command at all was run. A dead round adds one round to the count (at most `DEAD_ROUND_CAP` = 4) and cannot end the run; past the cap it is tolerated, so a task with nothing left to run can still finish.
    * **Confirming round.** A pass right after a failed round has to be re-verified by one more round (`CONFIRM_ROUNDS` = 1) before it can end the run. It applies to an exit only, never to the deadlock floor: a run that keeps failing must not be able to push a deadlock out of reach.
    * **Repeats.** The same tool call returning the same result 3 times gets a `REPEATED CALL` notice appended to those very results (at 5 it forbids the call until something it depends on changed), and the same `approach` restated with no further requirement passing gets a `REPEATED ATTEMPT` note in the next prompt. The wording escalates with the streak and only ever asks for a *different* approach; no notice offers a way to stop.
-   * The notices are advice; the counts are enforced by the runner. The extra rounds never push the count past `HARD_CAP - 1`, so an exit always stays reachable. A model that ignores every notice and repeats itself still ends at the hard cap.
+   * The notices are advice; the counts are enforced by the runner. Dead-round and confirmation reserves can raise the terminal floor, while rolling checkpoints keep long-running tasks observable. A model that ignores every notice still reaches the immutable terminal cap.
 
 ### Cognitive Loop Control Flow
 
@@ -530,7 +575,7 @@ sequenceDiagram
     participant IPC as .agent/jinx_*.yaml
 
     Host->>CLI: /jinx "[task]"
-    CLI->>Runner: run(task, min_override, ipc_mode=file)
+    CLI->>Runner: run(task, min_override)
     Runner->>State: read_jinx() then _init_new_session(task)
     Runner->>IPC: write request (llm_generate) + run_state (rnd=1, depth=0)
     Runner-->>Host: stdout [JINX_WAITING], exit 0
@@ -559,7 +604,7 @@ sequenceDiagram
                             Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
                         else check_deadlock() or a deadlock claim made from the round floor on
                             Runner-->>Host: [JINX_DEADLOCK], cleanup, exit 0
-                        else rnd + 1 >= HARD_CAP (40)
+                        else rnd + 1 >= terminal_cap (default 120)
                             Runner-->>Host: cleanup, exit 2
                         else continue
                             Runner->>IPC: write next request (llm_generate)
@@ -614,7 +659,7 @@ state:
             relation: tests
   debt: []
   open: []
-  lessons:                    # optional — durable, cross-run; merged into .agent/lessons.yaml
+  lessons:                    # optional durable rules; default writes go to .agent/lessons/ (legacy path: JINX_SCOPED_LESSONS=0)
     - text: "verify the parse before writing a state block"
       kind: rule
       evidence: "an unquoted ':' silently discarded a whole round"
@@ -623,8 +668,11 @@ state:
 ```
 
 `lessons` is the only field here that is **not** stored in `JINX.yaml`. It is
-routed to the durable ledger described in §4a.1, because `_init_new_session`
-resets this block when a new task starts.
+routed to the lesson subsystem described in §4a.1. In the default scoped mode,
+new entries are stored under `.agent/lessons/`; the older
+`.agent/lessons.yaml` is still read for compatibility, but it is not silently
+migrated, renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to select the legacy
+single-ledger write path.
 
 ### Path Resolution
 
@@ -662,15 +710,15 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`jinx.py`** (Entrypoint Bootstrapper, located in `.agent/`):
   Serves as the execution entrypoint. It prepends `.agent/src` to `sys.path` so `import jinx` resolves without a global install, then delegates to the command line parser. Includes an automatic dependency bootstrapper that checks for and automatically installs version-bounded dependencies (`pydantic>=2.0.0`, `pyyaml>=6.0`) via `sys.executable -m pip` if missing, exiting `1` with a manual-install hint on failure. A call made through the editor's command starts with `--via /jinx` (the name JINX tells the editor to call it by, kept in `JINX_CMD`) and carries its words in one piece, on stdin (`--stdin`) or after `--args`: either options of JINX (`--session s7f3a`, `--peek`, or nothing at all, which goes on) or the message that starts a run, so that no shell quoting touches the message; such a call always exits `0`, and a code that is not `0` is printed as `[JINX_EXIT] <code>` instead (a command that fails is shown to the model as a failure, not as what JINX printed). `--peek`, `--export` and `--close` are answered here, before the self-patch preflight and before the runner is imported: `--peek` only reads, `--export` reads the round files and writes nothing but its own output (`.agent/export/`, or the folder of `--out`), and `--close` writes only the cards and the files of the sessions it closes.
 * **`cli.py`** (Argument Parser):
-  Parses inputs using `argparse`. Collects the positional task (joined into a single string) and the optional `--min` round override, file-based YAML IPC transport override, `--session <id>` selector, `--join <id>` and `--parent <id>` (§1.3) before passing them to the orchestrator. `--peek [<id>] [--diff] [--full]`, `--export [<id> ...] [--out DIR]` and `--close [<id> ...] [--force]` (§1.3) are answered without starting a run. A launch that JINX refuses (`[JINX_REFUSED]`) and a call that finds its session busy (`[JINX_BUSY]`) exit `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Every call advances its session under the step lock of that session. Logging is bound to `stderr` so the transport channel stays clean. A bare invocation with no task is treated as a resume and is only legal when a run state file exists (with sessions: when the runtime can tell which session is the caller's).
+  Parses positional task text and runtime options, including `--min`, `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--export`, `--close` and `--wait`. Administrative commands are routed before a cognitive-loop transition; skill-registry and knowledge-store commands are dispatched by the bootstrap entrypoint in `jinx.py`. There is one supported transport: file-based block-style YAML IPC, with per-session paths when sessions are enabled. A refused launch (`[JINX_REFUSED]`) or busy session (`[JINX_BUSY]`) exits `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Each call advances one session under its step lock. Logging uses `stderr`, leaving the IPC channel clean. A bare invocation is a resume and is legal only when a run-state file exists and the runtime can resolve the caller's session.
 * **`runner.py`** (Orchestrator):
-  Implements the state machine and both transports. Key responsibilities:
+  Implements the single file-based YAML IPC state machine. Key responsibilities:
   * `run_file_ipc` — the default single-step state machine: resume detection, stale-wait recovery, response dispatch, and round advancement.
   * `run` — enters the single file-based YAML IPC state machine.
   * `parse_state_block` — extracts the last valid block-style YAML state block from markdown fences. The language tag may be `yaml`, `yml`, or omitted; other format labels and flow-style mappings/sequences are rejected.
   * `check_exit` / `check_deadlock` / `_are_approaches_similar` — convergence and semantic-clustering logic.
-  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` — the adaptive round count (sizing ratchet, dead rounds, confirming round, deadlock gate, repeated-call memory), shared by both transports so their rules cannot drift apart.
-  * `Yaml` — isolated `SafeDumper` with a block-scalar-aware string presenter plus atomic temp-file writes; `HARD_CAP` (40) and `TOOL_DEPTH_CAP` (20) guard rails; signal handlers for IPC cleanup.
+  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` — the adaptive round count (sizing ratchet, dead rounds, confirming round, deadlock gate, repeated-call memory), owned by the same runner so protocol rules cannot drift apart.
+  * `Yaml` — isolated `SafeDumper` with a block-scalar-aware string presenter plus atomic temp-file writes; `HARD_CAP` first checkpoint (40), terminal cap (`FINAL_HARD_CAP`, default 120), and `TOOL_DEPTH_CAP` (20) guard rails; signal handlers for IPC cleanup.
 * **`state.py`** (Serialization Layer):
   Handles all file operations for the manifest `JINX.yaml`:
   * **Dynamic Path Resolution**: the three-tier `JINX_PATH` / dev-path / upward-walk lookup described in §3.
@@ -679,8 +727,8 @@ The JINX runtime is comprised of the following Python components located in `.ag
   * **Format Normalization**: `_normalize_score_entry` / `_normalize_state_update` convert the simplified `verdict`/`detail` shape and drop `None` values before validation.
 * **`tools.py`** (Tool Schema Registry):
   Returns the declarative tool schemas (`bash_exec`, `file_read` with optional `start_line`/`end_line`, `file_write`) shipped in every `llm_generate` request. It performs no I/O.
-* **`learning.py`** (Durable Cross-Run Lesson Ledger):
-  Makes learning outlive a run. `facts`/`debt`/`open` are per-run working memory and are deliberately truncated to keep per-round cost flat, so without this module the most expensive thing JINX learns is discarded between tasks. The ledger lives in a **separate file**, `.agent/lessons.yaml`, precisely because `_init_new_session` wipes the state block on a new task. Key responsibilities:
+* **`learning.py`** (Legacy Single-File Lesson Ledger and Compatibility Backend):
+  Implements the legacy single-file lesson ledger and its compatibility helpers. `facts`/`debt`/`open` are per-run working memory and are deliberately bounded, while durable lessons survive task boundaries. In the default `JINX_SCOPED_LESSONS=1` mode, the `memory.py` facade delegates new writes and outcome feedback to `scoped_learning.py`; existing `.agent/lessons.yaml` entries remain a compatibility source for prompt rendering. Setting `JINX_SCOPED_LESSONS=0` selects this module's original single-ledger write path (`JINX_LESSONS_PATH`). Key responsibilities:
   * `add_lessons` — additive and deduplicating: a re-stated rule increments a `seen` counter instead of appending a copy, so a model that restates its rules every round cannot grow the file. Bounded by `JINX_LESSONS_CAP`.
   * `render_lessons` — injects a bounded `LEARNED RULES` block. Bounded by **both** a count (`JINX_LESSONS_INJECT_LIMIT`) and a character budget (`JINX_LESSONS_BUDGET_CHARS`), because characters are what actually cost tokens. Returns the keys of the lessons shown, which is what makes credit assignment possible.
   * `record_outcome` — each round credits or blames the lessons it was actually shown, by whether that round passed. A rule that keeps failing sinks and stops being injected, so the store self-prunes instead of growing. Without this the ledger would be a write-only log.
@@ -708,6 +756,20 @@ The JINX runtime is comprised of the following Python components located in `.ag
   Turns the captured tail of a failed check into evidence grouped by cause instead of dozens of near-identical lines: `parse_failures` reads pytest-style `FAILED` / `ERROR` lines and the closing counts, `canonical_reason` masks what changes from run to run (long numbers, hex ids, durations, paths) so that one cause is not split into several, and `render_digest` / `evidence_from_check` print one line per distinct cause. It renders the notice that follows a reverted self-patch (`_render_check_failures` in `runner.py`). Pure functions: it reformats output that already exists and decides nothing.
 * **`reasoning.py`** (Reasoning Notes from the Score History):
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `check_deadlock` remain the only code that ends a run.
+* **`yamlutil.py`** (Protocol YAML Boundary):
+  Central strict loader for new protocol documents. It rejects duplicate mapping keys and non-empty flow-style collections, while explicitly selected legacy readers can opt into compatibility parsing. Empty `{}` and `[]` remain valid YAML values. New structured writes and IPC documents are block-style YAML.
+* **`skill_registry.py`** (Project Skill Readiness Gate):
+  Discovers skills in the project `.agents/skills/` and `.claude/skills/` roots, maintains `.agent/skills.yaml`, grants exclusive preparation leases, and validates completion evidence against the actual skill tree. Readiness is bound to a SHA-256 content fingerprint; editing a prepared skill invalidates that readiness. The trusted `skill-preparer` is the bootstrap exception.
+* **`knowledge.py`** (Shared Project Knowledge):
+  Maintains the project-wide `.agent/knowledge/store.yaml` record graph. It validates typed assertions, provenance, confidence, lifecycle states and relations; performs bounded BM25-style search and graph expansion; and applies versioned mutations under a file lock with atomic persistence.
+* **`memory.py` / `scoped_learning.py`** (Scoped Durable Lessons):
+  Route lesson writes and outcome feedback to session-, project- and core-level YAML files, rank them for the current task, and promote repeatable rules after independent sessions. The legacy `lessons.yaml` remains a compatibility input; `JINX_SCOPED_LESSONS=0` selects the original single-ledger path.
+* **`split.py`** (Validated Task DAG and Worker Queue):
+  Validates `protocol.split` plans, dependency acyclicity, acceptance criteria and exclusive project-relative file ownership. Workers claim ready tasks atomically; queue state, not host prose, is authoritative for completion and bounded retry decisions.
+* **`barrier.py`** (Non-blocking Helper Handoff):
+  When a session finishes while another live session is still working, it can create a helper session and print a `[JINX_TEAM]` line with the exact command the host must execute. This is a best-effort handoff, not a blocking barrier.
+* **`wait.py`** (Mailbox Await and Reminder CLI):
+  Implements `--wait` / `--await-reply`, message filtering, timeout and polling, optional acknowledgement, bounded reminders and terminal handling for recipients that have finished.
 * **`prompts.py`** (Prompt Templates):
   Holds `SYSTEM_PROMPT` (sent with every request, so kept short: the loop, the state contract and the SKILLS rule — readiness is controlled by `.agent/skills.yaml` and the trusted `skill-preparer`; task-domain skills are created with `skill-creator` only when a reusable procedure is missing), `FIRST_ROUND_BRIEF` (the setup steps, appended to round 1 only), `REASONING_PROTOCOL` (the failure-analysis steps, delivered after a failed round instead of in the system prompt), the `MISSING_STATE_WARNING` injected when a round omits its state block, the `TOOL_DEPTH_CRITICAL_MSG` recovery directive, and `construct_round_prompt()`.
 
@@ -719,8 +781,12 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(auto)* | both | Explicit path to `JINX.yaml` |
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | Seconds before an unanswered run is considered stale |
-| `JINX_HISTORY_WINDOW` | `6` | both | Messages shipped in each `llm_generate` request |
-| `JINX_HISTORY_PERSIST_WINDOW` | `8` | both | Messages retained in `jinx_run_state.yaml` |
+| `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | Default `--wait` timeout in seconds; `0` waits indefinitely unless overridden on the command line |
+| `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | Default interval in seconds between `--wait` mailbox checks; `--poll` / `--interval` overrides it |
+| `JINX_HISTORY_WINDOW` | `10` | both | Messages shipped in each `llm_generate` request |
+| `JINX_HISTORY_PERSIST_WINDOW` | `16` | both | Messages retained in `jinx_run_state.yaml` |
+| `JINX_FINAL_HARD_CAP` | `120` | both | Base terminal round cap; `HARD_CAP=40` remains the first rolling checkpoint, and minimum-round/recovery reserves may raise the terminal cap |
+| `JINX_HISTORY_TOOL_INPUT_CHARS` | `1500` | both | Character bound for retained tool inputs in recent history |
 | `JINX_LADDER_CAP` | `12` | both | Sent skill-rung cap before the ladder stop is reached |
 | `JINX_TEXT_ITEM_CHARS` | `400` | both | Max characters per `facts`, `debt`, or `open` item |
 | `JINX_SKILL_CHARS` | `200` | both | Max characters per sent `skill` line |
@@ -743,15 +809,16 @@ The JINX runtime is comprised of the following Python components located in `.ag
 
 JINX can improve itself, but "self-improvement" covers two very different things with very different risk profiles. Conflating them is the main design mistake available here, so they are kept separate.
 
-### 4a.1 Durable Lessons — always safe, and the higher-value half
+### 4a.1 Durable Lessons — bounded, scoped behavioural memory
 
-Everything JINX already learned (`prior_failure`, `approach_graph`, `facts`/`debt`/`open`) is **per-run** and deliberately truncated to hold per-round cost flat — `facts` at 60 entries, `prior_failure` to the last 5 rounds. So the most expensive thing it learns is thrown away between tasks, and every new task starts from zero.
+The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** and deliberately bounded to keep per-round cost predictable — `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds. Those fields are reset for a new task; they are not the project's persistent memory. Scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.
 
 The `lessons` field in the state block fixes that. Lessons are:
 
 * **Additive.** Unlike `facts`/`debt`/`open`, which are *replaced* by whatever the model sends each round, lessons are merged. Send only new ones.
-* **Durable.** They are written to `.agent/lessons.yaml`, a separate file, because starting a new task calls `_init_new_session`, which resets the state block. Wiping lessons there would make the store decay at exactly the rate of the state it is meant to outlast.
-* **Credit-assigned.** Each round, the lessons that were actually injected are credited or blamed according to whether that round passed. Proven rules float up; rules that keep failing stop being shown. This is what makes it learning rather than a log, and it is also what keeps the store bounded.
+* **Durable and scoped.** In the default mode (`JINX_SCOPED_LESSONS=1`), new entries are written to `.agent/lessons/sessions/<sid>.yaml`; cross-session promotions are stored in `.agent/lessons/project.yaml` and `.agent/lessons/core.yaml`, with bounded shard files under `.agent/lessons/index/`. The session, project and core layers have independent caps. The legacy `.agent/lessons.yaml` remains a compatibility source in prompt rendering; it is not silently renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to use the legacy single-ledger implementation.
+* **Promoted by independent use.** A session lesson is indexed by the sessions that produced it. By default it is promoted to the project layer after being observed in 3 distinct sessions and to the core layer after 10 distinct sessions. These thresholds are configurable; promotion is not based merely on repeating a phrase in one session.
+* **Relevant and credit-assigned.** The injector ranks entries against the current task, prefers the more specific session/project/core scope, and enforces both an item limit and a character budget. Lessons actually injected are credited or blamed according to the round outcome. Rules with negative evidence stop being injected rather than being presented as reliable guidance.
 
 Because they survive into later tasks, a lesson must be a general, reusable imperative rather than a note about the current task:
 
@@ -764,7 +831,7 @@ lessons:
 
 `kind` is optional and inferred from the wording when absent. `evidence` is optional.
 
-To reset what JINX believes it has learned, delete `.agent/lessons.yaml`.
+For a full reset, first back up the data, then remove the `.agent/lessons/` scoped store (including `sessions/`, `project.yaml`, `core.yaml` and `index/`) and the legacy `.agent/lessons.yaml` / `.agent/lessons.archive.yaml` files. Removing only the legacy file does not clear scoped lessons.
 
 ### 4a.2 Gated Self-Patching — powerful, and verified
 
@@ -790,10 +857,60 @@ Set `JINX_ALLOW_PROTECTED_EDITS=1` to permit protected edits. That is a delibera
 | `JINX_SELF_PATCH_TIMEOUT` | `600` | both | Seconds allowed for each verification step (compile, import) before it counts as a failure |
 | `JINX_SELF_PATCH_BASELINE` | `.agent/.selfpatch_baseline` | both | Where the throwaway pre-edit source copy lives |
 | `JINX_ALLOW_PROTECTED_EDITS` | `0` | both | `1` permits edits to protected brake logic. Human override only |
-| `JINX_LESSONS_CAP` | `40` | both | Max stored lessons; oldest evicted first |
+| `JINX_LESSONS_CAP` | `40` | both | Legacy single-ledger storage cap; scoped mode uses the per-scope `JINX_SCOPED_*_CAP` limits |
 | `JINX_LESSONS_INJECT_LIMIT` | `12` | both | Max lessons injected into a round prompt |
 | `JINX_LESSONS_BUDGET_CHARS` | `1200` | both | Character budget for the injected block |
-| `JINX_LESSONS_PATH` | `.agent/lessons.yaml` | both | Location of the durable lesson ledger |
+| `JINX_LESSONS_PATH` | `.agent/lessons.yaml` | both | Legacy single-ledger path; used for writes only when `JINX_SCOPED_LESSONS=0` and read as a compatibility source in scoped mode |
+| `JINX_SCOPED_LESSONS` | `1` | both | `0` selects the legacy single-ledger lesson path; default uses session/project/core stores |
+| `JINX_SCOPED_LESSONS_DIR` | `.agent/lessons` | both | Root directory for scoped lesson files and index shards |
+| `JINX_SCOPED_INDEX_SHARDS` / `JINX_SCOPED_INDEX_ENTRY_CAP` | `256` / `128` | both | Number of lesson-index shards and maximum entries retained in each shard |
+| `JINX_SCOPED_SESSION_CAP` / `JINX_SCOPED_PROJECT_CAP` / `JINX_SCOPED_CORE_CAP` | `60` / `80` / `80` | both | Maximum entries retained at each lesson scope |
+| `JINX_SCOPED_PROJECT_AFTER` / `JINX_SCOPED_CORE_AFTER` | `3` / `10` | both | Distinct sessions required before promotion to project/core scope |
+| `JINX_SCOPED_INJECT_LIMIT` | inherits `JINX_LESSONS_INJECT_LIMIT` (`12`) | both | Maximum scoped lessons injected per prompt |
+| `JINX_SCOPED_BUDGET_CHARS` | inherits `JINX_LESSONS_BUDGET_CHARS` (`1200`) | both | Character budget for the scoped lesson block |
+| `JINX_KNOWLEDGE` | `1` | both | Set to `0`, `false`, `no` or `off` to disable the shared knowledge layer |
+| `JINX_KNOWLEDGE_PATH` | `.agent/knowledge/store.yaml` | both | Path to the project-wide YAML knowledge store |
+| `JINX_KNOWLEDGE_PROJECT` | project directory name | both | Default project context assigned to new knowledge records when an operation does not specify one |
+| `JINX_KNOWLEDGE_CAP` / `JINX_KNOWLEDGE_HISTORY_CAP` | `5000` / `500` | both | Maximum stored records and audit-history events |
+| `JINX_KNOWLEDGE_RELATIONS_CAP` / `JINX_KNOWLEDGE_TAGS_CAP` | `64` / `24` | both | Maximum relations and tags retained per record |
+| `JINX_KNOWLEDGE_INJECT_LIMIT` / `JINX_KNOWLEDGE_BUDGET_CHARS` | `8` / `1800` | both | Maximum knowledge records and characters injected into a round |
+| `JINX_KNOWLEDGE_SEARCH_LIMIT` / `JINX_KNOWLEDGE_GRAPH_DEPTH` | `10` / `2` | both | Default search result count and maximum relation-expansion depth |
+| `JINX_KNOWLEDGE_LINE_CHARS` | `320` | both | Maximum rendered characters per knowledge record line |
+
+## 4b. Shared Project Knowledge Store
+
+The knowledge store is a third, independent memory layer. It is not a replacement for the current task's `JINX.yaml` state and it is not the behavioural playbook maintained by the lessons subsystem. Its default path is `.agent/knowledge/store.yaml`; it is shared by all sessions in the project and remains outside per-session IPC directories.
+
+A record describes a typed assertion or project artifact. The compact form is `subject` + `relation` + `object`; `body` carries detail that does not fit a concise triple. `context` can scope a record to a `project`, `component` or other named context. `provenance` records the source and supporting evidence. `state` records trust and lifecycle information: `status`, `confidence`, `confirmations`, validators and whether the record has become stale. Canonical record types include `technical_fact`, `decision`, `hypothesis`, `pattern`, `research`, `project_map`, `incident`, `preference`, `agent_experience` and `note`.
+
+```yaml
+knowledge:
+  - op: upsert
+    type: technical_fact
+    subject: "JINX IPC"
+    relation: "serializes"
+    object: "new protocol documents as block-style YAML"
+    context:
+      project: "agent"
+      component: "ipc"
+    tags:
+      - serialization
+      - yaml
+    provenance:
+      source: "runtime implementation"
+      evidence: "The strict loader rejects duplicate mapping keys and non-empty flow collections."
+    state:
+      status: active
+      confidence: 0.9
+```
+
+Records are not anonymous snippets. Their lifecycle status is one of `active`, `disputed`, `superseded`, `retracted` or `archived`; status and confidence affect retrieval, and an update does not silently erase the record's history. `upsert` adds or merges a record, `confirm` raises confidence and records a validator, `link` adds a graph edge, `revise` creates a successor while retaining the prior version, `supersede` marks the old record as superseded, `retract` records that a claim should no longer be trusted, `resolve` resolves a known conflict, and `archive` removes a record from normal active retrieval without deleting its audit history. Supported graph predicates include `confirms`, `contradicts`, `derived_from`, `depends_on`, `used_in`, `supersedes`, `refines` and `related_to`. When a record is revised, retracted or superseded, dependent records may be marked stale so they are rechecked rather than treated as current facts.
+
+Search uses field-weighted BM25-style lexical ranking and can expand the result set through relevant graph relations. Query filters can narrow by project, component, type, status and tag. The prompt injector is deliberately bounded: by default at most **8 records** and **1,800 characters** are rendered for a round. This is a retrieval aid, not a substitute for checking the source code, tests or primary evidence. A `disputed` or stale record must not be presented as an established fact.
+
+All changes are validated and written under a cross-process file lock using an atomic replacement. Invalid operations are reported individually; a corrupt or unreadable existing store is not silently treated as an empty database and overwritten. The store is YAML-only for normal reads and writes. The environment variable `JINX_KNOWLEDGE=0` disables the layer; `JINX_KNOWLEDGE_PATH` changes its location. The remaining `JINX_KNOWLEDGE_*` controls and their defaults are listed in the environment table above.
+
+Use the knowledge store for durable, sourced project information and decisions that should be discoverable across tasks. Use scoped lessons for reusable agent behaviour, and keep transient hypotheses, open questions and round evidence in the current `JINX.yaml` state. Keeping these responsibilities separate prevents a project fact from being mistaken for a behavioural rule and prevents temporary task state from becoming permanent institutional knowledge.
 
 ---
 
@@ -915,9 +1032,10 @@ def run_tool(name: str, params: Dict[str, Any]) -> str:
 
 def dispatch(request: Dict[str, Any], run: Run) -> None:
     """Write the response JINX is blocked on."""
-    if request.get("type") == "llm_generate":
+    request_type = request.get("type")
+    if request_type == "llm_generate":
         response = call_llm(request, run)
-    else:  # type == "tool_calls"
+    elif request_type == "tool_calls":
         # Replay memoized results instead of repeating the side effect. A call id
         # alone is not enough: the cache carries what the call actually produced.
         cache = request.get("tool_result_cache") or {}
@@ -936,6 +1054,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
                 "content": run_tool(call["name"], call.get("params") or {}),
             })
         response = {"results": done}
+    elif request_type == "team":
+        raise RuntimeError(
+            "This example is a single-session host. A split-capable host must "
+            "start/resume the workers named by the team request, drive each "
+            "child through its own JINX requests until exit, then write a "
+            "team response (optionally {summary: ...})."
+        )
+    else:
+        raise RuntimeError(f"Unsupported JINX request type: {request_type!r}")
     run.response.write_text(yaml.safe_dump(response, sort_keys=False), encoding="utf-8")
 
 
@@ -951,7 +1078,7 @@ def fail(result: subprocess.CompletedProcess) -> int:
 def execute_jinx(task_description: str) -> int:
     result = spawn(task_description)
     if result.returncode != 0:
-        return fail(result)  # 1 = awaiting editor, launch failed or session closed, 2 = HARD_CAP exhausted, 3 = launch refused or session busy
+        return fail(result)  # 1 = awaiting editor, launch failed or session closed, 2 = terminal round cap reached, 3 = launch refused or session busy
     run = Run(result)
 
     while run.request.exists():
@@ -982,8 +1109,14 @@ if __name__ == "__main__":
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:` list of `text` / `tool_use` blocks |
 | `tool_calls` | `calls[]` with `id`, `name`, `params` | `results[]` with `tool_use_id`, `content`, and optional execution metadata (`executed`, `blocked`, `synthetic`, `status`) |
+| `team` | `parent`, `workers`, `worker_command`, `resume_sessions`, `plan`, `status`, `instructions` | A host acknowledgement; optional `summary` text is appended to the parent context |
 
-Both request types carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. Hosts replaying a cached result must copy `executed: false` from `tool_execution_cache` into that result; otherwise a synthetic refusal could be mistaken for an executed command.
+The two execution request types, `llm_generate` and `tool_calls`, carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced; the control-plane `team` request does not. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. Hosts replaying a cached result must copy `executed: false` from `tool_execution_cache` into that result; otherwise a synthetic refusal could be mistaken for an executed command.
+
+`team` is a distinct control-plane request, not another spelling of `tool_calls`. It is emitted only when a parent session has an active validated split plan (or is resuming a team wave). A split-capable host must start the requested number of workers using `worker_command`, resume every session in `resume_sessions`, and drive each child through its own `llm_generate` / `tool_calls` requests until the child exits. It then writes a response for the parent; `summary` is optional and is informational only. The durable split queue is authoritative: host prose must never mark a task completed, failed or blocked. The next parent transition reads the queue and schedules the next dependency wave. A host that does not implement team orchestration must reject `type: team` explicitly rather than falling through to its tool dispatcher.
+
+A separate `[JINX_TEAM] helper=<sid> host=<sid> command="..."` marker can appear when a session finishes while another live session still needs help. This best-effort helper handoff is not a `type: team` split-plan request; the host must execute the printed command to drive the helper. Creating a helper session without driving its resume command does not perform any work.
+
 
 This is what makes `processed_tool_use_ids` sufficient. The id list alone tells the host *that* a call already ran but not *what it returned*, so the only safe response was to skip the call and drop its output — losing the result the model needed. With the cache the host can replay the exact stored content under the same `tool_use_id` and the side effect is not repeated. Hosts should therefore check `tool_result_cache` first and fall back to `processed_tool_use_ids` only if a cache is unavailable, since a call may legitimately be re-requested later with a different parameter set.
 
@@ -1012,8 +1145,8 @@ During execution, the developer does not need to actively manage the loop. Progr
 JINX halts execution automatically when protocol limits are hit, requesting human oversight.
 * **Deadlock Triggering**:
   If the same requirement fails across 3 semantically distinct strategy clusters (from the round floor on), or the model claims a blocker only the user can remove (also only from the round floor on; an earlier claim is refused and the loop goes on), `deadlock` is forced to `true` in the manifest, `[JINX_DEADLOCK]` is printed, IPC files are removed, and the process exits `0` (the loop terminated deliberately, not by error — inspect the manifest to distinguish it from a successful `[JINX_COMPLETE]`).
-* **Hard Cap Triggering**:
-  After 40 rounds the process exits `2` without cleanup markers being relied upon; IPC files are still removed.
+* **Terminal Cap Triggering**:
+  Round 40 is only the first rolling checkpoint. The default terminal cap is 120; `JINX_FINAL_HARD_CAP` configures the base terminal cap, and the runner preserves extra room for the minimum-round floor, dead-round recovery and pass confirmation. Only reaching that terminal cap exits `2`; IPC files are removed.
 * **Manual Correction Workflow**:
   1. Inspect `.agent/JINX.yaml` to identify the failing requirement and the approach history.
   2. Resolve the blocking issue in the code, or correct the environment (database seeds, fixtures, tool availability).
