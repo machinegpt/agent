@@ -33,7 +33,7 @@ You need Python 3.10+, git and an editor: [Claude Code](https://claude.com/produ
 | :--- | :--- |
 | `.agent/` | the runtime (`jinx.py` and `src/jinx/`) and the text of the JINX license (`LICENSE.md` and its translations); JINX's run state, round files and lessons appear here as it works |
 | `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | the JINX rules, one instruction file per editor (Claude Code reads `CLAUDE.md`; Codex CLI, OpenCode, Grok Build and Kimi Code CLI read `AGENTS.md`; Gemini CLI reads `GEMINI.md`), between `<!-- JINX:BEGIN … -->` and `<!-- JINX:END -->`; the text around them stays yours |
-| `.claude/skills/`, `.agents/skills/` | the command `/jinx` (a `jinx/` skill) and every other skill shipped with JINX — `find-skills/` and `skill-creator/` — in both folders. Claude Code reads the first folder; Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI read the second |
+| `.claude/skills/`, `.agents/skills/` | the command `/jinx` (a `jinx/` skill) and every other skill shipped with JINX — `find-skills/`, `skill-creator/` and the trusted bootstrap `skill-preparer/` — in both folders. Claude Code reads the first folder; Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI read the second |
 | `.gitignore` | the lines that keep the run state out of git, between `# >>> JINX >>>` and `# <<< JINX <<<` |
 
 **What `/jinx` is.** It is the editor's own command, and the editor calls it, not you. It takes your message as it was written and gives back what JINX printed. In Claude Code the skill runs the runtime itself: the model writes no shell command, and your message needs no quoting (quotes, `$`, backticks and any language arrive as they are). Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI cannot run a command for a skill, so their copy of it tells the model which command to run (and how to quote your message for bash or PowerShell).
@@ -57,12 +57,7 @@ You need Python 3.10+, git and an editor: [Claude Code](https://claude.com/produ
 
 JINX is an agent runtime designed to run inside a host environment (such as an IDE, command-line editor, or corporate orchestrator). The JINX runtime operates without independent network access or direct external service integrations; all external model invocation, file manipulation, and console execution requests are delegated to the host editor.
 
-The runtime exposes **two IPC transports**, selected with the `--ipc` flag:
-
-| Transport | Flag | Status | Mechanism |
-| :--- | :--- | :--- | :--- |
-| **File-based state machine** | `--ipc file` *(default)* | Primary | YAML request/response/run-state files inside `.agent/` |
-| **Duplex stream JSON-RPC** | `--ipc rpc` | Legacy / embedded hosts | Line-delimited JSON over `stdout` / `stdin` |
+The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invocation performs one state-machine transition and exchanges block-style YAML request, response, and run-state files inside `.agent/`.
 
 ### 1.1 File-Based IPC (default)
 
@@ -240,67 +235,21 @@ If `jinx_run_state.yaml` exists but `jinx_response.yaml` does not, the host fail
 
 `SIGINT`, `SIGTERM`, and `SIGHUP` are trapped at import time; the handler removes all three IPC files and terminates via `os._exit(1)`. Normal exits call `clean_up_ipc_files()` on every success, deadlock, and hard-cap path, so a stale run state can never block the next session.
 
-### 1.2 Duplex Stream JSON-RPC (`--ipc rpc`)
+### 1.2 YAML-Only Runtime
 
-The legacy transport is preserved for hosts that prefer a single long-lived child process with piped streams. JINX prints one line-delimited JSON object per request and reads one line-delimited JSON object back.
+Only the file-based transport is supported. The host reads `.agent/jinx_request.yaml`, performs the requested operation, and writes `.agent/jinx_response.yaml`; JINX persists its continuation state in `.agent/jinx_run_state.yaml`. With sessions enabled, each session has its own copies under `.agent/ipc/sessions/<sid>/`. All structured data uses block-style YAML. There is no alternate stream protocol.
 
-#### `llm_generate`
-* **Emitted to `stdout`**:
-```json
-{
-  "jinx_command": "llm_generate",
-  "params": {
-    "system": "System instructions defining the cognitive boundaries.",
-    "messages": [{"role": "user", "content": "Round-specific context."}],
-    "tools": [{"name": "bash_exec", "input_schema": {"type": "object"}}]
-  }
-}
-```
-* **Expected response on `stdin`**:
-```json
-{
-  "content": [
-    {"type": "text", "text": "Analyzing codebase structure."},
-    {"type": "tool_use", "id": "call_123", "name": "bash_exec", "input": {"script": "pytest tests/test_state.py"}}
-  ]
-}
-```
+#### Skill preparation and readiness
 
-#### `bash_exec`
-* **Emitted to `stdout`**:
-```json
-{"jinx_command": "bash_exec", "tool_use_id": "call_123", "params": {"script": "pytest tests/test_state.py"}}
-```
-* **Expected response on `stdin`**:
-```json
-{"output": "=== 1 passed in 0.05s ==="}
-```
+Every project task skill, except the trusted bootstrap `skill-preparer`, must pass a shared preparation cycle before use. The `/jinx` editor command is a launch entrypoint, not a task skill, and is outside this registry. The runtime discovers project skills under `.agents/skills/` and `.claude/skills/`, stores their lifecycle in `.agent/skills.yaml`, and makes the same registry visible to every session. Skills installed only in a user's global editor directory must be copied into one of these project folders before JINX can manage them. New, user-provided, downloaded or modified skills start as `needs_preparation`; the presence of `SKILL.md` alone never authorizes use. An agent must claim a skill before reading or editing its contents. JINX gates `file_read` and `file_write`, and screens explicit shell access/download commands for skill paths.
 
-#### `file_read` / `file_write`
-* **Emitted to `stdout` (read)**:
-```json
-{"jinx_command": "file_read", "tool_use_id": "call_124", "params": {"path": "src/core.py", "start_line": 1, "end_line": 80}}
-```
-* **Expected response on `stdin` (read)**:
-```json
-{"content": "def run():\n    pass", "sliced": false}
-```
-* **Emitted to `stdout` (write)**:
-```json
-{"jinx_command": "file_write", "tool_use_id": "call_125", "params": {"path": "src/core.py", "content": "def run():\n    return True"}}
-```
-* **Expected response on `stdin` (write)**:
-```json
-{"output": "Success"}
-```
+Before using a skill, an agent runs `python .agent/jinx.py --skills status`. Preparation requires an exclusive lease from `python .agent/jinx.py --skills claim <name> --agent <session-id>`, a full audit and JINX adaptation with `skill-preparer`, and a YAML evidence report submitted through `--skills complete`. The report lists every inspected file and the runtime compares that inventory with the actual tree before independently validating frontmatter, local links, Python/YAML files and tree limits. It then records a SHA-256 fingerprint that includes file contents and permission bits. Any subsequent content or permission change automatically revokes readiness. The registry is runtime-owned; direct edits to `.agent/skills.yaml` and edits to skill files without an active lease are refused. Other agents can see who holds an unfinished preparation and must not use or edit that skill.
 
-A response is treated as an error when it carries an `error` key or a `status` string containing `error`. The optional `sliced` / `is_sliced` boolean tells JINX that the host already applied the `start_line` / `end_line` window; when it is absent or false, JINX slices the payload itself.
-
-Tool responses may also carry execution metadata: `executed: false`, `blocked: true`, `synthetic: true`, or a `status` of `blocked`, `refused`, or `denied` means the host did not dispatch the command. Keep that metadata separate from `output` / `content`: JINX still passes the refusal text to the model, but does not count it as a command or verification. Do not infer this from an output prefix, because a real command may print the same text. For backward compatibility, a response without these fields is treated as an executed command; hosts should therefore set `executed: false` whenever they synthesize a refusal without running the requested tool. A command that actually ran and returned an error is still an executed command. Reads are served by a single background stdin reader thread feeding a shared queue, so timeouts never desynchronize the stream.
+`skill-preparer` is the sole trusted bootstrap exception; it exists so every other skill can be prepared before activation.
 
 ### 1.3 Several Sessions in One Project
 
-Several editors can drive JINX in the same project at the same time (two Claude Code windows, or an orchestrator that starts one editor per task). Without coordination they would share one request file, one response file and one `JINX.yaml`, and the second editor would destroy the first one's run. With sessions (the default for `--ipc file`) every run gets a directory of its own and the sessions coordinate through plain files: **no database, no daemon, no network; only `.yaml` files and `.mbox` mail files**, written atomically, built on the standard library, PyYAML and Pydantic (the round files are made with `git`, which the project uses anyway). The editors run on one computer, so the files live in one directory tree and a rename or a hard link is nearly all the synchronisation that is needed (the exceptions are listed under *Synchronisation* below).
+Several editors can drive JINX in the same project at the same time (two Claude Code windows, or an orchestrator that starts one editor per task). Without coordination they would share one request file, one response file and one `JINX.yaml`, and the second editor would destroy the first one's run. With sessions (the default for file-based YAML IPC) every run gets a directory of its own and the sessions coordinate through plain files: **no database, no daemon, no network; only `.yaml` files and `.mbox` mail files**, written atomically, built on the standard library, PyYAML and Pydantic (the round files are made with `git`, which the project uses anyway). The editors run on one computer, so the files live in one directory tree and a rename or a hard link is nearly all the synchronisation that is needed (the exceptions are listed under *Synchronisation* below).
 
 | Path under `.agent/ipc/` | Purpose |
 | :--- | :--- |
@@ -416,7 +365,7 @@ A session whose run ends on its own terms (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]` 
 **Known limits.**
 * A shell command is *noticed*, not *blocked*: leases protect `file_write`, not `bash_exec`. Two shell commands (or a shell command and a `file_write`) that rewrite one file at the same moment can lose an update: the later write wins, as it would without JINX. The overlap is reported (a conflict note, `shell_unattributed` in the round files), but JINX cannot give the lost text back.
 * Fencing detects, it does not prevent: the editor performs the write, so a write that began before a lease lapsed can still land after the next holder took the path (see *Write leases*).
-* The JSON-RPC transport (`--ipc rpc`) does not use sessions at all (one process, one run, as before); `JINX_SESSIONS` has no effect on it, and nothing under *Runs inside runs* applies to it.
+* All runs use the same file-based YAML transport and session lifecycle.
 * Sub-agents of one editor process cannot be told apart by the runtime (they share the process and its environment), so each of them keeps using its own `--session <id>`. A model that ignores the printed `resume=` command and calls bare from such a process is refused when two of those sessions are unfinished; with only one of them it would get that one.
 * A session that was abandoned (its editor gave up) stays "unfinished" until it is archived, and keeps the editor that started it from being recognised bare; its id still works. `--close <sid> --force` ends it at once; a run that was started inside another one is closed with its parent, or as `lost` when nobody has driven it for long (*Runs inside runs*).
 * A run inside a run is linked to its parent only when it is told (`--parent`, `JINX_PARENT`) or when the parent's pending batch shows both a JINX launch and the words of the task. A launch that a script assembles while it runs, from a variable or a file, shows neither, so it is an ordinary session: it counts against the limit of open sessions in the project and `--close` ends it, but it is not closed with the run that caused it, and the depth and loop checks do not see it. The words of the task are looked for in the whole script, not only in the arguments of the launch (so a task that the script keeps in a variable of its own is found), and the price is that a script that holds the same words next to the launch of another task can be taken for the parent of that launch when it is the only candidate. A script that starts JINX for its own purposes should pass `JINX_PARENT`; it is used before any guess.
@@ -487,7 +436,7 @@ flowchart LR
    * **Hard Cap**: the execution loop is strictly capped at 40 rounds (`HARD_CAP`); the process then exits with status `2` to prevent unbounded token consumption.
    * **Tool Depth Cap**: a single round may chain at most 20 tool calls (`TOOL_DEPTH_CAP`). On breach JINX injects a recovery instruction and issues one final `llm_generate` with `tools: []`, forcing a state block instead of a truncation.
 
-   `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **10**) or the `--min` CLI override, and is re-resolved after every round in both transports (the JSON-RPC loop included), so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. The same section carries one more thing that the model sizes, the room for the runs inside this one (`protocol.scope`, §1.3 *Runs inside runs*); it is read after the same validation, and there is no environment variable for it.
+   `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **10**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. The same section carries one more thing that the model sizes, the room for the runs inside this one (`protocol.scope`, §1.3 *Runs inside runs*); it is read after the same validation, and there is no environment variable for it.
 
    **Adaptive round count.** How many rounds the loop requires is recomputed after every round, from the model's own sizing and from what the runner itself observed, and it **only ever goes up**: a model that is tired or hurried has no way to make the loop shorter, which is the one direction in which laziness pays. The label of every round prompt (`ROUND n (at least m rounds ...)`) shows the count in force.
    * **Sizing.** The model sizes the loop with `protocol.loop.min`. Until it does, the default (**10**) applies. The first value it sends in round 1 or 2 is taken as sent (a one-line question does not need ten rounds); afterwards a value can only raise the count, and a first value sent later than round 2 cannot go below the configured or default count. Values are clamped to `[2, HARD_CAP - 1]`. `--min N` pins the sizing to exactly `N`; the rules below still apply on top of it.
@@ -508,7 +457,7 @@ flowchart TD
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
     A["LLM Response Text"]:::start --> B["parse_state_block()"]:::process
-    B --> C{"Scan fenced json/yaml/yml blocks<br/>(last match first)"}:::decision
+    B --> C{"Scan fenced yaml/yml blocks<br/>(last match first)"}:::decision
     C -->|"Candidate is a dict"| D{"Has a 'state:' mapping<br/>OR a strong marker key?<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
     D -->|"Yes"| E["Return parsed dict (update)"]:::process
     D -->|"No"| C
@@ -675,12 +624,12 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`jinx.py`** (Entrypoint Bootstrapper, located in `.agent/`):
   Serves as the execution entrypoint. It prepends `.agent/src` to `sys.path` so `import jinx` resolves without a global install, then delegates to the command line parser. Includes an automatic dependency bootstrapper that checks for and automatically installs version-bounded dependencies (`pydantic>=2.0.0`, `pyyaml>=6.0`) via `sys.executable -m pip` if missing, exiting `1` with a manual-install hint on failure. A call made through the editor's command starts with `--via /jinx` (the name JINX tells the editor to call it by, kept in `JINX_CMD`) and carries its words in one piece, on stdin (`--stdin`) or after `--args`: either options of JINX (`--session s7f3a`, `--peek`, or nothing at all, which goes on) or the message that starts a run, so that no shell quoting touches the message; such a call always exits `0`, and a code that is not `0` is printed as `[JINX_EXIT] <code>` instead (a command that fails is shown to the model as a failure, not as what JINX printed). `--peek`, `--export` and `--close` are answered here, before the self-patch preflight and before the runner is imported: `--peek` only reads, `--export` reads the round files and writes nothing but its own output (`.agent/export/`, or the folder of `--out`), and `--close` writes only the cards and the files of the sessions it closes.
 * **`cli.py`** (Argument Parser):
-  Parses inputs using `argparse`. Collects the positional task (joined into a single string) and the optional `--min` round override, `--ipc {file,rpc}` transport override, `--session <id>` selector, `--join <id>` and `--parent <id>` (§1.3) before passing them to the orchestrator. `--peek [<id>] [--diff] [--full]`, `--export [<id> ...] [--out DIR]` and `--close [<id> ...] [--force]` (§1.3) are answered without starting a run. A launch that JINX refuses (`[JINX_REFUSED]`) and a call that finds its session busy (`[JINX_BUSY]`) exit `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Every call advances its session under the step lock of that session. Logging is bound to `stderr` so the transport channel stays clean. A bare invocation with no task is treated as a resume and is only legal when a run state file exists (with sessions: when the runtime can tell which session is the caller's).
+  Parses inputs using `argparse`. Collects the positional task (joined into a single string) and the optional `--min` round override, file-based YAML IPC transport override, `--session <id>` selector, `--join <id>` and `--parent <id>` (§1.3) before passing them to the orchestrator. `--peek [<id>] [--diff] [--full]`, `--export [<id> ...] [--out DIR]` and `--close [<id> ...] [--force]` (§1.3) are answered without starting a run. A launch that JINX refuses (`[JINX_REFUSED]`) and a call that finds its session busy (`[JINX_BUSY]`) exit `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Every call advances its session under the step lock of that session. Logging is bound to `stderr` so the transport channel stays clean. A bare invocation with no task is treated as a resume and is only legal when a run state file exists (with sessions: when the runtime can tell which session is the caller's).
 * **`runner.py`** (Orchestrator):
   Implements the state machine and both transports. Key responsibilities:
   * `run_file_ipc` — the default single-step state machine: resume detection, stale-wait recovery, response dispatch, and round advancement.
-  * `run` — the transport dispatcher. Delegates to `run_file_ipc` when `ipc_mode == "file"`, otherwise runs the legacy long-lived JSON-RPC loop inline.
-  * `parse_state_block` — extracts the last valid state block from markdown fences. The language tag is optional, so an untagged fence is parsed too; everything goes through `yaml.safe_load`, which also accepts JSON.
+  * `run` — enters the single file-based YAML IPC state machine.
+  * `parse_state_block` — extracts the last valid block-style YAML state block from markdown fences. The language tag may be `yaml`, `yml`, or omitted; other format labels and flow-style mappings/sequences are rejected.
   * `check_exit` / `check_deadlock` / `_are_approaches_similar` — convergence and semantic-clustering logic.
   * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` — the adaptive round count (sizing ratchet, dead rounds, confirming round, deadlock gate, repeated-call memory), shared by both transports so their rules cannot drift apart.
   * `Yaml` — isolated `SafeDumper` with a block-scalar-aware string presenter plus atomic temp-file writes; `HARD_CAP` (40) and `TOOL_DEPTH_CAP` (20) guard rails; signal handlers for IPC cleanup.
@@ -722,19 +671,16 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`reasoning.py`** (Reasoning Notes from the Score History):
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `check_deadlock` remain the only code that ends a run.
 * **`prompts.py`** (Prompt Templates):
-  Holds `SYSTEM_PROMPT` (sent with every request, so kept short: the loop, the state contract and the SKILLS rule — a task enters through `find-skills` and leaves through `skill-creator`, which the prompt names and does not explain), `FIRST_ROUND_BRIEF` (the setup steps, appended to round 1 only), `REASONING_PROTOCOL` (the failure-analysis steps, delivered after a failed round instead of in the system prompt), the `MISSING_STATE_WARNING` injected when a round omits its state block, the `TOOL_DEPTH_CRITICAL_MSG` recovery directive, and `construct_round_prompt()`.
+  Holds `SYSTEM_PROMPT` (sent with every request, so kept short: the loop, the state contract and the SKILLS rule — readiness is controlled by `.agent/skills.yaml` and the trusted `skill-preparer`; task-domain skills are created with `skill-creator` only when a reusable procedure is missing), `FIRST_ROUND_BRIEF` (the setup steps, appended to round 1 only), `REASONING_PROTOCOL` (the failure-analysis steps, delivered after a failed round instead of in the system prompt), the `MISSING_STATE_WARNING` injected when a round omits its state block, the `TOOL_DEPTH_CRITICAL_MSG` recovery directive, and `construct_round_prompt()`.
 
 ### Runtime Environment Variables
 
-**Skill ladder and token economy.** Opt-in skill ladders keep the existing exit plateau/adaptive/deadlock rules intact: once a score contains a skill rung, exit waits for the latest sent skill to begin with closing `none`, or for `JINX_LADDER_CAP` (default `12`) to stop the wait. Missing or later omitted skill fields do not reopen or close the ladder. The request window also compacts older round prompts, truncates older tool output, and abridges old score entries.
+**Skill ladder, inspection gate and token economy.** Every task opens with a `task-audit` rung; the ladder stays open while any phrase of the request remains unresolved or the deliverable lacks independent end-to-end verification. New skills are created only for missing reusable procedures, not ordinary implementation gaps; `none` closes the ladder only after a fresh no-gap audit. `JINX_LADDER_CAP` (default `12`) remains the safety ceiling. In every work round, a project-file `file_read` result must return before `bash_exec` or project writes are dispatched; a read and a write in the same tool batch do not satisfy the gate. The prompt keeps only the newest score entry in full; older score history remains durable on disk and still feeds the bounded reasoning notes. Peer digests remain bounded (a small board and short unread previews), rather than copying other agents’ full prompts or state into every request.
 
 | Variable | Default | Applies to | Purpose |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(auto)* | both | Explicit path to `JINX.yaml` |
-| `JINX_IPC_TIMEOUT` | `10` | `--ipc rpc` | Seconds to wait per stdin read attempt |
-| `JINX_IPC_RETRIES` | `3` | `--ipc rpc` | Read attempts before raising `IPCError` |
-| `JINX_IPC_BACKOFF` | `1.0` | `--ipc rpc` | Seconds between read attempts |
-| `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | `--ipc file` | Seconds before an unanswered run is considered stale |
+| `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | Seconds before an unanswered run is considered stale |
 | `JINX_HISTORY_WINDOW` | `6` | both | Messages shipped in each `llm_generate` request |
 | `JINX_HISTORY_PERSIST_WINDOW` | `8` | both | Messages retained in `jinx_run_state.yaml` |
 | `JINX_LADDER_CAP` | `12` | both | Sent skill-rung cap before the ladder stop is reached |
@@ -744,14 +690,14 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_FACTS_CAP` | `60` | both | Max `facts` entries kept; oldest dropped first |
 | `JINX_KEEP_IPC_ON_SIGNAL` | *(unset)* | both | Set to `1` to keep IPC files on Ctrl+C for inspection |
 | `JINX_TOOL_RESULT_CACHE_CAP` | `64` | both | Max memoized tool results kept; oldest evicted |
-| `JINX_SESSIONS` | `1` | `--ipc file` | `0`, `false`, `no` or `off` turns sessions off: one shared set of files in `.agent/` (§1.3) |
-| `JINX_SESSION` | *(unset)* | `--ipc file` | Session to resume when `--session` is not given |
-| `JINX_PARENT` | *(unset)* | `--ipc file` | Session that the new run is inside (the same as `--parent`); counts only while that session is alive and waits for its tool batch, so a value left in a shell links nothing (§1.3) |
-| `JINX_EDITOR` | *(unset)* | `--ipc file` | Free-text label of the editor, stored on the presence card when the session is created; the other sessions see it on the board (`r4 (label) …`) |
-| `JINX_LEASE_S` | `900` | `--ipc file` | Seconds (a decimal such as `45.5` is accepted) a session counts as alive after its last heartbeat, and so how long its write leases hold (minimum `30`); read when a session is created |
-| `JINX_IPC_DIR` | `.agent/ipc` | `--ipc file` | Directory of the office: sessions and claims |
-| `JINX_PROJECT_ROOT` | *parent of `.agent/`* | `--ipc file` | Project root that paths in leases and round files are relative to; the repository that `--export` checks the series against |
-| `JINX_MAIL_PURE_YAML` | *(unset)* | `--ipc file` | Any value makes the mail layer use PyYAML's pure-Python parser instead of libyaml |
+| `JINX_SESSIONS` | `1` | file-based YAML IPC | `0`, `false`, `no` or `off` turns sessions off: one shared set of files in `.agent/` (§1.3) |
+| `JINX_SESSION` | *(unset)* | file-based YAML IPC | Session to resume when `--session` is not given |
+| `JINX_PARENT` | *(unset)* | file-based YAML IPC | Session that the new run is inside (the same as `--parent`); counts only while that session is alive and waits for its tool batch, so a value left in a shell links nothing (§1.3) |
+| `JINX_EDITOR` | *(unset)* | file-based YAML IPC | Free-text label of the editor, stored on the presence card when the session is created; the other sessions see it on the board (`r4 (label) …`) |
+| `JINX_LEASE_S` | `900` | file-based YAML IPC | Seconds (a decimal such as `45.5` is accepted) a session counts as alive after its last heartbeat, and so how long its write leases hold (minimum `30`); read when a session is created |
+| `JINX_IPC_DIR` | `.agent/ipc` | file-based YAML IPC | Directory of the office: sessions and claims |
+| `JINX_PROJECT_ROOT` | *parent of `.agent/`* | file-based YAML IPC | Project root that paths in leases and round files are relative to; the repository that `--export` checks the series against |
+| `JINX_MAIL_PURE_YAML` | *(unset)* | file-based YAML IPC | Any value makes the mail layer use PyYAML's pure-Python parser instead of libyaml |
 
 ---
 
@@ -834,6 +780,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import yaml
+from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
 # Every call prints this line first: where the run keeps its files (`id=-` with JINX_SESSIONS=0).
@@ -859,7 +806,7 @@ def current_round(run: Run) -> int:
     The manifest merges `scores` by round number, so the host only ever sends the
     round it is currently answering; earlier rounds are already on disk.
     """
-    state = yaml.safe_load(run.run_state.read_text(encoding="utf-8")) or {}
+    state = load_yaml_document(run.run_state.read_text(encoding="utf-8")) or {}
     return int(state.get("rnd", 1))
 
 
@@ -968,7 +915,7 @@ def execute_jinx(task_description: str) -> int:
     run = Run(result)
 
     while run.request.exists():
-        request = yaml.safe_load(run.request.read_text(encoding="utf-8"))
+        request = load_yaml_document(run.request.read_text(encoding="utf-8"))
         run.request.unlink()  # consume the request before writing the response
         dispatch(request, run)
 
@@ -1060,55 +1007,9 @@ The block that `jinx install` puts into `CLAUDE.md` (and into `AGENTS.md` and `G
 
 ### Security and Interactive Execution Authorization
 
-By default, the Claude Code CLI security model requires interactive operator confirmation for each file modification and shell command execution. The one exception is `/jinx` itself: the skill that `jinx install` writes pre-approves the single command it runs (`allowed-tools`) and nothing else, so a JINX round does not ask about its own call; every other command and every file change is still confirmed.
+Keep the host editor's interactive approval prompts enabled unless the project is running in a deliberately isolated and trusted sandbox. JINX's YAML IPC format does not grant permission to execute commands or modify project files: the host remains responsible for authorization. Avoid globally granting unattended file-write or shell permissions on a primary workstation or in an untrusted repository.
 
-> [!TIP]
-> **Recommended Secure Setup**: We strongly recommend keeping interactive prompts enabled. This ensures you explicitly review and approve every change JINX proposes before it is executed on your system.
-
-#### OPTIONAL: Non-Interactive Sandbox Mode (For isolated or trust-verified environments)
-
-If you prefer a fully automated, non-blocking cognitive loop (e.g., in a secure, isolated development container, sandboxed virtual machine, or CI/CD runner), you can opt to configure Claude's global settings to auto-approve file edits.
-
-> [!CAUTION]
-> **CRITICAL SECURITY WARNING**: Enabling `"defaultMode": "acceptEdits"` disables Claude Code's interactive confirmation prompts for file modifications. This allows JINX (and any other agent running in this workspace) to change files on your host system without asking for confirmation, and every shell pattern you add to `permissions.allow` does the same for commands. Do NOT configure these settings on your main host or in untrusted project environments.
-
-The global settings configuration file is located at the universal path mapped to the active user profile's home directory:
-* **Windows OS**: `%USERPROFILE%\.claude\settings.json` (resolves to `C:\Users\<Active_User_Account>\.claude\settings.json` dynamically)
-* **macOS / Linux**: `~/.claude/settings.json` (resolves to `/home/<username>/.claude/settings.json`)
-
-#### System Directives to Initialize or Modify the Configuration Profile:
-
-To initialize or edit the security profile under your active user context, execute the appropriate shell command:
-
-* **Windows (PowerShell)**:
-  ```powershell
-  notepad "$env:USERPROFILE\.claude\settings.json"
-  ```
-* **Windows (Command Prompt - CMD)**:
-  ```cmd
-  notepad %USERPROFILE%\.claude\settings.json
-  ```
-* **macOS / Linux (Terminal)**:
-  ```bash
-  nano ~/.claude/settings.json
-  ```
-
-Insert the following declarative permissions block into the JSON configuration file (wrap in a root `{}` object if the file is being newly created):
-
-```json
-{
-  "permissions": {
-    "defaultMode": "acceptEdits"
-  }
-}
-```
-
-`/jinx` needs no permission rule of its own, so none is added here. The shell commands that JINX asks the editor to run for a task (tests, builds) follow your approval rules as before.
-
-#### Functional Purpose of Authorization Parameters (for Non-Interactive Mode):
-| Parameter | Value Type | Architectural Description & Functional Purpose |
-| :--- | :--- | :--- |
-| `"defaultMode": "acceptEdits"` | `string` | Configures the host's file sandbox to auto-approve modifications. Allows JINX to perform non-blocking reads and writes of IPC files (`.agent/jinx_request.yaml`, `.agent/jinx_response.yaml`, `.agent/jinx_run_state.yaml`) and target software assets. |
+The exact permission controls are host-specific and are intentionally not duplicated in JINX documentation. Use the host application's current security documentation and review each permission before enabling it.
 
 ### Session Launch and Message Routing Procedure
 

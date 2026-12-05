@@ -43,6 +43,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from .state import AGENT_DIR, atomic_write_yaml
 from . import selfpatch
 
@@ -335,7 +337,7 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
     """Load a YAML list of lesson dicts, distinguishing absence from unreadable data."""
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_document(f)
     except FileNotFoundError:
         if missing_ok:
             return []
@@ -382,7 +384,7 @@ def load_ledger(*, strict_archive: bool = False) -> Dict[str, Any]:
     try:
         if LESSONS_PATH.exists():
             with open(LESSONS_PATH, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+                data = load_yaml_document(f)
             if isinstance(data, dict):
                 for k in ("schema", "last_delta", "last_rebuild"):
                     if k in data:

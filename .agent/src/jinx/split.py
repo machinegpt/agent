@@ -14,6 +14,8 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from . import mail, prompts
 
 
@@ -300,7 +302,7 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
 
 def _load(path: Path) -> Dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text("utf-8"))
+        data = load_yaml_document(path.read_text("utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:

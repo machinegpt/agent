@@ -14,7 +14,7 @@
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``),
-every other skill shipped with the release (``find-skills``, ``skill-creator``) into both of those folders, and the lines that
+every other skill shipped with the release (``find-skills``, ``skill-creator``, ``skill-preparer``) into both of those folders, and the lines that
 keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
 ``pip install -U`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
@@ -31,20 +31,22 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
-import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .yamlutil import load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
-MANIFEST = ".installed.json"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
+MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
 BASELINE = ".selfpatch_baseline"                    # under .agent/: the source a run is judged against (selfpatch.BASELINE_DIR)
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
@@ -265,8 +267,8 @@ def runtime_files(kit: Kit) -> Dict[str, bytes]:
 
 def _save_manifest(agent: Path, version: str, files: Dict[str, str], blocks: Dict[str, str]) -> None:
     """Records what an install wrote, for the next one (see ``_load_manifest``)."""
-    _write(agent / MANIFEST, (json.dumps({"jinx": version, "files": files, "blocks": blocks}, indent=2,
-                                         sort_keys=True) + "\n").encode("utf-8"))
+    _write(agent / MANIFEST, (yaml.safe_dump({"jinx": version, "files": files, "blocks": blocks}, allow_unicode=True,
+                                        sort_keys=True, default_flow_style=False) + "\n").encode("utf-8"))
 
 
 def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
@@ -277,8 +279,8 @@ def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
     """
     out: Dict[str, Dict[str, str]] = {"files": {}, "blocks": {}}
     try:
-        data = json.loads((agent / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = load_yaml_document((agent / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError, yaml.YAMLError, RecursionError):
         return out
     for key in out:
         part = data.get(key) if isinstance(data, dict) else None

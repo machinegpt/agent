@@ -61,6 +61,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 
 import yaml
 from . import prompts
+from .yamlutil import load_yaml_document
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 logger = logging.getLogger("jinx.mail")
@@ -226,8 +227,7 @@ def _write_new(path: Path, data: bytes, fsync: bool = False) -> None:
         os.close(fd)
 
 
-# One lock per path would be a table that grows with every file ever written by a long-lived process (the JSON-RPC
-# transport, an embedding host). A fixed set, picked by the path's hash, serialises writers of the same path just as
+# A fixed set of locks avoids a table that grows with every file written by a long-lived process. A fixed set, picked by the path's hash, serialises writers of the same path just as
 # well; two different paths that share a lock only wait for each other for the length of one small write.
 _ATOMIC_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 _CARD_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
@@ -400,13 +400,8 @@ def _repr_str(dumper, data: str):
 
 
 def _repr_list(dumper, data: list):
-    short = (
-        len(data) <= 8
-        and all(isinstance(x, (str, int, float, bool)) or x is None for x in data)
-        and all("\n" not in str(x) for x in data)
-        and sum(len(str(x)) for x in data) <= 70
-    )
-    return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=short)
+    """Always emit block sequences; compact flow lists violate the project YAML contract."""
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=False)
 
 
 _Dumper.add_representer(str, _repr_str)
@@ -434,7 +429,7 @@ def load_yaml(text: "str | bytes", limit: int = MAX_YAML_BYTES) -> Any:
     try:
         doc = raw.decode("utf-8")
         _reject_aliases(doc)
-        return yaml.load(doc, Loader=_StrictLoader)
+        return load_yaml_document(doc, Loader=_StrictLoader)
     except UnicodeDecodeError:
         raise InvalidMail(prompts.MAIL_INVALID_UTF8) from None
     except ValueError as e:        # a date or timestamp that cannot exist (2026-02-30): the constructor's own ValueError
@@ -1938,7 +1933,7 @@ _CONTROL = re.compile("[\x00-\x1f\x7f]")
 def clean_text(value: Any) -> Any:
     """``value`` with every lone surrogate made U+FFFD, inside strings, lists and dicts.
 
-    What a model writes can hold one (a JSON escape such as "\\ud83d" with no second half decodes to it), and it
+    What a model writes can hold one (an escaped Unicode sequence such as "\\ud83d" with no second half decodes to it), and it
     cannot be written as UTF-8: a round whose summary had one would not be recorded at all.
     """
     if isinstance(value, str):
@@ -2192,6 +2187,8 @@ class Round:
         self.base: Dict[str, Optional[List[str]]] = dict(data.get("base") or {})
         self.seen: Dict[str, Optional[str]] = dict(data.get("seen") or {})   # path -> blob id the model last read
         self.notes: Dict[str, Any] = dict(data.get("notes") or {})          # the flags of this round's files (see FLAGS)
+        # True only after a project file_read result returned in this work round.
+        self.preflight_read: bool = data.get("preflight_read") is True
         self.watch: bool = bool(data.get("watch", True))                    # attribute shell changes (see sessions.py)
         raw_shell_generation = data.get("shell_write_generation", 0)
         self.shell_write_generation: int = (
@@ -2215,7 +2212,8 @@ class Round:
 
     def _save(self) -> None:
         data: Dict[str, Any] = {"started": self.started, "base": self.base, "seen": self.seen,
-                                "notes": self.notes, "watch": self.watch,
+                                "notes": self.notes, "preflight_read": self.preflight_read,
+                                "watch": self.watch,
                                 "shell_write_generation": self.shell_write_generation}
         if self.head is not None:
             data["head"] = self.head
@@ -2245,6 +2243,12 @@ class Round:
         e = blob_entry(self.repo, p, store=False)
         self._see(p, e[1] if e else None)
         self._save()
+
+    def note_preflight_read(self) -> None:
+        """Remember that a project-file read result has returned in this work round."""
+        if not self.preflight_read:
+            self.preflight_read = True
+            self._save()
 
     def _recorded(self, prev: Optional[Dict[str, Any]]) -> Tuple[bool, Entry]:
         """The state the previous round on a file left behind, if its lease record says: (known, entry)."""
@@ -2392,6 +2396,7 @@ class Round:
                 self.s.release_all({p: {"rec": list(e) if e else None, "t": now} for p, e in after.items()})
             finally:
                 self.base, self.notes, self.head = {}, {}, None
+                self.preflight_read = False
                 self._save()
         return out
 

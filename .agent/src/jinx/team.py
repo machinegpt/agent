@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts
@@ -319,7 +320,7 @@ def _rel(root: Path, path: Path) -> str:
 def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, root: Path) -> Dict[str, Any]:
     req = d / "jinx_request.yaml"
     resp = d / "jinx_response.yaml"
-    gate = d / "gate.json"
+    gate = d / "gate.yaml"
     req_age = round(now - req.stat().st_mtime, 1) if req.exists() else None
     resp_age = round(now - resp.stat().st_mtime, 1) if resp.exists() else None
     waiting = str(card.get("waiting") or "")
@@ -473,8 +474,8 @@ def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = No
 
 # --------------------------------------------------------------------------- command line
 def _driver_pid(d: Path, card: Dict[str, Any]) -> int:
-    """PID recorded by the current host driver, from gate.json first and card.yaml second."""
-    for source in (_load(d / "gate.json"), card):
+    """PID recorded by the current host driver, from gate.yaml first and card.yaml second."""
+    for source in (_load(d / "gate.yaml"), card):
         try:
             pid = int(source.get("pid") or 0)
         except (TypeError, ValueError):
@@ -582,7 +583,7 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--stalled", action="store_true")
     ap.add_argument("--min-age", type=float, default=30.0)
-    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
     ap.add_argument("--resume-cmds", action="store_true")
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
@@ -604,8 +605,8 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
                 for row in rows:
                     if row["safe_to_resume"]:
                         print(row["resume"])
-            elif args.json:
-                print(json.dumps({"host_pending": len(rows), "rows": rows}, ensure_ascii=False, indent=2))
+            elif args.yaml:
+                print(yaml.safe_dump({"host_pending": len(rows), "rows": rows}, allow_unicode=True, sort_keys=False), end="")
             else:
                 print(stalled(office, min_age_s=args.min_age))
         elif args.peek in (None, "*", ""):

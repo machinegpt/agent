@@ -14,6 +14,8 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Union
 import yaml
+
+from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator
 
 from . import prompts
@@ -226,7 +228,7 @@ class StateManager:
             return {}
         try:
             with open(jinx_path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+                data = load_yaml_document(f)
                 return data if isinstance(data, dict) else {}
         except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
             logger.error("Failed to read JINX.yaml at %s: %s", jinx_path, e)
@@ -253,6 +255,20 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
         if entry["skill"] is None:
             entry.pop("skill", None)
 
+    round_number = entry.get("round")
+    skill_value = entry.get("skill")
+    closes_ladder = isinstance(skill_value, str) and skill_value.strip().casefold().startswith("none")
+    verdict_pass = str(entry.get("verdict") or "").strip().casefold() in (
+        "pass", "passed", "ok", "true", "1",
+    )
+    stated_all_pass = entry.get("all_pass")
+    all_pass = stated_all_pass if isinstance(stated_all_pass, bool) else verdict_pass
+    if isinstance(round_number, int) and not isinstance(round_number, bool):
+        if round_number == 1 and (not skill_value or closes_ladder):
+            entry["skill"] = "task-audit - mandatory first-round task and scope audit"
+        elif closes_ladder and not all_pass:
+            entry["skill"] = "task-audit - requirements or verification remain unresolved"
+
     # Already in full format with requirements
     if entry.get("requirements") and isinstance(entry["requirements"], dict):
         return entry
@@ -260,7 +276,10 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     # Simplified verdict format
     verdict = entry.get("verdict")
     if verdict is not None:
-        is_pass = str(verdict).lower().strip() in ("pass", "passed", "ok", "true", "1")
+        # An explicit all_pass flag is stronger than the shorthand verdict;
+        # otherwise a contradictory simplified entry could close the skill
+        # audit while one or more requirements are still marked as failing.
+        is_pass = all_pass if isinstance(stated_all_pass, bool) else verdict_pass
         detail_value = entry.get("detail")
         approach_value = entry.get("approach")
         normalized = {

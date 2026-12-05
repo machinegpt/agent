@@ -7,6 +7,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from jinx.state import AGENT_DIR, atomic_write_yaml
 from jinx import learning, selfpatch
 
@@ -58,7 +60,7 @@ def _read(path: Path) -> List[Dict[str, Any]]:
         if not path.exists():
             return []
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_document(f)
     except (OSError, yaml.YAMLError, ValueError) as e:
         logger.error("Failed to read scoped lessons at %s: %s", path, e)
         return []
@@ -71,7 +73,7 @@ def _read_index(path: Path) -> Dict[str, Any]:
         if not path.exists():
             return {}
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_document(f)
     except (OSError, yaml.YAMLError, ValueError) as e:
         logger.error("Failed to read lesson index at %s: %s", path, e)
         return {}
@@ -185,7 +187,7 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     try:
         if path.exists():
             with open(path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+                data = load_yaml_document(f)
             raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else []
             rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
     except Exception:

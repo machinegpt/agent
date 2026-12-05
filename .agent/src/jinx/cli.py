@@ -22,7 +22,7 @@ logger = logging.getLogger("jinx.cli")
 
 def main() -> None:
     """Parses command-line arguments and invokes the JINX cognitive loop."""
-    # Ensure system logs go to stderr so we do not pollute stdout JSON-RPC channel
+    # Keep system logs on stderr so stdout remains available for progress markers.
     logging.basicConfig(
         level=logging.INFO,
         format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
@@ -43,12 +43,6 @@ def main() -> None:
         type=int,
         default=None,
         help="Override the minimum loop iteration rounds (loop.min) specified in JINX.yaml."
-    )
-    parser.add_argument(
-        "--ipc",
-        choices=["file", "rpc"],
-        default="file",
-        help="Communication protocol channel (file-based state machine or standard JSON-RPC stream)."
     )
     parser.add_argument(
         "--session",
@@ -139,24 +133,24 @@ def main() -> None:
     if args.close is not None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
     if args.await_reply:
-        if args.ipc != "file" or not sessions.enabled():
-            logger.error("--wait needs file IPC and several-session mode (JINX_SESSIONS is not 0).")
+        if not sessions.enabled():
+            logger.error("--wait needs several-session mode (JINX_SESSIONS is not 0).")
             sys.exit(1)
         sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
 
     task_str: str = " ".join(args.task).strip()
 
     for option, value in (("--join", args.join), ("--parent", args.parent)):
-        if value and not (args.ipc == "file" and sessions.enabled()):
-            logger.error("%s needs several-session mode: file IPC, with JINX_SESSIONS not set to 0.", option)
+        if value and not sessions.enabled():
+            logger.error("%s needs several-session mode, with JINX_SESSIONS not set to 0.", option)
             sys.exit(1)
-    if args.split_worker and (not args.parent or not task_str or args.join or args.ipc != "file" or not sessions.enabled()):
+    if args.split_worker and (not args.parent or not task_str or args.join or not sessions.enabled()):
         logger.error("--split-worker needs a task, --parent, and multi-session file IPC.")
         sys.exit(1)
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
     with contextlib.ExitStack() as stack:
-        if args.ipc == "file" and sessions.enabled():
+        if sessions.enabled():
             # Every session has a directory of its own for the request, the response, the run state
             # and the manifest, so a second editor cannot overwrite the first one's files. The
             # runner reads its paths from the module, which is why they are rebound here.
@@ -181,16 +175,16 @@ def main() -> None:
                 sys.exit(1)
             runner.bind_session(ctx)
             print(sessions.describe(ctx), flush=True)
-        elif args.ipc == "file":
+        else:
             why = sessions.shared_refusal(runner.RUN_STATE_PATH, task_str, args.force)
             if why:
                 print(f"[JINX_REFUSED] {why}", flush=True)       # before the [JINX_SESSION] line: no run was started
                 sys.exit(3)
             print(sessions.describe_shared(), flush=True)    # JINX_SESSIONS=0: the line is there in every mode
 
-        is_resuming = (args.ipc == "file") and runner.RUN_STATE_PATH.exists()
+        is_resuming = runner.RUN_STATE_PATH.exists()
 
-        if not task_str and not is_resuming and args.ipc == "file" and sessions.enabled():
+        if not task_str and not is_resuming and sessions.enabled():
             # Idle agent with no task: session.open_session may have auto-joined an active peer.
             try:
                 task_str = str(runner.SESSION.session.card().get("task") or "").strip() if runner.SESSION else ""
@@ -202,7 +196,7 @@ def main() -> None:
             sys.exit(1)
 
         try:
-            runner.run(task_str if task_str else None, args.min, ipc_mode=args.ipc)
+            runner.run(task_str if task_str else None, args.min)
         except KeyboardInterrupt:
             logger.warning("\n[JINX] Session execution interrupted by user.")
             sys.exit(1)

@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
-import json
 import logging
 import math
 import os
@@ -46,6 +45,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
+
+from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import selfpatch
@@ -554,7 +555,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     try:
         if not path.exists():
             return StoreData()
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = load_yaml_document(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return StoreData()
     except (OSError, yaml.YAMLError, ValueError) as e:
@@ -631,7 +632,7 @@ def _save(path: Path, data: StoreData) -> None:
         data.records = (live + rest)[:MAX_RECORDS]
     data.history = data.history[-MAX_HISTORY:]
     data.updated_at = _now()
-    atomic_write_yaml(path, data.model_dump(mode="json"))
+    atomic_write_yaml(path, data.model_dump(mode="python"))
 
 
 # ---------------------------------------------------------------------------
@@ -1768,7 +1769,7 @@ def _read_ops(path: str) -> Any:
         raw = sys.stdin.read() if sys.stdin is not None else ""
     else:
         raw = Path(path).read_text(encoding="utf-8")
-    data = yaml.safe_load(raw)
+    data = load_yaml_document(raw)
     if isinstance(data, dict):
         for key in ("knowledge", "ops", "operations", "records"):
             if isinstance(data.get(key), list):
@@ -1781,8 +1782,8 @@ def _read_ops(path: str) -> Any:
     raise KnowledgeError("the file must contain a YAML list or a mapping with `knowledge:`")
 
 
-def _print_json(value: Any) -> None:
-    print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+def _print_yaml(value: Any) -> None:
+    print(yaml.safe_dump(value, allow_unicode=True, sort_keys=True, default_flow_style=False), end="")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1798,7 +1799,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     apply_parser = sub.add_parser("apply", help="validate and apply a YAML list of operations")
     apply_parser.add_argument("--file", default="-", help="YAML file with a knowledge:/ops: list, or - for stdin")
-    apply_parser.add_argument("--json", action="store_true", help="print the full result as JSON")
+    apply_parser.add_argument("--yaml", action="store_true", help="print the full result as YAML")
 
     search_parser = sub.add_parser("search", help="rank knowledge records")
     search_parser.add_argument("query", nargs="*", help="task or question to search for")
@@ -1808,7 +1809,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     search_parser.add_argument("--type", dest="types", action="append", default=[])
     search_parser.add_argument("--status", dest="statuses", action="append", default=[])
     search_parser.add_argument("--tag", dest="tags", action="append", default=[])
-    search_parser.add_argument("--json", action="store_true")
+    search_parser.add_argument("--yaml", action="store_true", help="print structured YAML results")
 
     get_parser = sub.add_parser("get", help="print one record as YAML")
     get_parser.add_argument("id")
@@ -1830,8 +1831,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # refusal, not a silent no-op that reports success.
             if not ENABLED:
                 msg = "knowledge store is disabled (JINX_KNOWLEDGE=0); refusing to apply"
-                if args.json:
-                    _print_json({
+                if args.yaml:
+                    _print_yaml({
                         "enabled": False, "applied": [], "errors": [
                             {"index": 0, "op": "apply", "error": msg}
                         ],
@@ -1841,8 +1842,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 1
             ops = _read_ops(args.file)
             result = store.apply_ops(ops)
-            if args.json:
-                _print_json(result)
+            if args.yaml:
+                _print_yaml(result)
             else:
                 print("applied: %s" % (", ".join(result["applied"]) or "none"))
                 if result["conflicts"]:
@@ -1859,8 +1860,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 types=args.types or None, statuses=args.statuses or None,
                 tags=args.tags or None, limit=args.limit,
             )
-            if args.json:
-                _print_json([
+            if args.yaml:
+                _print_yaml([
                     {
                         "id": hit.record.id, "score": round(hit.score, 3),
                         "statement": hit.record.statement, "status": hit.record.state.status,
@@ -1881,7 +1882,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if record is None:
                 print("no record %s" % args.id, file=sys.stderr)
                 return 1
-            print(yaml.safe_dump(record.model_dump(mode="json"), allow_unicode=True, sort_keys=False), end="")
+            print(yaml.safe_dump(record.model_dump(mode="python"), allow_unicode=True, sort_keys=False), end="")
             return 0
         if args.command == "render":
             rendered = render_for_task(store, " ".join(args.query), limit=args.limit, budget=args.budget)
@@ -1894,7 +1895,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ))
             return 0
         if args.command == "stats":
-            _print_json(store.stats())
+            _print_yaml(store.stats())
             return 0
         if args.command == "path":
             print(store.path)

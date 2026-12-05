@@ -1,11 +1,12 @@
 """Wait for JINX mail replies with one command instead of hand-written polling scripts."""
 
 import argparse
-import json
 import os
 import sys
 import time
 from pathlib import Path
+
+import yaml
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import mail, prompts
@@ -257,7 +258,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--no-ack", dest="ack", action="store_false")
     ap.add_argument("--remind", action="store_true")
     ap.add_argument("--close-finished", dest="close_finished", action="store_true")
-    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
     ap.set_defaults(ack=False)
     args, _ = ap.parse_known_args(list(argv))
     if not args.wait_mode:
@@ -380,8 +381,8 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         "cleared_pending": cleared_pending,
         "note": prompts.WAIT_TIMEOUT_NOTE if (not found and not closed) else "",
     }
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False))
+    if args.yaml:
+        print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False), end="")
     else:
         print(_text(result))
         if cleared_pending:

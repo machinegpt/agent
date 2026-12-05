@@ -67,31 +67,18 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 SCHEMA: str = "jinx.reasoning/1"
 DEFAULT_LADDER_CAP = 12
 LADDER_CLIMBED_SHOWN = 6
 LADDER_NAME_CHARS = 40
 FACTS_BUDGET_ITEMS = 24
 FACTS_BUDGET_CHARS = 2400
-COMPACT_KEEP_SCORES = 3
+COMPACT_KEEP_SCORES = 1
 _CLOSING_RUNG = re.compile(r"none(?=$|[\s:;,.])", re.IGNORECASE)
 _RUNG_NAME_END = re.compile(r"\s+[-–—]\s+|:\s|;")
 
-
-class _FlowMapping(dict):
-    """A compact flow-style score entry used only for abridged prompt history."""
-
-
-class _CompactDumper(yaml.SafeDumper):
-    pass
-
-
-_CompactDumper.add_representer(
-    _FlowMapping,
-    lambda dumper, data: dumper.represent_mapping(
-        "tag:yaml.org,2002:map", data.items(), flow_style=True
-    ),
-)
 
 # Words a model may use for a prediction verdict. Matching looks at the first
 # token, so "missed - the guard runs before the write" reads as a miss instead of
@@ -155,7 +142,7 @@ HISTORY_ENTRIES_PER_REQUIREMENT = 6
 # exactly what they said they were going to produce.
 PLAN_MAX_PATHS = 3
 PLAN_PATH_SUFFIXES = (
-    ".py", ".md", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini",
+    ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
     ".txt", ".sh", ".cmd", ".ps1",
 )
 # Phrases, not words. An earlier version excused any plan containing "add", which
@@ -757,7 +744,7 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
         data = state_dump
     else:
         try:
-            data = yaml.safe_load(state_dump)
+            data = load_yaml_document(state_dump)
         except Exception:
             return str(state_dump)
     if not isinstance(data, dict):
@@ -768,18 +755,24 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     if isinstance(scores, list) and len(scores) > keep:
         abridged = []
         split_at = len(scores) - keep
-        for entry in scores[:split_at]:
+        for index, entry in enumerate(scores[:split_at]):
             if isinstance(entry, dict):
-                abridged.append(_FlowMapping({
+                item = {
                     "round": entry.get("round"),
                     "approach": str(entry.get("approach", "unspecified"))[:80],
                     "pass_count": entry.get("pass_count", 0),
                     "all_pass": entry.get("all_pass", False),
                     "abridged": True,
-                }))
+                }
+                # Requirement maps are the repeated payload. Keep recent rung labels
+                # separately so compaction does not erase the ladder's unresolved gap.
+                skill = entry.get("skill")
+                if (split_at - index) <= LADDER_CLIMBED_SHOWN and isinstance(skill, str) and skill.strip():
+                    item["skill"] = skill[:200]
+                abridged.append(item)
         state["scores"] = abridged + scores[split_at:]
     compact = yaml.dump(
-        data, Dumper=_CompactDumper, allow_unicode=True, sort_keys=False, width=1000
+        data, allow_unicode=True, sort_keys=False, width=1000, default_flow_style=False
     ).strip()
     if isinstance(scores, list) and len(scores) > keep:
         text = _prompts()
@@ -899,7 +892,7 @@ def state_from_dump(state_dump: str) -> Dict[str, Any]:
     an aid that breaks the round prompt is worse than no aid.
     """
     try:
-        data = yaml.safe_load(state_dump)
+        data = load_yaml_document(state_dump)
     except Exception:
         return {}
     if not isinstance(data, dict):
@@ -1344,7 +1337,7 @@ def _exit_probe() -> List[Tuple[List[Dict[str, Any]], int, int]]:
     and the advisory mirror disagree if they ever do, not to re-state what either
     one is supposed to decide. The histories span the min_rounds floor, the
     two-round evidence requirement, plateau refusal and release, latest all_pass,
-    and the opt-in skill ladder including closing, omission, parsing and cap cases.
+    and the skill-ladder closing, omission, parsing and cap cases.
     """
     def one(passed: bool, count: int, rnd: int) -> Dict[str, Any]:
         return {"round": rnd, "all_pass": passed, "pass_count": count,

@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from . import export, identity, mail, prompts, scope, selfpatch, split, team
 from .state import AGENT_DIR
 
@@ -914,6 +916,8 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
     if name not in ("file_read", "file_write") or not isinstance(raw, str) or not raw.strip():
         return None
     rel = project_rel(ctx, raw)
+    if name == "file_write" and not ctx.round.preflight_read:
+        return prompts.PREWRITE_INSPECTION_REQUIRED
     if name == "file_write" and ctx.split_task:
         if rel is not None:
             outbox = ctx.outbox_rel
@@ -992,7 +996,9 @@ def _ensure_baseline() -> None:
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses a shell command that would wipe the other sessions' uncommitted work; None lets it through."""
+    """Refuses shell work before inspection, then protects other sessions' uncommitted work."""
+    if not ctx.round.preflight_read:
+        return prompts.PREWRITE_INSPECTION_REQUIRED
     if ctx.split_task:
         if not isinstance(script, str):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
@@ -1204,6 +1210,45 @@ def after_batch(ctx: Context) -> List[str]:
     return notes
 
 
+def note_preflight_read(
+    ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]],
+) -> bool:
+    """Open this round's inspection gate only after a project file_read result returned.
+
+    Calls are the host-confirmed executed calls; results are the corresponding raw host
+    responses. IPC/mail reads and out-of-project paths do not count as project inspection.
+    """
+    try:
+        result_by_id = {
+            item.get("tool_use_id"): item for item in results
+            if isinstance(item, dict) and isinstance(item.get("tool_use_id"), str)
+        }
+        for call in calls:
+            if call.get("name") != "file_read":
+                continue
+            params = call.get("params") if isinstance(call.get("params"), dict) else {}
+            raw = params.get("path")
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            rel = project_rel(ctx, raw)
+            if rel is None or _in_ipc(ctx, rel):
+                continue
+            result = result_by_id.get(call.get("id"))
+            if not isinstance(result, dict):
+                continue
+            status = str(result.get("status") or "").strip().casefold()
+            failed_status = any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
+            if (result.get("error") not in (None, "", False)
+                    or result.get("executed") is False or result.get("blocked") is True
+                    or result.get("synthetic") is True or failed_status):
+                continue
+            ctx.round.note_preflight_read()
+            return True
+    except (OSError, ValueError, mail.MailError) as e:
+        logger.warning("Could not record project inspection preflight: %s", e)
+    return False
+
+
 def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
     """After a tool batch: which writes landed after the session had lost its lease on the path.
 
@@ -1243,7 +1288,7 @@ def _prepare_split_plan(ctx: Context) -> None:
     if ctx.split_task:
         return
     try:
-        raw_state = yaml.safe_load(ctx.manifest.read_text(encoding="utf-8")) or {}
+        raw_state = load_yaml_document(ctx.manifest.read_text(encoding="utf-8")) or {}
         protocol = raw_state.get("protocol") if isinstance(raw_state, dict) else None
         raw_plan = protocol.get("split") if isinstance(protocol, dict) else None
         if raw_plan is not None:

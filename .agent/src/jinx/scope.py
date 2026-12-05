@@ -60,6 +60,8 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Op
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from . import mail, prompts
 
 logger = logging.getLogger("jinx.scope")
@@ -331,7 +333,7 @@ def _load_capped(path: Path) -> Any:
     try:
         if path.stat().st_size > REQUEST_READ_CAP:
             return None
-        return yaml.load(path.read_text("utf-8", errors="replace"), Loader=_LOADER)
+        return load_yaml_document(path.read_text("utf-8", errors="replace"), Loader=_LOADER)
     except (OSError, ValueError, RecursionError, yaml.YAMLError):
         return None
 
@@ -730,7 +732,7 @@ def hold_note(office: mail.Office, kids: Sequence[str]) -> str:
 # --------------------------------------------------------------------------- JINX_SESSIONS=0: one shared set of files
 def _read_yaml(path: Path) -> Dict[str, Any]:
     try:
-        data = yaml.load(path.read_text("utf-8", errors="replace"), Loader=_LOADER)
+        data = load_yaml_document(path.read_text("utf-8", errors="replace"), Loader=_LOADER)
     except (OSError, ValueError, RecursionError, yaml.YAMLError):
         return {}
     return data if isinstance(data, dict) else {}

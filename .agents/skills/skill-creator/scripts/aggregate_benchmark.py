@@ -2,7 +2,7 @@
 """
 Aggregate individual run results into benchmark summary statistics.
 
-Reads grading.json files from run directories and produces:
+Reads grading.yaml files from run directories and produces:
 - run_summary with mean, stddev, min, max for each metric
 - delta between with_skill and without_skill configurations
 
@@ -18,49 +18,60 @@ The script supports two directory layouts:
     <benchmark_dir>/
     └── eval-N/
         ├── with_skill/
-        │   ├── run-1/grading.json
-        │   └── run-2/grading.json
+        │   ├── run-1/grading.yaml
+        │   └── run-2/grading.yaml
         └── without_skill/
-            ├── run-1/grading.json
-            └── run-2/grading.json
+            ├── run-1/grading.yaml
+            └── run-2/grading.yaml
 
     Legacy layout (with runs/ subdirectory):
     <benchmark_dir>/
     └── runs/
         └── eval-N/
             ├── with_skill/
-            │   └── run-1/grading.json
+            │   └── run-1/grading.yaml
             └── without_skill/
-                └── run-1/grading.json
+                └── run-1/grading.yaml
 """
 
 import argparse
-import json
+import yaml
+try:
+    from .yaml_only import load_yaml_document
+except ImportError:  # direct script execution
+    from yaml_only import load_yaml_document
 import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def calculate_stats(values: list[float]) -> dict:
-    """Calculate mean, stddev, min, max for a list of values."""
-    if not values:
-        return {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
+def _number(value):
+    """Return a finite numeric measurement, or None when it was not reported."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
-    n = len(values)
-    mean = sum(values) / n
 
-    if n > 1:
-        variance = sum((x - mean) ** 2 for x in values) / (n - 1)
-        stddev = math.sqrt(variance)
-    else:
-        stddev = 0.0
+def calculate_stats(values: list[float | int | None]) -> dict:
+    """Calculate statistics from measurements that were actually reported."""
+    measured = [number for value in values if (number := _number(value)) is not None]
+    if not measured:
+        return {"mean": None, "stddev": None, "min": None, "max": None, "count": 0}
 
+    n = len(measured)
+    mean = sum(measured) / n
+    variance = sum((x - mean) ** 2 for x in measured) / (n - 1) if n > 1 else 0.0
     return {
         "mean": round(mean, 4),
-        "stddev": round(stddev, 4),
-        "min": round(min(values), 4),
-        "max": round(max(values), 4)
+        "stddev": round(math.sqrt(variance), 4),
+        "min": round(min(measured), 4),
+        "max": round(max(measured), 4),
+        "count": n,
     }
 
 
@@ -84,12 +95,13 @@ def load_run_results(benchmark_dir: Path) -> dict:
     results: dict[str, list] = {}
 
     for eval_idx, eval_dir in enumerate(sorted(search_dir.glob("eval-*"))):
-        metadata_path = eval_dir / "eval_metadata.json"
+        metadata_path = eval_dir / "eval_metadata.yaml"
         if metadata_path.exists():
             try:
-                with open(metadata_path) as mf:
-                    eval_id = json.load(mf).get("eval_id", eval_idx)
-            except (json.JSONDecodeError, OSError):
+                with open(metadata_path, encoding="utf-8") as mf:
+                    metadata = load_yaml_document(mf) or {}
+                    eval_id = metadata.get("eval_id", eval_idx) if isinstance(metadata, dict) else eval_idx
+            except (yaml.YAMLError, UnicodeError, OSError, AttributeError):
                 eval_id = eval_idx
         else:
             try:
@@ -109,59 +121,79 @@ def load_run_results(benchmark_dir: Path) -> dict:
                 results[config] = []
 
             for run_dir in sorted(config_dir.glob("run-*")):
-                run_number = int(run_dir.name.split("-")[1])
-                grading_file = run_dir / "grading.json"
+                try:
+                    run_number = int(run_dir.name.split("-")[1])
+                except (IndexError, ValueError):
+                    print(f"Warning: invalid run directory name: {run_dir.name}")
+                    continue
+                grading_file = run_dir / "grading.yaml"
 
                 if not grading_file.exists():
-                    print(f"Warning: grading.json not found in {run_dir}")
+                    print(f"Warning: grading.yaml not found in {run_dir}")
                     continue
 
                 try:
-                    with open(grading_file) as f:
-                        grading = json.load(f)
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Invalid JSON in {grading_file}: {e}")
+                    with open(grading_file, encoding="utf-8") as f:
+                        grading = load_yaml_document(f)
+                    if not isinstance(grading, dict):
+                        raise yaml.YAMLError("grading document must be a YAML mapping")
+                except (yaml.YAMLError, UnicodeError, OSError) as e:
+                    print(f"Warning: Invalid YAML in {grading_file}: {e}")
                     continue
 
-                # Extract metrics
+                summary_data = grading.get("summary") if isinstance(grading.get("summary"), dict) else {}
+                timing = grading.get("timing") if isinstance(grading.get("timing"), dict) else {}
+                metrics = grading.get("execution_metrics") if isinstance(grading.get("execution_metrics"), dict) else {}
+
+                # Extract counts and pass rate. Derive a rate from measured counts only when
+                # the artifact did not record one explicitly.
+                passed = _number(summary_data.get("passed"))
+                failed = _number(summary_data.get("failed"))
+                total = _number(summary_data.get("total"))
+                pass_rate = _number(summary_data.get("pass_rate"))
+                if pass_rate is None and passed is not None and total is not None and total > 0:
+                    pass_rate = passed / total
                 result = {
                     "eval_id": eval_id,
                     "run_number": run_number,
-                    "pass_rate": grading.get("summary", {}).get("pass_rate", 0.0),
-                    "passed": grading.get("summary", {}).get("passed", 0),
-                    "failed": grading.get("summary", {}).get("failed", 0),
-                    "total": grading.get("summary", {}).get("total", 0),
+                    "pass_rate": pass_rate,
+                    "passed": passed,
+                    "failed": failed,
+                    "total": total,
                 }
 
-                # Extract timing — check grading.json first, then sibling timing.json
-                timing = grading.get("timing", {})
-                result["time_seconds"] = timing.get("total_duration_seconds", 0.0)
-                timing_file = run_dir / "timing.json"
-                if result["time_seconds"] == 0.0 and timing_file.exists():
+                # Read measurements from grading first, then fill missing values from timing.yaml.
+                result["time_seconds"] = _number(timing.get("total_duration_seconds"))
+                result["tokens"] = _number(timing.get("total_tokens"))
+                timing_file = run_dir / "timing.yaml"
+                if timing_file.exists() and (result["time_seconds"] is None or result["tokens"] is None):
                     try:
-                        with open(timing_file) as tf:
-                            timing_data = json.load(tf)
-                        result["time_seconds"] = timing_data.get("total_duration_seconds", 0.0)
-                        result["tokens"] = timing_data.get("total_tokens", 0)
-                    except json.JSONDecodeError:
+                        with open(timing_file, encoding="utf-8") as tf:
+                            timing_data = load_yaml_document(tf) or {}
+                        if not isinstance(timing_data, dict):
+                            raise yaml.YAMLError("timing document must be a YAML mapping")
+                        if result["time_seconds"] is None:
+                            result["time_seconds"] = _number(timing_data.get("total_duration_seconds"))
+                        if result["tokens"] is None:
+                            result["tokens"] = _number(timing_data.get("total_tokens"))
+                    except (yaml.YAMLError, UnicodeError, OSError, AttributeError):
                         pass
 
-                # Extract metrics if available
-                metrics = grading.get("execution_metrics", {})
-                result["tool_calls"] = metrics.get("total_tool_calls", 0)
-                if not result.get("tokens"):
-                    result["tokens"] = metrics.get("output_chars", 0)
-                result["errors"] = metrics.get("errors_encountered", 0)
+                # Output characters are not token counts; never substitute one for the other.
+                result["tool_calls"] = _number(metrics.get("total_tool_calls"))
+                result["errors"] = _number(metrics.get("errors_encountered"))
 
-                # Extract expectations — viewer requires fields: text, passed, evidence
+                # Extract expectations — each grade records text, passed, and evidence
                 raw_expectations = grading.get("expectations", [])
-                for exp in raw_expectations:
-                    if "text" not in exp or "passed" not in exp:
+                for exp in raw_expectations if isinstance(raw_expectations, list) else []:
+                    if not isinstance(exp, dict) or "text" not in exp or "passed" not in exp:
                         print(f"Warning: expectation in {grading_file} missing required fields (text, passed, evidence): {exp}")
-                result["expectations"] = raw_expectations
+                result["expectations"] = raw_expectations if isinstance(raw_expectations, list) else []
 
                 # Extract notes from user_notes_summary
                 notes_summary = grading.get("user_notes_summary", {})
+                if not isinstance(notes_summary, dict):
+                    notes_summary = {}
                 notes = []
                 notes.extend(notes_summary.get("uncertainties", []))
                 notes.extend(notes_summary.get("needs_review", []))
@@ -180,22 +212,24 @@ def aggregate_results(results: dict) -> dict:
     Returns run_summary with stats for each configuration and delta.
     """
     run_summary = {}
-    configs = list(results.keys())
+    available = set(results)
+    preferred_pairs = (
+        ("with_skill", "baseline"),
+        ("with_skill", "without_skill"),
+        ("new_skill", "old_skill"),
+    )
+    pair = next((candidate for candidate in preferred_pairs if set(candidate).issubset(available)), None)
+    if pair:
+        configs = [*pair, *sorted(available.difference(pair))]
+    else:
+        configs = sorted(available)
 
     for config in configs:
         runs = results.get(config, [])
 
-        if not runs:
-            run_summary[config] = {
-                "pass_rate": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "time_seconds": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "tokens": {"mean": 0, "stddev": 0, "min": 0, "max": 0}
-            }
-            continue
-
-        pass_rates = [r["pass_rate"] for r in runs]
-        times = [r["time_seconds"] for r in runs]
-        tokens = [r.get("tokens", 0) for r in runs]
+        pass_rates = [r.get("pass_rate") for r in runs]
+        times = [r.get("time_seconds") for r in runs]
+        tokens = [r.get("tokens") for r in runs]
 
         run_summary[config] = {
             "pass_rate": calculate_stats(pass_rates),
@@ -211,14 +245,15 @@ def aggregate_results(results: dict) -> dict:
         primary = run_summary.get(configs[0], {}) if configs else {}
         baseline = {}
 
-    delta_pass_rate = primary.get("pass_rate", {}).get("mean", 0) - baseline.get("pass_rate", {}).get("mean", 0)
-    delta_time = primary.get("time_seconds", {}).get("mean", 0) - baseline.get("time_seconds", {}).get("mean", 0)
-    delta_tokens = primary.get("tokens", {}).get("mean", 0) - baseline.get("tokens", {}).get("mean", 0)
+    def delta_for(metric: str):
+        left = _number(primary.get(metric, {}).get("mean"))
+        right = _number(baseline.get(metric, {}).get("mean"))
+        return round(left - right, 4) if left is not None and right is not None else None
 
     run_summary["delta"] = {
-        "pass_rate": f"{delta_pass_rate:+.2f}",
-        "time_seconds": f"{delta_time:+.1f}",
-        "tokens": f"{delta_tokens:+.0f}"
+        "pass_rate": delta_for("pass_rate"),
+        "time_seconds": delta_for("time_seconds"),
+        "tokens": delta_for("tokens"),
     }
 
     return run_summary
@@ -226,12 +261,12 @@ def aggregate_results(results: dict) -> dict:
 
 def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: str = "") -> dict:
     """
-    Generate complete benchmark.json from run results.
+    Generate complete benchmark.yaml from run results.
     """
     results = load_run_results(benchmark_dir)
     run_summary = aggregate_results(results)
 
-    # Build runs array for benchmark.json
+    # Build runs array for benchmark.yaml
     runs = []
     for config in results:
         for result in results[config]:
@@ -268,7 +303,7 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
             "analyzer_model": "<model-name>",
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evals_run": eval_ids,
-            "runs_per_configuration": 3
+            "runs_per_configuration": max((len(items) for items in results.values()), default=0)
         },
         "runs": runs,
         "run_summary": run_summary,
@@ -307,20 +342,29 @@ def generate_markdown(benchmark: dict) -> str:
     b_summary = run_summary.get(config_b, {})
     delta = run_summary.get("delta", {})
 
-    # Format pass rate
+    def metric_cell(stats: dict, key: str, scale: float = 1.0, precision: int = 1, suffix: str = "") -> str:
+        mean = _number(stats.get("mean"))
+        if mean is None:
+            return "n/a"
+        spread = _number(stats.get("stddev"))
+        spread_text = f"{spread * scale:.{precision}f}" if spread is not None else "n/a"
+        return f"{mean * scale:.{precision}f}{suffix} ± {spread_text}{suffix}"
+
+    def delta_cell(key: str, precision: int, suffix: str = "") -> str:
+        value = _number(delta.get(key))
+        return f"{value:+.{precision}f}{suffix}" if value is not None else "—"
+
     a_pr = a_summary.get("pass_rate", {})
     b_pr = b_summary.get("pass_rate", {})
-    lines.append(f"| Pass Rate | {a_pr.get('mean', 0)*100:.0f}% ± {a_pr.get('stddev', 0)*100:.0f}% | {b_pr.get('mean', 0)*100:.0f}% ± {b_pr.get('stddev', 0)*100:.0f}% | {delta.get('pass_rate', '—')} |")
+    lines.append(f"| Pass Rate | {metric_cell(a_pr, 'pass_rate', 100, 0, '%')} | {metric_cell(b_pr, 'pass_rate', 100, 0, '%')} | {delta_cell('pass_rate', 2)} |")
 
-    # Format time
     a_time = a_summary.get("time_seconds", {})
     b_time = b_summary.get("time_seconds", {})
-    lines.append(f"| Time | {a_time.get('mean', 0):.1f}s ± {a_time.get('stddev', 0):.1f}s | {b_time.get('mean', 0):.1f}s ± {b_time.get('stddev', 0):.1f}s | {delta.get('time_seconds', '—')}s |")
+    lines.append(f"| Time | {metric_cell(a_time, 'time_seconds', 1, 1, 's')} | {metric_cell(b_time, 'time_seconds', 1, 1, 's')} | {delta_cell('time_seconds', 1, 's')} |")
 
-    # Format tokens
     a_tokens = a_summary.get("tokens", {})
     b_tokens = b_summary.get("tokens", {})
-    lines.append(f"| Tokens | {a_tokens.get('mean', 0):.0f} ± {a_tokens.get('stddev', 0):.0f} | {b_tokens.get('mean', 0):.0f} ± {b_tokens.get('stddev', 0):.0f} | {delta.get('tokens', '—')} |")
+    lines.append(f"| Tokens | {metric_cell(a_tokens, 'tokens', 1, 0)} | {metric_cell(b_tokens, 'tokens', 1, 0)} | {delta_cell('tokens', 0)} |")
 
     # Notes section
     if benchmark.get("notes"):
@@ -357,7 +401,7 @@ def main():
     parser.add_argument(
         "--output", "-o",
         type=Path,
-        help="Output path for benchmark.json (default: <benchmark_dir>/benchmark.json)"
+        help="Output path for benchmark.yaml (default: <benchmark_dir>/benchmark.yaml)"
     )
 
     args = parser.parse_args()
@@ -370,17 +414,17 @@ def main():
     benchmark = generate_benchmark(args.benchmark_dir, args.skill_name, args.skill_path)
 
     # Determine output paths
-    output_json = args.output or (args.benchmark_dir / "benchmark.json")
-    output_md = output_json.with_suffix(".md")
+    output_yaml = args.output or (args.benchmark_dir / "benchmark.yaml")
+    output_md = output_yaml.with_suffix(".md")
 
-    # Write benchmark.json
-    with open(output_json, "w") as f:
-        json.dump(benchmark, f, indent=2)
-    print(f"Generated: {output_json}")
+    # Write benchmark.yaml
+    with open(output_yaml, "w", encoding="utf-8") as f:
+        yaml.safe_dump(benchmark, f, allow_unicode=True, sort_keys=False, default_flow_style=False, indent=2)
+    print(f"Generated: {output_yaml}")
 
     # Write benchmark.md
     markdown = generate_markdown(benchmark)
-    with open(output_md, "w") as f:
+    with open(output_md, "w", encoding="utf-8") as f:
         f.write(markdown)
     print(f"Generated: {output_md}")
 

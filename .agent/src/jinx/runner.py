@@ -9,7 +9,6 @@
 
 import difflib
 import hashlib
-import json
 import logging
 import os
 import re
@@ -21,8 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pathlib import Path
 import yaml
-import threading
-import queue as _queue
+
+from .yamlutil import load_yaml_document
 
 from . import prompts
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
@@ -67,9 +66,8 @@ DEAD_ROUND_CAP: int = 4
 # Recovery counters live in the run ledger and survive File-IPC restarts.
 NO_PROGRESS_CAP: int = 4
 NO_STATE_CAP: int = 4
-# The skill ladder. Opt-in: runs that never sent skill are unchanged.
-# In a run that did, check_exit also waits for latest skill to be closing "none".
-# LADDER_CAP ends the wait so exit stays reachable (well under HARD_CAP).
+# The task-audit rung opens the skill ladder in round 1; check_exit waits for a
+# closing "none" after every task phrase is verified. LADDER_CAP keeps exit reachable.
 LADDER_CAP: int = int(os.getenv("JINX_LADDER_CAP", "12"))
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
@@ -77,9 +75,6 @@ REPEAT_NOTICE_AFTER: int = 3
 CALL_LEDGER_CAP: int = 48
 
 # IPC configuration (can be overridden via environment)
-IPC_TIMEOUT = int(os.getenv("JINX_IPC_TIMEOUT", "10"))
-IPC_RETRIES = int(os.getenv("JINX_IPC_RETRIES", "3"))
-IPC_BACKOFF = float(os.getenv("JINX_IPC_BACKOFF", "1.0"))
 BACKGROUND_WAIT_TIMEOUT = int(os.getenv("JINX_BACKGROUND_WAIT_TIMEOUT", "30"))
 
 
@@ -110,7 +105,7 @@ class SerializationError(JinxError):
 
 
 class IPCError(JinxError):
-    """Raised during IPC file operations or stream communication."""
+    """Raised during YAML file-IPC operations."""
     pass
 
 
@@ -165,14 +160,14 @@ class Yaml:
         """Safely loads and parses YAML structures from disk."""
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f)
+                return load_yaml_document(f)
         except Exception as e:
             raise SerializationError(f"Failed to load YAML file at {path}: {e}") from e
 
 
 def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     """Extracts and parses the JINX state block from markdown code fences."""
-    code_block_pattern = r"[ \t]*```(?:json|yaml|yml)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```"
+    code_block_pattern = r"[ \t]*```(?:yaml|yml)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```"
     code_matches = list(re.finditer(code_block_pattern, text, re.DOTALL))
 
     state_keys = {"task", "facts", "scores", "debt", "open", "exit_ready", "deadlock"}
@@ -194,7 +189,7 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
         for match in reversed(code_matches):
             raw = textwrap.dedent(match.group(1)).strip()
             try:
-                data = yaml.safe_load(raw)
+                data = load_yaml_document(raw)
                 if isinstance(data, dict):
                     nested = data.get("state")
                     if _looks_like_state(data):
@@ -381,7 +376,7 @@ def _approach_graph_signature(graph: Any) -> str:
     ) if isinstance(data.get("edges"), list) else []
     if not nodes and not edges:
         return ""
-    return json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False, separators=(",", ":"))
+    return yaml.safe_dump({"nodes": nodes, "edges": edges}, allow_unicode=True, sort_keys=True, default_flow_style=False)
 
 
 def _approach_signature(entry: Any) -> str:
@@ -478,7 +473,7 @@ def _deadlock_signature(scores: List[Any]) -> str:
 
     if not signatures:
         return ""
-    return _digest(json.dumps(sorted(signatures), sort_keys=True, ensure_ascii=False))
+    return _digest(yaml.safe_dump(sorted(signatures), allow_unicode=True, sort_keys=True, default_flow_style=False))
 
 
 def check_deadlock(scores: List[Any], min_rounds: int, rnd: int) -> bool:
@@ -558,90 +553,10 @@ def _goal_unresolved(
     return False
 
 
-def _get_tool_result_from_editor_with_status(
-    tool_use_id: str, name: str, params: Dict[str, Any]
-) -> Tuple[str, bool, bool, bool]:
-    """Dispatch a tool and retain host execution metadata separately from output."""
-    payload = {"jinx_command": name, "tool_use_id": tool_use_id, "params": params}
-    try:
-        print(json.dumps(payload), flush=True)
-    except OSError as e:
-        logger.error("Failed to transmit tool payload: %s", e)
-        raise IPCError(f"Failed to transmit tool payload: {e}") from e
-
-    try:
-        line = _read_stdin_with_retries(IPC_TIMEOUT, IPC_RETRIES, IPC_BACKOFF)
-        if line is None:
-            raise IPCError(f"Timeout waiting for editor response after {IPC_TIMEOUT}s x{IPC_RETRIES} attempts")
-        try:
-            response = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise IPCError(f"Malformed JSON from editor: {e}") from e
-        if not isinstance(response, dict):
-            raise IPCError(f"Editor response is not a JSON object: {type(response).__name__}")
-
-        status = response.get("status", "")
-        is_error = "error" in response or (isinstance(status, str) and "error" in status.lower())
-        output = response.get("output") if "output" in response else (response.get("content") if "content" in response else (response.get("error") if "error" in response else str(response)))
-        was_sliced = bool(response.get("sliced") or response.get("is_sliced"))
-        # Execution is protocol metadata, never guessed from stdout/stderr. A
-        # command is considered executed by default for old hosts; hosts that
-        # synthesize a refusal should explicitly return executed: false (or
-        # blocked: true / status: blocked).
-        executed = _tool_result_was_executed(response)
-        return str(output), was_sliced, is_error, executed
-    except OSError as e:
-        raise IPCError(f"Error receiving input: {e}") from e
-
-
-def get_tool_result_from_editor(
-    tool_use_id: str, name: str, params: Dict[str, Any]
-) -> Tuple[str, bool, bool]:
-    """Backward-compatible result API; execution metadata is consumed internally."""
-    output, was_sliced, is_error, _executed = _get_tool_result_from_editor_with_status(
-        tool_use_id, name, params
-    )
-    return output, was_sliced, is_error
-
-
-def request_llm_from_editor(
-    system: str, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
-) -> List[Dict[str, Any]]:
-    """Delegates LLM generation to the host editor via IPC."""
-    effective_tools = tools if tools is not None else tool_schema()
-    payload = {
-        "jinx_command": "llm_generate",
-        "params": {"system": system, "messages": messages, "tools": effective_tools}
-    }
-    try:
-        print(json.dumps(payload), flush=True)
-    except OSError as e:
-        # Same as for a tool payload: with nobody to receive the request there is no round to go on with. Returning
-        # an empty reply here made every remaining round "succeed" with no content, up to the hard cap.
-        logger.error("Failed to transmit LLM request: %s", e)
-        raise IPCError(f"Failed to transmit LLM request: {e}") from e
-
-    try:
-        line = _read_stdin_with_retries(IPC_TIMEOUT, IPC_RETRIES, IPC_BACKOFF)
-        if line is None:
-            raise IPCError(f"Timeout waiting for LLM response from editor after {IPC_TIMEOUT}s x{IPC_RETRIES} attempts")
-        data = json.loads(line)
-        content = (data.get("content") if isinstance(data, dict) else None) or []
-        if not isinstance(content, list):
-            raise IPCError("Invalid LLM response content format (expected list)")
-        return [_clean_block(b) for b in content]
-    except (json.JSONDecodeError, OSError, IPCError) as e:
-        logger.error("Error receiving LLM response: %s", e)
-        raise IPCError(f"Error receiving LLM response: {e}") from e
-
-
 AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
 REQUEST_PATH: Path = AGENT_DIR / "jinx_request.yaml"
 RESPONSE_PATH: Path = AGENT_DIR / "jinx_response.yaml"
 RUN_STATE_PATH: Path = AGENT_DIR / "jinx_run_state.yaml"
-
-# The session this process serves (see sessions.py). None is the single shared set of files above,
-# which is what JINX_SESSIONS=0 and the JSON-RPC transport use.
 SESSION: Optional["sessions.Context"] = None
 
 
@@ -706,7 +621,7 @@ def _take_notices() -> str:
     return _dedup_feedback("\n\n".join(messages))
 
 
-JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.json"
+JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.yaml"
 _JINX_GATE_TOKEN: Optional[str] = None
 GATE_ACTIVE_TTL_S = 3600.0        # a gate entry nobody refreshed this long names a driver that is gone
 
@@ -823,7 +738,7 @@ def _write_jinx_gate(waiting_state: str) -> None:
             payload["active"] = others + payload["active"]
             Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
         if sid:
-            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.json"
+            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             Yaml.safe_atomic_write(marker_path, marker)
     except Exception as e:
@@ -835,7 +750,7 @@ def _clear_jinx_gate() -> None:
     try:
         sid = _gate_session_id()
         if sid:
-            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.json"
+            marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             try:
                 marker = Yaml.load_from_file(marker_path) if marker_path.exists() else {}
                 if not isinstance(marker, dict):
@@ -866,12 +781,7 @@ def _clear_jinx_gate() -> None:
         pass
     _JINX_GATE_TOKEN = None
 def _remove_ipc_files() -> None:
-    """Remove shared File-IPC files only when this process owns that protocol.
-
-    RPC runs have their own in-memory transport, but may share the same project
-    directory with a live File-IPC run. They must still clear their own gate
-    entry, but must never delete the other process's request/response/run-state.
-    """
+    """Remove this process's YAML IPC files without touching another session."""
     if _IPC_OWNER:
         for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH, *_notice_files()):
             p.unlink(missing_ok=True)
@@ -1210,7 +1120,7 @@ def _digest(text: str) -> str:
 def _call_fingerprint(name: Any, params: Any) -> str:
     """Identifies a tool call by its name and its full, canonicalised input."""
     try:
-        body = json.dumps(params, sort_keys=True, default=str, ensure_ascii=False)
+        body = yaml.safe_dump(params, sort_keys=True, default_flow_style=False, allow_unicode=True)
     except (TypeError, ValueError):
         body = repr(params)
     return _digest("%s\n%s" % (name, body))
@@ -2695,6 +2605,8 @@ def write_llm_request(
     ledger = rounds if rounds is not None else carried.get("rounds")
     if isinstance(ledger, dict):
         run_state["rounds"] = ledger
+    if isinstance(carried.get("preflight"), dict):
+        run_state["preflight"] = dict(carried["preflight"])
     if mail_msg:
         run_state["mail_digest"] = mail_msg
     if feedback:
@@ -2766,6 +2678,8 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
         )
+        from .skill_registry import prompt_context as _skill_prompt_context
+        user_msg += "\n\n" + _skill_prompt_context(str(getattr(SESSION, "sid", "") or "single"))
         try:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
@@ -2782,7 +2696,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     # Resume path
     try:
         with open(RUN_STATE_PATH, "r", encoding="utf-8") as f:
-            run_state = yaml.safe_load(f) or {}
+            run_state = load_yaml_document(f) or {}
         if not isinstance(run_state, dict):
             raise ValueError("the run state is not a mapping")
     except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
@@ -2828,7 +2742,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
     try:
         with open(RESPONSE_PATH, "r", encoding="utf-8") as f:
-            response_data = yaml.safe_load(f) or {}
+            response_data = load_yaml_document(f) or {}
     except (yaml.YAMLError, OSError, ValueError) as e:       # not UTF-8 (a file that Windows PowerShell wrote): UnicodeDecodeError
         logger.error("Failed to read response YAML: %s", e)
         sys.exit(1)
@@ -2902,6 +2816,11 @@ def _handle_llm_response(
     malformed_results: List[Dict[str, Any]] = []
     refused_results: List[Dict[str, Any]] = []
 
+    if SESSION is None:
+        preflight = run_state.get("preflight")
+        if not isinstance(preflight, dict) or preflight.get("round") != rnd:
+            run_state["preflight"] = {"round": rnd, "read": False}
+
     for b in tool_blocks:
         tool_use_id, name, params, err = _validate_tool_use_block(b)
         if err:
@@ -2911,12 +2830,40 @@ def _handle_llm_response(
         # it. Undo-after-the-fact is not good enough here: the model must be told
         # it was refused, or it will keep re-attempting the same edit and read
         # the failure as "verification is broken".
-        if name == "file_write" and isinstance(params, dict):
-            reason = selfpatch.guard_tool_call(
-                str(params.get("path") or ""), str(params.get("content") or "")
+        if name in ("file_read", "file_write") and isinstance(params, dict):
+            from . import skill_registry
+            skill_owner = str(getattr(SESSION, "sid", "") or "single")
+            guard = (
+                skill_registry.guard_file_read if name == "file_read"
+                else skill_registry.guard_file_write
+            )
+            reason = guard(
+                str(params.get("path") or ""), skill_owner,
+                root=(SESSION.root if SESSION is not None else None),
             )
             if reason:
-                logger.warning("Refused protected self-patch: %s", params.get("path"))
+                refused_results.append(
+                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
+                )
+                continue
+            if name == "file_write":
+                reason = selfpatch.guard_tool_call(
+                    str(params.get("path") or ""), str(params.get("content") or "")
+                )
+                if reason:
+                    logger.warning("Refused protected self-patch: %s", params.get("path"))
+                    refused_results.append(
+                        {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
+                    )
+                    continue
+        elif name == "bash_exec" and isinstance(params, dict):
+            from . import skill_registry
+            skill_owner = str(getattr(SESSION, "sid", "") or "single")
+            reason = skill_registry.guard_shell_command(
+                str(params.get("script") or ""), skill_owner,
+                root=(SESSION.root if SESSION is not None else None),
+            )
+            if reason:
                 refused_results.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
                 )
@@ -2933,6 +2880,14 @@ def _handle_llm_response(
                 logger.info("Refused by the session guard: %s %s", name, params.get("path"))
                 refused_results.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
+                )
+                continue
+        elif SESSION is None and name in ("file_write", "bash_exec"):
+            preflight = run_state.get("preflight")
+            if not isinstance(preflight, dict) or preflight.get("round") != rnd or not preflight.get("read"):
+                refused_results.append(
+                    {"type": "tool_result", "tool_use_id": tool_use_id,
+                     "content": prompts.PREWRITE_INSPECTION_REQUIRED}
                 )
                 continue
         # Repeat throttling comes after every normal write guard. Even a paused
@@ -3122,6 +3077,8 @@ def _handle_llm_response(
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
         confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
     )
+    from .skill_registry import prompt_context as _skill_prompt_context
+    user_msg += "\n\n" + _skill_prompt_context(str(getattr(SESSION, "sid", "") or "single"))
     round_ledger["shown"] = min_rounds
     if diagnostics:
         _seen_diag = set()
@@ -3199,6 +3156,27 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
+    if SESSION is None:
+        preflight = run_state.get("preflight")
+        if not isinstance(preflight, dict) or preflight.get("round") != rnd:
+            preflight = {"round": rnd, "read": False}
+        if not preflight.get("read"):
+            for result in results:
+                tool_id = result.get("tool_use_id")
+                call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
+                params = call.get("params") if isinstance(call, dict) else None
+                raw_path = params.get("path") if isinstance(params, dict) else None
+                status = str(result.get("status") or "").strip().casefold()
+                failed_status = any(
+                    word in status for word in ("error", "fail", "blocked", "refused", "denied")
+                )
+                if (isinstance(call, dict) and call.get("name") == "file_read"
+                        and not result.get("error") and result.get("executed") is not False
+                        and result.get("blocked") is not True and not failed_status
+                        and _is_project_inspection_path(raw_path)):
+                    preflight["read"] = True
+                    break
+        run_state["preflight"] = preflight
     if SESSION is not None:
         # A refused write did not touch the path and must not enter post-write lease checks.
         answered = [
@@ -3206,6 +3184,7 @@ def _handle_tool_response(
             if _tool_result_was_executed(r)
             and isinstance(r.get("tool_use_id"), str) and r["tool_use_id"] in calls_by_id
         ]
+        sessions.note_preflight_read(SESSION, answered, results)
         for note in sessions.check_writes(SESSION, answered) + sessions.after_batch(SESSION):
             tool_results.append({"type": "text", "text": note})
 
@@ -3353,279 +3332,27 @@ def _write_llm_request_no_tools(
     print(f"[JINX_WAITING] Requesting final summary for Round {rnd}...", flush=True)
 
 
-def run(task: Optional[str], min_override: Optional[int], ipc_mode: str = "file") -> None:
-    """Orchestrates the JINX execution loop."""
+def run(task: Optional[str], min_override: Optional[int]) -> None:
+    """Run one transition of the durable YAML file-IPC state machine."""
     _install_signal_handlers()
-    if ipc_mode == "file":
-        run_file_ipc(task, min_override)
-        return
-
-    # Interactive duplex stream JSON-RPC mode
-    jinx = read_jinx()
-    _init_new_session(task or "", jinx)
-    min_rounds = _resolve_min_rounds(jinx, min_override)
-
-    rnd: int = 0
-    last_round_missing_state: bool = False
-    history: List[Dict[str, Any]] = []
-    # The same adaptive round count as the file-IPC path. This mode is one process,
-    # so the ledger lives in memory instead of the run state, and the count is
-    # re-derived every round: it used to be resolved once, before the loop, so a
-    # protocol change from the model never took effect here.
-    round_ledger = _new_ledger()
-    round_ledger["terminal_min_rounds"] = min_rounds
-    round_ledger["terminal_cap"] = _terminal_cap_for(min_rounds)
-    adaptive: Optional[Dict[str, Any]] = None
-    pending_notes: List[str] = []
-
-    logger.info("Starting JINX loop (JSON-RPC). Task: '%s'. Min rounds: %d", task, min_rounds)
-
-    while rnd < int(round_ledger.get("terminal_cap", FINAL_HARD_CAP)):
-        rnd += 1
-        jinx = read_jinx()
-        state_data = jinx.get("state") or {}
-        state_dump = Yaml.dump_to_string(state_data)
-
-        # Fresh render every RPC round — never reuse a prior snapshot. Superseded
-        # / retracted records must not reappear as live context because an old
-        # string was cached on the loop. The ephemeral dict still records
-        # applied_knowledge for this turn's diagnostics.
-        rpc_knowledge_state: Dict[str, Any] = {}
-        knowledge_text = _inject_knowledge(
-            rpc_knowledge_state, str(state_data.get("task") or "")
-        )
-        user_msg = construct_round_prompt(
-            rnd=rnd, min_rounds=min_rounds,
-            state_dump=state_dump, missing_state=last_round_missing_state,
-            adaptive=adaptive, lessons_text=knowledge_text,
-            split_capable=False,
-            last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
-            confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
-            confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
-            confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
-        )
-        round_ledger["shown"] = min_rounds
-        round_ledger["applied_knowledge"] = list(
-            rpc_knowledge_state.get("applied_knowledge") or []
-        )
-        if pending_notes:
-            user_msg = user_msg + "\n" + "\n".join(pending_notes) + "\n"
-            pending_notes = []
-        history.append({"role": "user", "content": user_msg})
-
-        full_text: str = ""
-        tool_depth: int = 0
-        try:
-            while True:
-                content_blocks = request_llm_from_editor(SYSTEM_PROMPT, history)
-                history.append({"role": "assistant", "content": content_blocks})
-
-                for block in content_blocks:
-                    if block.get("type") == "text":
-                        full_text += block.get("text", "")
-
-                tool_results: List[Dict[str, Any]] = []
-                calls_here: Dict[str, Dict[str, Any]] = {}
-                for block in content_blocks:
-                    if block.get("type") == "tool_use":
-                        result, executed = _execute_rpc_tool_with_status(block, round_ledger)
-                        tool_results.append(result)
-                        call_id, call_name, call_params, call_err = _validate_tool_use_block(block)
-                        if call_err is None and call_id is not None and executed:
-                            calls_here[call_id] = {
-                                "id": call_id, "name": call_name, "params": call_params,
-                            }
-
-                if tool_results:
-                    repeats = _record_tool_results(round_ledger, calls_here, tool_results)
-                    if repeats:
-                        tool_results.append(
-                            {"type": "text", "text": prompts.note_repeated_call(repeats)}
-                        )
-                    tool_depth += 1
-                    if tool_depth >= TOOL_DEPTH_CAP:
-                        logger.warning("Tool depth limit reached in RPC mode.")
-                        tool_results.append({"type": "text", "text": TOOL_DEPTH_CRITICAL_MSG})
-                        history.append({"role": "user", "content": tool_results})
-                        content_blocks = request_llm_from_editor(SYSTEM_PROMPT, history, tools=[])
-                        history.append({"role": "assistant", "content": content_blocks})
-                        for block in content_blocks:
-                            if block.get("type") == "text":
-                                full_text += block.get("text", "")
-                        break
-                    history.append({"role": "user", "content": tool_results})
-                    continue
-                else:
-                    break
-        except IPCError as e:
-            logger.critical("IPC failure during RPC loop: %s", e, exc_info=True)
-            clean_up_ipc_files()
-            sys.exit(1)
-
-        update = parse_state_block(full_text)
-        round_notes: List[str] = []
-        closed = _close_round(jinx, update, round_ledger, min_override, rnd, round_notes)
-        jinx = closed["jinx"]
-        floor, min_rounds = closed["floor"], closed["exit_floor"]
-        if update:
-            last_round_missing_state = False
-
-            # Same rule as the File-IPC path: a rejected block cannot terminate
-            # the loop. Its flags are ignored and the round continues.
-            if not closed["applied"]:
-                logger.warning("State block rejected in RPC mode; ignoring flags.")
-            else:
-                verdict = _round_verdict(
-                    jinx, closed["scores"], round_ledger, closed["dead"], floor,
-                    min_rounds, rnd, round_notes,
-                )
-                if verdict == "exit":
-                    logger.info("Execution complete in round %d.", rnd)
-                    break
-                if verdict == "deadlock":
-                    logger.warning("Strategy deadlock in round %d; entering recovery.", rnd)
-                    round_notes.append(_recover_deadlock(round_ledger, rnd))
-        else:
-            last_round_missing_state = True
-        # No-progress invokes the same staged recovery as File-IPC; it does not
-        # return from the agent loop. An unverified pass remains pending until a
-        # later round actually executes a command/check.
-        if round_ledger.get("confirmation_pending_round"):
-            round_notes.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
-                "failed_round": round_ledger.get("last_fail", "?"),
-                "pass_round": round_ledger.get("confirmation_pending_round", "?"),
-            })
-        if _no_progress_stalled(round_ledger):
-            round_notes.append(_abort_no_progress(round_ledger, rnd))
-        terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
-        if terminal_reached:
-            print(terminal_notice or prompts.HARD_CAP_REACHED % {"rnd": rnd}, flush=True)
-            logger.error("Final RPC run limit (%d rounds) exhausted with unfinished work.", rnd)
-            _finish_run("hard_cap")
-            sys.exit(2)
-        if terminal_notice:
-            round_notes.append(terminal_notice)
-            logger.warning("JINX RPC checkpoint now %d (terminal cap %d)",
-                           round_ledger.get("hard_cap", HARD_CAP), round_ledger.get("terminal_cap", FINAL_HARD_CAP))
-        adaptive = _adaptive_info(
-            jinx, closed["base"], round_ledger, floor, min_rounds, closed["dead"],
-            rnd + 1, min_override,
-        )
-        pending_notes = round_notes
-    else:
-        logger.error("HARD_CAP (%d rounds) exhausted.", HARD_CAP)
-        if selfpatch.SELF_PATCH_ENABLED:
-            selfpatch.clear_baseline()
-        sys.exit(2)
+    run_file_ipc(task, min_override)
 
 
-def _execute_rpc_tool_with_status(
-    block: Dict[str, Any], ledger: Optional[Dict[str, Any]] = None
-) -> Tuple[Dict[str, Any], bool]:
-    """Execute a tool and return its model-visible result plus an internal executed flag.
-
-    The flag is never serialized into the tool result. It prevents normal command
-    output (even text beginning with ``TOOL CALL BLOCKED:``) from being confused
-    with a synthetic refusal when round progress is tallied.
-    """
-    tool_use_id, name, params, err = _validate_tool_use_block(block)
-    if err:
-        return err, False
-    if name == "file_write" and isinstance(params, dict):
-        reason = selfpatch.guard_tool_call(
-            str(params.get("path") or ""), str(params.get("content") or "")
-        )
-        if reason:
-            logger.warning("Refused protected self-patch in RPC mode: %s", params.get("path"))
-            return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}, False)
-    # The repeat brake is deliberately after the regular self-patch guard; any
-    # retry must be checked against the current protected-file policy first.
-    if ledger is not None:
-        repeat_reason = _blocked_repeat_tool_call(ledger, {"name": name, "params": params})
-        if repeat_reason:
-            logger.warning("Temporarily paused repeated inert RPC tool call: %s", name)
-            return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}, False)
-    result_content, was_sliced, is_error, executed = _get_tool_result_from_editor_with_status(
-        tool_use_id, name, params
-    )
-    if name == "file_read" and not is_error and not was_sliced:
-        result_content = _slice_file_content(result_content, params)
-    return ({"type": "tool_result", "tool_use_id": tool_use_id, "content": result_content}, executed)
-
-
-def _execute_rpc_tool(
-    block: Dict[str, Any], ledger: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """Backward-compatible result-only wrapper for RPC tool execution."""
-    result, _executed = _execute_rpc_tool_with_status(block, ledger)
-    return result
-
-
-def _slice_file_content(result_content: str, params: Dict[str, Any]) -> str:
-    """Applies line slicing to file_read results when start_line/end_line are specified."""
-    start_line = params.get("start_line")
-    end_line = params.get("end_line")
-    if start_line is None and end_line is None:
-        return result_content
-
+def _is_project_inspection_path(raw_path: Any) -> bool:
+    """Whether a file_read target is inside the project and outside JINX's IPC inbox."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
     try:
-        lines = result_content.splitlines()
-        if not lines:
-            return ""
-
-        s_line = max(1, int(start_line)) if start_line is not None else 1
-        e_line = int(end_line) if end_line is not None else len(lines)
-        s_line = min(s_line, len(lines))
-        e_line = max(s_line, min(e_line, len(lines)))
-        return "\n".join(lines[s_line - 1:e_line])
-    except (ValueError, TypeError) as e:
-        logger.error("Failed to parse line slice params: %s", e)
-        return prompts.FILE_SLICE_FAILURE_MSG % e
-
-
-_STDIN_QUEUE: "_queue.Queue[Optional[str]]" = _queue.Queue()
-_STDIN_THREAD: Optional[threading.Thread] = None
-_STDIN_LOCK = threading.Lock()
-def _ensure_stdin_reader() -> None:
-    """Starts the single background stdin reader once per process."""
-    global _STDIN_THREAD
-    with _STDIN_LOCK:
-        if _STDIN_THREAD is not None and _STDIN_THREAD.is_alive():
-            return
-        def _reader() -> None:
-            """Reads stdin line by line into the queue; ``None`` goes in when stdin ends or cannot be read."""
-            while True:
-                try:
-                    line = sys.stdin.readline()
-                except Exception:
-                    _STDIN_QUEUE.put(None)
-                    return
-                if line == "":
-                    _STDIN_QUEUE.put(None)
-                    return
-                _STDIN_QUEUE.put(line)
-        _STDIN_THREAD = threading.Thread(target=_reader, daemon=True)
-        _STDIN_THREAD.start()
-def _read_stdin_line(timeout: int) -> Optional[str]:
-    """Reads a line from the shared stdin queue with a timeout."""
-    _ensure_stdin_reader()
-    try:
-        return _STDIN_QUEUE.get(timeout=timeout)
-    except _queue.Empty:
-        return None
-def _read_stdin_with_retries(timeout: int, retries: int, backoff: float) -> Optional[str]:
-    """Attempt to read a line from stdin multiple times with backoff.
-    Returns the line or None only after exhausting retries.
-    """
-    attempt = 0
-    while attempt < retries:
-        line = _read_stdin_line(timeout)
-        if line is not None:
-            return line
-        attempt += 1
-        if attempt < retries:
-            try:
-                time.sleep(backoff)
-            except Exception:
-                pass
-    return None
+        root = Path(os.path.realpath(sessions.project_root()))
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = Path(os.path.realpath(candidate))
+        resolved.relative_to(root)
+        ipc_raw = Path(sessions.ipc_dir())
+        ipc = Path(os.path.realpath(ipc_raw if ipc_raw.is_absolute() else root / ipc_raw))
+        if resolved == ipc or ipc in resolved.parents:
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False

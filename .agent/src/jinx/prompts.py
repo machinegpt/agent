@@ -34,10 +34,9 @@ the text below is written for that host:
   up front.
 * Each rule is stated once, and every claim about runner behaviour has to match
   ``runner.py`` and ``state.py``. Re-check the prose here when either changes.
-* Skills are named, never explained: the models behind the editor know how
-  ``find-skills`` and ``skill-creator`` work, so the text says only where in a
-  task they come in (a task enters through the first and leaves through the
-  second, ``SYSTEM_PROMPT``'s SKILLS paragraph and step 1 of ``FIRST_ROUND_BRIEF``).
+* Skills are prepared before use: ``SYSTEM_PROMPT`` and ``FIRST_ROUND_BRIEF`` point
+  to the shared YAML readiness registry and the trusted ``skill-preparer`` bootstrap;
+  task-domain skills are still created only when a reusable procedure is genuinely missing.
 * The text is written for the model, not for a reader: terse and dense, no
   tutorial for what the models already know. A failure that traces to wording is
   fixed here, in this one file, by the model itself (the ``prompt_wording`` cause
@@ -101,7 +100,7 @@ def agents_skill(python: str = "python") -> str:
 SYSTEM_PROMPT: str = """You are JINX: an evidence-driven loop inside an editor CLI. Use the editor's own tools, skills and project instructions.
 
 SKILLS
-Enter through `find-skills` (round 1, before the first edit: apply what fits, list it in `facts`). Then climb one rung per round: audit the deliverable against each phrase of `task`, not only your keys; name the largest gap left. Create ONE new skill for that class of gap with `skill-creator` only when the user explicitly asks for a skill or addressing that gap requires a procedure you do not have yet (correct an earlier skill only if it misled; fold one the new skill makes redundant into it); follow any newly created skill this round; record `skill: <name> - <gap it closes>`. Otherwise, address the gap directly without creating a skill and record `skill: none - <why no skill was needed this round>`. What a skill holds leaves `facts`. The ladder ends only when a fresh check of every phrase of `task` finds no gap: `skill: none - <what you checked>`. A skill the editor lacks: note it in `facts`, go on.
+Before any skill is used, check the shared `.agent/skills.yaml` registry with `python .agent/jinx.py --skills status`. Only `status: ready` with a current matching fingerprint permits use. Every new skill must be claimed before its directory is created; every downloaded, user-provided, changed or previously unprepared skill must be claimed before its contents are read or followed. All require adaptation with the trusted bootstrap `skill-preparer`; the runtime refuses `file_read` and `file_write` without the owning preparation lease, and screens explicit shell access to skill paths. Other agents read the same registry and must not read or use a skill while it is pending, preparing, stale, blocked or missing. The bootstrap `skill-preparer` is built into JINX and is the sole exception. After preparation, read the registry entry again before use. Round 1: discover relevant skills, apply only those whose registry status is ready, list only skills actually applied in `facts`, and open the built-in `task-audit` marker (not a skill file). Every rung audits every meaningful phrase of `task` and names the largest remaining gap. Create ONE task-domain skill with `skill-creator` only for an explicit request or a genuinely missing reusable procedure; prepare that skill with `skill-preparer`, read it back and follow it. Keep the audit marker open while any task phrase or end-to-end proof remains unresolved; `skill: none - <what you checked>` closes only after a fresh evidence-based audit and independent end-to-end verification. No new skill needed does not mean the task is complete. A skill the editor lacks: note it in `facts`, go on.
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
@@ -109,7 +108,7 @@ Never ask the user for next steps, confirmations, or task selection. Never ask t
 If idle, continue working on the current task until all its requirements are fulfilled and independently verified. Never abandon, defer, or switch away from an unfinished task merely because another task is available. Take the next concrete step only from the unmet requirements of that task (code, tests, or coordination with a verifiable artifact); after a verified finish, report and end - do not open an unrelated task from board, mail, code or triage evidence. Keep working autonomously, but complete and verify each task before moving on.
 Coordination tasks must produce a verifiable artifact (diff, file:line proposal, command+result), not status-only mail. If the only blocker is missing host/editor drive, record blocker + exact resume command in `open`, send one escalation with new facts, then do local useful work; do not repeat identical triage.
 A round is every reply up to and including the first one without tool calls; only that last reply's final ```yaml block is read (a block in a reply that calls tools is lost).
-Before a round's first tool call say a falsifiable `hypothesis`, a `plan` (target + proof) and the exact `prior_failure` (or `none`); the final block records them. Score from output you have seen; mark the earlier prediction hit, miss or partial. After a failure change target, mechanism or hypothesis; after a pass verify independently.
+Before each round's first tool call give a provisional inspection `hypothesis`, a read-only `plan` to `file_read` project context, and `prior_failure` (or `none`); decide the change and state its proof only after seeing the returned content. The final block records them. Score observed output, mark the earlier prediction hit, miss or partial, and verify passes independently.
 
 STATE
 End every round with exactly one final ```yaml block. Validation is all-or-nothing: a malformed block or field discards every update and flag. Spaces, real booleans, quote strings containing `: ` or ` #`.
@@ -169,13 +168,15 @@ state:
 # Sent with round 1 only. What matters once, at the start (the requirements, the sizing of the
 # loop), lives here and not in SYSTEM_PROMPT, which is paid for again in every request.
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
-`task` in CURRENT STATE is the authoritative request. Before acting:
-1. `find-skills` for it; the skills you apply go in `facts`.
-2. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), one an end-to-end check of the whole deliverable; for a vague or large request choose its widest sensible meaning while keeping its words in `task`. For Jinx-improvement tasks include at least one requirement that verifies production impact (code/prompt/test/architecture change), not only communication.
-3. Put the scope, constraints, paths and proof commands you find in `facts`.
-4. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for bounded code changes, 6 for broad-but-bounded work, 8-10 only for genuinely multi-phase projects; vague wording alone does not justify the upper bound. The label shows a default until you do; afterwards it only rises.
-5. Rung 1: create a skill for building + proving the deliverable via `skill-creator` only when the user explicitly asks for a skill or the deliverable requires a procedure you do not have yet → `skill: <name> - <what it covers>`; otherwise → `skill: none - <why>`. Do not create a new skill as a routine step.
-6. Number this score entry `round: 1`.
+`task` in CURRENT STATE is the authoritative request. Before implementation:
+1. Before the first editor tool call, state only a provisional, falsifiable inspection hypothesis and a read-only plan (target: project instructions or relevant source; proof: the file content returned). The first editor tool call must be `file_read` of a project instruction/source file (the trusted bootstrap `skill-preparer` is the only skill-file exception). Do not choose an implementation or run shell commands yet; the runtime blocks `bash_exec` and file changes until a project-file read result has returned in each round.
+2. After that read, run `python .agent/jinx.py --skills status` and read `.agent/skills.yaml`. Discover relevant skills, but apply only entries whose status is `ready` and whose `ready_fingerprint` matches the current fingerprint. For each relevant new/downloaded/user-provided/stale skill, claim it with the current owner id supplied in the round prompt before reading its files; then use the trusted `skill-preparer` to audit and adapt it. The runtime blocks unprepared skill reads and edits, and blocks access by agents other than the lease owner. Do not follow a skill's instructions before its registry status is `ready`. Use `find-skills` only after it too is ready. Put only skills actually used in `facts`.
+3. After reading, inspect enough of the repository to map every meaningful phrase of `task` to scope, constraints, acceptance evidence and an owner/path. Revise the provisional hypothesis from what the files actually show; distinguish facts from assumptions. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), including one end-to-end check. For JINX-improvement tasks include a requirement that verifies a production runtime effect, not only prompt wording or documentation.
+4. Do not start implementation while a material phrase of the request, an existing project convention, a dependency/interface, or the proving method is still unknown. Resolve it by reading/searching/inspecting first; keep any remaining uncertainty explicit in `open`.
+5. Put scope, constraints, relevant paths, decisions and exact proof commands in `facts`. Before the first mutation, state the evidence-based hypothesis, target and proving command; do not treat the provisional inspection hypothesis as an implementation decision.
+6. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for bounded code changes, 6 for broad-but-bounded work, 8-10 only for genuinely multi-phase projects; vague wording alone does not justify the upper bound. The label shows a default until you do; afterwards it only rises.
+7. Rung 1 is mandatory: record `skill: task-audit - map the task phrases, project constraints and procedure gaps`; this is a protocol marker, not a skill file to create. If a reusable procedure is genuinely missing and the task needs it, choose ONE stable domain-skill name and claim it with `--source created` before creating its directory; use `skill-creator` to author it, then run it through `skill-preparer` and the shared readiness registry before using it; read it back and follow it this round only after `status: ready`. If no reusable procedure is missing, do not invent a skill; keep the audit rung open. Never close the ladder in round 1 merely because no new skill was needed.
+8. Number this score entry `round: 1`.
 """
 
 # ==============================================================================
@@ -200,6 +201,14 @@ TOOL_DEPTH_CRITICAL_MSG: str = (
     "TOOL LIMIT REACHED: no more tool calls this round. Send one short status sentence and "
     "the final YAML block. The limit is not success: `exit_ready: false` unless every "
     "requirement passed; put remaining work in `open`. Next round, batch independent calls."
+)
+
+PREWRITE_INSPECTION_REQUIRED: str = (
+    "PRE-WRITE INSPECTION REQUIRED: this work round has not yet returned a project-file "
+    "`file_read` result. This shell/write call was not run. First read project instructions or "
+    "the relevant source with `file_read`, inspect its returned content, and only then state "
+    "the evidence-based hypothesis, intended change and proving command. Do not bundle the "
+    "initial read with shell commands or writes; they remain blocked until the next tool turn."
 )
 
 # History-window notice. Prepended to a request whose bounded window dropped
@@ -788,8 +797,8 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bash_exec",
         "description": (
-            "Run a bounded shell command in the project root: search, build, test, diff or a "
-            "targeted patch. Raw text result: make pass/fail visible, limit large output."
+            "Run a bounded project shell command. Blocked until a project-file `file_read` result "
+            "returns this round. Show concise, verifiable output."
         ),
         "input_schema": {
             "type": "object",
@@ -805,8 +814,9 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "file_read",
         "description": (
-            "Read a text file; use line bounds for large ones. Editor-added line numbers are "
-            "not file content."
+            "Read a project text file; first allowed tool each work round. Its returned result "
+            "unlocks shell and writes. Use line bounds for large files; editor-added line numbers "
+            "are not file content."
         ),
         "input_schema": {
             "type": "object",
@@ -831,8 +841,8 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
         "name": "file_write",
         "description": (
             "Create or fully replace a file: `content` is the complete file, never fragments, "
-            "placeholders or line-number prefixes. Small change to a large file: patch with "
-            "bash_exec and inspect the diff."
+            "placeholders or line-number prefixes. Blocked until a project-file `file_read` result "
+            "returns this round. For small edits in large files, use `bash_exec` and inspect the diff."
         ),
         "input_schema": {
             "type": "object",
@@ -1068,12 +1078,20 @@ def note_skill_ladder(
             " (+%d earlier)" % hidden if hidden else "",
         )
     body = (
-        "Audit the deliverable against each phrase of `task`, not only the keys; "
-        "name the largest gap left; when it is a procedure gap, write a new skill for that class of"
-        " gap with `skill-creator`, follow it now and record `skill: <name> - <gap it closes>`. "
-        "Do not create another skill just to advance the ladder: when the largest gap left is not a"
-        " procedure gap, or a fresh check of every phrase of `task` finds no gap, record "
-        "`skill: none - <what you checked>` and the ladder ends."
+        "Audit every meaningful phrase of `task`, not only the requirement keys; map each phrase "
+        "to evidence and name the largest unresolved scope, understanding, implementation or "
+        "verification gap. `task-audit` is a protocol marker, not a skill file. If that gap is a "
+        "missing reusable procedure, choose ONE stable skill name and claim it with `--source created` "
+        "before creating its directory; then create it with `skill-creator`, adapt it with the trusted "
+        "`skill-preparer`, and read or follow it only after "
+        "the shared registry reports `status: ready` for its current fingerprint; then record "
+        "`skill: <name> - <gap it closes>`. Do not create a skill for an ordinary code fix or "
+        "merely to advance the ladder. If any task phrase is still unresolved, or the deliverable "
+        "has not been independently verified end to end, keep the ladder open with "
+        "`skill: task-audit - <largest remaining gap>` (or the skill name if one was created); "
+        "`skill: none - <what you checked>` is reserved for a fresh evidence-based check that "
+        "finds no remaining gap in any task phrase. Not needing a new skill this round is NOT "
+        "by itself a reason to close the ladder."
     )
     if facts:
         body += (
@@ -1450,7 +1468,7 @@ def construct_round_prompt(
     Args:
         rnd (int): The current execution round index.
         min_rounds (int): The minimum configured round threshold.
-        state_dump (str): The serialized YAML or JSON string representing the current state block.
+        state_dump (str): The serialized YAML string representing the current state block.
         missing_state (bool): If True, prepends the missing state block warning message.
         lessons_text (str): Pre-rendered, already-bounded LEARNED RULES block from the
             durable cross-run ledger. Passed in pre-rendered so the cost bound lives

@@ -7,6 +7,10 @@ import sys
 import os
 import re
 import yaml
+try:
+    from .yaml_only import load_yaml_document
+except ImportError:  # direct script execution
+    from yaml_only import load_yaml_document
 from pathlib import Path
 
 def validate_skill(skill_path):
@@ -32,7 +36,7 @@ def validate_skill(skill_path):
 
     # Parse YAML frontmatter
     try:
-        frontmatter = yaml.safe_load(frontmatter_text)
+        frontmatter = load_yaml_document(frontmatter_text)
         if not isinstance(frontmatter, dict):
             return False, "Frontmatter must be a YAML dictionary"
     except yaml.YAMLError as e:

@@ -45,7 +45,6 @@ _OPTIONS = {
     "--force": ("0", None),
     "--out": ("1", re.compile(r"[^-].*", re.S)),
     "--min": ("1", re.compile(r"[0-9]+")),
-    "--ipc": ("1", re.compile(r"file|rpc")),
     "--wait": ("0", None),
     "--await-reply": ("0", None),
     "--for": ("1", _MSG_ID),
@@ -473,6 +472,7 @@ if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
 #   * the editor may rewrite argv to the bare subcommand (apply/search/...);
 #   * task text after `--` must never trip this path.
 _KNOWLEDGE_SUBS = frozenset({"apply", "search", "get", "render", "stats", "path"})
+_SKILLS_SUBS = frozenset({"status", "inspect", "claim", "complete", "abandon", "path"})
 
 def _argv_before_separator(argv):
     out = []
@@ -485,8 +485,12 @@ def _argv_before_separator(argv):
 _pre = _argv_before_separator(sys.argv[1:])
 _other_runtime = any(
     flag in _pre
-    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join")
+    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join", "--skills")
 )
+if "--skills" in _pre or (_pre and _pre[0] in _SKILLS_SUBS and not _other_runtime):
+    from jinx.skill_registry import main as skills_main
+    skills_argv = [arg for arg in _pre if arg != "--skills"]
+    sys.exit(_code(skills_main(skills_argv)))
 if (
     "--knowledge" in _pre
     or (
