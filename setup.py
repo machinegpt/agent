@@ -2,7 +2,7 @@
 
 Everything else comes from ``pyproject.toml``. ``.agent/jinx.py`` (the entry point), ``CLAUDE.md`` (the rules),
 ``.gitignore`` (the runtime-state lines), the text of the license (``LICENSE.md``, ``LICENSE_RU.md``,
-``LICENSE_ZH.md``) and the skills other than /jinx (``find-skills``, ``skill-creator``) live outside
+``LICENSE_ZH.md``) and the skills other than /jinx (``find-skills``, ``skill-creator``, ``skill-preparer``) live outside
 ``.agent/src/jinx``, so setuptools does not pack them by itself. They are copied into ``jinx/_kit/`` in the build,
 so that they stay what they are in the repository, in one place, and ``pip install`` from GitHub carries them.
 In a checkout ``jinx install`` reads the same files in place.

@@ -14,7 +14,7 @@
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``),
-every other skill shipped with the release (``find-skills``, ``skill-creator``) into both of those folders, and the lines that
+every other skill shipped with the release (``find-skills``, ``skill-creator``, ``skill-preparer``) into both of those folders, and the lines that
 keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
 ``pip install -U`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
@@ -38,13 +38,16 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .yamlutil import load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
-MANIFEST = ".installed.json"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
+MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
 BASELINE = ".selfpatch_baseline"                    # under .agent/: the source a run is judged against (selfpatch.BASELINE_DIR)
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
@@ -119,8 +122,7 @@ def find_kit() -> Kit:
     if LICENSE_FILES[0] not in kit.licenses:
         missing.append(LICENSE_FILES[0])
     if missing:
-        raise InstallError("this copy of JINX has no " + ", ".join(missing) + " to install from: "
-                           "install the whole repository (pip install git+https://github.com/machinegpt/agent)")
+        raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing=", ".join(missing)))
     return kit
 
 
@@ -265,25 +267,52 @@ def runtime_files(kit: Kit) -> Dict[str, bytes]:
 
 def _save_manifest(agent: Path, version: str, files: Dict[str, str], blocks: Dict[str, str]) -> None:
     """Records what an install wrote, for the next one (see ``_load_manifest``)."""
-    _write(agent / MANIFEST, (json.dumps({"jinx": version, "files": files, "blocks": blocks}, indent=2,
-                                         sort_keys=True) + "\n").encode("utf-8"))
+    _write(agent / MANIFEST, (yaml.safe_dump({"jinx": version, "files": files, "blocks": blocks}, allow_unicode=True,
+                                        sort_keys=True, default_flow_style=False) + "\n").encode("utf-8"))
+
+
+def _reject_duplicate_json_keys(pairs):
+    """JSON object hook used only to import the pre-YAML install manifest without data loss."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON manifest key: {key!r}")
+        result[key] = value
+    return result
 
 
 def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
-    """What the last install wrote: {"files": {path under .agent/: digest}, "blocks": {file of the project: digest}}.
+    """Load the current YAML manifest, or import the pre-YAML JSON manifest once.
 
-    "blocks" holds both kinds of file of the project: the ones JINX puts a block into (instruction files, .gitignore)
-    and the ones that are JINX's from the first line to the last (the skills).
+    ``blocks`` holds both kinds of project file: instruction files/.gitignore, where JINX owns only a marked block,
+    and complete skills written by JINX. The legacy JSON file is read-only compatibility input; the next successful
+    install writes the canonical block-style ``.installed.yaml`` manifest and never creates JSON.
     """
     out: Dict[str, Dict[str, str]] = {"files": {}, "blocks": {}}
-    try:
-        data = json.loads((agent / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return out
+    manifest = agent / MANIFEST
+    if manifest.exists():
+        try:
+            data = load_yaml_document(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError, yaml.YAMLError, RecursionError):
+            return out
+    else:
+        legacy = agent / ".installed.json"
+        if not legacy.exists():
+            return out
+        try:
+            raw = legacy.read_text(encoding="utf-8-sig")
+            if len(raw.encode("utf-8")) > 2_000_000:
+                return out
+            data = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError, RecursionError):
+            return out
     for key in out:
         part = data.get(key) if isinstance(data, dict) else None
         if isinstance(part, dict):
-            out[key] = {str(k): str(v) for k, v in part.items()}
+            out[key] = {
+                str(k): str(v) for k, v in part.items()
+                if isinstance(k, str) and isinstance(v, str) and k and v
+            }
     # The manifest is a file of the project, and a project is not always one's own. An install deletes the files
     # it lists that a release no longer has, so a path that leads out of .agent/ (``../..``, absolute, or through
     # a link such as ``.agent/link`` to a folder elsewhere) is never one that it wrote: it is dropped here, before
@@ -392,7 +421,7 @@ def merge_block(path: Path, block: str, pattern: "re.Pattern[str]", what: str, r
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise InstallError(f"{path.name} is not UTF-8 text ({e.reason}): add the JINX {what} to it by hand") from e
+        raise InstallError(prompts.INSTALL_TEXT_NOT_UTF8.format(name=path.name, reason=e.reason, what=what)) from e
     bom = "﻿" if text.startswith("﻿") else ""
     plain = text[len(bom):].replace("\r\n", "\n")
     found = pattern.search(plain)
@@ -478,9 +507,9 @@ def _block(source: Path, pattern: "re.Pattern[str]", what: str) -> str:
     try:
         m = pattern.search(source.read_text(encoding="utf-8").replace("\r\n", "\n"))
     except OSError as e:
-        raise InstallError(f"cannot read the JINX {what} ({e})") from e
+        raise InstallError(prompts.INSTALL_SOURCE_READ_FAILED.format(what=what, error=e)) from e
     if not m:
-        raise InstallError(f"{source} has no JINX {what} block between its markers")
+        raise InstallError(prompts.INSTALL_SOURCE_MARKERS_MISSING.format(source=source, what=what))
     return m.group(0)
 
 

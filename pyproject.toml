@@ -31,3 +31,9 @@ where = [".agent/src"]
 # One place for the version: jinx/__init__.py, so the package metadata cannot drift from it.
 [tool.setuptools.dynamic]
 version = { attr = "jinx.__version__" }
+
+[tool.pyright]
+# JINX uses a src layout under .agent; expose it to Pylance/Pyright in a source checkout.
+extraPaths = [".agent/src"]
+pythonVersion = "3.10"
+typeCheckingMode = "basic"

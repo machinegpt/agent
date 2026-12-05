@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 
-from . import export, mail, runner, scope, sessions, team, wait
+from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
 
 # Setup a dedicated stderr logger for internal CLI logs
@@ -22,7 +22,7 @@ logger = logging.getLogger("jinx.cli")
 
 def main() -> None:
     """Parses command-line arguments and invokes the JINX cognitive loop."""
-    # Ensure system logs go to stderr so we do not pollute stdout JSON-RPC channel
+    # Keep system logs on stderr so stdout remains available for progress markers.
     logging.basicConfig(
         level=logging.INFO,
         format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
@@ -45,12 +45,6 @@ def main() -> None:
         help="Override the minimum loop iteration rounds (loop.min) specified in JINX.yaml."
     )
     parser.add_argument(
-        "--ipc",
-        choices=["file", "rpc"],
-        default="file",
-        help="Communication protocol channel (file-based state machine or standard JSON-RPC stream)."
-    )
-    parser.add_argument(
         "--session",
         default=None,
         help="Session to resume (several JINX sessions can run in one project at the same time). "
@@ -71,8 +65,8 @@ def main() -> None:
         const="*",
         default=None,
         metavar="SESSION",
-        help="Look at the other sessions without joining: with no id, one line per session; with an id, "
-             "what it does and which rounds changed which files. Changes nothing."
+        help="Look at the other sessions without joining: with no id, a compact roster; add --all for every "
+             "working, silent and finished session; with an id, see its task and changes. Changes nothing."
     )
     parser.add_argument(
         "--parent",
@@ -80,7 +74,7 @@ def main() -> None:
         metavar="SESSION",
         help="Start a new session as a run inside another one: this call is made from a tool call of SESSION. JINX "
              "finds that out by itself when it can (JINX_PARENT in the environment does the same); this says it "
-             "when it cannot. A run inside a run is bounded in depth and number, and is closed with its parent."
+             "when it cannot. Nesting and child count have no runtime ceiling by default; a child is closed with its parent."
     )
     parser.add_argument("--split-worker", action="store_true",
                         help="Claim the next ready task from the --parent session's validated split plan.")
@@ -95,6 +89,7 @@ def main() -> None:
     parser.add_argument("--force", action="store_true",
                         help="With --close: close a session that is still alive. With JINX_SESSIONS=0 and a task: "
                              "replace the run that is waiting for its tool batch.")
+    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
     parser.add_argument("--diff", action="store_true", help="With --peek <id>: also show the changes themselves.")
     parser.add_argument("--full", action="store_true",
                         help="With --peek <id>: no line limits (the output is still cut at 400,000 characters).")
@@ -139,24 +134,24 @@ def main() -> None:
     if args.close is not None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
     if args.await_reply:
-        if args.ipc != "file" or not sessions.enabled():
-            logger.error("--wait needs file IPC and several-session mode (JINX_SESSIONS is not 0).")
+        if not sessions.enabled():
+            logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)
         sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
 
     task_str: str = " ".join(args.task).strip()
 
     for option, value in (("--join", args.join), ("--parent", args.parent)):
-        if value and not (args.ipc == "file" and sessions.enabled()):
-            logger.error("%s needs several-session mode: file IPC, with JINX_SESSIONS not set to 0.", option)
+        if value and not sessions.enabled():
+            logger.error(prompts.CLI_OPTION_NEEDS_SESSIONS, option)
             sys.exit(1)
-    if args.split_worker and (not args.parent or not task_str or args.join or args.ipc != "file" or not sessions.enabled()):
-        logger.error("--split-worker needs a task, --parent, and multi-session file IPC.")
+    if args.split_worker and (not args.parent or not task_str or args.join or not sessions.enabled()):
+        logger.error(prompts.CLI_SPLIT_NEEDS_SESSIONS)
         sys.exit(1)
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
     with contextlib.ExitStack() as stack:
-        if args.ipc == "file" and sessions.enabled():
+        if sessions.enabled():
             # Every session has a directory of its own for the request, the response, the run state
             # and the manifest, so a second editor cannot overwrite the first one's files. The
             # runner reads its paths from the module, which is why they are rebound here.
@@ -166,31 +161,39 @@ def main() -> None:
                     parent=args.parent, ambient=not args.session and bool(os.environ.get("JINX_SESSION")),
                     hold=stack, split_worker=args.split_worker)
             except scope.Refused as e:
-                print(f"[JINX_REFUSED] {e}", flush=True)         # no [JINX_SESSION] line: no run was started
+                print(prompts.CLI_REFUSED_PREFIX + str(e), flush=True)         # no [JINX_SESSION] line: no run was started
                 sys.exit(3)
             except scope.Busy as e:
                 # Taken before anything is written to the session, so this call has changed nothing.
-                print(f"[JINX_BUSY] session {e.sid} is being advanced by another call right now. Wait a few "
-                      f"seconds and run the same command again; do not start a second one meanwhile.", flush=True)
+                print(prompts.CLI_SESSION_BUSY.format(session=e.sid), flush=True)
                 sys.exit(3)
             except scope.Closed as e:
-                print(f"[JINX_CLOSED] {e}", flush=True)
+                print(prompts.CLI_CLOSED_PREFIX + str(e), flush=True)
                 sys.exit(1)
             except sessions.SessionError as e:
                 logger.error("%s", e)
                 sys.exit(1)
             runner.bind_session(ctx)
             print(sessions.describe(ctx), flush=True)
-        elif args.ipc == "file":
+        else:
+            # With sessions disabled every CLI invocation advances the same three YAML IPC files. Serialize the
+            # entire transition (including the overwrite refusal) so two editor callbacks cannot consume or replace
+            # the same response concurrently. The OS lock is released even when the process is interrupted.
+            shared_lock = stack.enter_context(scope.step_lock(
+                runner.RUN_STATE_PATH.parent / ".shared-run.step.lock", timeout=0.0,
+            ))
+            if not shared_lock:
+                print(prompts.SCOPE_SHARED_RUN_BUSY, flush=True)
+                sys.exit(3)
             why = sessions.shared_refusal(runner.RUN_STATE_PATH, task_str, args.force)
             if why:
-                print(f"[JINX_REFUSED] {why}", flush=True)       # before the [JINX_SESSION] line: no run was started
+                print(prompts.CLI_REFUSED_PREFIX + str(why), flush=True)       # before the [JINX_SESSION] line: no run was started
                 sys.exit(3)
             print(sessions.describe_shared(), flush=True)    # JINX_SESSIONS=0: the line is there in every mode
 
-        is_resuming = (args.ipc == "file") and runner.RUN_STATE_PATH.exists()
+        is_resuming = runner.RUN_STATE_PATH.exists()
 
-        if not task_str and not is_resuming and args.ipc == "file" and sessions.enabled():
+        if not task_str and not is_resuming and sessions.enabled():
             # Idle agent with no task: session.open_session may have auto-joined an active peer.
             try:
                 task_str = str(runner.SESSION.session.card().get("task") or "").strip() if runner.SESSION else ""
@@ -198,11 +201,11 @@ def main() -> None:
                 task_str = ""
 
         if not task_str and not is_resuming:
-            logger.error("No task argument provided. Please specify a task description.")
+            logger.error(prompts.CLI_TASK_REQUIRED)
             sys.exit(1)
 
         try:
-            runner.run(task_str if task_str else None, args.min, ipc_mode=args.ipc)
+            runner.run(task_str if task_str else None, args.min)
         except KeyboardInterrupt:
             logger.warning("\n[JINX] Session execution interrupted by user.")
             sys.exit(1)

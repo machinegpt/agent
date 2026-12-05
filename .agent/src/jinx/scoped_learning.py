@@ -7,8 +7,10 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
+from .yamlutil import load_yaml_document
+
 from jinx.state import AGENT_DIR, atomic_write_yaml
-from jinx import learning, selfpatch
+from jinx import learning, prompts, selfpatch
 
 logger = logging.getLogger("jinx.scoped_learning")
 
@@ -23,6 +25,10 @@ CORE_AFTER: int = max(PROJECT_AFTER, int(os.environ.get("JINX_SCOPED_CORE_AFTER"
 INJECT_LIMIT: int = max(1, int(os.environ.get("JINX_SCOPED_INJECT_LIMIT", str(learning.LESSONS_INJECT_LIMIT))))
 BUDGET_CHARS: int = max(1, int(os.environ.get("JINX_SCOPED_BUDGET_CHARS", str(learning.LESSONS_BUDGET_CHARS))))
 SCOPE_PRIORITY: Dict[str, float] = {"core": 1.0, "project": 2.0, "session": 3.0}
+
+
+class ScopedLearningError(RuntimeError):
+    """Existing scoped-learning data could not be read safely; writes must not replace it."""
 
 
 def _session_name(sid: str) -> str:
@@ -55,28 +61,32 @@ def _lock(path: Path) -> Any:
 
 def _read(path: Path) -> List[Dict[str, Any]]:
     try:
-        if not path.exists():
-            return []
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError, ValueError) as e:
-        logger.error("Failed to read scoped lessons at %s: %s", path, e)
+            # Existing lesson files may contain flow collections from older versions;
+            # reads remain compatible while all new writes use block-style YAML.
+            data = load_yaml_document(f, allow_flow=True)
+    except FileNotFoundError:
         return []
-    raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else []
-    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+    except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
+        raise ScopedLearningError(prompts.SCOPED_LESSON_READ_FAILED.format(path=path, error=exc)) from exc
+    raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else None
+    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+        raise ScopedLearningError(prompts.SCOPED_LESSON_SCHEMA_INVALID.format(path=path))
+    return raw
 
 
 def _read_index(path: Path) -> Dict[str, Any]:
     try:
-        if not path.exists():
-            return {}
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError, ValueError) as e:
-        logger.error("Failed to read lesson index at %s: %s", path, e)
+            data = load_yaml_document(f, allow_flow=True)
+    except FileNotFoundError:
         return {}
-    entries = data.get("entries") if isinstance(data, dict) else {}
-    return entries if isinstance(entries, dict) else {}
+    except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
+        raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_READ_FAILED.format(path=path, error=exc)) from exc
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
+    return entries
 
 
 def _write(path: Path, rows: List[Dict[str, Any]]) -> None:
@@ -183,13 +193,15 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     path = legacy_path or learning.LESSONS_PATH
     rows = []
     try:
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
-            raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else []
-            rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
-    except Exception:
+        with open(path, "r", encoding="utf-8") as f:
+            data = load_yaml_document(f, allow_flow=True)
+        raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else []
+        rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+    except FileNotFoundError:
         rows = []
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
+        logger.error("Scoped-learning migration skipped; legacy lessons could not be read safely: %s", exc)
+        return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     migrated = 0
     project_rows: List[Dict[str, Any]] = []
     core_rows: List[Dict[str, Any]] = []
@@ -200,27 +212,39 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
         migrated += 1
         target = core_rows if str(raw.get("state") or "").lower() == "core" else project_rows
         target.append(entry)
-    if project_rows:
-        with _lock(_project_path()) as held:
-            if held:
-                _write(_project_path(), _merge(_read(_project_path()), project_rows, PROJECT_CAP))
-    if core_rows:
-        with _lock(_core_path()) as held:
-            if held:
-                _write(_core_path(), _merge(_read(_core_path()), core_rows, CORE_CAP))
-    return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows)}
+    try:
+        if project_rows:
+            with _lock(_project_path()) as held:
+                if held:
+                    _write(_project_path(), _merge(_read(_project_path()), project_rows, PROJECT_CAP))
+        if core_rows:
+            with _lock(_core_path()) as held:
+                if held:
+                    _write(_core_path(), _merge(_read(_core_path()), core_rows, CORE_CAP))
+    except (ScopedLearningError, OSError) as exc:
+        # A pre-existing unreadable destination is not an empty store. Skip the
+        # migration rather than replacing that file or aborting the current run.
+        logger.error("Scoped-learning migration skipped to preserve existing data: %s", exc)
+        return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
+    return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows), "skipped": 0}
 
 
 def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], task: str = "") -> Dict[str, Any]:
     combined: List[Dict[str, Any]] = []
-    for source, scope in ((legacy_lessons or [], "core"), (_read(_core_path()), "core"), (_read(_project_path()), "project")):
+    sources = ((legacy_lessons or [], "core"),)
+    for path, scope in ((_core_path(), "core"), (_project_path(), "project")):
+        try:
+            sources += ((_read(path), scope),)
+        except ScopedLearningError as exc:
+            logger.error("Omitting unavailable scoped-learning source: %s", exc)
+    if sid:
+        try:
+            sources += ((_read(_session_path(sid)), "session"),)
+        except ScopedLearningError as exc:
+            logger.error("Omitting unavailable session lessons: %s", exc)
+    for source, scope in sources:
         for raw in source:
             entry = _entry(raw, scope)
-            if entry:
-                combined.append(entry)
-    if sid:
-        for raw in _read(_session_path(sid)):
-            entry = _entry(raw, "session")
             if entry:
                 combined.append(entry)
     deduped: Dict[str, Dict[str, Any]] = {}
@@ -293,53 +317,61 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
     entries = [entry for entry in (_entry(raw, "session") for raw in incoming) if entry]
     if not entries:
         return True
-    session_path = _session_path(sid)
-    with _lock(session_path) as held:
-        if held:
-            _write(session_path, _merge(_read(session_path), entries, SESSION_CAP))
-    for entry in entries:
-        key = _key(entry["text"])
-        path = _index_path(key)
-        with _lock(path) as held:
-            if not held:
-                continue
-            entries_doc = _read_index(path)
-            record = entries_doc.get(key)
-            if not isinstance(record, dict):
-                record = {
-                    "text": entry["text"], "kind": entry["kind"],
-                    "evidence": entry.get("evidence", ""), "sessions": [],
-                }
-                entries_doc[key] = record
-            sessions = record.get("sessions") if isinstance(record.get("sessions"), list) else []
-            if sid not in sessions:
-                sessions.append(sid)
-            record["sessions"] = sessions[-64:]
-            _promote(path, entries_doc)
-            _write_index(path, entries_doc)
-    return True
+    try:
+        session_path = _session_path(sid)
+        with _lock(session_path) as held:
+            if held:
+                _write(session_path, _merge(_read(session_path), entries, SESSION_CAP))
+        for entry in entries:
+            key = _key(entry["text"])
+            path = _index_path(key)
+            with _lock(path) as held:
+                if not held:
+                    continue
+                entries_doc = _read_index(path)
+                record = entries_doc.get(key)
+                if not isinstance(record, dict):
+                    record = {
+                        "text": entry["text"], "kind": entry["kind"],
+                        "evidence": entry.get("evidence", ""), "sessions": [],
+                    }
+                    entries_doc[key] = record
+                sessions = record.get("sessions") if isinstance(record.get("sessions"), list) else []
+                if sid not in sessions:
+                    sessions.append(sid)
+                record["sessions"] = sessions[-64:]
+                _promote(path, entries_doc)
+                _write_index(path, entries_doc)
+        return True
+    except (ScopedLearningError, OSError) as exc:
+        logger.error("Scoped-learning update skipped to preserve existing data: %s", exc)
+        return False
 
 
 def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str]) -> bool:
     keys = set(str(key) for key in (applied or []))
     if not keys or not sid:
         return False
-    for path in (_session_path(sid), _project_path(), _core_path()):
-        with _lock(path) as held:
-            if not held:
-                continue
-            rows = _read(path)
-            changed = False
-            for entry in rows:
-                if _key(str(entry.get("text") or "")) not in keys:
+    try:
+        for path in (_session_path(sid), _project_path(), _core_path()):
+            with _lock(path) as held:
+                if not held:
                     continue
-                entry["uses"] = int(entry.get("uses", 0) or 0) + 1
-                if passed:
-                    entry["confirmed"] = int(entry.get("confirmed", 0) or 0) + 1
-                else:
-                    entry["failed"] = int(entry.get("failed", 0) or 0) + 1
-                changed = True
-            if changed:
-                _write(path, rows)
+                rows = _read(path)
+                changed = False
+                for entry in rows:
+                    if _key(str(entry.get("text") or "")) not in keys:
+                        continue
+                    entry["uses"] = int(entry.get("uses", 0) or 0) + 1
+                    if passed:
+                        entry["confirmed"] = int(entry.get("confirmed", 0) or 0) + 1
+                    else:
+                        entry["failed"] = int(entry.get("failed", 0) or 0) + 1
+                    changed = True
+                if changed:
+                    _write(path, rows)
+    except (ScopedLearningError, OSError) as exc:
+        logger.error("Scoped-learning outcome update skipped to preserve existing data: %s", exc)
+        return False
     learning.update_ledger(lambda lessons: learning.record_outcome(lessons, list(keys), bool(passed)))
     return True

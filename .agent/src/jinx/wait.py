@@ -1,11 +1,12 @@
 """Wait for JINX mail replies with one command instead of hand-written polling scripts."""
 
 import argparse
-import json
 import os
 import sys
 import time
 from pathlib import Path
+
+import yaml
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import mail, prompts
@@ -221,30 +222,38 @@ def _pending_host(office: mail.Office, targets: Sequence[str]) -> bool:
 
 def _text(result: Dict[str, Any]) -> str:
     if result.get("closed"):
-        lines = [f"[JINX_WAIT_CLOSED] {len(result['closed'])} terminal no-reply await(s) closed (you: {result['session']})"]
+        lines = [prompts.WAIT_TEXT_CLOSED.format(count=len(result["closed"]), session=result["session"])]
         for item in result["closed"]:
-            lines.append(f"[JINX_TERMINAL] id={item['id']} to={','.join(item['to'])} outcome={item['outcome']} "
-                         f"summary={item['summary']}")
+            lines.append(prompts.WAIT_TEXT_TERMINAL.format(
+                id=item["id"], to=",".join(item["to"]), outcome=item["outcome"], summary=item["summary"]
+            ))
         lines.append(prompts.WAIT_TERMINAL_CLOSE_NOTE)
         if result.get("reminded"):
-            lines.append("reminded: " + ", ".join(result["reminded"]))
+            lines.append(prompts.WAIT_TEXT_REMINDERS.format(ids=", ".join(result["reminded"])))
         return "\n".join(lines)
     if not result["matched"]:
-        return f"[JINX_WAIT_TIMEOUT] no matching mail within {int(result['timeout'])}s (you: {result['session']})"
-    lines = [f"[JINX_WAIT] {len(result['matched'])} match(es) in {result['waited']}s (you: {result['session']})"]
+        return prompts.WAIT_TEXT_TIMEOUT.format(timeout=int(result["timeout"]), session=result["session"])
+    lines = [prompts.WAIT_TEXT_MATCHED.format(
+        count=len(result["matched"]), waited=result["waited"], session=result["session"]
+    )]
     for item in result["matched"]:
-        lines.append(f"[JINX_REPLY] id={item['id']} re={item.get('re') or '-'} from={item['from']} "
-                     f"kind={item['kind']} folder={item['folder']} summary={item['summary']}")
+        lines.append(prompts.WAIT_TEXT_REPLY.format(
+            id=item["id"], reply_to=item.get("re") or "-", sender=item["from"],
+            kind=item["kind"], folder=item["folder"], summary=item["summary"],
+        ))
         if item.get("body") not in (None, "", {}, []):
             lines.append(mail.dump_yaml({"body": item["body"]}).rstrip())
     if result.get("cleared"):
-        lines.append("cleared: " + ", ".join(result["cleared"]))
+        lines.append(prompts.WAIT_TEXT_CLEARED.format(ids=", ".join(result["cleared"])))
     if result["reminded"]:
-        lines.append("reminded: " + ", ".join(result["reminded"]))
+        lines.append(prompts.WAIT_TEXT_REMINDERS.format(ids=", ".join(result["reminded"])))
     return "\n".join(lines)
 
 
 def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
+    if any(str(arg) == "--json" or str(arg).startswith("--json=") for arg in argv):
+        print(prompts.WAIT_JSON_REFUSAL, file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
     ap.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true")
     ap.add_argument("--session", default=None)
@@ -257,7 +266,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--no-ack", dest="ack", action="store_false")
     ap.add_argument("--remind", action="store_true")
     ap.add_argument("--close-finished", dest="close_finished", action="store_true")
-    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
     ap.set_defaults(ack=False)
     args, _ = ap.parse_known_args(list(argv))
     if not args.wait_mode:
@@ -274,7 +283,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         office = _office(Path(agent_dir))
         session = _target_session(office, args.session)
     except Exception as e:
-        print(f"[JINX_REFUSED] {e}")
+        print(prompts.CLI_REFUSED_PREFIX + str(e))
         return 1
 
     start = time.monotonic()
@@ -287,7 +296,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         try:
             session.flush_outbox()
         except Exception as e:
-            print(f"[jinx.wait] outbox: {e}", file=sys.stderr)
+            print(prompts.WAIT_OUTBOX_LOG.format(error=e), file=sys.stderr)
         try:
             awaiting = _awaiting_ids(session)
             scanned = _scan(session)
@@ -295,7 +304,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                 scanned = [(folder, m) for folder, m in scanned if folder == session.new]
             matches = [(folder, m) for folder, m in scanned if _matches(m, args, awaiting)]
         except Exception as e:
-            print(f"[JINX_REFUSED] {e}")
+            print(prompts.CLI_REFUSED_PREFIX + str(e))
             return 1
         if matches:
             found = matches
@@ -310,7 +319,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                     reminded.extend([r for r in new_reminded if r not in reminded])
                 last_nudge = now
             except Exception as e:
-                print(f"[jinx.wait] reminder: {e}", file=sys.stderr)
+                print(prompts.WAIT_REMINDER_LOG.format(error=e), file=sys.stderr)
                 last_nudge = now
         sleep_for = interval if deadline is None else min(interval, max(0.0, deadline - now))
         if sleep_for > 0:
@@ -365,7 +374,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                         "reminders": int(info.get("reminders") or 0),
                     })
         except Exception as e:
-            print(f"[jinx.wait] escalate: {e}", file=sys.stderr)
+            print(prompts.WAIT_ESCALATE_LOG.format(error=e), file=sys.stderr)
 
     result = {
         "session": session.sid,
@@ -380,14 +389,14 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         "cleared_pending": cleared_pending,
         "note": prompts.WAIT_TIMEOUT_NOTE if (not found and not closed) else "",
     }
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False))
+    if args.yaml:
+        print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False), end="")
     else:
         print(_text(result))
         if cleared_pending:
             print(prompts.WAIT_UNCLEARED_NOTE)
         if escalated and not closed:
-            print("[JINX_WAIT_ESCALATED] " + ", ".join(
+            print(prompts.WAIT_ESCALATED_PREFIX + ", ".join(
                 f"{e['id']}->{{{','.join(e['alive']) or 'none'}}} reminders={e['reminders']} pending_host={str(e['pending_host']).lower()}"
                 for e in escalated
             ))

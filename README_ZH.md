@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.3.7--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.3.8--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -57,12 +57,7 @@ jinx install                                             # 2. 在你的项目文
 
 JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命令行编辑器或企业级编排器）内部运行。JINX 运行时本身不具备独立的网络访问能力，也不包含与外部服务的直接集成；所有模型调用、文件操作与命令执行请求均通过文件交由宿主编辑器代为完成。
 
-运行时提供 **两种 IPC 传输通道**，通过 `--ipc` 标志选择：
-
-| 传输通道 | 标志 | 状态 | 机制 |
-| :--- | :--- | :--- | :--- |
-| **基于文件的状态机** | `--ipc file` *(默认)* | 主要方式 | `.agent/` 目录下的 YAML 请求／响应／运行状态文件 |
-| **双向流 JSON-RPC** | `--ipc rpc` | 遗留／嵌入式宿主 | 通过 `stdout` / `stdin` 传输以换行符分隔的 JSON |
+运行时仅使用**单一的基于文件的 YAML IPC 传输**。每次调用 `/jinx` 只推进一次状态机，并在 `.agent/` 中交换块样式 YAML 请求、响应和运行状态文件。
 
 ### 1.1 基于文件的 IPC（默认）
 
@@ -131,26 +126,44 @@ tools:                                                      # tools.tool_schema(
     input_schema:
       type: object
       properties:
-        script: {type: string, description: The script to execute}
-      required: [script]
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        start_line: {type: integer, description: Optional 1-indexed starting line to read (inclusive)}
-        end_line: {type: integer, description: Optional 1-indexed ending line to read (inclusive)}
-      required: [path]
+        path:
+          type: string
+          description: Path to the file
+        start_line:
+          type: integer
+          description: Optional 1-indexed starting line to read (inclusive)
+        end_line:
+          type: integer
+          description: Optional 1-indexed ending line to read (inclusive)
+      required:
+        - path
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        content: {type: string, description: The full content to write}
-      required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # 已执行的调用 ID，供编辑器侧去重
+        path:
+          type: string
+          description: Path to the file
+        content:
+          type: string
+          description: The full content to write
+      required:
+        - path
+        - content
+processed_tool_use_ids:  # 已执行的调用 ID，供编辑器侧去重
+  - call_00
+  - call_01
 tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
 retry: false                                  # 因等待超时而重新下发时为 true
 ```
@@ -164,7 +177,8 @@ content:
   - type: tool_use
     id: call_123
     name: bash_exec
-    input: {script: pytest tests/test_state.py}
+    input:
+      script: pytest tests/test_state.py
 ```
 
 `content` 字段也允许直接以普通字符串给出，JINX 会将其归一化为单个 `text` 块。任何缺少 `id`／`name`，或 `input` 不是对象的 `tool_use` 块都会被拒绝，并以 `tool_result` 错误的形式回传给模型，而不会导致本轮异常中止。
@@ -176,8 +190,11 @@ type: tool_calls
 calls:
   - id: call_123
     name: bash_exec
-    params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: [call_00, call_01]   # ledger 中保留较早已执行的调用
+    params:
+      script: pytest tests/test_state.py
+processed_tool_use_ids:  # ledger 中保留较早已执行的调用
+  - call_00
+  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
 retry: false
@@ -202,12 +219,21 @@ rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
 min_rounds: 10
-rounds: {declared: 2, dead: 1, last_fail: 3}   # 可选的自适应轮数账本，见阶段 IV
+rounds:  # 可选的自适应轮数账本，见阶段 IV
+  declared: 2
+  dead: 1
+  last_fail: 3
 updated_at: 1758901234.5       # epoch 秒，每次状态变更都会更新
-processed_tool_use_ids: [call_00, call_01]   # 可选字段，详见下文
+processed_tool_use_ids:  # 可选字段，详见下文
+  - call_00
+  - call_01
 history:                       # 最近消息的有界窗口
-  - {role: user, content: "ROUND 7 ..."}
-  - {role: assistant, content: [{type: text, text: "..."}]}
+  - role: user
+    content: "ROUND 7 ..."
+  - role: assistant
+    content:
+      - type: text
+        text: "..."
 ```
 
 恢复运行时，运行器恰好要求五个键 —— `rnd`、`tool_depth`、`history`、`waiting_for` 与 `min_rounds` ——
@@ -221,7 +247,7 @@ history:                       # 最近消息的有界窗口
 字段的情况下重写运行状态。因此宿主应把请求中的 `processed_tool_use_ids` 视为权威来源，而运行状态中
 的副本仅用于在等待超时时重新下发请求的场景下恢复上下文。
 
-`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载这个窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型绝不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个彼此独立的尺寸：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **8**），而每个 `llm_generate` 请求只发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **6**）。被丢弃的消息永远不会被回读——退出判定与死锁检测读取的是 `JINX.yaml` 中的评分历史，而工具调度只需要最近的调用——因此 run state 大小固定，不再随轮数增长。窗口被截断时，提示词中会附上一行说明，告知有多少条消息被省略，避免模型把窗口误认为整个会话。
+`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载这个窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型绝不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个彼此独立的尺寸：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**)，而每个 `llm_generate` 请求只发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **10**）。被丢弃的消息永远不会被回读——退出判定与死锁检测读取的是 `JINX.yaml` 中的评分历史，而工具调度只需要最近的调用——因此 run state 大小固定，不再随轮数增长。窗口被截断时，提示词中会附上一行说明，告知有多少条消息被省略，避免模型把窗口误认为整个会话。
 
 #### 等待超时后的恢复机制
 
@@ -231,72 +257,28 @@ history:                       # 最近消息的有界窗口
 
 `SIGINT`、`SIGTERM` 与 `SIGHUP` 在导入阶段即被捕获；处理器会删除全部三个 IPC 文件，并通过 `os._exit(1)` 终止进程。正常退出时，无论成功、检测到死锁还是触达硬上限，都会调用 `clean_up_ipc_files()`，因此过期的运行状态永远不会阻塞下一次会话。
 
-### 1.2 双向流 JSON-RPC（`--ipc rpc`）
+### 1.2 仅支持 YAML 的运行时
 
-遗留传输方式为偏好单一长驻子进程与管道流的宿主保留。JINX 每发起一个请求就打印一行 JSON 对象，并读取一行 JSON 对象作为响应。
+系统只支持基于文件的传输。宿主读取 `.agent/jinx_request.yaml`，执行请求的操作，并写入 `.agent/jinx_response.yaml`；JINX 将续运行状态保存在 `.agent/jinx_run_state.yaml`。启用会话时，每个会话会在 `.agent/ipc/sessions/<sid>/` 下拥有独立文件副本。新的 IPC 文档和常规运行时写入均采用 block-style YAML；严格加载器会拒绝重复映射键和非空 flow 风格集合。少数明确指定的旧版读取路径会为兼容性接受已有的 flow-style YAML，但该例外不会改变写入格式。安装器还有一项范围严格的迁移规则：当 `.agent/.installed.yaml` 不存在时，可以将旧版 `.agent/.installed.json` 作为迁移输入读取并写出 YAML 清单，但绝不会写入 JSON。系统没有备用流式协议、JSON-RPC 传输或 `--ipc` 传输切换开关。
 
-#### `llm_generate`
-* **输出到 `stdout`**：
-```json
-{
-  "jinx_command": "llm_generate",
-  "params": {
-    "system": "System instructions defining the cognitive boundaries.",
-    "messages": [{"role": "user", "content": "Round-specific context."}],
-    "tools": [{"name": "bash_exec", "input_schema": {"type": "object"}}]
-  }
-}
-```
-* **`stdin` 上的预期响应**：
-```json
-{
-  "content": [
-    {"type": "text", "text": "Analyzing codebase structure."},
-    {"type": "tool_use", "id": "call_123", "name": "bash_exec", "input": {"script": "pytest tests/test_state.py"}}
-  ]
-}
-```
+#### 技能准备与就绪状态
 
-#### `bash_exec`
-* **输出到 `stdout`**：
-```json
-{"jinx_command": "bash_exec", "tool_use_id": "call_123", "params": {"script": "pytest tests/test_state.py"}}
-```
-* **`stdin` 上的预期响应**：
-```json
-{"output": "=== 1 passed in 0.05s ==="}
-```
+除受信任的引导技能 `skill-preparer` 外，每个项目任务技能在使用前都必须完成共享准备流程。编辑器命令 `/jinx` 是启动入口，不属于任务技能，也不纳入此注册表。运行时会扫描 `.agents/skills/` 与 `.claude/skills/` 下的项目技能，将其生命周期保存在 `.agent/skills.yaml`，并让所有会话看到同一份注册表。只安装在用户全局编辑器目录中的技能必须先复制到上述某个项目目录，JINX 才能管理它们。注册表状态包括 `needs_preparation`、`preparing`、`ready`、`blocked` 和 `missing`：新建、用户提供、下载或修改过的技能进入 `needs_preparation`；取得有效 Claim 后进入 `preparing`；只有已验证的 fingerprint 匹配时才为 `ready`；机械校验失败时为 `blocked`；技能目录不存在时为 `missing`。仅仅存在 `SKILL.md` 并不代表该技能已获准使用。读取或编辑技能内容之前，Agent 必须先取得 Claim。JINX 不仅控制 `file_read` 和 `file_write`，还会检查显式 shell 读取与下载命令是否触及技能路径。
 
-#### `file_read` / `file_write`
-* **输出到 `stdout`（读取）**：
-```json
-{"jinx_command": "file_read", "tool_use_id": "call_124", "params": {"path": "src/core.py", "start_line": 1, "end_line": 80}}
-```
-* **`stdin` 上的预期响应（读取）**：
-```json
-{"content": "def run():\n    pass", "sliced": false}
-```
-* **输出到 `stdout`（写入）**：
-```json
-{"jinx_command": "file_write", "tool_use_id": "call_125", "params": {"path": "src/core.py", "content": "def run():\n    return True"}}
-```
-* **`stdin` 上的预期响应（写入）**：
-```json
-{"output": "Success"}
-```
+使用技能前，Agent 运行 `python .agent/jinx.py --skills status`。准备流程要求通过 `python .agent/jinx.py --skills claim <name> --agent <session-id>` 取得独占租约，使用 `skill-preparer` 对技能进行完整审计并适配 JINX，然后通过 `--skills complete` 提交 YAML 证据报告。报告必须列出检查过的每个文件；运行时会将该清单与实际目录树对比，并独立检查 frontmatter、本地链接、Python/YAML 文件以及目录树限制。随后，注册表会根据相对路径和规范化文件内容记录 SHA-256 指纹。任何后续内容变更都会自动撤销就绪状态；文件权限位和检出时的换行格式不影响指纹。注册表由运行时维护；直接修改 `.agent/skills.yaml`，或在没有有效租约时修改技能文件，都会被拒绝。其他 Agent 可以看到尚未完成的准备由谁持有，因此不得使用或编辑该技能。
 
-若响应中包含 `error` 键，或 `status` 字符串含有 `error` 子串，则判定为错误。可选布尔字段 `sliced` / `is_sliced` 用于告知 JINX 宿主是否已应用 `start_line` / `end_line` 窗口；若该字段缺失或为 false，则由 JINX 自行切片。流读取由唯一的后台 stdin 读取线程负责并写入共享队列，因此超时不会造成数据流失步。
+`skill-preparer` 是唯一受信任的引导例外；它的存在是为了让其他技能能够在激活前完成准备。
 
 ### 1.3 同一项目中的多个会话
 
-多个编辑器可以同时在同一个项目里驱动 JINX（两个 Claude Code 窗口，或为每个任务各启动一个编辑器的编排器）。若没有协调，它们会共用同一个请求文件、同一个响应文件和同一个 `JINX.yaml`，后启动的编辑器会毁掉先启动者的运行。启用会话（`--ipc file` 的默认行为）后，每次运行都有自己的目录，各会话通过普通文件相互协调：**没有数据库、没有守护进程、没有网络；只有 `.yaml` 文件和 `.mbox` 邮件文件**，原子写入，仅依赖标准库、PyYAML 和 Pydantic（轮次文件由项目本来就在使用的 `git` 生成）。这些编辑器运行在同一台计算机上，文件位于同一目录树中，几乎所有需要的同步都靠重命名或硬链接完成（例外情况见下文的 *同步* 一段）。
+多个编辑器可以同时在同一个项目里驱动 JINX（两个 Claude Code 窗口，或为每个任务各启动一个编辑器的编排器）。若没有协调，它们会共用同一个请求文件、同一个响应文件和同一个 `JINX.yaml`，后启动的编辑器会毁掉先启动者的运行。启用会话（file-based YAML IPC 的默认行为）后，每次运行都有自己的目录，各会话通过普通文件相互协调：**没有数据库、没有守护进程、没有网络；只有 `.yaml` 文件和 `.mbox` 邮件文件**，原子写入，仅依赖标准库、PyYAML 和 Pydantic（轮次文件由项目本来就在使用的 `git` 生成）。这些编辑器运行在同一台计算机上，文件位于同一目录树中，几乎所有需要的同步都靠重命名或硬链接完成（例外情况见下文的 *同步* 一段）。
 
 | `.agent/ipc/` 下的路径 | 用途 |
 | :--- | :--- |
 | `sessions/<sid>/jinx_request.yaml`、`jinx_response.yaml`、`jinx_run_state.yaml`、`JINX.yaml` | §1.1 与 §3 中的文件，每个会话一套。若 `.agent/JINX.yaml` 存在，新会话从它开始 |
-| `sessions/<sid>/card.yaml` | 在线卡片：任务、房间（团队）、轮次、状态、心跳、持有的路径、上一轮尝试的内容（`doing`）、最近几轮改动的文件（`touched`）、调用它的编辑器的指纹（`who`）、可选的 `JINX_EDITOR` 标签，是否有 shell 批次在运行（`shell`、`shell_ended`）、会话在等待什么（`waiting`）、它是在哪个运行之内启动的（`parent`、`root`、`depth`、`via`）、模型为其内部的运行申请的空间（`limits`），以及它是如何结束的（`ended`、`closed_by`、`closed_at`） |
+| `sessions/<sid>/card.yaml` | 在线卡片：任务、房间（团队）、轮次、状态、心跳、持有的路径、上一轮尝试的内容（`doing`）、最近几轮改动的文件（`touched`）、调用它的编辑器的指纹（`who`）、可选的 `JINX_EDITOR` 标签，是否有 shell 批次在运行（`shell`、`shell_ended`）、会话在等待什么（`waiting`）、它是在哪个运行之内启动的（`parent`、`root`、`depth`、`via`）、旧版 `limits` 字段（仅为读取旧卡片而保留，不再生效），以及它是如何结束的（`ended`、`closed_by`、`closed_at`） |
 | `sessions/<sid>/.step.lock` | 一次调用在推进该会话期间持有的操作系统锁，使两次调用不会在同一时刻推进它（见「嵌套运行」） |
-| `sessions/.admit.lock` | 一把操作系统锁：启动请求在它之下被计入上限并领到自己的卡片，因此同时启动的请求会被逐个计数（见「嵌套运行」） |
+| `sessions/.admit.lock` | 一把操作系统锁：它串行化新会话卡片的创建，确保并发启动先后发布完整卡片（见「嵌套运行」） |
 | `sessions/<sid>/mail.yaml` | 已向模型展示过的内容（已显示的邮件、上次显示时的看板）以及进行中的草稿 |
 | `sessions/<sid>/round.yaml` | 进行中的轮次：会话取得每个文件时该文件的内容（`--peek` 以此为比较基准），以及其 shell 批次的状态 |
 | `sessions/<sid>/inbox/{new,cur,bad}/` | 发给该会话的邮件：多个写入者，一个读取者 |
@@ -306,7 +288,7 @@ history:                       # 最近消息的有界窗口
 | `claims/<key>/NNNNNNNN.yaml` | 路径上的写租约（lease）：每次所有者变更对应一个带编号的代文件 |
 | `archive/<sid>-<time>/` | 已结束（或长期无响应）的会话，在其最后一次心跳七天后、后续会话启动时被移到这里；其轮次文件仍可读取 |
 
-每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）和各个 `notices/` 目录（self-patch 预检的结论，等待下一次提示词：每个会话目录内各有一个，`JINX_SESSIONS=0` 时则是 `.agent/notices/`）也是如此；它们都不算作某一轮所做的改动。持久经验账本 `.agent/lessons.yaml` 仍然是共享的，并在文件锁保护下更新，因此并发会话不会丢失彼此的经验。
+每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）和各个 `notices/` 目录（self-patch 预检的结论，等待下一次提示词：每个会话目录内各有一个，`JINX_SESSIONS=0` 时则是 `.agent/notices/`）也是如此；它们都不算作某一轮所做的改动。默认的 scoped-learning 模式会将经验分散保存在 `.agent/lessons/sessions/<sid>.yaml`、`.agent/lessons/project.yaml`、`.agent/lessons/core.yaml` 以及 `.agent/lessons/index/` 下的有界分片中；每个文件都独立加锁并通过原子替换写入。旧版 `.agent/lessons.yaml` 仍作为兼容来源供读取，但除非设置 `JINX_SCOPED_LESSONS=0` 切换到旧版单账本路径，否则新经验不会写入该文件。
 
 **启动与恢复。** 每个智能体都以同样的方式启动 JINX：`/jinx "<任务>"`。运行时为每次启动分配独立的会话和唯一的 ID（`s7f3a`），邮件、租约和轮次文件都以它为准，因此智能体无需追踪或记住自己是哪个会话。每次调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `.agent/jinx_request.yaml` 和 `.agent/jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
 
@@ -318,28 +300,29 @@ history:                       # 最近消息的有界窗口
 mail:
   you: s7f3a
   others:                  # `team:` 列出加入本会话工作的会话
-    s9c21: r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py
-  news: [s9c21 now holds runner.py]     # 仅在首次摘要之后，且仅在有变化时出现
+    s9c21: "r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py"
+  news:  # 仅在首次摘要之后，且仅在有变化时出现
+    - "s9c21 now holds runner.py"
   use: 'mail: file_write .agent/ipc/sessions/s7f3a/outbox/<name>.yaml with to (<id>|room|*), ...'
 ```
 
 每一行包含该会话的轮次、它的编辑器标签、其模型所说的上一轮尝试内容、它持有的内容，另外单独列出它持有或改动、且本会话最近持有、改动或读取过的文件。完整列表在首次、每当有会话加入或离开时、以及每三轮显示一次，使他人的动向保持更新；其间的变化仅以一行 `news` 出现，且仅当涉及本会话正在处理的文件时才出现，在任何请求中都会出现，让模型及时得知。没有变化时什么也不说，单纯的信息类消息会单独到达，不带列表。已结束的会话以一行文字离开看板（`s9c21 finished; changed README.md, runner.py`：其最近几轮的文件，最新的在前）；它的团队，即它所加入的宿主或加入它的协助者，还会收到一条带有其最近几个轮次文件路径的简短消息，其他会话则不会收到。由于模型只在携带摘要的那个请求中看到它，每条可能引发动作的摘要都以一行用法说明结尾（outbox 路径、邮件字段和 `--peek` 命令）；较长的说明每个会话只给出一次。
 
-**查看另一个会话。** `/jinx --peek` 以每行一个会话的形式列出所有会话。`--peek <sid>` 打印该会话在做什么：每个改动了内容的轮次一行（文件、增删行数、模型的摘要），以及它在仍在运行的轮次中已改动的内容。`--diff` 追加改动本身——先是未完成的，然后是最新的几轮——并在 160 行处截断（每个文件 80 行）；`--full` 解除行数限制并列出所有轮次，但输出仍会在 400,000 个字符处截断（不带 `--full` 时为 12,000）。它读取该会话的卡片、轮次文件和 `round.yaml`，不写入任何内容；它不运行 self-patch 预检，也不导入运行器，因此与正在编辑 JINX 自身源码的会话并存也是安全的。已归档的会话同样可以查看。
+**查看另一个会话。** `/jinx --peek` 显示精简会话列表；`/jinx --peek --all` 会逐行列出所有工作中、静默和已完成的会话。`--peek <sid>` 打印该会话在做什么：每个改动了内容的轮次一行（文件、增删行数、模型的摘要），以及它在仍在运行的轮次中已改动的内容。`--diff` 追加改动本身——先是未完成的，然后是最新的几轮——并在 160 行处截断（每个文件 80 行）；`--full` 解除行数限制并列出所有轮次，但输出仍会在 400,000 个字符处截断（不带 `--full` 时为 12,000）。它读取该会话的卡片、轮次文件和 `round.yaml`，不写入任何内容；它不运行 self-patch 预检，也不导入运行器，因此与正在编辑 JINX 自身源码的会话并存也是安全的。已归档的会话同样可以查看。
 
 **协助另一个会话。** `/jinx --join <sid> ["<任务>"]` 在 `<sid>` 的团队中启动一个新会话。它有自己的文件、轮次和租约，因此无法覆盖宿主的工作；它们共享的是邮件房间：`to: room` 会送达宿主和其他协助者，宿主会得知你已加入，第一个请求带有一份几行的简报（宿主任务的原话、它最近三轮及其文件、它持有的内容、它未解决的问题，以及 `--peek` 命令），而不是整段对话记录。不给任务时，协助者的任务是“help session `<sid>`”，并附上宿主的任务。
 
 **嵌套运行。** 一次运行的工具调用可以再次启动 JINX：任务要求运行一个本身由 `/jinx` 驱动的程序，或者模型把一部分工作交给一个嵌套运行。过去文件里没有任何东西说明第二次运行位于第一次之内、两者是否仍然打开、由谁来关闭它们：两者都只是“未完成”的会话，一次运行可以无休止地再次启动自己，而一次结束的运行会让它启动的那些运行无人可报告。现在会话有了由运行时维护并强制执行的作用域：从第一次调用起保持打开，直到被关闭——只关闭一次，并记录是如何、由谁关闭的；在另一个运行之内启动的运行会被记录为它的子运行。这一切都存在于卡片和代码里；只有「代价」一项中所述的两种情形，模型才会读到相关内容。
 
 * **打开与关闭。** 会话在租约期内有消息时为打开（open），心跳过期后为失联（lost），卡片记载它已结束时为已关闭（closed），其目录被归档后为已消失（gone）。卡片记录它如何结束（`ended`：`complete`、`deadlock`、`hard_cap`、`aborted`、`cancelled`、`orphaned` 或 `lost`）、由谁结束（`closed_by`：`self`、`parent:<sid>`、`user` 或 `sweep`）以及何时结束（`closed_at`）。已关闭的会话不能再恢复，无论它还剩下什么文件（进程在标记卡片与删除文件之间被杀死，也不会让它复活）：它的请求、响应和运行状态文件会被删除，`--session <sid>` 会打印 `[JINX_CLOSED] …` 并以退出码 `1` 结束。`--peek` 和看板会说明它是如何结束的（`s4700 orphaned (in s47fd)`）。
-* **溯源。** 在另一个运行之内启动的运行，卡片上从第一刻起就带有 `parent`、`root`、`depth`（子运行为 1）和 `via`，它的 `[JINX_SESSION]` 行以 `parent=<sid> depth=<n>` 结尾。JINX 只在证据确凿时才会自己找出父运行：恰好有一个存活的会话在等待工具批次（卡片上 `waiting: tool_calls`；批次从它的请求文件读取，宿主在执行批次前删除了请求时则从运行状态读取），且该批次里的某个 `bash_exec` 既启动了 JINX（`jinx.py`、`jinx-cli`、`jinx.cli`），又包含新任务的字词（只比较字母和数字，忽略大小写，至少 12 个）。出现两个候选、任务太短而无法与其他文本区分，或脚本中看不到该任务时，都不会得到父运行：该运行是一个普通会话，下面的全项目上限仍然会把它计算在内。字词是在命令的整个脚本里查找的，而不只是启动命令的参数，因此脚本在自己的变量里保存的任务也能找到；代价是，若脚本在另一个任务的启动旁边恰好有同样的字词，它可能被当作那次启动的父运行（仅当它是唯一的候选时）。知道得更清楚的调用方可以直接说明：`--parent <sid>`（该会话不能已关闭），或在命令的环境中设置 `JINX_PARENT=<sid>`；后者只在该会话存活且正在等待它的工具批次时才算数，因此遗留在 shell 中的值不会关联任何东西。
-* **上限。** 启动请求在写入任何内容之前先被检查。出现以下情形时会被拒绝：它嵌套得比允许的更深（三层，除非它所在的运行或更上层的运行申请了别的数字）；它的任务与某个祖先的任务相同（会无休止地再次启动自己）；它的父运行已经有了被允许的那么多个打开的子运行（四个，除非它申请了别的数字）；以及（对任何启动都适用）项目中打开的会话太多（租约已过期的会话不计）：这是针对无人能关联的递归的兜底，数量是父运行所允许的每个子运行三个会话，且不少于十二个。被拒绝的启动不创建任何东西，只打印一行 `[JINX_REFUSED] <问题所在，以及应改做什么>`，没有 `[JINX_SESSION]` 行，并以退出码 `3` 结束。这段文字会作为模型自己那条命令的输出到达模型——它正好能据此行动。**这些数字不由任何人设置。** 模型像估算轮次（`protocol.loop.min`，§2）那样估算自己需要多少空间：状态块可以带有 `protocol: {scope: {children: <n>, depth: <n>}}`。只有整个状态块通过校验之后才会读取它；它被记在会话的卡片上（`limits`），该运行内部的启动就按它来检查。代码为它设定边界（`children` 为 1 到 8，`depth` 为 1 到 5；不是普通整数的值会被忽略），因此要求“不设上限”的模型只会得到最高值，不会更多；新运行周围有多个运行申请了深度时，取最低的那个。没有任何提示词说明这些：什么都不申请的运行使用默认值，被拒绝的模型会在拒绝文本里读到如何申请更多（只有申请确实有用时才会有这条提示：当前上限是默认值或父运行自己申请的，并且低于最高值）。它没有对应的环境变量。同时启动的请求（一个在后台启动多个的批次）在 `sessions/.admit.lock` 之下被逐个计数，免得有的请求因为其余请求还没有卡片而越过上限。
+* **溯源。** 在另一个运行之内启动的运行，卡片上从第一刻起就带有 `parent`、`root`、`depth`（子运行为 1）和 `via`，它的 `[JINX_SESSION]` 行以 `parent=<sid> depth=<n>` 结尾。JINX 只在证据确凿时才会自己找出父运行：恰好有一个存活的会话在等待工具批次（卡片上 `waiting: tool_calls`；批次从它的请求文件读取，宿主在执行批次前删除了请求时则从运行状态读取），且该批次里的某个 `bash_exec` 既启动了 JINX（`jinx.py`、`jinx-cli`、`jinx.cli`），又包含新任务的字词（只比较字母和数字，忽略大小写，至少 12 个）。出现两个候选、任务太短而无法与其他文本区分，或脚本中看不到该任务时，都不会得到父运行：该运行仍会作为独立会话登记在项目中。字词是在命令的整个脚本里查找的，而不只是启动命令的参数，因此脚本在自己的变量里保存的任务也能找到；代价是，若脚本在另一个任务的启动旁边恰好有同样的字词，它可能被当作那次启动的父运行（仅当它是唯一的候选时）。知道得更清楚的调用方可以直接说明：`--parent <sid>`（该会话不能已关闭），或在命令的环境中设置 `JINX_PARENT=<sid>`；后者只在该会话存活且正在等待它的工具批次时才算数，因此遗留在 shell 中的值不会关联任何东西。
+* **无数量上限的代理群。** JINX 不对子会话数量、项目总会话数量或嵌套深度设置数值上限。旧版 `protocol.scope`、卡片中的 `limits` 以及 `JINX_MAX_CHILDREN`、`JINX_MAX_DEPTH`、`JINX_MAX_SESSIONS` 环境变量都不能重新引入此类上限。唯一保留的保护是拒绝与祖先任务完全相同的任务，以避免任务无限递归地启动自身；它不会限制独立任务或同级代理的数量。每个启动都有自己的会话目录和步骤锁，子会话会随父会话结束。并发启动通过 `sessions/.admit.lock` 排队，直到每张新卡片都已写入；等待没有超时，因此大批量启动不会绕过会话协调。被拒绝的启动不会创建任何内容，只打印一行 `[JINX_REFUSED] <问题所在，以及应改做什么>`，不包含 `[JINX_SESSION]` 行，并以退出码 `3` 结束。
 * **一次只走一步。** 一次调用在向其会话写入任何内容之前获取操作系统锁 `sessions/<sid>/.step.lock`，并在推进会话期间持有它，因此两次调用（同一会话被恢复了两次，或某批次中的命令恢复了正在为它运行的会话）不会都读取同一个运行状态、各写一个后继状态。第二次调用打印 `[JINX_BUSY] …`，什么都不改，并以退出码 `3` 结束。持有者终止时由系统释放该锁；根本不可能存在的锁不算被任何人持有：调用会警告并继续。
 * **结束。** 一个运行在它启动的运行仍然打开时已准备好退出，会被拦下一轮（计数记在它的卡片上；循环的最后一轮不拦，使退出始终可达），下一轮的提示词带有一行：`[scope] Runs you started are still open: s4700 ("Create file child_out.txt con…"). Take each to its end (/jinx --session <id>) before you finish: what is open when this run ends is closed with it.` 之后运行结束，并关闭其内部仍然打开的运行，以及这些运行之内的运行，最深的先关：运行已完成时为 `orphaned`，被中途截断（中断、信号、错误）时为 `cancelled`。它们的请求、响应和运行状态文件被删除，租约被释放。已被推进到结束的子运行不会被动。此刻有某次调用正在推进的子运行不会在一步中间被切断，在其父运行关闭前一刻才被接纳的子运行也已经没有可以汇报的上层运行：它们各自会在下一次调用时发现这一点，在那里与其余的一样以 `orphaned` 或 `cancelled` 结束（连同其内部的运行），并打印 `[JINX_CLOSED] …`（退出码 `1`）。若之后无人驱动它，下面的清扫会把它关闭。
 * **被放弃的运行。** 子运行在 `max(1 小时, 四个租约期)` 内无人驱动，而它所在的运行也已不活着（已关闭、失联或消失）时，会在下一个会话启动时由 `sweep` 以 `lost` 关闭；每个候选在关闭前都会在它自己的步骤锁之下被再问一次，因此自名单列出之后被驱动过（或其父运行有过动静）的子运行不会被动。不是在另一个运行之内启动的会话不会被清扫：它照旧在七天后归档。
 * **`--close`。** `/jinx --close <sid> [<sid> ...] [--force]` 关闭指定的会话及其内部的运行，不运行任何东西（`cancelled`，由 `user` 关闭），用于已经没有人来结束它们的情形。仍然活着、或内部有活着的运行的会话需要 `--force`，免得误敲的命令把运行从它的编辑器手里夺走；已失联的则不需要。在 `JINX_SESSIONS=0` 且不给 id 时，它关闭那唯一的共享运行。它打印 `[JINX_CLOSED] id=<sid> ended=cancelled [with=<ids>]` 并以 `0` 退出；被拒绝，或有会话正被推进而无法关闭（`busy=<ids>`）时，以 `1` 退出。与 `--peek`、`--export` 一样，它先于 self-patch 预检、也先于导入运行器而被处理。
 * **共享文件。** 在 `JINX_SESSIONS=0` 下，由某个工具批次启动的运行会替换正在等待这个批次的运行，因为两者使用同一套文件。当共享文件中的运行正在等待一个不足一个租约期之前发出的工具批次时，新任务会被拒绝（`[JINX_REFUSED]`，退出码 `3`）；`--close --force` 会结束该运行，使任务得以启动（拒绝信息会指出这一点；通过 `/jinx` 输入时写法相同；与任务一起作为参数给出的 `--force` 则一步替换它，一如既往），更早的运行不经询问就被替换，恢复调用则永远不会被拒绝。嵌套运行需要会话，而会话是默认开启的。
-* **代价。** 对于内部没有运行的会话，系统提示词、摘要和任何请求中都不会增加任何内容：它的请求与以前逐字节相同，额外的文件操作只是一两把锁（会话的步骤锁，以及启动请求的准入锁）和卡片上的几个字段。模型只在两种情形下会读到作用域：上面那一行 `[scope]`，以及它自己那条被拒绝或遇忙的启动命令的输出；正是拒绝文本告诉它如何申请更多空间。在有多个会话的项目里，看板还会标出父运行和子运行（`r3 parent …`、`r2 child …`），并写明从外部被关闭的会话是如何结束的（用 `s9c21 cancelled`、`orphaned` 或 `lost` 取代 `finished`；其他任何结束方式仍写作 `finished`）；单独运行的会话看不到其中任何一项。
+* **代价。** 对于内部没有运行的会话，系统提示词、摘要和任何请求中都不会增加任何内容：它的请求与以前逐字节相同，额外的文件操作只是一两把锁（会话的步骤锁，以及启动请求的准入锁）和卡片上的几个字段。作用域现在只用于追踪父子关系和关闭嵌套运行：模型会看到仍未结束的子会话 `[scope]` 提示，以及因重复祖先任务而拒绝启动的消息；不再申请子运行数量或深度配额，因为这些数值上限已不存在。在有多个会话的项目里，看板还会标出父运行和子运行（`r3 parent …`、`r2 child …`），并写明从外部被关闭的会话是如何结束的（用 `s9c21 cancelled`、`orphaned` 或 `lost` 取代 `finished`；其他任何结束方式仍写作 `finished`）；单独运行的会话看不到其中任何一项。
 
 **邮件。** 编辑器通过 `file_write` 把 YAML 草稿写入自己的 outbox 来发送消息（摘要中的 `use` 行指明了目录）：
 
@@ -355,7 +338,8 @@ body: |                  # 可选；整条消息不超过 64 KiB
   Free text or structured data.
 refs:                    # 可选附件（最多 20 个），每个恰好包含 `patch` 或 `file` 之一
   - patch: sessions/sf0d0/rounds/0003.mbox   # .agent/ipc 内的路径
-    touches: [README.md] # 可选，同样可选的还有 `sha256`（64 位十六进制数字）、`size` 和 `round`
+    touches:
+  - README.md # 可选，同样可选的还有 `sha256`（64 位十六进制数字）、`size` 和 `round`
 ```
 
 发件人、id 和时间由运行器填写，因此草稿无法冒用他人身份发送。运行器校验草稿并原子地投递：消息先以隐藏名称写入，再链接到收件方的 `inbox/new/`，读取者因此绝不会看到写了一半的文件；读取者通过重命名来取走它，因此两个读取者不可能都拿到。草稿会移入 `sent/`，或连同原因移入 `rejected/`，原因只向作者显示一次（发给已结束会话的草稿同样会被拒绝，并指向 `--peek <sid>`：没有人会读到它）。未读邮件一到就会显示在**摘要**中（见*看板*）；要求回复的消息最多显示三次，而回复它（`re:`）即视为确认。单独运行且没有邮件的会话，提示词中不会增加任何内容，因此单编辑器使用不会产生额外 token 开销。邮件是来自另一个智能体的信息，绝不是用户的指令；摘要在每条消息中都会这样说明。
@@ -376,7 +360,8 @@ sha256: 3b7e…                 # .mbox 的校验和，所有行尾均按 LF 计
 size: 710
 base: 50c344ee…               # 该轮之前文件的 git 树
 tree: 778f8bd7…               # ……以及该轮关闭时的树
-touches: [README.md]
+touches:
+  - README.md
 head: 5480bcec…               # 该轮开始时项目所在的提交：应用该轮的检出点
 evidence:                     # 仅包含模型自己对该轮所说的内容
   passed: 2/2
@@ -400,15 +385,15 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 
 **Shell 命令。** `bash_exec` 会改动文件，却不说明改动了哪些。在每个包含 shell 命令的批次前后，运行器会比较工作树，并把新增的改动归到运行该命令的那一轮。当另一个会话的 shell 批次在时间上重叠时，只归属脚本中点名的文件，其余的列为 `shell_unattributed`。对另一个会话所持有的文件的改动，会给编辑器一条冲突提示，并给持有者一条 `conflict` 消息，纯追加（一行日志、一个列表项）除外，它不算冲突。
 
-**同步。** 邮件和租约只需要文件系统。文件先以隐藏的临时名称（`.<pid>.<random>.tmp`；超过十分钟的残留文件会被清扫）完整写入，再重命名或硬链接为最终名称，消息通过重命名被取走，因此没有任何进程会在等待期间持有锁。例外是两个共享文件，因为多个会话会就地更新它们：经验账本（`.agent/lessons.yaml`）和 self-patch 基线由操作系统文件锁（`flock`，Windows 上为 `msvcrt.locking`）保护，锁文件为 `.agent/lessons.yaml.lock` 和 `.agent/.selfpatch.lock`。持有者死亡时，系统会自动释放这种锁，因此不存在需要打破的陈旧锁。当另一个会话在整个超时时间内（账本为 5 秒，基线为 30 秒）一直持有它时，该周期会被跳过，绝不会在没有锁的情况下执行：该轮的经验更新不会被写入（不会丢失任何人的数据），self-patch 检查则顺延到下一轮。根本不可能存在的锁（文件系统不支持文件锁，或用户无法打开锁文件）不算“被别人持有”：JINX 会警告（每个进程、每个锁文件一次），然后像单个会话那样不带锁继续。会话的步骤锁（`sessions/<sid>/.step.lock`，在一次调用期间持有；见「嵌套运行」）属于同一类，处理方式也相同，只是遇到它被持有的调用不会等待：它会以 `[JINX_BUSY]` 停下。会话文件夹的准入锁（`sessions/.admit.lock`，在启动请求被计入上限并领到卡片期间持有）也属同类：遇到它被持有的启动请求最多等待 10 秒轮到自己，之后不带锁继续，因为它从不会拦停一个启动请求。在没有硬链接的文件系统（某些网络共享和 FAT 共享）上，会用复制代替链接，此时租约代文件在一次小规模写入的时间内可能被读到写了一半的状态；读取者会把无法读取的代文件视为无人持有的租约。
+**同步。** 邮件和租约只需要文件系统。文件先以隐藏的临时名称（`.<pid>.<random>.tmp`；超过十分钟的残留文件会被清扫）完整写入，再重命名或硬链接为最终名称，消息通过重命名被取走，因此没有任何进程会在等待期间持有锁。self-patch 基线是共享文件，由 `.agent/.selfpatch.lock` 处的操作系统文件锁（`flock`；Windows 使用 `msvcrt.locking`）保护。默认 scoped-learning 模式下，`.agent/lessons/` 中 session、project、core 层的每个 YAML 文件以及每个索引分片，都由同目录下各自的 `.lock` 文件保护；写入采用原子替换，锁被占用时会跳过或延后更新，绝不会绕过锁写入。旧版单账本（`.agent/lessons.yaml`，锁文件 `.agent/lessons.yaml.lock`）仅在 `JINX_SCOPED_LESSONS=0` 时用于写入；scoped 模式只把它作为兼容读取来源，而不是新经验的写入目标。锁持有进程退出后，操作系统会自动释放锁，因此无需手动清理陈旧锁。经验文件锁的获取超时为 5 秒，self-patch 基线锁为 30 秒；若锁在整个时限内都被占用，相应更新或检查会延期，而不会在无锁状态下执行。根本不可能存在的锁（文件系统不支持文件锁，或用户无法打开锁文件）不算“被别人持有”：JINX 会警告（每个进程、每个锁文件一次），然后像单个会话那样不带锁继续。会话的步骤锁（`sessions/<sid>/.step.lock`，在一次调用期间持有；见「嵌套运行」）属于同一类，处理方式也相同，只是遇到它被持有的调用不会等待：它会以 `[JINX_BUSY]` 停下。会话文件夹的准入锁（`sessions/.admit.lock`，在新会话卡片持久化之前一直持有）也属同类：所有并发启动请求都等待锁释放后再发布卡片，没有超时后绕过锁的路径。在没有硬链接的文件系统（某些网络共享和 FAT 共享）上，会用复制代替链接，此时租约代文件在一次小规模写入的时间内可能被读到写了一半的状态；读取者会把无法读取的代文件视为无人持有的租约。
 
 **已知限制。**
 * Shell 命令只会被*察觉*，不会被*阻止*：租约保护的是 `file_write`，而不是 `bash_exec`。两条 shell 命令（或一条 shell 命令和一次 `file_write`）在同一时刻重写同一个文件，可能丢失一次更新：后写入者胜出，与没有 JINX 时一样。这种重叠会被报告（冲突提示，以及轮次文件中的 `shell_unattributed`），但 JINX 无法找回丢失的文本。
 * Fencing 只负责发现，不负责阻止：写入由编辑器执行，因此在租约失效之前开始的写入，仍可能在下一位持有者接手路径之后落盘（见*写租约*）。
-* JSON-RPC 传输（`--ipc rpc`）完全不使用会话（单进程、单次运行，与以前一样）；`JINX_SESSIONS` 对它没有影响，「嵌套运行」中的内容也都不适用于它。
+* 所有运行均使用相同的基于文件的 YAML 传输和会话生命周期。
 * 运行时无法区分同一编辑器进程中的子智能体（它们共用进程及其环境），因此每个子智能体都应继续使用各自的 `--session <id>`。若模型无视打印出的 `resume=` 命令、从这样的进程里发起不带参数的调用，当有两个这样的会话未完成时会被拒绝；只有一个时则会得到那一个。
 * 被放弃的会话（其编辑器已经放弃）在归档之前一直处于“未完成”状态，并使启动它的编辑器无法通过不带参数的调用被识别；它的 id 仍然有效。`--close <sid> --force` 会立即结束它；在另一个运行之内启动的运行会随其父运行一起关闭，或在长期无人驱动时以 `lost` 关闭（见「嵌套运行」）。
-* 嵌套运行只有在被明确告知（`--parent`、`JINX_PARENT`），或父运行待处理的批次里同时能看到 JINX 的启动和任务的字词时，才会关联到它的父运行。由脚本在运行时从变量或文件拼出来的启动两者都看不到，因此它只是一个普通会话：它计入项目中打开会话数的上限，`--close` 能结束它，但它不会随引发它的运行一起关闭，深度和循环检查也看不到它。字词是在整个脚本里查找的，而不只是启动命令的参数（所以脚本在自己的变量里保存的任务也能找到），代价是：若脚本在另一个任务的启动旁边恰好有同样的字词，它可能被当作那次启动的父运行（仅当它是唯一的候选时）。为自己的目的启动 JINX 的脚本应当传入 `JINX_PARENT`；它先于任何猜测被采用。
+* 嵌套运行只有在被明确告知（`--parent`、`JINX_PARENT`），或父运行待处理的批次里同时能看到 JINX 的启动和任务的字词时，才会关联到它的父运行。由脚本在运行时从变量或文件拼出来的启动两者都看不到，因此它只是一个未关联的普通会话：项目会话数没有数值上限，但它不会随引发它的运行一起关闭，深度和循环检查也看不到它；`--close` 仍可直接结束它。字词是在整个脚本里查找的，而不只是启动命令的参数（所以脚本在自己的变量里保存的任务也能找到），代价是：若脚本在另一个任务的启动旁边恰好有同样的字词，它可能被当作那次启动的父运行（仅当它是唯一的候选时）。为自己的目的启动 JINX 的脚本应当传入 `JINX_PARENT`；它先于任何猜测被采用。
 * 关闭作用域是记账，不是隔离：它删除该运行的文件并释放它的租约，但不会杀死该运行启动的进程（仍在执行的 shell 命令），它写下的文件也仍留在工作树中。步骤锁防止两次调用在同一时刻推进一个会话；它并不规定应由哪个编辑器来驱动，因此轮流操作同一个会话的两个编辑器仍会像以前一样互相回应对方的请求。
 * `--peek` 显示文本差异；二进制文件仅报告为已更改。进行中的轮次与会话取得每个文件时记录的状态进行比较，因此其间其他进程对该文件所做的事也会出现在比较中。
 * 租约只约束 JINX 会话。在 IDE 中编辑的人不会被租约拦住，而这类编辑在某一轮中造成的改动会被报告为 `includes_unrecorded`，而不是被隐藏。
@@ -416,6 +401,51 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 * 轮次文件记录的是工作树，而非意图：在某一轮中途丢失租约的会话，其轮次会被标记为 `lost_claims`。
 * 在同一条命令里既修改文件*又*提交它们的 shell 命令（`sed -i … && git commit -am …`），不会留下 JINX 可以比较的未提交差异，因此它的改动会出现在历史里，却不在轮次文件里。在编辑之后用单独的命令提交，则不会丢失任何东西。
 * 轮次文件是证据，而不是保证：一个会话的序列可应用于它所指明的 `head`，而对于之后的 `HEAD`，只有它所改动的文件未发生变化，或 `git am --3way` 能够合并它们时才可应用（合并依据补丁中点名的 blob，而只有会话所在的仓库一定拥有它们）；`--export` 会说明它发现的是哪一种（`check=`）。
+
+---
+
+## 1.4 运行时操作命令与接口
+
+编辑器侧的 `/jinx` 技能是启动适配器；以下命令构成其背后的运行时接口。适用时，这些管理操作会在普通认知循环步骤之前处理，因此检查状态不会意外启动一项新任务。
+
+| 命令 | 用途与运行说明 |
+| :--- | :--- |
+| `/jinx --peek` / `/jinx --peek --all` | 显示精简会话看板，或列出所有活动、静默和已结束会话。 |
+| `/jinx --peek <sid> [--diff] [--full]` | 检查某个会话的轮次与变更。`--diff` 包含实际补丁内容；`--full` 取消常规行数限制，但输出仍有总量上限。此操作只读。 |
+| `/jinx --export [<sid> ...] [--out DIR]` | 将已结束会话的轮次汇总为 `.mbox` 与 YAML 清单，默认写入 `.agent/export/`。不会修改工作树；可使用 `git am --3way` 应用导出的提交序列。 |
+| `/jinx --close <sid> [...] [--force]` | 关闭指定会话及其嵌套运行，不启动任务。活动会话需要 `--force`；这是明确取消，而不是成功完成。 |
+| `/jinx --wait [--for MSGID] [--from SID] [--kind any\|tell\|ask\|reply]` | 等待符合条件的会话邮件，无需自行编写轮询循环。`--timeout 0` 表示无限等待；`--poll` / `--interval` 控制轮询间隔。必须启用会话。 |
+| `/jinx --skills <subcommand>` | 检查并管理共享的项目技能准备注册表；参见下文的技能生命周期。 |
+| `/jinx --knowledge <subcommand>` | 查询或更新共享项目知识库；参见 §4b。 |
+
+对于 `--wait`，`--ack` 会消费匹配的消息并清除相应的等待记录；`--no-ack` 会保留未读状态。`--remind` 会向仍存活的接收方发送次数受限的提醒。若目标会话已经结束，`--close-finished` 可以将等待终结化；但终结状态下的无回复**不代表批准**。当 `JINX_SESSIONS=0` 时，`--wait` 不可用。
+
+技能注册表通过以下命令操作（输出格式为 YAML）：
+
+```bash
+python .agent/jinx.py --skills status
+python .agent/jinx.py --skills status <skill-name>
+python .agent/jinx.py --skills inspect <skill-name>
+python .agent/jinx.py --skills claim <skill-name> --agent <session-id>
+python .agent/jinx.py --skills complete <skill-name> --agent <session-id> --evidence .agent/skill-evidence/<skill-name>.yaml
+python .agent/jinx.py --skills abandon <skill-name> --agent <session-id> --reason "reason"
+python .agent/jinx.py --skills path
+```
+
+`claim` 支持 `--source existing|user|downloaded|created|bundled|unknown`、可选的 `--path`，以及以秒为单位且受上下限约束的 `--lease`（默认 1,800 秒；最少 60 秒；最多 3,600 秒）。Claim 是独占的准备租约，不是跳过审计的许可。`complete` 接收 YAML 证据文件，其中必须列出所有检查过的文件并报告九项必需检查：`purpose_preserved`、`task_agnostic`、`jinx_workflow_compatible`、`multi_agent_safe`、`portable_paths_and_commands`、`references_reviewed`、`scripts_safety_reviewed`、`context_efficient` 和 `side_effects_safe`。注册表会独立校验报告和当前目录树：被检查的树最多允许 400 个文件、总计 12 MiB，并拒绝符号链接和非普通文件。`.git`、`__pycache__`、`.venv` 与 `node_modules` 不纳入 fingerprint 树。`abandon` 会带有可审计原因地释放准备 Claim。该注册表由运行时所有并维护，不要手工编辑 `.agent/skills.yaml`。
+
+共享知识库命令独立于普通运行，默认持久化到 `.agent/knowledge/store.yaml`：
+
+```bash
+python .agent/jinx.py --knowledge path
+python .agent/jinx.py --knowledge stats
+python .agent/jinx.py --knowledge search "session recovery" --project agent --component ipc --yaml
+python .agent/jinx.py --knowledge get <record-id>
+python .agent/jinx.py --knowledge render "YAML IPC recovery" --limit 8 --budget 1800
+python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --yaml
+```
+
+`search` 支持可重复的 `--type`、`--status`、`--tag` 筛选项，以及 `--project`、`--component` 和 `--limit`。`render` 预览针对某项任务将注入的有界知识块，不修改存储。`apply` 从 `--file` 读取 YAML 操作列表（`--file -` 表示标准输入），逐项验证操作；被拒绝的操作会被报告，不会因此悄悄丢弃已有知识库。支持的操作类别包括 `upsert`、`confirm`、`link`、`supersede`、`revise`、`retract`、`resolve` 和 `archive`；`add`、`record` 是 `upsert` 的别名，`relate` 是 `link` 的别名，`revision` 是 `revise` 的别名，`resolve_conflict` 是 `resolve` 的别名。
 
 ---
 
@@ -473,17 +503,17 @@ flowchart LR
    每轮结束后，JINX 更新度量指标并检查退出或死锁条件：
    * **退出条件**（`check_exit`）：当前轮次必须 `>=` 当前生效的轮数（见下文*自适应轮数*），必须至少存在 2 条评分记录，且 **最后一条** 记录的 `all_pass` 必须为 `true`。一旦记录数达到 4 条或更多，最近 3 轮的最优 `pass_count` 不得高于此前所有记录的最优 `pass_count` —— 仍在改进中的循环不允许退出。此外，运行器会拒绝在*死轮*上退出（见下文）。
    * **死锁条件**（`check_deadlock`）：轮次必须 `>=` 轮数下限，且某个需求必须在 **至少 3 个语义上不同的策略簇** 上失败。模型亦可自行声明 `deadlock: true`（只有用户才能解除的阻塞），但这样的声明只从轮数下限起才算数：更早的声明会被拒绝、其标志被清除并告知模型 —— 因为"死锁"是疲惫的模型最廉价的收工方式。
-   * **硬上限**：迭代轮次总数被严格限制为 40（`HARD_CAP`）；达到后进程以状态码 `2` 退出，以防令牌消耗无度增长。
+   * **滚动检查点与终止上限。** `HARD_CAP=40` 是第一个滚动检查点，并非最终终止上限。如果到达检查点时工作尚未完成，运行器会将下一个检查点增加 `max(10, checkpoint // 4)`，但不会移动不可变的终止上限。默认终止上限为 `FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）；如果配置的最低轮数加上有界的 dead-round 与通过确认轮次预留空间后仍需要更多轮次，运行器可以进一步提高该上限。达到终止上限后，进程会在清理 IPC 后以状态码 `2` 退出。检查点延长不是运行失败，也不会单独结束会话。
    * **工具深度上限**：单轮内最多串联 20 次工具调用（`TOOL_DEPTH_CAP`）。一旦突破，JINX 会注入恢复指令并发出一次 `tools: []` 的最终 `llm_generate`，强制要求输出状态块而非被截断。
 
-   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **10**），或由 `--min` 命令行参数覆盖；并且在两种传输方式（包括 JSON-RPC 循环）下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。同一个段里还有模型估算的另一项：该运行内部的运行所需的空间（`protocol.scope`，见 §1.3「嵌套运行」）；它在同样的校验之后才被读取，也没有对应的环境变量。
+   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **10**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
 
    **自适应轮数。** 循环要求多少轮，会在每一轮之后根据模型自己的估算以及运行器亲自观察到的情况重新计算，并且**只升不降**：疲惫或赶时间的模型没有任何办法把循环变短，而偷懒恰恰只在这个方向上划算。每个轮次提示的标签（`ROUND n (at least m rounds ...)`）都会显示当前生效的轮数。
-   * **估算。** 模型通过 `protocol.loop.min` 估算循环长度。在它估算之前，默认值（**10**）生效。它在第 1 或第 2 轮发送的第一个值会按原样采纳（一句话的问题不需要十轮）；此后，新值只能抬高轮数，而晚于第 2 轮才发送的第一个值不能低于已配置或默认的轮数。数值会被限制在 `[2, HARD_CAP - 1]` 内。`--min N` 把估算固定为恰好 `N`；下面的规则仍然叠加其上。
+   * **估算。** 模型通过 `protocol.loop.min` 估算循环长度。在它估算之前，默认值（**10**)生效。它在第 1 或第 2 轮发送的第一个值会按原样采纳（一句话的问题不需要十轮）；此后，新值只能抬高轮数，而晚于第 2 轮才发送的第一个值不能低于已配置或默认的轮数。数值会被限制在 `[2, HARD_CAP - 1]` 内。`--min N` 把估算固定为恰好 `N`；下面的规则仍然叠加其上。
    * **死轮。** 当本该做的工作没有做时，该轮为*死轮*：在失败轮之后，没有运行、编辑或读取任何新内容（相同命令返回相同结果视为什么都没做）；在失败之后的通过轮里，一条命令也没有运行。死轮会让轮数加一（最多 `DEAD_ROUND_CAP` = 4 次），且不能结束运行；超过上限后则予以容忍，使无事可做的任务仍能完成。
    * **确认轮。** 紧接在失败轮之后的通过，必须再经一轮重新验证（`CONFIRM_ROUNDS` = 1）才能结束运行。它只作用于退出，绝不作用于死锁下限：持续失败的运行不应该有能力把死锁推到遥不可及的地方。
    * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。措辞随连续次数升级，并且只要求*换一种*做法；没有任何提示会给出停止的出路。
-   * 提示只是建议，轮数由运行器强制执行。额外增加的轮数绝不会把总数推过 `HARD_CAP - 1`，因此退出始终可达。忽略所有提示、反复做同一件事的模型，最终仍会停在硬上限。
+   * 提示属于建议，轮次限制由运行器强制执行。Dead-round 与通过确认预留轮次可能提高终止下限，而滚动检查点使长任务仍可观测。即使模型忽略所有提示，最终仍会到达不可变的终止上限。
 
 ### 认知循环控制流
 
@@ -497,7 +527,7 @@ flowchart TD
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
     A["LLM 响应文本"]:::start --> B["parse_state_block()"]:::process
-    B --> C{"扫描 json/yaml/yml 围栏块<br/>(从最后一个开始)"}:::decision
+    B --> C{"扫描 yaml/yml 围栏块<br/>(从最后一个开始)"}:::decision
     C -->|"候选结果是字典"| D{"含有 'state:' 映射<br/>或强标识键？<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
     D -->|"是"| E["返回解析出的字典 (update)"]:::process
     D -->|"否"| C
@@ -536,7 +566,7 @@ sequenceDiagram
     participant IPC as .agent/jinx_*.yaml
 
     Host->>CLI: /jinx "[task]"
-    CLI->>Runner: run(task, min_override, ipc_mode=file)
+    CLI->>Runner: run(task, min_override)
     Runner->>State: read_jinx() 然后 _init_new_session(task)
     Runner->>IPC: 写入 request (llm_generate) + run_state (rnd=1, depth=0)
     Runner-->>Host: stdout [JINX_WAITING]，退出码 0
@@ -565,7 +595,7 @@ sequenceDiagram
                         Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
                     else check_deadlock() 或从轮数下限起提出的死锁声明
                         Runner-->>Host: [JINX_DEADLOCK]，清理，退出码 0
-                    else rnd + 1 >= HARD_CAP (40)
+                    else rnd + 1 >= terminal_cap (default 120)
                         Runner-->>Host: 清理，退出码 2
                     else 继续
                         Runner->>IPC: 写入下一请求 (llm_generate)
@@ -610,13 +640,17 @@ state:
       all_pass: false
       approach_graph:            # 可选 —— 启用语义化死锁聚类
         nodes:
-          - {id: "jwt_signer.py", type: file}
-          - {id: "pytest", type: tool}
+          - id: jwt_signer.py
+            type: file
+          - id: pytest
+            type: tool
         edges:
-          - {source: "pytest", target: "jwt_signer.py", relation: tests}
+          - source: pytest
+            target: jwt_signer.py
+            relation: tests
   debt: []
   open: []
-  lessons:                    # 可选——跨轮次持久；合并进 .agent/lessons.yaml
+  lessons:                    # 可选的持久规则；默认写入 .agent/lessons/（旧版路径：JINX_SCOPED_LESSONS=0）
     - text: "在写入状态块前先验证解析结果"
       kind: rule
       evidence: "一个未加引号的 ':' 曾静默丢弃整整一轮"
@@ -624,8 +658,10 @@ state:
   deadlock: false
 ```
 
-`lessons` 是此处唯一**不**存储在 `JINX.yaml` 中的字段。它会被送往 §4a.1 描述的
-持久账本，因为 `_init_new_session` 会在新任务开始时重置该状态块。
+`lessons` 是此处唯一**不**存储在 `JINX.yaml` 中的字段。它会被送往 §4a.1
+描述的经验子系统。默认 scoped 模式会将新条目写入 `.agent/lessons/`；旧版
+`.agent/lessons.yaml` 仍会作为兼容来源读取，但不会被自动迁移、重命名或删除。
+设置 `JINX_SCOPED_LESSONS=0` 可切换到旧版单账本写入路径。
 
 ### 路径解析
 
@@ -663,15 +699,15 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 * **`jinx.py`**（入口引导脚本，位于 `.agent/`）：
   作为统一执行入口，它会将 `.agent/src` 插入 `sys.path`，使 `import jinx` 无需全局安装即可解析，随后将命令行参数处理委托给解析器。内含自动依赖引导器：若检测到缺少依赖，则通过 `sys.executable -m pip` 自动安装受限版本（`pydantic>=2.0.0`、`pyyaml>=6.0`）；失败时以退出码 `1` 结束并提示手动安装命令。通过编辑器命令发出的调用以 `--via /jinx` 开头（JINX 要求编辑器调用它时所用的名称，保存在 `JINX_CMD` 中），并把自己的内容作为一个整体传入，经 stdin（`--stdin`）或跟在 `--args` 之后：要么是 JINX 的选项（`--session s7f3a`、`--peek`，或什么都不带，表示继续），要么是启动一次运行的消息，因此 shell 的引号不会触及消息；这样的调用总是以 `0` 退出，不为 `0` 的退出码会改为打印 `[JINX_EXIT] <退出码>`（失败的命令会被当作失败展示给模型，而不是 JINX 打印的内容）。`--peek`、`--export` 与 `--close` 在这里处理，先于 self-patch 预检、也先于导入运行器：`--peek` 只读取，`--export` 读取轮次文件，除自己的输出（`.agent/export/`，或 `--out` 指定的文件夹）外不写入任何内容，`--close` 只写它所关闭的会话的卡片和文件。
 * **`cli.py`**（参数解析器）：
-  使用 `argparse` 解析输入。它会收集位置参数任务（拼接为单一字符串），以及可选的 `--min`（轮次覆盖）、`--ipc {file,rpc}`（传输通道覆盖）、`--session <id>` 选择器、`--join <id>` 与 `--parent <id>`（§1.3），再传给编排器。`--peek [<id>] [--diff] [--full]`、`--export [<id> ...] [--out DIR]` 与 `--close [<id> ...] [--force]`（§1.3）无需启动运行即可响应。JINX 拒绝的启动（`[JINX_REFUSED]`）和遇到会话正忙（`[JINX_BUSY]`）的调用以退出码 `3` 结束；恢复已关闭的会话（`[JINX_CLOSED]`）以 `1` 结束。每次调用都在该会话的步骤锁之下推进它的会话。日志被绑定到 `stderr`，以保证传输通道保持干净。不带任务的裸调用被视为恢复操作，且仅在存在运行状态文件时才合法（启用会话时：运行时能判断出哪个会话属于调用方）。
+  解析位置任务文本与运行时选项，包括 `--min`、`--session`、`--join`、`--parent`、`--split-worker`、`--peek`、`--export`、`--close` 和 `--wait`。管理命令会在认知循环步骤之前分发；技能注册表和知识库存储命令由 `jinx.py` 引导入口分发。系统只有一种受支持的传输方式：基于文件的 block-style YAML IPC；启用会话时，每个会话使用独立路径。启动被拒绝（`[JINX_REFUSED]`）或会话忙碌（`[JINX_BUSY]`）时退出码为 `3`；恢复已关闭会话（`[JINX_CLOSED]`）时退出码为 `1`。每次调用都在会话步骤锁下推进一个会话。日志写入 `stderr`，保持 IPC 通道干净。不带任务的调用代表恢复运行，只有 run-state 文件仍存在且运行时能够解析调用方会话时才合法。
 * **`runner.py`**（编排器）：
-  实现状态机与两种传输方式。核心职责：
+  实现唯一的文件型 YAML IPC 状态机。核心职责：
   * `run_file_ipc` —— 默认的单步状态机：恢复检测、等待超时恢复、响应分发与轮次推进。
-  * `run` —— 传输通道调度器。当 `ipc_mode == "file"` 时委派给 `run_file_ipc`，否则在同一函数内直接运行遗留的长驻 JSON-RPC 循环。
-  * `parse_state_block` —— 从 markdown 围栏中提取最后一个有效状态块。语言标签是可选的，因此无标签的围栏同样会被解析；所有内容都经由 `yaml.safe_load` 处理，它也接受 JSON。
+  * `run` —— 启动唯一的基于文件的 YAML IPC 状态机。
+  * `parse_state_block` —— 从 Markdown 围栏中提取最后一个有效的块样式 YAML 状态块。标签可为 `yaml`、`yml` 或省略；其他格式标签和 flow-style 结构均会被拒绝。
   * `check_exit` / `check_deadlock` / `_are_approaches_similar` —— 收敛性与语义聚类逻辑。
-  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` —— 自适应轮数（估算棘轮、死轮、确认轮、死锁门槛、重复调用记忆），两种传输方式共用，使其规则不会彼此偏离。
-  * `Yaml` —— 隔离的 `SafeDumper`，带有能感知块标量的字符串呈现器，并提供基于临时文件的原子写入；`HARD_CAP`（40）与 `TOOL_DEPTH_CAP`（20）护栏；以及用于 IPC 清理的信号处理器。
+  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` —— 自适应轮数（估算棘轮、死轮、确认轮、死锁门槛、重复调用记忆），由同一个运行器统一实现，避免协议规则发生偏离。
+  * `Yaml` —— 隔离的 `SafeDumper`，带有能感知块标量的字符串呈现器，并提供基于临时文件的原子写入；`HARD_CAP` 首个检查点（40）、终止上限（`FINAL_HARD_CAP`，默认 120）与 `TOOL_DEPTH_CAP`（20）护栏；以及用于 IPC 清理的信号处理器。
 * **`state.py`**（状态序列化层）：
   负责 `JINX.yaml` 的全部文件操作：
   * **动态路径解析**：即 §3 所述的 `JINX_PATH` / 开发路径 / 逐级向上查找三级机制。
@@ -680,8 +716,8 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   * **格式归一化**：`_normalize_score_entry` / `_normalize_state_update` 在校验前将简化的 `verdict`/`detail` 形态转换并剔除 `None` 值。
 * **`tools.py`**（工具结构注册表）：
   返回随每个 `llm_generate` 请求发送的声明式工具结构（`bash_exec`、带可选 `start_line`/`end_line` 的 `file_read`、`file_write`）。不执行任何 I/O。
-* **`learning.py`**（跨轮次的持久经验账本）：
-  让学习成果活过单次运行。`facts`/`debt`/`open` 属于单次运行的工作记忆，并且为了保持每轮成本平稳而被有意截断，因此没有这个模块，JINX 学到的最昂贵的东西会在任务之间被丢弃。账本存放在**独立文件** `.agent/lessons.yaml` 中，正是因为 `_init_new_session` 在新任务开始时会重置状态块。关键职责：
+* **`learning.py`**（旧版单文件经验账本与兼容层）：
+  实现旧版单文件经验账本及其兼容辅助函数。`facts`/`debt`/`open` 是有界的单次运行工作记忆，而持久经验会跨越任务边界。在默认 `JINX_SCOPED_LESSONS=1` 模式下，`memory.py` 门面会将新经验写入和结果反馈委托给 `scoped_learning.py`；现有 `.agent/lessons.yaml` 条目仍作为提示词渲染时的兼容来源。设置 `JINX_SCOPED_LESSONS=0` 会启用本模块原有的单账本写入路径（`JINX_LESSONS_PATH`）。核心职责：
   * `add_lessons` — 增量且去重：重复表述的规则会累加 `seen` 计数，而不是追加副本，因此每轮都复述自身规则的模型无法撑大该文件。上限为 `JINX_LESSONS_CAP`。
   * `render_lessons` — 注入有界的 `LEARNED RULES` 块。同时受**数量**（`JINX_LESSONS_INJECT_LIMIT`）和**字符预算**（`JINX_LESSONS_BUDGET_CHARS`）限制，因为真正消耗 token 的正是字符。它还会返回已展示经验的键，这正是记功机制得以成立的前提。
   * `record_outcome` — 每一轮根据该轮结果，为实际展示过的经验记功或记过。被验证有效的经验上浮；反复失效的经验不再展示，因此该存储会自我修剪而不是持续增长。缺少这一步，账本就只是一份只写的日志。
@@ -702,44 +738,59 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 * **`export.py`**（把轮次汇成一个 `.mbox`）：
   `jinx.py --export` 以及运行结束时的自动导出。`find_rounds` 读取所选会话的 `.mbox`/`.yaml` 对，并丢弃（同时说明原因）校验和不再一致、未能被记录或由旧版 JINX 写下的轮次；`check_series` 在索引的私有副本上、按 `git am --3way` 的方式试用该序列，分别按原样和去掉 CR 行尾两种读法（`yes`、`already`、`no`，以及在还需要其他会话的轮次时给出 `together`）；`build` 写出 `.agent/export/jinx-<sid>.mbox` 与 `.yaml`；`line` 生成 `[JINX_EXPORT]` 行。它从不改动项目，也不会向已经完成的运行抛出异常。
 * **`sessions.py`**（运行器与会话的衔接层）：
-  运行器进入 `mail.py` 的唯一入口（`team.py` 只读取它写下的内容；`export.py` 读取轮次文件，只写出汇集后的序列）。`open_session` 为一次调用找到或创建会话（任务、`--session`、`--join`、`--parent`，或它认出的属于调用方的会话），并记录它是在哪个运行之内启动的（`_lineage`；被拒绝的启动会抛出 `scope.Refused`），在准入锁之下逐个计数启动请求（`scope.admission`），并在向会话写入任何内容之前获取该会话的步骤锁（若另一次调用持有它则抛出 `scope.Busy`），`describe`（`JINX_SESSIONS=0` 时为 `describe_shared`）打印 `[JINX_SESSION]` 行，`digest_message` / `commit_digest` / `flush_outbox` 处理邮件，`screen_call` / `check_writes` 对 `file_write` 强制执行租约，`screen_shell` / `before_batch` / `after_batch` 监视 shell 命令，`round_closed` 写轮次文件，`mark_waiting`、`declare_scope` 与 `hold_exit` 服务于 §1.3 的作用域（会话在等待什么；模型在 `protocol.scope` 中申请了多少空间；对内部仍有打开运行的运行，延后其结束），`end` 在运行结束时导出会话的轮次，并关闭该会话以及其内部仍然打开的运行。每个函数在自己的 I/O 失败时都会记录日志并继续，因为协调机制绝不能成为阻止本可成功的运行的原因。
+  运行器进入 `mail.py` 的唯一入口（`team.py` 只读取它写下的内容；`export.py` 读取轮次文件，只写出汇集后的序列）。`open_session` 为一次调用找到或创建会话（任务、`--session`、`--join`、`--parent`，或它认出的属于调用方的会话），并记录它是在哪个运行之内启动的（`_lineage`；被拒绝的启动会抛出 `scope.Refused`），在准入锁（`scope.admission`）之下串行发布新会话卡片，不设置数值容量上限，并在向会话写入任何内容之前获取该会话的步骤锁（若另一次调用持有它则抛出 `scope.Busy`），`describe`（`JINX_SESSIONS=0` 时为 `describe_shared`）打印 `[JINX_SESSION]` 行，`digest_message` / `commit_digest` / `flush_outbox` 处理邮件，`screen_call` / `check_writes` 对 `file_write` 强制执行租约，`screen_shell` / `before_batch` / `after_batch` 监视 shell 命令，`round_closed` 写轮次文件，`mark_waiting`、`declare_scope` 与 `hold_exit` 服务于 §1.3 的作用域（会话在等待什么；旧版 `protocol.scope` 字段会被忽略；对内部仍有打开运行的运行，延后其结束），`end` 在运行结束时导出会话的轮次，并关闭该会话以及其内部仍然打开的运行。每个函数在自己的 I/O 失败时都会记录日志并继续，因为协调机制绝不能成为阻止本可成功的运行的原因。
 * **`scope.py`**（打开与关闭：嵌套运行）：
-  运行时所强制执行的会话生命周期（§1.3「嵌套运行」），除 `mail.py` 和 PyYAML 外没有其他依赖。`state_of` 把卡片读作打开、失联、已关闭或已消失；`resolve_parent` 与 `find_parent_by_batch` 判断一次启动位于哪个运行之内，`admit` 应用各项上限（深度、重复祖先任务的任务、打开的子运行、打开的会话），否则抛出 `Refused`，运行所获的空间取自其模型在 `protocol.scope` 中的申请（`sized`，以 `CEILING` 为界；`children_allowed`、`depth_allowed`、`sessions_allowed`）；`step_lock` 是每个会话的调用锁，`admission` 是启动请求被计数时所用的锁；`close_tree` 把会话及其内部的运行各关闭一次，最深的先关，并记录如何、由谁关闭；`orphan_close` 在上层运行已关闭时，于某个运行的下一次调用处结束它；`reap` 关闭再无人驱动的子运行；`hold_note` 是退出被延后时模型读到的那一行；`shared_refusal` 把同样的规则用于 `JINX_SESSIONS=0`；`close_main` 处理 `--close`。与 `sessions.py` 一样，它在自己的 I/O 失败时会记录日志并继续。它承载着刹车逻辑，因此 `selfpatch.py` 把它列入自我补丁不得触碰的文件。
+  运行时所强制执行的会话生命周期（§1.3「嵌套运行」），除 `mail.py` 和 PyYAML 外没有其他依赖。`state_of` 把卡片读作打开、失联、已关闭或已消失；`resolve_parent` 与 `find_parent_by_batch` 判断一次启动位于哪个运行之内，`admit` 只拒绝与某个祖先任务完全相同的任务，以避免无限自我派生；子运行数量、嵌套深度与项目会话总数均没有数值上限，旧版 `protocol.scope` 字段会被忽略；`step_lock` 是每个会话的调用锁，`admission` 是串行发布新会话卡片所用的锁，不承担数值容量限制；`close_tree` 把会话及其内部的运行各关闭一次，最深的先关，并记录如何、由谁关闭；`orphan_close` 在上层运行已关闭时，于某个运行的下一次调用处结束它；`reap` 关闭再无人驱动的子运行；`hold_note` 是退出被延后时模型读到的那一行；`shared_refusal` 把同样的规则用于 `JINX_SESSIONS=0`；`close_main` 处理 `--close`。与 `sessions.py` 一样，它在自己的 I/O 失败时会记录日志并继续。它承载着刹车逻辑，因此 `selfpatch.py` 把它列入自我补丁不得触碰的文件。
 * **`evidence.py`**（按原因归并的失败检查）：
   把失败检查所捕获的输出尾部整理为按原因归并的证据，而不是几十行几乎相同的文字：`parse_failures` 读取 pytest 风格的 `FAILED` / `ERROR` 行与末尾计数，`canonical_reason` 屏蔽每次运行都会变化的内容（长数字、十六进制 ID、耗时、路径），使同一个原因不会被拆成几个，`render_digest` / `evidence_from_check` 为每个不同的原因输出一行。它用于生成 self-patch 被回滚之后的通知（`runner.py` 中的 `_render_check_failures`）。纯函数：只重新整理已经产生的输出，不做任何决定。
 * **`reasoning.py`**（基于评分历史的推理提示）：
   从模型自己写下的评分中推导出建议性提示，并汇成一个有界的块放进该轮提示词（`render_notes`）：预测是否成立（`classify_prediction`、`prediction_stats`）、失败是否换了名字重复出现、为什么看似已完成的运行不被允许退出（`exit_blockers`）、被改名的需求键、回归、同一轮自身说法之间的矛盾、针对文件系统的计划与引用检查，以及核对这些提示仍然与它们所描述的闸门逻辑一致。它不增加状态，也不做决定：终止运行的仍然只有 `check_exit` 和 `check_deadlock`。
+* **`yamlutil.py`**（协议 YAML 边界）：
+  新协议文档共用的严格加载器。它会拒绝重复映射键和非空 flow 风格集合；明确指定的旧版读取路径可以启用兼容解析。空 `{}` 与 `[]` 仍是有效 YAML 值。新的结构化写入与 IPC 文档均采用 block-style YAML。
+* **`skill_registry.py`**（项目技能就绪门控）：
+  扫描项目 `.agents/skills/` 与 `.claude/skills/` 根目录，维护 `.agent/skills.yaml`，发放独占准备租约，并依据实际技能目录树验证完成证据。就绪状态绑定 SHA-256 内容指纹；已准备技能发生内容修改后，就绪状态会失效。受信任的 `skill-preparer` 是引导例外。
+* **`knowledge.py`**（共享项目知识库）：
+  维护项目级 `.agent/knowledge/store.yaml` 记录图。它验证类型化断言、来源、置信度、生命周期和关系；执行有界的 BM25 式搜索与图扩展；并在文件锁保护下通过原子持久化应用版本化变更。
+* **`memory.py` / `scoped_learning.py`**（分范围的持久经验）：
+  将经验写入 session、project、core 三层 YAML 文件，并根据当前任务排序；当规则在独立会话中重复出现时进行提升。旧版 `lessons.yaml` 保留为兼容输入；设置 `JINX_SCOPED_LESSONS=0` 可选择原有的单账本路径。
+* **`split.py`**（经验证的任务 DAG 与 Worker 队列）：
+  验证 `protocol.split` 计划、依赖无环性、验收条件以及相对于项目根目录的文件独占归属。Worker 以原子方式领取就绪任务；任务完成状态与有限重试以持久化队列为准，而不是宿主输出的文字。
+* **`barrier.py`**（非阻塞式辅助交接）：
+  当一个会话结束时仍有另一个活动会话在工作，该模块可以创建辅助会话，并输出包含宿主必须执行的确切命令的 `[JINX_TEAM]` 行。这是尽力而为的交接，不是阻塞式屏障。
+* **`wait.py`**（邮箱等待与提醒 CLI）：
+  实现 `--wait` / `--await-reply`、消息筛选、超时与轮询、可选确认、次数受限的提醒，以及对已结束接收会话的终结处理。
 * **`prompts.py`**（提示词模板）：
   包含 `SYSTEM_PROMPT`（随每个请求发送，因此保持简短：循环、状态契约，以及 SKILLS 规则——任务从 `find-skills` 进入、经 `skill-creator` 离开，提示词只点名、不作解释）、`FIRST_ROUND_BRIEF`（初始设置步骤，只追加到第 1 轮）、`REASONING_PROTOCOL`（失败分析步骤，在某轮失败之后交付，而不放在系统提示词里）、当某轮遗漏状态块时注入的 `MISSING_STATE_WARNING`、恢复指令 `TOOL_DEPTH_CRITICAL_MSG`，以及 `construct_round_prompt()`。
 
 ### 运行时环境变量
 
-**技能阶梯与令牌节省。** 仅发送 `skill` 后技能阶梯才启用：退出会等待最新已发送技能以 `none` 关闭，或达到 `JINX_LADDER_CAP`（默认 `12`）。省略后续 `skill` 字段不会改变阶梯状态。请求历史会缩短旧轮次提示和工具输出，并压缩较早的评分记录。
+**技能阶梯、检查门与令牌节省。** 每项任务都会以 `task-audit` 阶梯开始；只要请求中的任何实质部分尚未解决，或交付物尚未经过独立的端到端验证，阶梯就保持打开。只有缺少可复用流程时才创建新技能，不为普通代码修改创建技能；只有重新检查后确认没有任何缺口，`none` 才会关闭阶梯。`JINX_LADDER_CAP`（默认 `12`）仍是安全上限。每个工作轮次都必须先收到项目文件的 `file_read` 结果，之后才能执行 `bash_exec` 或写入项目文件；在同一工具批次中同时读取和写入不会打开检查门。提示中只有最新评分保留完整需求映射；完整历史仍保存在磁盘，并继续用于有界推理提示。Agent 摘要本身已有界：只提供小型 Agent 面板和简短未读消息预览，而不是在每次请求中复制其他 Agent 的完整提示和状态。
 
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(自动)* | 两者 | `JINX.yaml` 的显式路径 |
-| `JINX_IPC_TIMEOUT` | `10` | `--ipc rpc` | 每次 stdin 读取尝试的等待秒数 |
-| `JINX_IPC_RETRIES` | `3` | `--ipc rpc` | 抛出 `IPCError` 前的读取尝试次数 |
-| `JINX_IPC_BACKOFF` | `1.0` | `--ipc rpc` | 两次读取尝试之间的间隔秒数 |
-| `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | `--ipc file` | 未响应运行被判定为过期的秒数 |
-| `JINX_HISTORY_WINDOW` | `6` | 两者 | 每个 `llm_generate` 请求发送的消息条数 |
-| `JINX_HISTORY_PERSIST_WINDOW` | `8` | 两者 | `jinx_run_state.yaml` 中保留的消息条数 |
+| `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | 未响应运行被判定为过期的秒数 |
+| `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | `--wait` 的默认等待秒数；`0` 表示无限等待，除非命令行显式覆盖 |
+| `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | `--wait` 检查邮箱的默认间隔；`--poll` / `--interval` 参数优先 |
+| `JINX_HISTORY_WINDOW` | `10` | 两者 | 每个 `llm_generate` 请求发送的消息条数 |
+| `JINX_HISTORY_PERSIST_WINDOW` | `16` | 两者 | `jinx_run_state.yaml` 中保留的消息条数 |
+| `JINX_HISTORY_RESULT_CHARS` | `800` | 两者 | 旧工具输出保留的首尾字符预算 |
+| `JINX_FINAL_HARD_CAP` | `120` | 两者 | 终止轮数上限的基准值；`HARD_CAP=40` 仍是第一个滚动检查点，最低轮数与恢复预留可能提高终止上限 |
+| `JINX_HISTORY_TOOL_INPUT_CHARS` | `1500` | 两者 | 最近历史中保留的工具输入字符上限 |
 | `JINX_FACTS_CAP` | `60` | 两者 | `facts` 保留的最大条目数，优先丢弃最旧的 |
 | `JINX_KEEP_IPC_ON_SIGNAL` | *(未设置)* | 两者 | 设为 `1` 时在 Ctrl+C 后保留 IPC 文件以便排查 |
 | `JINX_TOOL_RESULT_CACHE_CAP` | `64` | 两者 | 保留的记忆化工具结果上限，超出时淘汰最旧的条目 |
-| `JINX_SESSIONS` | `1` | `--ipc file` | `0`、`false`、`no` 或 `off` 关闭会话：`.agent/` 中只有一套共享文件（§1.3） |
-| `JINX_SESSION` | *(未设置)* | `--ipc file` | 未给出 `--session` 时要恢复的会话 |
-| `JINX_PARENT` | *(未设置)* | `--ipc file` | 新运行所在的会话（与 `--parent` 相同）；只在该会话存活且正在等待它的工具批次时才算数，因此遗留在 shell 中的值不会关联任何东西（§1.3） |
-| `JINX_EDITOR` | *(未设置)* | `--ipc file` | 编辑器的自由文本标签，创建会话时存入在线卡片；其他会话会在看板上看到它（`r4 (标签) …`） |
-| `JINX_LEASE_S` | `900` | `--ipc file` | 会话在最后一次心跳之后仍被视为存活的秒数（可以是小数，如 `45.5`），也就是它的写租约能保持多久（最小 `30`）；在创建会话时读取 |
-| `JINX_IPC_DIR` | `.agent/ipc` | `--ipc file` | 办公目录：会话与租约 |
-| `JINX_PROJECT_ROOT` | *`.agent/` 的父目录* | `--ipc file` | 租约和轮次文件中的路径所相对的项目根目录；`--export` 用来检查序列的仓库 |
-| `JINX_MAIL_PURE_YAML` | *(未设置)* | `--ipc file` | 任意值都会让邮件层使用 PyYAML 的纯 Python 解析器，而不是 libyaml |
+| `JINX_SESSIONS` | `1` | file-based YAML IPC | `0`、`false`、`no` 或 `off` 关闭会话：`.agent/` 中只有一套共享文件（§1.3） |
+| `JINX_SESSION` | *(未设置)* | file-based YAML IPC | 未给出 `--session` 时要恢复的会话 |
+| `JINX_PARENT` | *(未设置)* | file-based YAML IPC | 新运行所在的会话（与 `--parent` 相同）；只在该会话存活且正在等待它的工具批次时才算数，因此遗留在 shell 中的值不会关联任何东西（§1.3） |
+| `JINX_EDITOR` | *(未设置)* | file-based YAML IPC | 编辑器的自由文本标签，创建会话时存入在线卡片；其他会话会在看板上看到它（`r4 (标签) …`） |
+| `JINX_LEASE_S` | `900` | file-based YAML IPC | 会话在最后一次心跳之后仍被视为存活的秒数（可以是小数，如 `45.5`），也就是它的写租约能保持多久（最小 `30`）；在创建会话时读取 |
+| `JINX_IPC_DIR` | `.agent/ipc` | file-based YAML IPC | 办公目录：会话与租约 |
+| `JINX_PROJECT_ROOT` | *`.agent/` 的父目录* | file-based YAML IPC | 租约和轮次文件中的路径所相对的项目根目录；`--export` 用来检查序列的仓库 |
+| `JINX_MAIL_PURE_YAML` | *(未设置)* | file-based YAML IPC | 任意值都会让邮件层使用 PyYAML 的纯 Python 解析器，而不是 libyaml |
 | `JINX_LADDER_CAP` | `12` | 两者 | 等待关闭前允许发送的 skill 阶梯行数上限 |
 | `JINX_TEXT_ITEM_CHARS` | `400` | 两者 | `facts`、`debt` 或 `open` 单条记录的最大字符数 |
 | `JINX_SKILL_CHARS` | `200` | 两者 | 单条 `skill` 行的最大字符数 |
-| `JINX_HISTORY_RESULT_CHARS` | `800` | 两者 | 旧工具输出保留的首尾字符预算 |
 
 ---
 
@@ -747,15 +798,16 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 
 JINX 能够自我改进，但"自我改进"其实涵盖了两件风险等级完全不同的事情。把二者混为一谈是这里最容易犯的设计错误，因此我们有意将它们分开。
 
-### 4a.1 持久经验——始终安全，而且价值更高
+### 4a.1 持久经验——有界、分层的行为记忆
 
-JINX 已经学到的一切（`prior_failure`、`approach_graph`、`facts`/`debt`/`open`）都是**单次运行内**的，并且为了保持每轮成本平稳而被有意截断——`facts` 上限 60 条，`prior_failure` 只保留最近 5 轮。因此它学到的最昂贵的东西会在任务之间被丢弃，每个新任务都从零开始。
+`prior_failure`、`approach_graph` 和 `facts`/`debt`/`open` 中的工作证据都属于**单次运行状态**，并被有意设定上限以保持每轮成本可预测——`facts` 最多 60 条，`prior_failure` 只保留最近 5 轮。新任务启动时会重置这些字段；它们并不是项目级持久记忆。Scoped lessons 与共享知识库是另外两个持久层，详见下文与 §4b。
 
 状态块中的 `lessons` 字段解决了这个问题。经验具有以下特性：
 
 * **增量累积。** 与每轮由模型全量替换的 `facts`/`debt`/`open` 不同，经验是合并写入的。只需发送新增条目。
-* **跨轮次持久。** 它们写入 `.agent/lessons.yaml` 这个独立文件，因为开始新任务会调用 `_init_new_session` 重置状态块。若把经验也存在那里，存储的衰减速度就与它本应超越的状态完全相同。
-* **按结果记功。** 每一轮中，实际注入到提示词里的经验会根据该轮是否通过而记功或记过。被验证有效的规则上浮；反复失效的规则不再展示。这正是它成为"学习"而非"日志"的原因，也正是它保持有界的机制。
+* **持久化且按范围隔离。** 默认模式（`JINX_SCOPED_LESSONS=1`）会将新经验写入 `.agent/lessons/sessions/<sid>.yaml`；提升到跨会话层级的经验写入 `.agent/lessons/project.yaml` 与 `.agent/lessons/core.yaml`，索引则分片保存在 `.agent/lessons/index/` 下的有界 YAML 文件中。session、project、core 三个层级分别设置容量上限。旧版 `.agent/lessons.yaml` 仍作为提示词渲染时的兼容来源，不会被悄悄重命名或删除。设置 `JINX_SCOPED_LESSONS=0` 可切换回旧的单账本实现。
+* **基于独立会话使用进行提升。** 会话经验会记录产生它的不同会话。默认情况下，一条经验出现在 3 个不同会话中后提升到 project 层，在 10 个不同会话中出现后提升到 core 层。这些阈值可以配置；在同一会话中重复相同措辞不算独立确认。
+* **相关性排序并按结果记功。** 注入器根据当前任务对条目排序，优先使用更具体的 session/project/core 范围，并同时受条目数上限和字符预算约束。实际注入的经验会根据轮次结果获得正向或负向反馈。负面证据较多的规则会停止注入，而不会继续作为可靠指导呈现。
 
 由于经验会延续到后续任务，一条经验应当是通用、可复用的祈使句，而不是关于当前任务的备注：
 
@@ -768,7 +820,7 @@ lessons:
 
 `kind` 为可选项，省略时会按措辞推断。`evidence` 为可选项。
 
-若要重置 JINX 自认为已经学到的东西，删除 `.agent/lessons.yaml` 即可。
+如需完全重置，请先备份数据，再删除 `.agent/lessons/` 分层存储（包括 `sessions/`、`project.yaml`、`core.yaml` 和 `index/`），以及旧版 `.agent/lessons.yaml` / `.agent/lessons.archive.yaml` 文件。仅删除旧版账本不会清除 scoped 经验。
 
 ### 4a.2 带闸门的自我修改——强大且经过验证
 
@@ -794,10 +846,60 @@ JINX 可以编辑 `.agent/src/jinx/*.py` 来改善自身效果，而在做框架
 | `JINX_SELF_PATCH_TIMEOUT` | `600` | 两者 | 每个校验步骤（编译、导入）允许的秒数，超时即视为失败 |
 | `JINX_SELF_PATCH_BASELINE` | `.agent/.selfpatch_baseline` | 两者 | 修改前源码一次性副本的存放位置 |
 | `JINX_ALLOW_PROTECTED_EDITS` | `0` | 两者 | `1` 允许修改受保护的闸门逻辑。仅供人工覆盖 |
-| `JINX_LESSONS_CAP` | `40` | 两者 | 存储经验的上限，超出时淘汰最旧的条目 |
+| `JINX_LESSONS_CAP` | `40` | 两者 | 旧版单账本的存储上限；scoped 模式使用各层独立的 `JINX_SCOPED_*_CAP` 限制 |
 | `JINX_LESSONS_INJECT_LIMIT` | `12` | 两者 | 注入到轮次提示词中的经验条数上限 |
 | `JINX_LESSONS_BUDGET_CHARS` | `1200` | 两者 | 注入块的字符预算 |
-| `JINX_LESSONS_PATH` | `.agent/lessons.yaml` | 两者 | 持久经验账本的位置 |
+| `JINX_LESSONS_PATH` | `.agent/lessons.yaml` | 两者 | 旧版单账本路径；仅在 `JINX_SCOPED_LESSONS=0` 时写入，scoped 模式下作为兼容来源读取 |
+| `JINX_SCOPED_LESSONS` | `1` | 两者 | 设为 `0` 使用旧版单账本经验路径；默认使用 session/project/core 分层存储 |
+| `JINX_SCOPED_LESSONS_DIR` | `.agent/lessons` | 两者 | Scoped 经验文件与索引分片的根目录 |
+| `JINX_SCOPED_INDEX_SHARDS` / `JINX_SCOPED_INDEX_ENTRY_CAP` | `256` / `128` | 两者 | 经验索引分片数量及每个分片最多保留的条目数 |
+| `JINX_SCOPED_SESSION_CAP` / `JINX_SCOPED_PROJECT_CAP` / `JINX_SCOPED_CORE_CAP` | `60` / `80` / `80` | 两者 | 各经验层级最多保留的条目数 |
+| `JINX_SCOPED_PROJECT_AFTER` / `JINX_SCOPED_CORE_AFTER` | `3` / `10` | 两者 | 提升到 project/core 层所需的不同会话数量 |
+| `JINX_SCOPED_INJECT_LIMIT` | 继承 `JINX_LESSONS_INJECT_LIMIT`（`12`） | 两者 | 每个提示词最多注入的 scoped 经验条数 |
+| `JINX_SCOPED_BUDGET_CHARS` | 继承 `JINX_LESSONS_BUDGET_CHARS`（`1200`） | 两者 | Scoped 经验块的字符预算 |
+| `JINX_KNOWLEDGE` | `1` | 两者 | 设为 `0`、`false`、`no` 或 `off` 可禁用共享知识层 |
+| `JINX_KNOWLEDGE_PATH` | `.agent/knowledge/store.yaml` | 两者 | 项目级 YAML 知识库路径 |
+| `JINX_KNOWLEDGE_PROJECT` | 项目目录名 | 两者 | 操作未显式指定项目上下文时，新知识记录使用的默认项目上下文 |
+| `JINX_KNOWLEDGE_CAP` / `JINX_KNOWLEDGE_HISTORY_CAP` | `5000` / `500` | 两者 | 知识记录与审计历史事件的最大数量 |
+| `JINX_KNOWLEDGE_RELATIONS_CAP` / `JINX_KNOWLEDGE_TAGS_CAP` | `64` / `24` | 两者 | 每条记录最多保留的关系数和标签数 |
+| `JINX_KNOWLEDGE_INJECT_LIMIT` / `JINX_KNOWLEDGE_BUDGET_CHARS` | `8` / `1800` | 两者 | 每轮注入的知识记录数与字符上限 |
+| `JINX_KNOWLEDGE_SEARCH_LIMIT` / `JINX_KNOWLEDGE_GRAPH_DEPTH` | `10` / `2` | 两者 | 默认搜索结果数与关系扩展最大深度 |
+| `JINX_KNOWLEDGE_LINE_CHARS` | `320` | 两者 | 每条知识记录渲染行的最大字符数 |
+
+## 4b. 共享项目知识库
+
+知识库是第三个独立的记忆层。它既不替代当前任务的 `JINX.yaml` 状态，也不是经验子系统维护的 Agent 行为手册。默认路径为 `.agent/knowledge/store.yaml`，由项目中的所有会话共享，并且位于各会话 IPC 目录之外。
+
+一条记录描述一个带类型的断言或项目资料。紧凑形式由 `subject` + `relation` + `object` 组成；无法放入简短三元组的细节写入 `body`。`context` 可将记录限定到 `project`、`component` 或其他命名上下文。`provenance` 记录来源与支持证据。`state` 记录可信度和生命周期信息，包括 `status`、`confidence`、`confirmations`、验证者以及记录是否已经过时。规范记录类型包括 `technical_fact`、`decision`、`hypothesis`、`pattern`、`research`、`project_map`、`incident`、`preference`、`agent_experience` 和 `note`。
+
+```yaml
+knowledge:
+  - op: upsert
+    type: technical_fact
+    subject: "JINX IPC"
+    relation: "serializes"
+    object: "new protocol documents as block-style YAML"
+    context:
+      project: "agent"
+      component: "ipc"
+    tags:
+      - serialization
+      - yaml
+    provenance:
+      source: "runtime implementation"
+      evidence: "The strict loader rejects duplicate mapping keys and non-empty flow collections."
+    state:
+      status: active
+      confidence: 0.9
+```
+
+知识记录并非匿名文本片段。生命周期状态包括 `active`、`disputed`、`superseded`、`retracted` 和 `archived`；状态与置信度会影响检索，更新不会悄悄抹除记录历史。`upsert` 新增或合并记录，`confirm` 提升置信度并记录验证者，`link` 添加图关系，`revise` 在保留旧版本的同时创建后继版本，`supersede` 将旧记录标记为已被替代，`retract` 明确撤回不应继续信任的断言，`resolve` 解决已知冲突，`archive` 则将记录移出常规活动检索，但保留审计历史。支持的关系谓词包括 `confirms`、`contradicts`、`derived_from`、`depends_on`、`used_in`、`supersedes`、`refines` 和 `related_to`。记录被修订、撤回或替代时，其依赖记录可能被标记为过时，要求重新检查，而不是继续将其当作当前事实。
+
+搜索采用带字段权重的 BM25 式词法排序，并可沿相关图关系扩展结果。查询过滤器可按项目、组件、类型、状态和标签缩小范围。注入提示词的知识量有明确上限：默认每轮最多呈现 **8 条记录**、总计 **1,800 个字符**。知识库是上下文检索辅助工具，不能替代对源代码、测试或一手证据的核验。状态为 `disputed` 或已过时的记录不得作为既定事实陈述。
+
+所有更改都会经过验证，在跨进程文件锁保护下以原子替换方式写入。无效操作会逐项报告；已有存储若损坏或不可读取，不会被静默视为空数据库后覆盖。常规读取和写入只使用 YAML。`JINX_KNOWLEDGE=0` 可禁用此层，`JINX_KNOWLEDGE_PATH` 可更改存储位置。其余 `JINX_KNOWLEDGE_*` 参数及默认值见上方环境变量表。
+
+知识库适合保存跨任务可检索、带来源的项目事实与决策。Scoped lessons 用于可复用的 Agent 行为规则；临时假设、未解决问题和当前轮次证据则保留在当前 `JINX.yaml` 状态中。将这些职责分开，可以避免把项目事实误当成行为规则，也避免将临时任务状态永久化为组织知识。
 
 ---
 
@@ -821,7 +923,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+sys.path.insert(0, str((Path(".agent") / "src").resolve()))
+
 import yaml
+from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
 # 每次调用都会先打印这一行：运行把文件放在哪里（`JINX_SESSIONS=0` 时为 `id=-`）。
@@ -847,7 +952,7 @@ def current_round(run: Run) -> int:
     The manifest merges `scores` by round number, so the host only ever sends the
     round it is currently answering; earlier rounds are already on disk.
     """
-    state = yaml.safe_load(run.run_state.read_text(encoding="utf-8")) or {}
+    state = load_yaml_document(run.run_state.read_text(encoding="utf-8")) or {}
     return int(state.get("rnd", 1))
 
 
@@ -915,9 +1020,10 @@ def run_tool(name: str, params: Dict[str, Any]) -> str:
 
 def dispatch(request: Dict[str, Any], run: Run) -> None:
     """写入 JINX 正在等待的响应。"""
-    if request.get("type") == "llm_generate":
+    request_type = request.get("type")
+    if request_type == "llm_generate":
         response = call_llm(request, run)
-    else:  # type == "tool_calls"
+    elif request_type == "tool_calls":
         # 重放已记忆化的结果，而不是重复产生副作用。仅有调用 ID 并不够：
         # 缓存中保存的是该调用实际返回的内容。
         cache = request.get("tool_result_cache") or {}
@@ -936,6 +1042,15 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
                 "content": run_tool(call["name"], call.get("params") or {}),
             })
         response = {"results": done}
+    elif request_type == "team":
+        raise RuntimeError(
+            "This example is a single-session host. A split-capable host must "
+            "start/resume the workers named by the team request, drive each "
+            "child through its own JINX requests until exit, then write a "
+            "team response (optionally {summary: ...})."
+        )
+    else:
+        raise RuntimeError(f"Unsupported JINX request type: {request_type!r}")
     run.response.write_text(yaml.safe_dump(response, sort_keys=False), encoding="utf-8")
 
 
@@ -951,11 +1066,11 @@ def fail(result: subprocess.CompletedProcess) -> int:
 def execute_jinx(task_description: str) -> int:
     result = spawn(task_description)
     if result.returncode != 0:
-        return fail(result)  # 1 = 等待编辑器、启动失败或会话已关闭，2 = HARD_CAP 已耗尽，3 = 启动被拒绝或会话正忙
+        return fail(result)  # 1 = 等待编辑器、启动失败或会话已关闭，2 = 已达到终止轮数上限，3 = 启动被拒绝或会话正忙
     run = Run(result)
 
     while run.request.exists():
-        request = yaml.safe_load(run.request.read_text(encoding="utf-8"))
+        request = load_yaml_document(run.request.read_text(encoding="utf-8"))
         run.request.unlink()  # 先消费请求，再写入响应
         dispatch(request, run)
 
@@ -982,8 +1097,14 @@ if __name__ == "__main__":
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
 | `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` 及可选执行元数据（`executed`、`blocked`、`synthetic`、`status`） |
+| `team` | `parent`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 宿主确认响应；可选的 `summary` 文本会附加到父会话上下文 |
 
-两种请求类型都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项；否则合成拒绝结果可能被误认为已执行的命令。
+两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射；控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项；否则合成拒绝结果可能被误认为已执行的命令。
+
+`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。只有父会话拥有活动的、已验证的拆分计划（或正在恢复某一轮团队调度）时才会发出该请求。支持拆分编排的宿主必须使用 `worker_command` 启动所请求数量的 Worker，恢复 `resume_sessions` 中列出的每个会话，并持续处理每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到子会话退出。随后宿主为父会话写入响应；`summary` 是可选的，仅用于补充信息。持久化拆分队列才是权威状态来源：宿主文字不得自行将任务标记为 completed、failed 或 blocked。父会话的下一次运行会读取队列并安排后续依赖批次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具调用分发器。
+
+当某个会话结束、但另一个仍活动的会话需要帮助时，还可能出现单独的 `[JINX_TEAM] helper=<sid> host=<sid> command="..."` 标记。这种尽力而为的辅助交接并非拆分计划的 `type: team` 请求；宿主必须执行打印出的命令来驱动辅助会话。仅创建辅助会话而不执行其恢复命令，并不会产生任何实际工作。
+
 
 这正是 `processed_tool_use_ids` 得以成立的原因。ID 列表只能告诉宿主某个调用*已经*执行过，却无法告诉它*返回了什么*，于是唯一安全的做法是跳过该调用并丢弃其输出 —— 连模型需要的结果也一并丢失。有了缓存，宿主可以在同一个 `tool_use_id` 下原样重放已保存的内容，副作用不会重复发生。因此宿主应优先检查 `tool_result_cache`，仅在缓存不可用时才回退到 `processed_tool_use_ids`，因为同一个调用之后可能以不同参数被重新请求。
 
@@ -1012,8 +1133,8 @@ if __name__ == "__main__":
 JINX 在触达协议上限时会自动停止执行，以请求人工介入。
 * **死锁触发**：
   若同一需求在 3 个语义不同的策略簇上失败（从轮数下限起），或模型声称遇到只有用户才能解除的阻塞（同样只从轮数下限起；更早的声明会被拒绝，循环继续），清单中的 `deadlock` 会被强制置为 `true`，输出 `[JINX_DEADLOCK]`，IPC 文件被删除，进程以代码 `0` 退出（循环是主动终止，而非出错 —— 可通过清单将其与成功的 `[JINX_COMPLETE]` 区分开）。
-* **硬上限触发**：
-  40 轮之后进程以代码 `2` 退出；IPC 文件同样会被清除。
+* **终止上限触发**：
+  第 40 轮只是第一个滚动检查点。默认终止上限为 120；`JINX_FINAL_HARD_CAP` 配置终止上限的基准值，运行器还会为最低轮数、dead-round 恢复和通过确认预留额外空间。只有达到终止上限才会以状态码 `2` 退出；IPC 文件会被清理。
 * **手动纠正工作流**：
   1. 检查 `.agent/JINX.yaml`，定位失败的需求与方案历史。
   2. 手动修复代码中的阻塞问题，或修正环境配置（数据库种子数据、测试夹具、工具可用性）。
@@ -1047,55 +1168,9 @@ JINX 架构规范将运行时部署定义为核心组件，内嵌于官方 **Ant
 
 ### 安全性与交互式执行授权
 
-默认情况下，Claude Code CLI 的安全模型要求对每次文件修改与终端命令执行进行交互式操作员确认。唯一的例外是 `/jinx` 本身：`jinx install` 写入的技能会预先批准它所运行的那一条命令（`allowed-tools`），且仅此而已，因此一轮 JINX 不会为它自己的调用询问你；其他所有命令和所有文件改动仍需确认。
+除非运行环境是刻意隔离且可信的沙箱，否则请保持宿主编辑器的交互式审批提示启用。JINX 的 YAML IPC 格式本身不会授予执行命令或修改项目文件的权限；授权仍由宿主负责。不要在主力工作站或不可信仓库中全局启用无人值守的文件写入或命令执行权限。
 
-> [!TIP]
-> **推荐的安全配置**：我们强烈建议保持交互式提示开启。这可确保在 JINX 提议的每一项变更真正落到系统之前，你都能显式审阅并批准。
-
-#### 可选项：非交互式沙箱模式（适用于隔离或已验证的可信环境）
-
-若你希望获得完全自动化的非阻塞认知循环（例如在安全的隔离开发容器、沙箱虚拟机或 CI/CD 运行器中），可选择配置 Claude 的全局设置以自动批准文件编辑。
-
-> [!CAUTION]
-> **严重安全警告**：启用 `"defaultMode": "acceptEdits"` 会关闭 Claude Code 对文件修改的交互式确认提示。这将允许 JINX（以及在此工作区中运行的任何其他智能体）在未经确认的情况下修改你宿主系统上的文件，而你添加到 `permissions.allow` 的每个命令模式也会对命令起到同样的作用。请勿在主力宿主机或不可信的项目环境中配置这些设置。
-
-全局设置配置文件位于映射到当前用户配置文件主目录的通用路径：
-* **Windows 操作系统**：`%USERPROFILE%\.claude\settings.json`（动态解析为 `C:\Users\<当前用户账户>\.claude\settings.json`）
-* **macOS / Linux**：`~/.claude/settings.json`（解析为 `/home/<用户名>/.claude/settings.json`）
-
-#### 用于初始化或修改配置档案的系统指令：
-
-如需在当前用户上下文下初始化或修改安全档案，请执行相应的终端命令：
-
-* **Windows（PowerShell）**：
-  ```powershell
-  notepad "$env:USERPROFILE\.claude\settings.json"
-  ```
-* **Windows（命令提示符 - CMD）**：
-  ```cmd
-  notepad %USERPROFILE%\.claude\settings.json
-  ```
-* **macOS / Linux（终端）**：
-  ```bash
-  nano ~/.claude/settings.json
-  ```
-
-请将以下声明式权限块嵌入 JSON 配置文档中（若为新建文件，请用根对象 `{}` 包裹该结构）：
-
-```json
-{
-  "permissions": {
-    "defaultMode": "acceptEdits"
-  }
-}
-```
-
-`/jinx` 不需要自己的权限规则，因此这里没有添加。JINX 为完成任务而请编辑器运行的 shell 命令（测试、构建）仍然遵循你原有的批准规则。
-
-#### 授权参数的架构用途（针对非交互模式）：
-| 参数 | 值类型 | 架构说明与功能用途 |
-| :--- | :--- | :--- |
-| `"defaultMode": "acceptEdits"` | `string` | 将宿主的文件沙箱切换为自动批准模式。允许 JINX 无阻塞地读写 IPC 文件（`.agent/jinx_request.yaml`、`.agent/jinx_response.yaml`、`.agent/jinx_run_state.yaml`）以及目标软件产物。 |
+权限设置因宿主应用而异，因此 JINX 文档不会重复维护宿主专属配置。请查阅宿主应用当前的安全文档，并在启用前逐项审查权限。
 
 ### 会话启动与消息路由流程
 
@@ -1111,6 +1186,6 @@ JINX 架构规范将运行时部署定义为核心组件，内嵌于官方 **Ant
 
 ## 自动拆分任务
 
-对于包含独立部分的大型任务，JINX 可接受经过验证的 protocol.split 计划：2–32 个任务，max_workers 为 1–8，并包含依赖关系、验收条件和相对于项目根目录的文件归属。状态块合并后会保存计划。并行任务不能同时拥有同一文件；有依赖顺序的任务可以通过 depends_on 共享文件。
+对于包含独立部分的大型任务，JINX 可接受经过验证的 protocol.split 计划：任意数量的任务，不限制 worker 数量，并包含依赖关系、验收条件和相对于项目根目录的文件归属。状态块合并后会保存计划。每个当前就绪且相互独立的任务都可以启动一个 worker；旧版 max_workers 字段会被忽略。并行任务不能同时拥有同一文件；有依赖顺序的任务可以通过 depends_on 共享文件。
 
-在多会话文件 IPC 模式下，父会话会发送 type: team 请求，其中包含 worker_command、workers、resume_sessions、计划和队列状态。宿主按数量启动工作会话或恢复列出的会话，逐一处理子会话的常规 JINX 文件 IPC 请求，直到子会话退出，然后返回可带 summary 的团队响应。工作会话使用 --parent <session> --split-worker "split worker" 启动，并原子领取下一项就绪任务。它只能写入任务分配的文件。父会话根据持久化队列继续处理，并在依赖完成后调度下一批任务。没有有效拆分计划时，仍使用常规的 llm_generate 或 tool_calls 请求。
+在多会话文件 IPC 模式下，父会话会发送 type: team 请求，其中包含 worker_command、workers、resume_sessions、计划和队列状态。宿主启动当前就绪任务所需的工作会话，或恢复列出的会话，逐一处理子会话的常规 JINX 文件 IPC 请求，直到子会话退出，然后返回可带 summary 的团队响应。JINX 不设置 worker 数量上限；实际并发能力取决于宿主/编辑器、模型提供商和机器资源。工作会话使用 --parent <session> --split-worker "split worker" 启动，并原子领取下一项就绪任务。它只能写入任务分配的文件。父会话根据持久化队列继续处理，并在依赖完成后调度下一批任务。没有有效拆分计划时，仍使用常规的 llm_generate 或 tool_calls 请求。

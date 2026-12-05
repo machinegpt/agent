@@ -72,9 +72,8 @@ VERIFY_TIMEOUT: int = int(os.environ.get("JINX_SELF_PATCH_TIMEOUT", "600"))
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
 # assignment that makes the ledger meaningful, and ``scope.py`` because it holds
-# the limits on runs started inside runs (depth, repeated tasks, how many are open,
-# the exit hold): a model that is stopped by them must not be able to edit them away.
-PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py")
+# lineage, recursive-task protection, admission and session-close coordination.
+PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py")
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
 # still be improved. Each entry is (filename, regex) and matches a definition
@@ -88,11 +87,17 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("state.py", r"^def atomic_write_yaml"),
     # How the model's protocol section is merged, and how its sizing is marked.
     ("state.py", r"^def _apply_protocol"),
-    # Exit / deadlock policy and the flags gate in both transports.
+    # The first-round task audit and no-premature-close normalization feed the protected ladder brake.
+    ("state.py", r"^def _normalize_score_entry"),
+    # Exit / deadlock policy and the flags gate in the YAML file transport.
     ("runner.py", r"^def check_exit"),
     ("runner.py", r"^def check_deadlock"),
     ("runner.py", r"^def _resolve_min_rounds"),
     ("runner.py", r"^def _handle_llm_response"),
+    ("runner.py", r"^def _handle_tool_response"),
+    ("runner.py", r"^def _is_project_inspection_path"),
+    ("runner.py", r"^def write_llm_request"),
+    ("runner.py", r"^def run\("),
     # The adaptive round count: what may only ever raise it, what charges a round
     # that did nothing, and what refuses an early stop. An agent that could edit
     # these could make the loop shorter, which is the one thing they exist to stop.
@@ -101,8 +106,18 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("runner.py", r"^def (_declared_base|_store_declared|_round_floors)\b"),
     ("runner.py", r"^def (_close_round|_round_verdict|_record_tool_results)\b"),
     ("runner.py", r"^(DEFAULT_MIN_ROUNDS|SIZING_ROUNDS|CONFIRM_ROUNDS|DEAD_ROUND_CAP|LADDER_CAP)\b"),
-    # The prompt contract itself.
+    # The project-inspection gate: session leases and the persisted read-before-work marker.
+    ("sessions.py", r"^def project_rel"),
+    ("sessions.py", r"^def _in_ipc"),
+    ("sessions.py", r"^def screen_call"),
+    ("sessions.py", r"^def screen_shell"),
+    ("sessions.py", r"^def note_preflight_read"),
+    ("mail.py", r"^class Round"),
+    # The prompt contract and the first-round / ladder instructions backed by the runtime gates.
     ("prompts.py", r"^SYSTEM_PROMPT"),
+    ("prompts.py", r"^FIRST_ROUND_BRIEF"),
+    ("prompts.py", r"^PREWRITE_INSPECTION_REQUIRED"),
+    ("prompts.py", r"^def note_skill_ladder"),
 )
 
 class ProtectionError(RuntimeError):

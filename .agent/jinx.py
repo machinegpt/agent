@@ -30,14 +30,15 @@ sys.path.insert(0, str(src_path))
 # What each option takes after it, as cli.py declares them: (how many values, what a value looks like). The "how many" is
 # "0", "1", "?" (at most one) or "*". This file cannot import cli.py (the self-patch preflight below has to run before
 # anything of the package does), so the id of a session is written out here as it is in mail._SID_RE.
-_SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,15}")
-_MSG_ID = re.compile(r"[a-z][a-z0-9]{2,15}-\d+")
+_SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,31}")
+_MSG_ID = re.compile(r"[a-z][a-z0-9]{2,31}-\d+")
 _NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _OPTIONS = {
     "--session": ("1", _SESSION_ID),
     "--join": ("1", _SESSION_ID),
     "--parent": ("1", _SESSION_ID),
     "--peek": ("?", _SESSION_ID),
+    "--all": ("0", None),
     "--diff": ("0", None),
     "--full": ("0", None),
     "--export": ("*", _SESSION_ID),
@@ -45,7 +46,6 @@ _OPTIONS = {
     "--force": ("0", None),
     "--out": ("1", re.compile(r"[^-].*", re.S)),
     "--min": ("1", re.compile(r"[0-9]+")),
-    "--ipc": ("1", re.compile(r"file|rpc")),
     "--wait": ("0", None),
     "--await-reply": ("0", None),
     "--for": ("1", _MSG_ID),
@@ -485,8 +485,12 @@ def _argv_before_separator(argv):
 _pre = _argv_before_separator(sys.argv[1:])
 _other_runtime = any(
     flag in _pre
-    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join")
+    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join", "--skills")
 )
+if "--skills" in _pre:
+    from jinx.skill_registry import main as skills_main
+    skills_argv = [arg for arg in _pre if arg != "--skills"]
+    sys.exit(_code(skills_main(skills_argv)))
 if (
     "--knowledge" in _pre
     or (

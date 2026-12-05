@@ -43,6 +43,9 @@ from typing import Any, Callable, Dict, List, Optional
 
 import yaml
 
+from .yamlutil import load_yaml_document
+from . import prompts
+
 from .state import AGENT_DIR, atomic_write_yaml
 from . import selfpatch
 
@@ -335,7 +338,7 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
     """Load a YAML list of lesson dicts, distinguishing absence from unreadable data."""
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = load_yaml_document(f)
     except FileNotFoundError:
         if missing_ok:
             return []
@@ -351,14 +354,14 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
         raw = data
     else:
         if raise_on_error:
-            raise ValueError(f"Expected lesson list or mapping in {path}")
+            raise ValueError(prompts.LESSONS_EXPECTED_LIST_OR_MAPPING.format(path=path))
         return []
     if not isinstance(raw, list):
         if raise_on_error:
-            raise ValueError(f"Expected lessons list in {path}")
+            raise ValueError(prompts.LESSONS_EXPECTED_LIST.format(path=path))
         return []
     if raise_on_error and any(not isinstance(item, dict) for item in raw):
-        raise ValueError(f"Expected lesson mappings in {path}")
+        raise ValueError(prompts.LESSONS_EXPECTED_MAPPINGS.format(path=path))
     return [item for item in raw if isinstance(item, dict)]
 
 
@@ -382,7 +385,7 @@ def load_ledger(*, strict_archive: bool = False) -> Dict[str, Any]:
     try:
         if LESSONS_PATH.exists():
             with open(LESSONS_PATH, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+                data = load_yaml_document(f)
             if isinstance(data, dict):
                 for k in ("schema", "last_delta", "last_rebuild"):
                     if k in data:

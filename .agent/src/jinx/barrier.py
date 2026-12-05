@@ -10,12 +10,12 @@ helper: a helper card alone is not work, because no editor resumes it.
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import identity, sessions
+from . import identity, prompts, sessions
 
 logger = logging.getLogger("jinx.barrier")
 
 HELP_KEY = "auto_helper"
-TEAM_LINE = "[JINX_TEAM]"        # host-parseable: the editor must drive the helper, not just see its card
+TEAM_LINE = prompts.BARRIER_TEAM_LINE        # host-parseable: the editor must drive the helper, not just see its card
 
 
 def _card(office: Any, sid: str) -> Dict[str, Any]:
@@ -92,14 +92,14 @@ def handoff(ctx: Any) -> Optional[str]:
         office = ctx.office
         sid = str(getattr(ctx, "sid", "") or "")
     except Exception as e:
-        logger.warning("Could not inspect handoff context: %s", e)
+        logger.warning(prompts.BARRIER_CONTEXT_FAILED, e)
         return None
 
     for host in hosts(office, sid):
         try:
             owner = office.session(host)
         except Exception as e:
-            logger.warning("Could not open host %s for handoff: %s", host, e)
+            logger.warning(prompts.BARRIER_HOST_OPEN_FAILED, host, e)
             continue
         try:
             lock = office.path("sessions", host, "auto-helper")
@@ -108,7 +108,7 @@ def handoff(ctx: Any) -> Optional[str]:
         try:
             claim = owner.claim(lock)
         except Exception as e:
-            logger.warning("Could not claim the helper slot of %s: %s", host, e)
+            logger.warning(prompts.BARRIER_SLOT_CLAIM_FAILED, host, e)
             continue
         if not claim.ok:                       # another finishing agent is already helping this host
             continue
@@ -120,15 +120,15 @@ def handoff(ctx: Any) -> Optional[str]:
             helper_sid = helper.sid
             owner.beat(**{HELP_KEY: helper_sid})
         except Exception as e:
-            logger.warning("Could not hand off help to %s before exit: %s", host, e)
+            logger.warning(prompts.BARRIER_HANDOFF_FAILED, host, e)
             continue
         finally:
             try:
                 owner.release(lock, record={"helper": helper_sid} if helper_sid else None)
             except Exception as e:
-                logger.warning("Could not release the helper slot of %s: %s", host, e)
+                logger.warning(prompts.BARRIER_SLOT_RELEASE_FAILED, host, e)
         command = f"{office.cmd} --session {helper_sid}"
-        print(f'{TEAM_LINE} helper={helper_sid} host={host} command="{command}"', flush=True)
+        print(prompts.BARRIER_TEAM_HANDOFF.format(helper=helper_sid, host=host, command=command), flush=True)
         return helper_sid
     return None
 

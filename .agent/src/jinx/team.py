@@ -14,23 +14,26 @@ progress) and prints a short text. An agent asks for it with one command,
     /jinx --peek <id> [--diff] [--full]
 
 so the tokens are spent only when it wants to know (``/jinx`` is the command of the editor, see
-``mail.jinx_command``). ``--peek`` alone lists every session in one line each.
-The same data, cut down to a few lines, is what a session gets once when it joins another one to help
-(``--join <id>``, see :func:`briefing`).
+``mail.jinx_command``). A bare ``--peek`` shows a compact preview; ``--peek --all`` lists every session,
+including working, silent and finished sessions. ``--peek --stalled`` identifies sessions waiting for a
+host/editor to resume a pending request.
 
-Everything is bounded: a peek without ``--full`` never prints more than MAX_OUT characters, and a diff
-shows the newest changes first, so that what is cut is what is oldest.
+Output size is bounded to protect context: a peek without ``--full`` never prints more than MAX_OUT
+characters, and a diff shows the newest changes first, so that what is cut is what is oldest. The roster
+itself is not capped. The same data, cut down to a few lines, is what a session gets once when it joins
+another one to help (``--join <id>``, see :func:`briefing`).
 """
 from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts
@@ -238,29 +241,32 @@ def _ago(seconds: float) -> str:
 def state_word(card: Dict[str, Any], now: float) -> str:
     """'working', 'finished', or 'silent 20m' for a session whose editor stopped calling."""
     if not card:
-        return "unknown"
+        return prompts.TEAM_STATUS_UNKNOWN
     if card.get("state") == "done":
         return mail.closed_word(card)             # "finished", unless scope.py closed it from outside
     age = now - float(card.get("hb") or 0)
     if age <= float(card.get("lease_s") or mail.DEFAULT_LEASE_S):
-        return "working"
-    return f"silent {_ago(age)}"
+        return prompts.TEAM_STATUS_WORKING
+    return prompts.TEAM_STATUS_SILENT.format(age=_ago(age))
 
 
 def _line(sid: str, card: Dict[str, Any], now: float, mine: Sequence[str] = ()) -> str:
     """The line of one session on the board: its id and state, the time since its last heartbeat while it works, then
     what it does and holds."""
     word = state_word(card, now)
-    head = f"{sid} {word}"
-    if card.get("state") != "done" and word == "working":
-        head += f" {_ago(now - float(card.get('hb') or now))} ago"
-    if card.get("parent"):
-        head += f" (in {card['parent']})"          # a run that was started inside another one (scope.py)
-    return f"{head}; " + mail.peer_line({**card, "id": sid}, mine)
+    age = ""
+    if card.get("state") != "done" and word == prompts.TEAM_STATUS_WORKING:
+        age = prompts.TEAM_SESSION_AGE.format(age=_ago(now - float(card.get("hb") or now)))
+    parent = prompts.TEAM_SESSION_PARENT.format(parent=card["parent"]) if card.get("parent") else ""
+    return prompts.TEAM_SESSION_LINE.format(
+        session=sid, state=word, age=age, parent=parent,
+        details=mail.peer_line({**card, "id": sid}, mine),
+    )
 
 
-def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str] = None) -> str:
-    """Every session in one line: who runs, what each does, what it holds. The newest finished ones follow."""
+def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str] = None,
+          all_sessions: bool = False) -> str:
+    """Show a compact preview, or every working, silent and finished session on request."""
     now = time.time() if now is None else now
     cards = {sid: read_card(office.sessions_dir / sid) for sid in office.session_ids()}
     live = [s for s, c in cards.items() if c and c.get("state") != "done"]
@@ -269,26 +275,24 @@ def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str
     done = sorted((s for s, c in cards.items() if c and c.get("state") == "done"),
                   key=lambda s: -float(cards[s].get("hb") or 0))
     if not working and not silent and not done:
-        return "no JINX sessions yet"
+        return prompts.TEAM_BOARD_EMPTY
     waiting_host = [s for s in working
                     if (office.sessions_dir / s / "jinx_request.yaml").exists()
                     and not (office.sessions_dir / s / "jinx_response.yaml").exists()]
-    parts = [f"{len(working)} working"]
-    if waiting_host:
-        parts.append(f"{len(waiting_host)} host-pending")
-    if silent:
-        parts.append(f"{len(silent)} silent")
-    if done:
-        parts.append(f"{len(done)} finished")
-    lines = [", ".join(parts)]
+    host_pending = f", {len(waiting_host)} host-pending" if waiting_host else ""
+    lines = [prompts.TEAM_BOARD_COUNTS.format(
+        working=len(working), host_pending=host_pending, silent=len(silent), finished=len(done)
+    )]
     shown = working + silent + done
-    for sid in shown[:LIST_SHOWN]:
+    visible = shown if all_sessions else shown[:LIST_SHOWN]
+    for sid in visible:
         lines.append(_line(sid, cards[sid], now))
-    if len(shown) > LIST_SHOWN:
-        lines.append(f"(+{len(shown) - LIST_SHOWN} older)")
-    lines.append(f"details and changes of one: {cmd or office.cmd} --peek <id> [--diff]")
+    command = cmd or office.cmd
+    if not all_sessions and len(shown) > LIST_SHOWN:
+        lines.append(prompts.TEAM_BOARD_MORE.format(count=len(shown) - LIST_SHOWN, command=command))
+    lines.append(prompts.TEAM_ROSTER_HINT.format(command=command))
     if waiting_host:
-        lines.append(f"who needs an editor resume: {cmd or office.cmd} --peek --stalled")
+        lines.append(prompts.TEAM_WHO_NEEDS_RESUME.format(command=command))
     return "\n".join(lines)
 
 
@@ -319,7 +323,7 @@ def _rel(root: Path, path: Path) -> str:
 def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, root: Path) -> Dict[str, Any]:
     req = d / "jinx_request.yaml"
     resp = d / "jinx_response.yaml"
-    gate = d / "gate.json"
+    gate = d / "gate.yaml"
     req_age = round(now - req.stat().st_mtime, 1) if req.exists() else None
     resp_age = round(now - resp.stat().st_mtime, 1) if resp.exists() else None
     waiting = str(card.get("waiting") or "")
@@ -354,7 +358,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     d = session_dir(office, sid)
     if d is None:
         known = ", ".join(office.session_ids()) or "none"
-        raise KeyError(f"no session {sid!r} (known: {known})")
+        raise KeyError(prompts.TEAM_STATUS_NO_SUCH_SESSION.format(session=repr(sid), known=known))
     now = time.time() if now is None else now
     card, st = read_card(d), read_state(d)
     cmd = cmd or office.cmd
@@ -369,12 +373,12 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         head += f", team of {card['room']}"
     if card.get("parent"):
         head += f", started inside {card['parent']}"
-    lines = [head, "task: " + mail._short(st.get("task") or card.get("task"), 200)]
+    lines = [head, prompts.TEAM_STATUS_TASK.format(task=mail._short(st.get("task") or card.get("task"), 200))]
     if card.get("doing"):
-        lines.append("doing: " + mail._short(card["doing"], 120))
+        lines.append(prompts.TEAM_STATUS_DOING.format(doing=mail._short(card["doing"], 120)))
     holds = sorted((card.get("holds") or {}).keys())
     if holds:
-        lines.append("holds: " + mail._names(holds, 6))
+        lines.append(prompts.TEAM_STATUS_HOLDS.format(holds=mail._names(holds, 6)))
     drive = _host_drive(office, d, card, now, root)
     if drive.get("waiting_for") or drive.get("req_age_s") is not None:
         bits = [f"waiting={drive.get('waiting_for') or '-'}"]
@@ -389,28 +393,32 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
             bits.append(f"driver_pid={drive.get('driver_pid', 0)}")
             bits.append(f"driver_alive={alive_word}")
             bits.append(f"safe_to_resume={str(drive.get('safe_to_resume')).lower()}")
-        lines.append("host-drive: " + ", ".join(bits))
+        lines.append(prompts.TEAM_STATUS_HOST_DRIVE.format(details=", ".join(bits)))
         if drive.get("pending_host"):
-            lines.append(f"resume: {drive['resume']}")
+            lines.append(prompts.TEAM_STATUS_RESUME.format(command=drive["resume"]))
     rounds = rounds_of(d)
     if rounds:
         shown = rounds if full else rounds[-ROUNDS_SHOWN:]
-        lines.append(f"changed in {len(rounds)} round(s)" + (f", last {len(shown)}:" if len(shown) < len(rounds) else ":"))
+        shown_label = f", last {len(shown)}" if len(shown) < len(rounds) else ""
+        lines.append(prompts.TEAM_STATUS_CHANGED.format(total=len(rounds), shown=shown_label))
         for r in shown:
-            tail = f" [{', '.join(r.flags)}]" if r.flags else ""
-            tail += " [.mbox was edited]" if not r.intact else ""
-            lines.append(f"  r{r.n} +{r.plus} -{r.minus} {mail._names(r.files, 4)}"
-                         + (f": {mail._short(r.summary, 70)}" if r.summary else "") + tail)
+            flags = f" [{', '.join(r.flags)}]" if r.flags else ""
+            flags += " [.mbox was edited]" if not r.intact else ""
+            summary = f": {mail._short(r.summary, 70)}" if r.summary else ""
+            lines.append(prompts.TEAM_STATUS_ROUND.format(
+                round=r.n, added=r.plus, removed=r.minus, files=mail._names(r.files, 4),
+                summary=summary, flags=flags,
+            ))
     else:
-        lines.append("no round has changed a file yet")
+        lines.append(prompts.TEAM_STATUS_NO_ROUNDS)
     pending = in_progress(root, d) if word == "working" or card.get("holds") else []
     if pending:
-        lines.append("not yet in a round file (the round is still running):")
+        lines.append(prompts.TEAM_STATUS_PENDING_FILES)
         for rel, text in pending:
             a, r = _stat(text).get(rel, (0, 0))
-            lines.append(f"  {rel} +{a} -{r}")
+            lines.append(prompts.TEAM_STATUS_PENDING_FILE.format(path=rel, added=a, removed=r))
     if st.get("open"):
-        lines.append("open: " + " | ".join(mail._short(x, 110) for x in list(st["open"])[:2]))
+        lines.append(prompts.TEAM_STATUS_OPEN.format(items=" | ".join(mail._short(x, 110) for x in list(st["open"])[:2])))
     if diff or full:
         budget: List[Optional[int]] = [None if full else DIFF_LINES]
         cut = [False]
@@ -419,22 +427,22 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         for rel, text in pending:
             if not ok:
                 break
-            out.append(f"=== {rel} (not yet in a round file)")
+            out.append(prompts.TEAM_DIFF_PENDING_FILE.format(path=rel))
             ok = _emit(out, text.splitlines(), budget, None if full else FILE_DIFF_LINES, cut)
         shown = rounds if full else rounds[-DIFF_ROUNDS:]
         for r in reversed(shown):
             if not ok:
                 break
-            out.append(f"=== round {r.n}" + (f": {mail._short(r.summary, 70)}" if r.summary else ""))
+            out.append(prompts.TEAM_DIFF_ROUND.format(round=r.n, summary=(f": {mail._short(r.summary, 70)}" if r.summary else "")))
             for rel, chunk in _chunks(r.diff):
                 if not ok:
                     break
                 ok = _emit(out, chunk, budget, None if full else FILE_DIFF_LINES, cut)
         if not ok or cut[0] or len(shown) < len(rounds):
-            out.append(f"(not everything is shown; all of it: {cmd} --peek {sid} --full)")
+            out.append(prompts.TEAM_DIFF_MORE.format(command=cmd, session=sid))
         lines.extend(out)
     else:
-        lines.append(f"the changes themselves: {cmd} --peek {sid} --diff")
+        lines.append(prompts.TEAM_DIFF_COMMAND.format(command=cmd, session=sid))
     text = "\n".join(lines)
     limit = MAX_FULL if full else MAX_OUT
     if len(text) > limit:
@@ -473,8 +481,8 @@ def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = No
 
 # --------------------------------------------------------------------------- command line
 def _driver_pid(d: Path, card: Dict[str, Any]) -> int:
-    """PID recorded by the current host driver, from gate.json first and card.yaml second."""
-    for source in (_load(d / "gate.json"), card):
+    """PID recorded by the current host driver, from gate.yaml first and card.yaml second."""
+    for source in (_load(d / "gate.yaml"), card):
         try:
             pid = int(source.get("pid") or 0)
         except (TypeError, ValueError):
@@ -562,15 +570,16 @@ def stalled_rows(office: mail.Office, *, now: Optional[float] = None, min_age_s:
 def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> str:
     rows = stalled_rows(office, now=now, min_age_s=min_age_s)
     if not rows:
-        return "no host-pending sessions"
-    lines = [f"{len(rows)} host-pending session(s):"]
+        return prompts.TEAM_STALLED_EMPTY
+    lines = [prompts.TEAM_STALLED_COUNT.format(count=len(rows))]
     for row in rows:
         alive = "unknown" if row["driver_alive"] is None else str(row["driver_alive"]).lower()
-        lines.append(
-            f"{row['id']} r{row['round']} waiting={row['waiting']} req_age={_ago(float(row['req_age_s']))} "
-            f"type={row['request_type']} driver_pid={row['driver_pid']} driver_alive={alive} "
-            f"safe_to_resume={str(row['safe_to_resume']).lower()} resume={row['resume']}"
-        )
+        lines.append(prompts.TEAM_STALLED_LINE.format(
+            session=row["id"], round=row["round"], waiting=row["waiting"],
+            age=_ago(float(row["req_age_s"])), request_type=row["request_type"],
+            driver_pid=row["driver_pid"], driver_alive=alive,
+            safe_to_resume=str(row["safe_to_resume"]).lower(), resume=row["resume"],
+        ))
     return "\n".join(lines)
 
 
@@ -581,21 +590,22 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--diff", action="store_true")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--stalled", action="store_true")
+    ap.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
     ap.add_argument("--min-age", type=float, default=30.0)
-    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
     ap.add_argument("--resume-cmds", action="store_true")
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
     if not (ipc / "sessions").is_dir():
-        print("no JINX sessions yet")
+        print(prompts.TEAM_NO_SESSIONS_YET)
         return 0
     try:
         label = Path(os.path.relpath(ipc, root)).as_posix()
         rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
-        print(f"cannot read {ipc}: {e}")
+        print(prompts.TEAM_CANNOT_READ_IPC.format(ipc=ipc, error=e))
         return 1
     try:
         if args.stalled:
@@ -604,18 +614,18 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
                 for row in rows:
                     if row["safe_to_resume"]:
                         print(row["resume"])
-            elif args.json:
-                print(json.dumps({"host_pending": len(rows), "rows": rows}, ensure_ascii=False, indent=2))
+            elif args.yaml:
+                print(yaml.safe_dump({"host_pending": len(rows), "rows": rows}, allow_unicode=True, sort_keys=False), end="")
             else:
                 print(stalled(office, min_age_s=args.min_age))
         elif args.peek in (None, "*", ""):
-            print(board(office))
+            print(board(office, all_sessions=args.all))
         else:
             print(status(office, root, args.peek.strip(), diff=args.diff, full=args.full))
     except KeyError as e:
-        print(str(e.args[0]) if e.args else "no such session")
+        print(str(e.args[0]) if e.args else prompts.TEAM_NO_SUCH_SESSION)
         return 1
     except (OSError, mail.MailError) as e:
-        print(f"could not read the session: {e}")
+        print(prompts.TEAM_CANNOT_READ_SESSION.format(error=e))
         return 1
     return 0
