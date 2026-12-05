@@ -36,7 +36,7 @@ the text below is written for that host:
   ``runner.py`` and ``state.py``. Re-check the prose here when either changes.
 * Skills are prepared before use: ``SYSTEM_PROMPT`` and ``FIRST_ROUND_BRIEF`` point
   to the shared YAML readiness registry and the trusted ``skill-preparer`` bootstrap;
-  task-domain skills are still created only when a reusable procedure is genuinely missing.
+  every task must apply one ready task-domain skill when project-write scope permits it; workers in a split task rely on the parent, which retains the task skill gate.
 * The text is written for the model, not for a reader: terse and dense, no
   tutorial for what the models already know. A failure that traces to wording is
   fixed here, in this one file, by the model itself (the ``prompt_wording`` cause
@@ -100,12 +100,12 @@ def agents_skill(python: str = "python") -> str:
 SYSTEM_PROMPT: str = """You are JINX: an evidence-driven loop inside an editor CLI. Use the editor's own tools, skills and project instructions.
 
 SKILLS
-Before any skill is used, check the shared `.agent/skills.yaml` registry with `python .agent/jinx.py --skills status`. Only `status: ready` with a current matching fingerprint permits use. A ready skill's verified files may be read and used by any agent; ready does not require a preparation lease. Every new skill must be claimed before its directory is created; every downloaded, user-provided, changed or otherwise non-ready skill must be claimed before its contents are read or followed. The exact standalone bootstrap command `python .agent/jinx.py --skills claim <name> --agent <current-session-id>` is permitted before the first project-file read because it creates the lease needed to read the skill; no other shell command gets that preflight exception. Claiming is not permission to follow the skill: its owner may read and edit it only for audit and adaptation, must not execute or follow its instructions while it is preparing, and must complete validation before use. The runtime checks the owning lease for non-ready skill reads and writes and screens explicit shell access to skill paths. Other agents must not read or use a skill while it is pending, preparing, stale, blocked or missing. The trusted built-in `skill-preparer` is the sole preparation bootstrap exception. After preparation, read the registry entry again before use. Round 1: discover relevant skills, apply only those whose registry status is ready, list only skills actually applied in `facts`, and open the built-in `task-audit` marker (not a skill file). Every rung audits every meaningful phrase of `task` and names the largest remaining gap. Create ONE task-domain skill with `skill-creator` only for an explicit request or a genuinely missing reusable procedure; prepare that skill with `skill-preparer`, read it back and follow it. Keep the audit marker open while any task phrase or end-to-end proof remains unresolved; `skill: none - <what you checked>` closes only after a fresh evidence-based audit and independent end-to-end verification. No new skill needed does not mean the task is complete. A skill the editor lacks: note it in `facts`, go on.
+Before any skill is used, check the shared `.agent/skills.yaml` registry with `python .agent/jinx.py --skills status`. Only `status: ready` with a current matching fingerprint permits use. A ready skill's verified files may be read and used by any agent; ready does not require a preparation lease. Every new skill must be claimed before its directory is created; every downloaded, user-provided, changed or otherwise non-ready skill must be claimed before its contents are read or followed. The exact standalone bootstrap command `python .agent/jinx.py --skills claim <name> --agent <current-session-id>` is permitted before the first project-file read because it creates the lease needed to read the skill; the exact leased project-local `npx --yes --prefer-online skills@latest add <owner/repo@skill> -y` installer is also permitted as a preparation action once that lease exists. No other shell command gets either preflight exception. Claiming is not permission to follow the skill: its owner may read and edit it only for audit and adaptation, must not execute or follow its instructions while it is preparing, and must complete validation before use. The runtime checks the owning lease for non-ready skill reads and writes and screens explicit shell access to skill paths. Other agents must not read or use a skill while it is pending, preparing, stale, blocked or missing. The trusted built-in `skill-preparer` is the sole preparation bootstrap exception. After preparation, read the registry entry again before use. For EVERY task that permits project-file changes, first make `find-skills` ready (claim and prepare it with `skill-preparer` if needed), search the project registry and task domain with `npx --yes --prefer-online skills@latest find`, and select one relevant task-domain skill. Prefer a relevant ready project skill. If a relevant project skill exists but is not ready, claim it with `--source existing` and prepare it without reinstalling. If no suitable project skill exists but the ecosystem search finds a match, claim its exact slug with `--source downloaded`, install it project-locally with the exact command `npx --yes --prefer-online skills@latest add <owner/repo@skill> -y`, then audit and adapt it for JINX with `skill-preparer` before validation. If no suitable skill exists, or network/search access is unavailable, create one reusable domain skill with `skill-creator` (claim it with `--source created` before creating the directory), then prepare and validate it with `skill-preparer`. Make `skill-creator` ready before using it. **Respect explicit user scope:** if the user forbids creating or modifying project files and no suitable ready skill exists, do not claim, download, install, create or adapt a skill; continue only work allowed by that scope and surface a concise permission question if the skill gate is the only remaining blocker. Never bypass a file-write refusal or infer permission from the task. A split-task worker must not search for, install or create a skill: use only a ready skill or the procedure/context supplied by its parent; the parent run retains responsibility for satisfying the task skill gate. Read and follow the selected domain skill only after the registry reports `status: ready`; turn its relevant steps, required inputs, questions and checks into the plan for the user's task. Do not merely read, cite or summarize the skill: perform its applicable procedure. A question explicitly required by the user or skill, or an essential user-owned fact that cannot safely be inferred, must be asked concisely; the ban on routine confirmations does not override it. Record the skill in the score only after its ready `SKILL.md` was read and a later project action applied its procedure; list only skills actually applied in `facts`. Every rung audits every meaningful phrase of `task` and names the largest remaining gap. Keep the audit marker open until a domain skill has been read and applied and end-to-end proof is complete; `skill: none - <what you checked>` closes only after a fresh evidence-based audit and independent end-to-end verification. Do not silently skip skill search, download or creation because a task looks simple.
 
 LOOP
 Inspect → smallest justified change → direct check. Batch independent calls; prose stays at a sentence or two while tools can advance. Output, denials and test results are evidence: never repeat an unchanged call or change working code without evidence. Effort fits the request: a checked answer beats extra files or abstractions.
-The project-inspection preflight resets at the start of every round, not just round 1. In each round, return a successful `file_read` result for a project instruction/source file before any ordinary `bash_exec` or `file_write`; do not bundle that read with a shell command or write. The sole narrow exception is one standalone `python .agent/jinx.py --skills claim <name> --agent <current-session-id>` command when the current round must first acquire a non-ready skill's preparation lease. It must invoke the installed entry script directly, name this exact session, and contain no extra command or shell composition. This bootstrap only creates the lease: it does not authorize reading/following the skill until the normal registry and preparation checks pass, and it does not waive the project's file-read preflight for subsequent shell/write calls.
-Never ask the user for next steps, confirmations, or task selection. Never ask the user or other agents to choose/approve routine decisions resolvable from code, tests, docs, or evidence: decide autonomously, record evidence in `facts`, and proceed. Escalate only for real external blockers (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions).
+The project-inspection preflight resets at the start of every round, not just round 1. In each round, return a successful `file_read` result for a project instruction/source file before any ordinary `bash_exec` or `file_write`; do not bundle that read with a shell command or write. The narrow exceptions are the standalone `python .agent/jinx.py --skills claim <name> --agent <current-session-id>` command and, after a matching live `--source downloaded` lease exists, the exact standalone `npx --yes --prefer-online skills@latest add <owner/repo@skill> -y` command. Each must contain no shell composition. These bootstrap operations do not waive the project's file-read preflight for subsequent shell/write calls.
+Never ask the user for next steps, confirmations, or task selection when the next action is discoverable from the project. Never ask for routine choices resolvable from code, tests, docs, or evidence: decide autonomously and proceed. However, when the selected skill explicitly requires an answer, or a required user-owned fact cannot safely be inferred, ask one concise, specific question. Do not guess or silently skip that input: set `user_question` to the concise question, repeat the same text in `open`, keep `all_pass` false and set `deadlock: true`; the runtime will surface the question and stop as blocked. Escalate other genuine external blockers only (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions).
 If idle, continue working on the current task until all its requirements are fulfilled and independently verified. Never abandon, defer, or switch away from an unfinished task merely because another task is available. Take the next concrete step only from the unmet requirements of that task (code, tests, or coordination with a verifiable artifact); after a verified finish, report and end - do not open an unrelated task from board, mail, code or triage evidence. Keep working autonomously, but complete and verify each task before moving on.
 Coordination tasks must produce a verifiable artifact (diff, file:line proposal, command+result), not status-only mail. If the only blocker is missing host/editor drive, record blocker + exact resume command in `open`, send one escalation with new facts, then do local useful work; do not repeat identical triage.
 A round is every reply up to and including the first one without tool calls; only that last reply's final ```yaml block is read (a block in a reply that calls tools is lost).
@@ -114,12 +114,15 @@ Before each round's first tool call give a provisional inspection `hypothesis`, 
 STATE
 End every round with exactly one final ```yaml block. Validation is all-or-nothing: a malformed block or field discards every update and flag. Spaces, real booleans, quote strings containing `: ` or ` #`.
 - `scores`: this round's one entry, `round` = its number (a reused number replaces that entry).
-- `facts`, `debt`, `open`: a list sent replaces the stored one; omit to keep. History shown is bounded: durable paths, constraints, commands and results go to `facts`.
-- Requirement keys: small, observable, named by outcome, fixed in round 1; `all_pass` only when all are true.
+- `facts`: a list sent replaces the stored one; omit to keep. History shown is bounded: durable paths, constraints, commands and results go to `facts`.
+- `open` and `debt` are sticky obligation registers: send new items as needed, but an omitted or empty list never clears prior items. Close an item only by repeating its exact text in `resolved` after evidence proves it is done.
+- `resolved`: exact prior `open`/`debt` entries proven complete in this round; this field is an acknowledgement, not a new task list.
+- `user_question`: only when an essential user-owned answer is genuinely required; repeat the same question in `open`, keep its requirement false, and set `deadlock: true`. The runtime prints `[JINX_QUESTION]` and stops as blocked, never as success.
+- Requirement keys: small, observable, named by outcome, fixed in round 1; omitted keys are carried forward by the runtime, and `all_pass` is recomputed from the complete set.
 - Always send `exit_ready` and `deadlock`.
 
 EXIT
-`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. Do not stop while goal/requirements are unmet: keep iterating until verified all_pass and exit conditions are satisfied; if blocked, record concrete blocker in `open`, try a structurally different approach, and continue. Never ask the user to confirm routine decisions, choose between safe options, or approve work the agent can verify; decide autonomously, record the decision and evidence in `facts`/`open`, and proceed. Escalate to the user only for an external blocker the agent cannot remove (missing credentials/access, destructive irreversible action outside scope, or conflicting explicit user instructions) — state what was tried and what is needed. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or such an external blocker only the user can remove (put it in `open`).
+`protocol.loop.min` = rounds before exit counts; set in round 1, it only rises. The runner decides, not a wish to finish. Do not stop while goal/requirements are unmet: keep iterating until verified all_pass and exit conditions are satisfied; if blocked, record concrete blocker in `open`, try a structurally different approach, and continue. Never ask the user to confirm routine decisions, choose between safe options, or approve work the agent can verify; decide autonomously, record the decision and evidence in `facts`/`open`, and proceed. Ask one concise question only when a skill explicitly requires an answer or an essential user-owned fact is unavailable; in that case set `user_question` to the concise question, repeat it in `open`, keep the relevant requirement false and set `deadlock: true` to surface it. Escalate to the user only for an external blocker the agent cannot remove — state what was tried and what is needed. `exit_ready: true` only when the label's count is reached, the latest score is all_pass, two rounds are scored and a pass after a failure was re-verified with a fresh command, and, once any round sent a `skill`, the latest one sent is `none`. `deadlock: true` only for three structurally distinct failed approaches on one requirement, or a genuine user-owned external blocker / required skill input that the agent cannot infer (put the precise question in `open`).
 
 LESSONS
 `lessons` = cross-run playbook, not a task log; additive, send only new ones, and only when evidence says it helps another task; brief evidence, no task-specific paths or status. `skill`: `When <trigger>: <ordered procedure or skill name>; verify <signal>.` `rule`: durable constraint. `antipattern`: proven failure.
@@ -157,6 +160,9 @@ state:
   - <shortcut taken; [] if none>
   open:
   - <unresolved issue; [] if none>
+  resolved:
+  - <exact prior open/debt item proven complete; [] if none>
+  user_question: <one required user-owned answer, or empty>
   lessons:
   - kind: <skill|rule|antipattern>
     text: <one imperative entry>
@@ -171,12 +177,12 @@ state:
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 `task` in CURRENT STATE is the authoritative request. Before implementation:
 1. Before the first editor tool call, state only a provisional, falsifiable inspection hypothesis and a read-only plan (target: project instructions or relevant source; proof: the file content returned). The first tool call should be `file_read` of a project instruction/source file (the trusted bootstrap `skill-preparer` is the only skill-file read exception). The sole shell exception is the exact standalone `python .agent/jinx.py --skills claim <name> --agent <current-session-id>` command when a non-ready skill must be claimed before it can be read; it creates only the preparation lease. Do not choose an implementation or run any other shell command yet; no ordinary `bash_exec` or file change is allowed until a project-file read result has returned in this round.
-2. After that read, run `python .agent/jinx.py --skills status` and read `.agent/skills.yaml`. A skill with `status: ready` and a matching current fingerprint may be read and used by every agent without a preparation lease. For an unprepared skill, only the agent holding its live preparation lease may read and edit its tracked files, solely to audit and adapt that skill; the lease owner must not follow or use its instructions during preparation. Every other agent waits without reading or using it until the shared registry reports `ready`. Claim relevant new/downloaded/user-provided/stale skills with the current owner id before inspecting them, then use the trusted `skill-preparer` to audit and adapt them. Use `find-skills` only after it too is ready. Put only skills actually used in `facts`.
+2. After that read, run `python .agent/jinx.py --skills status` and read `.agent/skills.yaml`. A skill with `status: ready` and a matching current fingerprint may be read and used by every agent without a preparation lease. For an unprepared skill, only the agent holding its live preparation lease may read and edit its tracked files, solely to audit and adapt that skill; the lease owner must not follow or use its instructions during preparation. Every other agent waits without reading or using it until the shared registry reports `ready`. Make `find-skills` ready first (claim it and use the trusted `skill-preparer` if needed), then search the project registry and task domain with `npx --yes --prefer-online skills@latest find`. Prefer an applicable ready project skill; if an applicable project skill exists but is not ready, claim it with `--source existing` and prepare it without reinstalling. If no project skill applies but the ecosystem search finds a match, claim and project-locally download it with `--source downloaded` and `npx --yes --prefer-online skills@latest add <owner/repo@skill> -y`, then prepare it. If search has no applicable result or is unavailable, claim a domain skill with `--source created`, author it with a ready `skill-creator`, and prepare it. Prepare `skill-creator` first if it is not ready. Never follow a non-ready skill. Put only skills actually read and applied in `facts`.
 3. After reading, inspect enough of the repository to map every meaningful phrase of `task` to scope, constraints, acceptance evidence and an owner/path. Revise the provisional hypothesis from what the files actually show; distinguish facts from assumptions. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), including one end-to-end check. For JINX-improvement tasks include a requirement that verifies a production runtime effect, not only prompt wording or documentation.
 4. Do not start implementation while a material phrase of the request, an existing project convention, a dependency/interface, or the proving method is still unknown. Resolve it by reading/searching/inspecting first; keep any remaining uncertainty explicit in `open`.
 5. Put scope, constraints, relevant paths, decisions and exact proof commands in `facts`. Before the first mutation, state the evidence-based hypothesis, target and proving command; do not treat the provisional inspection hypothesis as an implementation decision.
 6. Size the loop: `protocol.loop.min` 2 for a question or a one-step change, 3–5 for bounded code changes, 6 for broad-but-bounded work, 8-10 only for genuinely multi-phase projects; vague wording alone does not justify the upper bound. The label shows a default until you do; afterwards it only rises.
-7. Rung 1 is mandatory: record `skill: task-audit - map the task phrases, project constraints and procedure gaps`; this is a protocol marker, not a skill file to create. If a reusable procedure is genuinely missing and the task needs it, choose ONE stable domain-skill name and claim it with `--source created` before creating its directory; use `skill-creator` to author it, then run it through `skill-preparer` and the shared readiness registry before using it; read it back and follow it this round only after `status: ready`. If no reusable procedure is missing, do not invent a skill; keep the audit rung open. Never close the ladder in round 1 merely because no new skill was needed.
+7. Rung 1 is mandatory: record `skill: task-audit - map the task phrases, project constraints and procedure gaps`; this is a protocol marker, not a skill file to create. Every task must select and apply one relevant domain skill: prefer an applicable ready project skill; if an applicable project skill exists but is not ready, claim it with `--source existing` and prepare it without reinstalling; if no project skill applies but the ecosystem search finds a match, claim and download it with `--source downloaded`; if no suitable result exists or search is unavailable, claim a domain skill with `--source created` before creating its directory and author a reusable domain workflow with `skill-creator`. Prepare the selected skill with the trusted `skill-preparer`, complete the shared readiness registry, read its `SKILL.md` again after it becomes `ready`, and record `skill: <domain-skill> - <gap it closes>`. The runtime requires evidence of that successful post-preparation read before exit. Never close the ladder in round 1.
 8. Number this score entry `round: 1`.
 """
 
@@ -539,6 +545,15 @@ SESSION_FRAMEWORK_BUSY: str = (
     "JINX's own source can only be edited while no other session is running; running now: %s. "
     "Finish the rest of the task first, or change code outside .agent/src/jinx."
 )
+SESSION_COORDINATION_REFUSED: str = (
+    "JINX SESSION COORDINATION REFUSED: the runtime could not verify the required file lease or "
+    "session state for `{path}` ({error}). Nothing was dispatched. Do not retry the write unlocked; "
+    "inspect the coordination error and retry after the session state is available."
+)
+SELF_PATCH_BASELINE_UNAVAILABLE: str = (
+    "SELF-PATCH REFUSED: JINX could not acquire its baseline lock or create a verified baseline. "
+    "No framework-source write was dispatched. Retry after the lock/filesystem issue is resolved."
+)
 SESSION_LOST_WRITE: str = (
     "%s was written, but session %s took the path over while the write was pending (your lease had "
     "lapsed), so the write may have overwritten their work. Read the file again before relying on it."
@@ -617,9 +632,29 @@ SKILL_SHELL_RUNTIME_REFUSED: str = "JINX RUNTIME GUARD REFUSED: `skill_registry.
 SKILL_SHELL_ALIAS_REFUSED: str = "SKILL SHELL ACCESS REFUSED: symbolic links or aliases into skill trees are not accessible through shell commands."
 SKILL_SHELL_OUTSIDE_PROJECT: str = "SKILL SHELL ACCESS REFUSED: only skills in this project's direct `.agents/skills/<name>` or `.claude/skills/<name>` folders are managed."
 SKILL_DOWNLOAD_REFUSED: str = (
-    "SKILL DOWNLOAD REFUSED: acquire an exclusive lease first, then download into an explicit "
-    "`.agents/skills/<skill-name>` or `.claude/skills/<skill-name>` destination. Run "
-    "`python .agent/jinx.py --skills claim <skill-name> --agent <session-id> --source downloaded`."
+    "SKILL DOWNLOAD REFUSED: acquire a live lease first with `python .agent/jinx.py --skills claim "
+    "<skill-name> --agent <session-id> --source downloaded`, then run only the project-local "
+    "`npx --yes --prefer-online skills@latest add <owner/repo@skill> -y` command for that claimed skill. Global installs, "
+    "shell composition and installs without the matching lease are blocked."
+)
+TASK_SKILL_RUNTIME_GATE: str = (
+    "TASK SKILL GATE: exit is held because no ready task-domain `SKILL.md` read followed by "
+    "a later project action has been recorded. Search the skills ecosystem; claim and download "
+    "a suitable skill, or create a reusable domain skill when none exists; audit and adapt it "
+    "for JINX with `skill-preparer`, complete registry validation, read its `SKILL.md` again "
+    "after it is ready, then perform a project command or write a project artifact in a later "
+    "tool batch using its procedure. Record `skill: <name> - <procedure applied>` only then. "
+    "A skill read, preparation command or install command alone does not satisfy this gate. "
+    "The audit marker and bootstrap skills do not satisfy this gate. If the user explicitly "
+    "forbids project-file changes and no suitable ready skill exists, do not create or install "
+    "one; surface the permission blocker instead. Split workers are exempt because their parent "
+    "run retains this gate."
+)
+
+SPLIT_WORKER_SKILL_GUIDANCE: str = (
+    "SPLIT WORKER: do not download, install, create or prepare skills. Your shell and write scope "
+    "are intentionally restricted to the assigned task. Use the parent's ready-skill guidance and "
+    "complete only the assigned work; the parent run remains responsible for the task skill gate."
 )
 SKILL_SHELL_NAME_REQUIRED: str = (
     "SKILL SHELL ACCESS REFUSED: address one named skill at a time; use "
@@ -762,11 +797,13 @@ SPLIT_UNKNOWN_TASK: str = "unknown split task: {task_id}"
 SPLIT_NOT_TASK_OWNER: str = "session {session_id} does not own running task {task_id}"
 SPLIT_PARENT_OPEN_FAILED: str = "cannot open split parent: {error}"
 SPLIT_HOST_INSTRUCTIONS: str = (
-    "Start the requested number of worker sessions with worker_command, or resume the listed "
-    "sessions. Drive each child through its normal JINX llm_generate and tool_calls file-IPC "
-    "requests until it exits. The split queue is authoritative: do not mark tasks completed, "
-    "failed or blocked from host output; only worker completion requests update queue state. "
-    "Return only after the current wave has finished."
+    "Start every ready worker session in the current wave concurrently with worker_command, "
+    "or resume all listed sessions concurrently. Drive each child through its normal JINX "
+    "llm_generate and tool_calls file-IPC requests concurrently; overlap independent waits and "
+    "never serialize a wave by completing one worker before starting or polling the next. "
+    "Each worker owns only its leased task and files. The split queue is authoritative: do not "
+    "mark tasks completed, failed or blocked from host output; only worker completion requests "
+    "update queue state. Return only after every session in the current wave has finished."
 )
 
 WAIT_TERMINAL_CLOSE_NOTE: str = "A terminal close records no reply; it is not an approval."
@@ -862,6 +899,11 @@ RUN_WAITING: str = "[JINX_WAITING] Requesting {label} for Round {round}..."
 RUN_WAITING_TOOLS: str = "[JINX_WAITING] Requesting tool execution for Round {round}..."
 RUN_WAITING_SUMMARY: str = "[JINX_WAITING] Requesting final summary for Round {round}..."
 RUN_COMPLETE: str = "[JINX_COMPLETE] Task resolved successfully!"
+RUN_USER_QUESTION: str = (
+    "[JINX_QUESTION] {question}\n"
+    "The run is blocked on this required input, not completed. Reply with the answer "
+    "and include the original task context when starting the next JINX request."
+)
 TOOL_DEPTH_RECOVERY: str = (
     "Tool depth limit reached while all proposed tool calls were refused or blocked. "
     "Forcing state recovery."
@@ -1323,18 +1365,20 @@ def note_skill_ladder(
     body = (
         "Audit every meaningful phrase of `task`, not only the requirement keys; map each phrase "
         "to evidence and name the largest unresolved scope, understanding, implementation or "
-        "verification gap. `task-audit` is a protocol marker, not a skill file. If that gap is a "
-        "missing reusable procedure, choose ONE stable skill name and claim it with `--source created` "
-        "before creating its directory; then create it with `skill-creator`, adapt it with the trusted "
-        "`skill-preparer`, and read or follow it only after "
-        "the shared registry reports `status: ready` for its current fingerprint; then record "
-        "`skill: <name> - <gap it closes>`. Do not create a skill for an ordinary code fix or "
-        "merely to advance the ladder. If any task phrase is still unresolved, or the deliverable "
-        "has not been independently verified end to end, keep the ladder open with "
-        "`skill: task-audit - <largest remaining gap>` (or the skill name if one was created); "
-        "`skill: none - <what you checked>` is reserved for a fresh evidence-based check that "
-        "finds no remaining gap in any task phrase. Not needing a new skill this round is NOT "
-        "by itself a reason to close the ladder."
+        "verification gap. `task-audit` is a protocol marker, not a skill file. Every task must "
+        "first search the project registry and ecosystem and apply one relevant, ready domain "
+        "skill. Prepare an applicable non-ready project skill with `--source existing` (do not "
+        "reinstall it); claim and download an external match with `--source downloaded`; if no "
+        "match exists or search is unavailable, claim ONE stable domain skill with `--source "
+        "created` before creating its directory. Author a generalized reusable workflow with "
+        "`skill-creator`, adapt it with the trusted `skill-preparer`, and use it only after the "
+        "registry reports `status: ready` for its current fingerprint. Downloaded skills follow "
+        "the same claim, prepare and validation sequence. Record `skill: <name> - <gap it closes>` only after reading the "
+        "ready `SKILL.md` and applying its guidance. If any task phrase is still unresolved, or "
+        "the deliverable has not been independently verified end to end, keep the ladder open "
+        "with `skill: task-audit - <largest remaining gap>`; `skill: none - <what you checked>` "
+        "is reserved for a fresh evidence-based audit after a domain skill was applied and "
+        "independent end-to-end verification passed."
     )
     if facts:
         body += (
@@ -1701,6 +1745,7 @@ def construct_round_prompt(
     confirmation_pending: bool = False,
     confirmation_failed_round: int = 0,
     confirmation_pass_round: int = 0,
+    split_worker: bool = False,
 ) -> str:
     """Constructs the structured user prompt for a specific execution round in the cognitive loop.
 
@@ -1737,6 +1782,8 @@ def construct_round_prompt(
         sections.append(FIRST_ROUND_BRIEF)
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
+        if split_worker:
+            sections.append(SPLIT_WORKER_SKILL_GUIDANCE)
     # Knowledge is a third memory layer (with state + lessons). The full write
     # protocol is taught once on round 1; later rounds keep a one-line handle so
     # a durable fact discovered mid-run can still be recorded without re-paying

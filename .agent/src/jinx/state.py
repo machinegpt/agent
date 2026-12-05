@@ -29,6 +29,7 @@ AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
 # task runs long. Oldest entries are dropped first.
 FACTS_CAP: int = int(os.environ.get("JINX_FACTS_CAP", "60"))
 TEXT_ITEM_CHARS: int = int(os.environ.get("JINX_TEXT_ITEM_CHARS", "400"))
+OBLIGATION_ITEM_CHARS: int = 1200
 SKILL_CHARS: int = int(os.environ.get("JINX_SKILL_CHARS", "200"))
 
 
@@ -210,6 +211,12 @@ class StateBlock(BaseModel):
     scores: List[ScoreEntry] = Field(default_factory=list)
     debt: List[str] = Field(default_factory=list)
     open: List[str] = Field(default_factory=list)
+    # Explicit closure acknowledgements for the sticky open/debt registers.
+    # Entries are matched using the same normalized text used for deduplication.
+    resolved: List[str] = Field(default_factory=list)
+    # A genuine user-owned input that cannot be inferred. The runner surfaces
+    # this explicitly instead of silently looping with an unanswerable blocker.
+    user_question: Optional[str] = Field(default=None, max_length=1200)
     # Durable, cross-run rules. Unlike facts/debt/open these are ADDITIVE and are
     # written to a separate ledger, so a new session does not erase them.
     lessons: List[Any] = Field(default_factory=list)
@@ -257,7 +264,11 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
 
     round_number = entry.get("round")
     skill_value = entry.get("skill")
-    closes_ladder = isinstance(skill_value, str) and skill_value.strip().casefold().startswith("none")
+    skill_label = (
+        skill_value.strip().casefold().split(" - ", 1)[0].strip()
+        if isinstance(skill_value, str) else ""
+    )
+    closes_ladder = skill_label == "none"
     verdict_pass = str(entry.get("verdict") or "").strip().casefold() in (
         "pass", "passed", "ok", "true", "1",
     )
@@ -356,21 +367,41 @@ def merge_scores(
 
     numbered = sorted((k, v) for k, v in merged.items() if isinstance(k, int))
     unnumbered = [v for k, v in merged.items() if not isinstance(k, int)]
-    return unnumbered + [v for _, v in numbered]
+    ordered = unnumbered + [v for _, v in numbered]
+
+    # Requirement keys are acceptance criteria for the whole task, not a menu
+    # from which a later round may silently select an easier subset. Carry every
+    # previously seen key forward when the current score omits it. Explicitly
+    # re-scoring a key is still allowed and updates its verdict. This also makes
+    # delta-only score updates safe.
+    known_requirements: Dict[str, bool] = {}
+    for entry in ordered:
+        requirements = entry.get("requirements")
+        if not isinstance(requirements, dict):
+            continue
+        combined = dict(known_requirements)
+        combined.update(requirements)
+        entry["requirements"] = combined
+        if combined:
+            entry["pass_count"] = sum(1 for value in combined.values() if bool(value))
+            entry["all_pass"] = all(bool(value) for value in combined.values())
+        else:
+            entry["pass_count"] = 0
+            entry["all_pass"] = False
+        known_requirements = combined
+    return ordered
 
 
 def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int] = None) -> List[str]:
     """Deduplicate a prose list, preserving order, then apply an optional cap.
 
-    ``facts``, ``debt`` and ``open`` are curated working memory: the model sends
-    the list it wants to keep, so they are replaced rather than accumulated —
-    otherwise a wrong belief could never be retracted. What this fixes is the
-    growth problem, not the ownership problem: near-duplicate entries collapse to
-    one, and ``facts`` (re-sent every round, so the dominant per-round cost in a
-    long task) is capped, oldest dropped first.
+    ``facts`` is curated working memory and is replaced by the model's list.
+    ``open`` and ``debt`` are merged as sticky obligation registers by
+    :func:`merge_state`; they are not replaced here. Near-duplicate entries
+    collapse to one, and ``facts`` is capped, oldest dropped first.
 
-    Duplicate detection ignores case, punctuation and whitespace, so
-    "Doesn't work." and "doesnt work" collapse into a single entry.
+    Duplicate detection ignores case and punctuation and normalizes runs of
+    whitespace, but preserves word boundaries ("deploy key" != "deploykey").
     """
     out: List[str] = []
     seen = set()
@@ -380,13 +411,22 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
         text = raw.strip()
         if not text:
             continue
+        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
+        marker_prefix, marker_suffix = prompts.TEXT_ITEM_TRUNCATED.split("%d", 1)
+        marker_head, marker_found, marker_tail = text.rpartition(marker_prefix)
+        already_truncated = bool(
+            marker_found and marker_tail.endswith(marker_suffix)
+            and marker_tail[:-len(marker_suffix)].isdigit()
+        )
+        if limit > 0 and len(text) > limit and not already_truncated:
+            cut = len(text) - limit
+            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
+        # Normalize the stored representation, not the pre-truncation input.
+        # Otherwise a long item changes identity each time it is merged and can
+        # reappear as a duplicate on every subsequent round.
         norm = _normalize_fact(text)
         if norm in seen:
             continue
-        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
-        if limit > 0 and len(text) > limit:
-            cut = len(text) - limit
-            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
         seen.add(norm)
         out.append(text)
     if cap and len(out) > cap:
@@ -398,8 +438,8 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
 def _normalize_fact(text: str) -> str:
     """Normalizes a fact for near-duplicate detection.
 
-    Case, punctuation and whitespace are ignored, so "Doesn't work." and
-    "doesnt work" collapse to one entry.
+    Case and punctuation are ignored and whitespace is collapsed, but
+    whitespace between words remains significant.
     """
     lowered = text.lower()
     stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
@@ -535,8 +575,9 @@ def merge_state(
     Automatically normalizes simplified score formats (verdict/detail)
     to the full ScoreEntry format before validation.
 
-    Scores are merged by round number and prose lists are deduplicated, so a
-    reply that carries only the current round cannot destroy history. When
+    Scores are merged by round number, facts are curated and the open/debt
+    obligation registers are sticky unless explicitly resolved, so a reply
+    carrying only the current round cannot erase unfinished work. When
     validation fails the previous state is kept AND the reason is appended to
     ``diagnostics`` so the caller can tell the model why its block was dropped —
     previously the rejection was logged and then invisible.
@@ -611,11 +652,42 @@ def merge_state(
                     % (stored, "y" if stored == 1 else "ies", sent, stored - sent)
                 )
 
-    # facts/debt/open are curated working memory: the model's list wins, but
-    # duplicates collapse and facts are capped so the per-round cost stays flat.
-    for key, cap in (("facts", FACTS_CAP), ("debt", 0), ("open", 0)):
-        if key in update and key in validated_dict:
-            s[key] = normalize_text_list(validated_dict[key] or [], cap=cap)
+    # `facts` remains curated working memory, but `open` and `debt` are
+    # obligation registers: omissions and empty lists must not erase unfinished
+    # work. A model can close an item only by repeating its exact text in
+    # `resolved`; this keeps forgotten work visible without making it permanent.
+    if "facts" in update and "facts" in validated_dict:
+        s["facts"] = normalize_text_list(validated_dict["facts"] or [], cap=FACTS_CAP)
+    if "user_question" in update:
+        s["user_question"] = str(validated_dict.get("user_question") or "").strip() or None
+
+    resolved = set()
+    if "resolved" in update:
+        raw_resolved = validated_dict.get("resolved") or []
+        for item in normalize_text_list(
+            raw_resolved, item_chars=OBLIGATION_ITEM_CHARS,
+        ):
+            resolved.add(_normalize_fact(item))
+        # Older releases truncated open/debt entries at TEXT_ITEM_CHARS. Build
+        # that legacy fingerprint from the untruncated acknowledgement so the
+        # original removed-character count is preserved even for very long items.
+        for raw in raw_resolved:
+            original = str(raw or "").strip()
+            if len(original) > TEXT_ITEM_CHARS:
+                legacy = (
+                    original[:TEXT_ITEM_CHARS]
+                    + prompts.TEXT_ITEM_TRUNCATED % (len(original) - TEXT_ITEM_CHARS)
+                )
+                resolved.add(_normalize_fact(legacy))
+    for key in ("debt", "open"):
+        if key not in update and not resolved:
+            continue
+        prior = s.get(key) if isinstance(s.get(key), list) else []
+        incoming = validated_dict.get(key) if key in update else []
+        combined = normalize_text_list(
+            list(prior) + list(incoming or []), item_chars=OBLIGATION_ITEM_CHARS,
+        )
+        s[key] = [item for item in combined if _normalize_fact(item) not in resolved]
 
     if "scores" in s and isinstance(s["scores"], list) and len(s["scores"]) > 5:
         for entry in s["scores"][:-5]:

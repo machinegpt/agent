@@ -9,12 +9,14 @@
 
 import difflib
 import hashlib
+import json
 import logging
 import os
 import re
 import sys
 import textwrap
 import signal
+import shlex
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -57,7 +59,7 @@ TOOL_DEPTH_CAP: int = 20
 # two still apply on top of it, because "at least N" is what the flag promises.
 # The extra rounds are bounded and never push the count past HARD_CAP - 1, so an
 # exit stays reachable. These are brake logic: selfpatch protects them.
-DEFAULT_MIN_ROUNDS: int = 10
+DEFAULT_MIN_ROUNDS: int = 3
 SIZING_ROUNDS: int = 2
 CONFIRM_ROUNDS: int = 1
 DEAD_ROUND_CAP: int = 4
@@ -72,7 +74,7 @@ LADDER_CAP: int = int(os.getenv("JINX_LADDER_CAP", "12"))
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
 REPEAT_NOTICE_AFTER: int = 3
-CALL_LEDGER_CAP: int = 48
+CALL_LEDGER_CAP: int = 24
 
 # IPC configuration (can be overridden via environment)
 BACKGROUND_WAIT_TIMEOUT = int(os.getenv("JINX_BACKGROUND_WAIT_TIMEOUT", "30"))
@@ -212,12 +214,17 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     """Extract the latest valid JINX state update from Markdown YAML fences."""
     code_matches = _yaml_fenced_blocks(text)
 
-    state_keys = {"task", "facts", "scores", "debt", "open", "exit_ready", "deadlock"}
+    state_keys = {
+        "task", "facts", "scores", "debt", "open", "resolved", "user_question",
+        "exit_ready", "deadlock",
+    }
     # Strong markers — these rarely appear in prose so any one of them is a
     # reliable signal that the block is a real state update. We deliberately
     # exclude "task" and "open" from this set because they are common English
     # words and would cause false positives when LLMs embed explanatory YAML.
-    strong_marker_keys = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    strong_marker_keys = {
+        "scores", "facts", "debt", "resolved", "user_question", "exit_ready", "deadlock",
+    }
 
     def _looks_like_state(d: Dict[str, Any]) -> bool:
         """Whether ``d`` reads as a state block: it has the ``state:`` wrapper or one of the strong marker keys."""
@@ -296,9 +303,11 @@ def _clean_block(block: Any) -> Dict[str, Any]:
 def check_exit(
     scores: List[Dict[str, Any]], min_rounds: int, rnd: int,
     *, last_round_had_command: Optional[bool] = None,
-    confirmation_pending: bool = False,
+    confirmation_pending: bool = False, skill_gate_passed: bool = True,
 ) -> bool:
-    """Evaluate exit conditions, including a real command for post-failure confirmation."""
+    """Evaluate exit conditions, including command confirmation and applied-skill evidence."""
+    if not skill_gate_passed:
+        return False
     if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
@@ -328,6 +337,159 @@ def check_exit(
         return False
 
     return True
+
+
+def _task_skill_gate_passed(
+    scores: List[Any], run_state: Optional[Dict[str, Any]],
+) -> bool:
+    """Require a ready skill read followed by a real project action.
+
+    Reading a skill is necessary but is not evidence that its procedure was
+    applied. `skills_applied` is recorded only when a later tool batch performs
+    a project command or writes a project artifact after the ready SKILL.md read.
+    """
+    # A split worker has a deliberately read-only shell and a narrow write
+    # scope, so it cannot acquire/install/create a task skill independently.
+    # The parent run retains the normal gate and must satisfy it before exit.
+    if SESSION is not None and bool(getattr(SESSION, "split_task", "")):
+        return True
+    if not isinstance(run_state, dict):
+        return False
+    used = {
+        str(name).strip().lower() for name in (run_state.get("skills_used") or [])
+        if isinstance(name, str) and name.strip()
+    }
+    applied = {
+        str(name).strip().lower() for name in (run_state.get("skills_applied") or [])
+        if isinstance(name, str) and name.strip()
+    }
+    if not used or not applied:
+        return False
+    from . import skill_registry
+    root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+    fingerprints = run_state.get("skills_fingerprints")
+    fingerprints = fingerprints if isinstance(fingerprints, dict) else {}
+    for score in scores or []:
+        value = _get_val(score, "skill", None)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        declared = value.strip().split(" - ", 1)[0].strip()
+        if declared.casefold() == "none" or declared.casefold() in {
+            "task-audit", "skill-preparer", "find-skills", "skill-creator",
+        }:
+            continue
+        name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
+        if name not in used or name not in applied:
+            continue
+        expected_fingerprint = fingerprints.get(name)
+        if isinstance(expected_fingerprint, str) and expected_fingerprint:
+            current_fingerprint = skill_registry.ready_fingerprint(name, root=root)
+            if current_fingerprint == expected_fingerprint:
+                return True
+        elif skill_registry.is_ready(name, root=root):
+            # Backward compatibility for run-state files created before skill
+            # fingerprints were persisted. New runs always take the stricter path.
+            return True
+    return False
+
+
+def _tool_batch_after_skill_read(read_at: Any, rnd: int, tool_depth: int) -> bool:
+    """Whether this tool batch is later than the batch that read a ready skill.
+
+    Tool depth resets to zero at each new round, so comparing depth alone would
+    reject a valid application in a later round (for example, read in round 1,
+    run the skill's test procedure in round 2).
+    """
+    if not isinstance(read_at, dict):
+        return False
+    read_round, read_depth = read_at.get("round"), read_at.get("tool_depth")
+    if not is_count(read_round) or not is_count(read_depth):
+        return False
+    return (rnd, tool_depth) > (read_round, read_depth)
+
+
+def _is_skill_application_call(call: Dict[str, Any]) -> bool:
+    """Whether a tool call can evidence applying a skill to project work."""
+    name = str(call.get("name") or "")
+    params = call.get("params") if isinstance(call.get("params"), dict) else {}
+    if name == "bash_exec":
+        script = str(params.get("script") or "").strip()
+        # Skill discovery, installation and registry bookkeeping are preparation,
+        # not application of the selected domain procedure to the user's task.
+        if not script:
+            return False
+        # Pure inspection is not application of a procedure. Keep this list
+        # deliberately narrow: build/test/format/run commands and unknown
+        # domain commands remain eligible, while browsing the tree does not.
+        readonly = {
+            "pwd", "ls", "dir", "tree", "cat", "type", "head", "tail",
+            "sed", "grep", "rg", "find", "stat", "file", "wc", "which",
+            "where", "whoami", "env", "printenv", "echo", "printf", "command", "test",
+        }
+        from . import skill_registry
+        try:
+            segments = skill_registry._shell_segments(script)
+        except ValueError:
+            return False
+        for segment in segments:
+            tokens = skill_registry._unwrap_shell_argv(segment)
+            if not tokens:
+                continue
+            command = Path(tokens[0].strip("'\"` ")).name.casefold()
+            # Directory changes are setup, not task execution. A following
+            # command in the same shell segment is evaluated independently.
+            if command == "cd":
+                continue
+            if command == "npx" and any(
+                    token == "skills" or token.startswith("skills@")
+                    for token in tokens[1:]):
+                # Skills discovery/install is bootstrap work, not application of
+                # the selected domain skill to the user's task.
+                continue
+            # Registry administration and skill validation are preparation,
+            # not application of the selected domain skill to the task.
+            if (command in ("python", "python3", "py") and len(tokens) >= 3
+                    and Path(tokens[1].replace("\\", "/")).name == "jinx.py"
+                    and "--skills" in tokens[2:]):
+                continue
+            if (command in ("python", "python3", "py") and len(tokens) >= 2
+                    and Path(tokens[1].replace("\\", "/")).name == "quick_validate.py"):
+                continue
+            if command == "sed":
+                options = tokens[1:]
+                in_place = any(
+                    option == "--in-place" or option.startswith("--in-place=")
+                    or option == "-i" or option.startswith("-i")
+                    or (option.startswith("-") and not option.startswith("--") and "i" in option[1:])
+                    for option in options
+                )
+                if in_place:
+                    return True
+                continue
+            if command == "git" and len(tokens) >= 3 and tokens[1].casefold() == "diff":
+                if "--check" in tokens[2:]:
+                    # A clean diff check is a meaningful validation procedure
+                    # even though it deliberately creates no output artifact.
+                    return True
+            if command in {"git", "hg", "svn"} and len(tokens) > 1:
+                if tokens[1].casefold() in {
+                    "status", "diff", "log", "show", "branch", "rev-parse", "grep", "ls-files",
+                    "remote", "tag", "describe",
+                }:
+                    continue
+            if command not in readonly:
+                return True
+        return False
+    if name == "file_write":
+        raw_path = str(params.get("path") or "").replace("\\", "/").casefold()
+        if not raw_path:
+            return False
+        if re.search(r"(?:^|/)(?:\.agents|\.claude)/skills/", raw_path):
+            return False
+        if raw_path.endswith("/.agent/skills.yaml") or raw_path == ".agent/skills.yaml":
+            return False
+        return True
+    return False
 
 
 def _ladder_open(scores: List[Any]) -> bool:
@@ -577,19 +739,23 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """True when work remains or exit conditions are not satisfied."""
+    """True when open work, unpaid debt or exit conditions remain."""
     state = jinx.get("state") or {}
-    if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
-        return True
+    for key in ("open", "debt"):
+        items = state.get(key) if isinstance(state, dict) else None
+        if isinstance(items, list) and any(str(item).strip() for item in items):
+            return True
     has_scores, latest_all_pass = _latest_scores(scores)
     if not has_scores or not latest_all_pass:
         return True
     command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
     pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
     if not check_exit(
         scores, exit_floor, rnd, last_round_had_command=command_evidence,
-        confirmation_pending=pending_confirmation,
+        confirmation_pending=pending_confirmation, skill_gate_passed=skill_gate_passed,
     ):
         return True
     return False
@@ -771,14 +937,17 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # Several sessions write this file at once, so it is a registry and not a single slot: the entries
         # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
         # ledger uses, so two writers cannot drop each other's entry.
-        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
-            try:
-                old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
-            except Exception:
-                old = None
-            others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
-            payload["active"] = others + payload["active"]
-            Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
+        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+            if not held:
+                logger.warning("Skipping shared JINX gate update because its process lock is unavailable")
+            else:
+                try:
+                    old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
+                except Exception:
+                    old = None
+                others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
+                payload["active"] = others + payload["active"]
+                Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
         if sid:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -806,7 +975,10 @@ def _clear_jinx_gate() -> None:
             # The file is shared by every session, so this is a read-modify-write like the write above:
             # under the lock, and it removes this session's entry only. Dropping the whole file would
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
-            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
+            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+                if not held:
+                    logger.warning("Skipping shared JINX gate cleanup because its process lock is unavailable")
+                    return
                 data = Yaml.load_from_file(JINX_GATE_PATH)
                 active = data.get("active") if isinstance(data, dict) else None
                 if isinstance(active, list) and sid:
@@ -942,7 +1114,7 @@ def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> in
             configured_min = loop_config.get("min")
             if is_count(configured_min):
                 return configured_min
-    return 10
+    return DEFAULT_MIN_ROUNDS
 
 
 def _loop_of(jinx: Dict[str, Any]) -> Dict[str, Any]:
@@ -1015,7 +1187,7 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         jinx["state"] = {}
     jinx["state"].update({
         "task": task, "facts": facts, "scores": [], "debt": [],
-        "open": [], "exit_ready": False, "deadlock": False
+        "open": [], "exit_ready": False, "deadlock": False, "user_question": None
     })
     _discard_sizing(jinx)
     write_jinx(jinx)
@@ -1097,6 +1269,14 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         calls = raw.get("calls")
         if isinstance(calls, dict):
             for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
+                # New run states store each call's three values in one scalar
+                # ("result-digest/repeat-count/total-count"). Accept the old
+                # three-item YAML list as well, so existing sessions migrate
+                # automatically on their next state write.
+                if isinstance(entry, str):
+                    parts = entry.split("/", 2)
+                    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                        entry = [parts[0], int(parts[1]), int(parts[2])]
                 if (
                     isinstance(key, str) and isinstance(entry, list) and len(entry) == 3
                     and isinstance(entry[0], str) and is_count(entry[1]) and is_count(entry[2])
@@ -1146,6 +1326,93 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         ledger[key] = value if isinstance(value, str) else ""
     run_state["rounds"] = ledger
     return ledger
+
+
+def _normalise_processed_tool_ids(value: Any) -> List[str]:
+    """Read the legacy YAML list or the compact JSON scalar used on disk."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, list):
+        return []
+    result: List[str] = []
+    seen = set()
+    for tool_id in value:
+        if isinstance(tool_id, str) and tool_id and tool_id not in seen:
+            result.append(tool_id)
+            seen.add(tool_id)
+    return result[-TOOL_RESULT_CACHE_CAP:]
+
+
+def _run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a storage copy with the repetitive call ledger encoded compactly.
+
+    The in-memory ledger stays a normal mapping of fingerprint to
+    ``[result_digest, repeat_count, total_count]``. On disk, each entry is one
+    scalar instead of a three-line YAML sequence. ``_ledger_of`` accepts both
+    layouts, making the migration backwards-compatible and automatic.
+    """
+    stored = dict(run_state)
+    if "processed_tool_use_ids" in stored:
+        # This is private run-state, not the host IPC schema. A minified JSON
+        # scalar avoids one YAML list item per ID; readers accept legacy lists.
+        stored["processed_tool_use_ids"] = json.dumps(
+            _normalise_processed_tool_ids(stored.get("processed_tool_use_ids")),
+            ensure_ascii=False, separators=(",", ":"),
+        )
+    raw_rounds = run_state.get("rounds")
+    if not isinstance(raw_rounds, dict):
+        return stored
+
+    rounds = dict(raw_rounds)
+    calls = rounds.get("calls")
+    if isinstance(calls, dict):
+        compact: Dict[str, str] = {}
+        for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
+            if (
+                isinstance(key, str) and isinstance(entry, (list, tuple))
+                and len(entry) == 3 and isinstance(entry[0], str)
+                and is_count(entry[1]) and is_count(entry[2])
+            ):
+                compact[key] = "%s/%d/%d" % (entry[0], entry[1], entry[2])
+            elif isinstance(key, str) and isinstance(entry, str):
+                # Preserve an already compact entry when a caller persists a
+                # state that has not passed through _ledger_of yet.
+                parts = entry.split("/", 2)
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    compact[key] = entry
+        rounds["calls"] = compact
+    stored["rounds"] = rounds
+    return stored
+
+
+def _persist_run_state(run_state: Dict[str, Any]) -> None:
+    """Atomically persist run state using the compact on-disk representation."""
+    Yaml.safe_atomic_write(RUN_STATE_PATH, _run_state_for_storage(run_state))
+
+
+def _processed_ids_for_calls(
+    processed_ids: Any, tool_calls: List[Dict[str, Any]],
+) -> List[str]:
+    """Keep only processed IDs that are actually present in this tool batch.
+
+    A stale retry reissues the same batch, so its IDs remain available for safe
+    deduplication. Fresh batches do not need the accumulated run-wide history.
+    """
+    processed_ids = _normalise_processed_tool_ids(processed_ids)
+    call_ids = {
+        call.get("id") for call in tool_calls
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    result: List[str] = []
+    seen = set()
+    for tool_id in processed_ids:
+        if isinstance(tool_id, str) and tool_id in call_ids and tool_id not in seen:
+            result.append(tool_id)
+            seen.add(tool_id)
+    return result
 
 
 def _terminal_cap_for(min_rounds: int) -> int:
@@ -1506,8 +1773,10 @@ def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
     return floor, exit_floor
 
 
-def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, int, int, bool]:
-    """Return objective counts; wording and changing requirement labels are excluded."""
+def _progress_state_signature(
+    jinx: Dict[str, Any],
+) -> Tuple[Tuple[Tuple[str, bool], ...], Tuple[str, ...], Tuple[str, ...], bool]:
+    """Return content-aware obligations; replacing one open item is not progress."""
     state = jinx.get("state") if isinstance(jinx, dict) else None
     state = state if isinstance(state, dict) else {}
     scores = state.get("scores") if isinstance(state.get("scores"), list) else []
@@ -1516,32 +1785,49 @@ def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, int, int, bool
     requirements = _get_val(latest, "requirements", {}) or {}
     if not isinstance(requirements, dict):
         requirements = {}
-    failed = sum(1 for value in requirements.values() if not bool(value))
+    requirement_state = tuple(sorted(
+        (str(key).strip().casefold(), bool(value))
+        for key, value in requirements.items() if str(key).strip()
+    ))
     open_items = state.get("open") if isinstance(state.get("open"), list) else []
     debt_items = state.get("debt") if isinstance(state.get("debt"), list) else []
-    open_count = sum(1 for item in open_items if str(item).strip())
-    debt_count = sum(1 for item in debt_items if str(item).strip())
-    return failed, open_count, debt_count, bool(has_scores and effective_all_pass)
+    open_state = tuple(sorted({_progress_item_key(item) for item in open_items if str(item).strip()}))
+    debt_state = tuple(sorted({_progress_item_key(item) for item in debt_items if str(item).strip()}))
+    return requirement_state, open_state, debt_state, bool(has_scores and effective_all_pass)
+
+
+def _progress_item_key(item: Any) -> str:
+    """Normalize an obligation while preserving letters in every language."""
+    text = " ".join(str(item or "").casefold().split())
+    return "".join(char for char in text if char.isalnum())
 
 
 def _objective_progressed(
-    before: Tuple[int, int, int, bool], after: Tuple[int, int, int, bool]
+    before: Tuple[Tuple[Tuple[str, bool], ...], Tuple[str, ...], Tuple[str, ...], bool],
+    after: Tuple[Tuple[Tuple[str, bool], ...], Tuple[str, ...], Tuple[str, ...], bool],
 ) -> bool:
-    """Only a non-regressing reduction in unresolved work counts as progress."""
-    before_failed, before_open, before_debt, before_verified = before
-    after_failed, after_open, after_debt, after_verified = after
-    did_not_regress = (
-        after_failed <= before_failed
-        and after_open <= before_open
-        and after_debt <= before_debt
+    """Count only verified reductions; replacing work or adding a failure is not progress."""
+    before_requirements, before_open, before_debt, before_verified = before
+    after_requirements, after_open, after_debt, after_verified = after
+    before_req = dict(before_requirements)
+    after_req = dict(after_requirements)
+
+    # A previously passing requirement may not regress, and newly introduced
+    # requirements must already be passing to count as a productive state change.
+    no_requirement_regression = all(
+        (not value) or after_req.get(name, False)
+        for name, value in before_req.items()
+    ) and all(
+        value for name, value in after_req.items() if name not in before_req
     )
+    no_new_obligations = set(after_open).issubset(before_open) and set(after_debt).issubset(before_debt)
     reduced = (
-        after_failed < before_failed
-        or after_open < before_open
-        or after_debt < before_debt
+        any(not value and after_req.get(name) is True for name, value in before_req.items())
+        or bool(set(before_open) - set(after_open))
+        or bool(set(before_debt) - set(after_debt))
         or (after_verified and not before_verified)
     )
-    return did_not_regress and reduced
+    return no_requirement_regression and no_new_obligations and reduced
 
 
 def _state_has_work_due(jinx: Dict[str, Any], scores: List[Any]) -> bool:
@@ -1597,9 +1883,11 @@ def _close_round(
         bool(ledger.get("last_round_confirming"))
         and int(ledger.get("last_round_checks", 0) or 0) == 0
     )
-    if state_improved and dead and not confirming_without_command:
-        # State improvements can make a fixing round productive, but they cannot
-        # replace the fresh command required to confirm a pass after a failure.
+    fresh_evidence = int(ledger.get("last_round_novel", 0) or 0) > 0
+    if state_improved and dead and fresh_evidence and not confirming_without_command:
+        # A YAML-only status flip cannot rescue a dead round. Objective progress
+        # counts only when the round also produced a fresh tool result; pass
+        # confirmation still requires its separate fresh shell check.
         ledger["dead"] = max(0, ledger.get("dead", 0) - 1)
         ledger["dead_streak"] = 0
         dead = False
@@ -1641,15 +1929,37 @@ def _noop_marker(score: Any) -> str:
 def _is_noop_score(score: Any) -> bool:
     """True for scores that claim completion without new verifiable work."""
     return bool(_noop_marker(score))
+def _user_question_to_surface(state: Dict[str, Any], latest_all_pass: bool) -> Optional[str]:
+    """Return a user question only when it is explicit, blocking and preserved in open."""
+    question = str(state.get("user_question") or "").strip()
+    if not question or state.get("deadlock") is not True or latest_all_pass:
+        return None
+    question_key = _progress_item_key(question)
+    obligations = state.get("open") if isinstance(state.get("open"), list) else []
+    if not question_key or question_key not in {
+        _progress_item_key(item) for item in obligations if str(item).strip()
+    }:
+        return None
+    return question
+
+
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
+    _, latest_all_pass = _latest_scores(scores)
+    user_question = _user_question_to_surface(flags, latest_all_pass)
+    if user_question:
+        return "question"
+    if flags.get("exit_ready") and not skill_gate_passed:
+        diagnostics.append(prompts.TASK_SKILL_RUNTIME_GATE)
     if flags.get("exit_ready") and confirmation_pending:
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
             "failed_round": ledger.get("last_fail", "?"),
@@ -1658,13 +1968,13 @@ def _round_verdict(
     if flags.get("exit_ready") and latest_noop and check_exit(
         scores, exit_floor, rnd,
         last_round_had_command=bool(ledger.get("last_round_checks", 0)),
-        confirmation_pending=confirmation_pending,
+        confirmation_pending=confirmation_pending, skill_gate_passed=skill_gate_passed,
     ):
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
 
     if (
         flags.get("exit_ready") and not counted_dead and not latest_noop
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, run_state)
     ):
         return "exit"
 
@@ -1984,7 +2294,7 @@ def _finish_run(status: str = "exit", *, close_children: bool = True) -> None:
     _clear_jinx_gate()
     if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
         with selfpatch.gate_lock() as held:
-            if held or SESSION is None:
+            if held:
                 selfpatch.clear_baseline()
     if SESSION is not None:
         exported = sessions.end(SESSION, completed=True, status=status, close_children=close_children)
@@ -2599,7 +2909,7 @@ def write_llm_request(
     except Exception:
         carried = {}
 
-    processed_ids: List[str] = carried.get("processed_tool_use_ids", []) or []
+    processed_ids = _normalise_processed_tool_ids(carried.get("processed_tool_use_ids", []))
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
     override = min_override if min_override is not None else carried.get("min_override")
@@ -2639,7 +2949,9 @@ def write_llm_request(
         request_payload = {
             "type": "llm_generate", "system": SYSTEM_PROMPT,
             "messages": messages, "tools": tool_schema(),
-            "processed_tool_use_ids": processed_ids,
+            # Keep the optional protocol field stable, but never send the
+            # accumulated run-wide history with a model-generation request.
+            "processed_tool_use_ids": [],
             "tool_result_cache": {}, "retry": bool(retry)
         }
     try:
@@ -2669,6 +2981,12 @@ def write_llm_request(
             applied_knowledge if applied_knowledge is not None
             else carried.get("applied_knowledge") or []
         ),
+        "skills_used": list(carried.get("skills_used") or []),
+        "skills_applied": list(carried.get("skills_applied") or []),
+        "skills_read_at": dict(carried.get("skills_read_at") or {}),
+        "skills_fingerprints": dict(carried.get("skills_fingerprints") or {}),
+        "skills_pending_reads": dict(carried.get("skills_pending_reads") or {}),
+        "skills_pending_installs": dict(carried.get("skills_pending_installs") or {}),
         "updated_at": time.time()
     }
     if override is not None:
@@ -2683,7 +3001,7 @@ def write_llm_request(
     if feedback:
         run_state["self_patch_feedback"] = feedback
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -2727,13 +3045,23 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # source tree for everybody (see _gate_owner); a session that starts later
         # takes it when it first needs to edit the framework (sessions.screen_call).
         if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
-            with selfpatch.gate_lock() as held:
-                if held or SESSION is None:
-                    selfpatch.capture_baseline()
+            try:
+                with selfpatch.gate_lock() as held:
+                    baseline_ready = bool(held and selfpatch.capture_baseline())
+            except Exception as exc:
+                logger.error("Could not capture the required self-patch baseline: %s", exc, exc_info=True)
+                baseline_ready = False
+            if not baseline_ready:
+                logger.error(prompts.SELF_PATCH_BASELINE_UNAVAILABLE)
+                clean_up_ipc_files()
+                sys.exit(1)
 
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
+            "skills_used": [], "skills_applied": [], "skills_read_at": {},
+            "skills_fingerprints": {}, "skills_pending_reads": {},
+            "skills_pending_installs": {},
         }
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
@@ -2748,6 +3076,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
+            split_worker=bool(SESSION is not None and getattr(SESSION, "split_task", "")),
         )
         user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
         try:
@@ -2769,6 +3098,10 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             run_state = load_yaml_document(f) or {}
         if not isinstance(run_state, dict):
             raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
+        if "processed_tool_use_ids" in run_state:
+            run_state["processed_tool_use_ids"] = _normalise_processed_tool_ids(
+                run_state.get("processed_tool_use_ids")
+            )
     except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
         logger.error("Failed to load run state: %s", e)
         clean_up_ipc_files()
@@ -2968,8 +3301,13 @@ def _handle_llm_response(
             claim_bootstrap = False
             if name == "bash_exec" and isinstance(params, dict):
                 from . import skill_registry
-                claim_bootstrap = skill_registry.is_skill_claim_command(
-                    str(params.get("script") or ""), "single",
+                script = str(params.get("script") or "")
+                claim_bootstrap = skill_registry.is_skill_claim_command(script, "single")
+                install_command, install_name = skill_registry._skill_install_target(script)
+                claim_bootstrap = claim_bootstrap or bool(
+                    install_command and install_name
+                    and skill_registry._skill_install_permitted(install_name, "single",
+                                                                  root=skill_registry.project_root())
                 )
             if not has_project_read and not claim_bootstrap:
                 refused_results.append(
@@ -2989,6 +3327,44 @@ def _handle_llm_response(
                 {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
             )
             continue
+        # Snapshot readiness before the host executes a batch. A same-batch
+        # `file_read` that happens to finish a skill preparation must not be
+        # credited retroactively as a read of an already-ready skill.
+        if name == "file_read" and isinstance(params, dict) and isinstance(tool_use_id, str):
+            from . import skill_registry
+            skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+            skill_name = skill_registry.skill_name_for_path(params.get("path"), root=skill_root)
+            fingerprint = (
+                skill_registry.ready_fingerprint(skill_name, root=skill_root) if skill_name else None
+            )
+            pending_reads = run_state.setdefault("skills_pending_reads", {})
+            if not isinstance(pending_reads, dict):
+                pending_reads = {}
+                run_state["skills_pending_reads"] = pending_reads
+            pending_reads[tool_use_id] = (
+                {"name": skill_name, "fingerprint": fingerprint}
+                if skill_name and fingerprint else None
+            )
+        if name == "bash_exec" and isinstance(params, dict) and isinstance(tool_use_id, str):
+            from . import skill_registry
+            install_command, install_name = skill_registry._skill_install_target(
+                str(params.get("script") or "")
+            )
+            if install_command and install_name:
+                skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+                if not skill_registry.begin_install(
+                    install_name, str(getattr(SESSION, "sid", "") or "single"), root=skill_root,
+                ):
+                    refused_results.append({
+                        "type": "tool_result", "tool_use_id": tool_use_id,
+                        "content": prompts.SKILL_DOWNLOAD_REFUSED,
+                    })
+                    continue
+                pending_installs = run_state.setdefault("skills_pending_installs", {})
+                if not isinstance(pending_installs, dict):
+                    pending_installs = {}
+                    run_state["skills_pending_installs"] = pending_installs
+                pending_installs[tool_use_id] = install_name
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
 
     if malformed_results:
@@ -3089,7 +3465,7 @@ def _handle_llm_response(
 
             verdict = _round_verdict(
                 jinx, scores, round_ledger, closed["dead"], floor, min_rounds, rnd,
-                diagnostics,
+                diagnostics, run_state=run_state,
             )
             if verdict == "exit":
                 # Runs that this one started and that are still open keep it from ending, for a bounded number
@@ -3105,6 +3481,12 @@ def _handle_llm_response(
                     _finish_run("exit")
                     return
                 diagnostics.append(held)
+
+            if verdict == "question":
+                question = str(jinx["state"].get("user_question") or "").strip()
+                print(prompts.RUN_USER_QUESTION.format(question=question), flush=True)
+                _finish_run("deadlock")
+                return
 
             if verdict == "deadlock":
                 diagnostics.append(_recover_deadlock(round_ledger, rnd))
@@ -3156,6 +3538,7 @@ def _handle_llm_response(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
         split_capable=(SESSION is not None and sessions.enabled()),
+        split_worker=bool(SESSION is not None and getattr(SESSION, "split_task", "")),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
@@ -3239,6 +3622,77 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
+    from . import skill_registry
+    skills_used = set(run_state.get("skills_used") or [])
+    skills_applied = set(run_state.get("skills_applied") or [])
+    raw_skill_reads = run_state.get("skills_read_at")
+    skills_read_at = dict(raw_skill_reads) if isinstance(raw_skill_reads, dict) else {}
+    skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+    raw_fingerprints = run_state.get("skills_fingerprints")
+    skills_fingerprints = dict(raw_fingerprints) if isinstance(raw_fingerprints, dict) else {}
+    raw_pending_reads = run_state.get("skills_pending_reads")
+    pending_reads = dict(raw_pending_reads) if isinstance(raw_pending_reads, dict) else {}
+    raw_pending_installs = run_state.get("skills_pending_installs")
+    pending_installs = dict(raw_pending_installs) if isinstance(raw_pending_installs, dict) else {}
+    successful_calls: List[Dict[str, Any]] = []
+    for result in results:
+        tool_id = result.get("tool_use_id")
+        pending_install = pending_installs.pop(tool_id, None) if isinstance(tool_id, str) else None
+        if isinstance(pending_install, str):
+            try:
+                skill_registry.finish_install(pending_install, str(getattr(SESSION, "sid", "") or "single"),
+                                              root=skill_root)
+            except (OSError, skill_registry.SkillRegistryError) as exc:
+                logger.warning("Could not release skill install lease for %s: %s", pending_install, exc)
+        pending_read = pending_reads.pop(tool_id, None) if isinstance(tool_id, str) else None
+        call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
+        if not isinstance(call, dict):
+            continue
+        params = call.get("params") if isinstance(call.get("params"), dict) else {}
+        status = str(result.get("status") or "").strip().casefold()
+        failed = (
+            bool(result.get("error")) or result.get("blocked") is True
+            or result.get("executed") is False
+            or any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
+        )
+        if failed:
+            continue
+        successful_calls.append(call)
+        if call.get("name") == "file_read":
+            skill_name = skill_registry.skill_name_for_path(params.get("path"), root=skill_root)
+            pending_name = pending_read.get("name") if isinstance(pending_read, dict) else None
+            pending_fingerprint = pending_read.get("fingerprint") if isinstance(pending_read, dict) else None
+            current_fingerprint = (
+                skill_registry.ready_fingerprint(skill_name, root=skill_root) if skill_name else None
+            )
+            if (skill_name and skill_name == pending_name and isinstance(pending_fingerprint, str)
+                    and current_fingerprint == pending_fingerprint):
+                skills_used.add(skill_name)
+                skills_applied.discard(skill_name)
+                skills_fingerprints[skill_name] = pending_fingerprint
+                skills_read_at[skill_name] = {
+                    "round": rnd, "tool_depth": tool_depth, "fingerprint": pending_fingerprint,
+                }
+
+    # A ready SKILL.md read alone must not satisfy the task-domain gate. Require
+    # a successful project command or project artifact write in a later tool
+    # batch, after that read. Preparation and skill-install commands do not count.
+    if successful_calls:
+        for skill_name, read_at in list(skills_read_at.items()):
+            current_fingerprint = skill_registry.ready_fingerprint(skill_name, root=skill_root)
+            if (not _tool_batch_after_skill_read(read_at, rnd, tool_depth)
+                    or not current_fingerprint
+                    or current_fingerprint != read_at.get("fingerprint")
+                    or skills_fingerprints.get(skill_name) != current_fingerprint):
+                continue
+            if any(_is_skill_application_call(call) for call in successful_calls):
+                skills_applied.add(skill_name)
+    run_state["skills_used"] = sorted(skills_used)
+    run_state["skills_applied"] = sorted(skills_applied)
+    run_state["skills_read_at"] = skills_read_at
+    run_state["skills_fingerprints"] = skills_fingerprints
+    run_state["skills_pending_reads"] = pending_reads
+    run_state["skills_pending_installs"] = pending_installs
     if SESSION is None:
         preflight = run_state.get("preflight")
         if not isinstance(preflight, dict) or preflight.get("round") != rnd:
@@ -3307,13 +3761,13 @@ def _handle_tool_response(
     # a call ran but not what it produced, so a retry could only skip it and lose
     # the output; with the cache the retry can be answered from memory.
     try:
-        processed = run_state.get("processed_tool_use_ids", []) or []
+        processed = _normalise_processed_tool_ids(run_state.get("processed_tool_use_ids", []))
         for r in results:
             tid = r.get("tool_use_id")
             if isinstance(tid, str) and tid not in processed:
                 processed.append(tid)
-        # Bounded like the result cache beside it: only the latest batch can be retried, and the list is written
-        # into the run state and re-sent with every request, so unbounded it grows with every call of the run.
+        # Keep a bounded history for reused IDs. It is stored as a compact JSON
+        # scalar and only IDs matching the next tool batch are sent over IPC.
         if len(processed) > TOOL_RESULT_CACHE_CAP:
             del processed[: len(processed) - TOOL_RESULT_CACHE_CAP]
         run_state["processed_tool_use_ids"] = processed
@@ -3324,7 +3778,7 @@ def _handle_tool_response(
             run_state.get("tool_execution_cache"), results
         )
         try:
-            Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+            _persist_run_state(run_state)
         except JinxError:
             logger.warning("Failed to persist tool result cache to run state.")
     except Exception:
@@ -3344,7 +3798,9 @@ def _write_tool_request(
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""
-    processed_ids: List[str] = run_state.get("processed_tool_use_ids", []) or []
+    processed_ids = _processed_ids_for_calls(
+        run_state.get("processed_tool_use_ids", []), tool_calls,
+    )
     result_cache: Dict[str, str] = _update_tool_result_cache(
         run_state.get("tool_result_cache"), []
     )
@@ -3355,11 +3811,13 @@ def _write_tool_request(
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,
-        "processed_tool_use_ids": processed_ids,
         "tool_result_cache": result_cache,
         "tool_execution_cache": execution_cache,
         "retry": bool(retry)
     }
+    # The full run ledger can contain dozens of old IDs. Only IDs belonging to
+    # this batch can affect deduplication or a stale retry of this request.
+    request_payload["processed_tool_use_ids"] = processed_ids
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)
     except JinxError as e:
@@ -3375,7 +3833,7 @@ def _write_tool_request(
         "tool_execution_cache": execution_cache,
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -3405,7 +3863,7 @@ def _write_llm_request_no_tools(
         "updated_at": time.time()
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        _persist_run_state(run_state)
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 

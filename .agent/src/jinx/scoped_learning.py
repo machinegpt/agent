@@ -294,20 +294,26 @@ def _promote(path: Path, entries: Dict[str, Any]) -> bool:
         }
         if distinct >= PROJECT_AFTER and not record.get("projected"):
             project = _project_path()
-            with _lock(project) as held:
-                if held:
-                    _write(project, _merge(_read(project), [candidate], PROJECT_CAP))
-            record["projected"] = True
-            changed = True
+            try:
+                with _lock(project) as held:
+                    if held:
+                        _write(project, _merge(_read(project), [candidate], PROJECT_CAP))
+                        record["projected"] = True
+                        changed = True
+            except Exception as exc:
+                logger.warning("Could not promote lesson %s to project scope: %s", key, exc)
         if distinct >= CORE_AFTER and not record.get("cored"):
             core = dict(candidate)
             core["scope"] = "core"
             core_path = _core_path()
-            with _lock(core_path) as held:
-                if held:
-                    _write(core_path, _merge(_read(core_path), [core], CORE_CAP))
-            record["cored"] = True
-            changed = True
+            try:
+                with _lock(core_path) as held:
+                    if held:
+                        _write(core_path, _merge(_read(core_path), [core], CORE_CAP))
+                        record["cored"] = True
+                        changed = True
+            except Exception as exc:
+                logger.warning("Could not promote lesson %s to core scope: %s", key, exc)
     return changed
 
 

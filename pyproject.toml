@@ -17,7 +17,8 @@ authors = [
 ]
 dependencies = [
     "pyyaml>=6.0",
-    "pydantic>=2.0.0"
+    "pydantic>=2.0.0",
+    "filelock>=3.15.0"
 ]
 
 [project.scripts]

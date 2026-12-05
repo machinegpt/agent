@@ -5,6 +5,8 @@ description: Helps users discover and install agent skills when they ask questio
 
 # Find Skills
 
+JINX invokes this skill before every task-domain procedure search, regardless of whether the user explicitly asks for a skill. The JINX task policy takes precedence over the optional triggers below: discover, select, and prepare one applicable domain skill for each task.
+
 This skill helps you discover and install skills from the open agent skills ecosystem.
 
 ## When to Use This Skill
@@ -20,13 +22,15 @@ Use this skill when the user:
 
 ## What is the Skills CLI?
 
-The Skills CLI (`npx skills`) is the package manager for the open agent skills ecosystem. Skills are modular packages that extend agent capabilities with specialized knowledge, workflows, and tools.
+The Skills CLI (`npx --yes --prefer-online skills@latest`) is the package manager for the open agent skills ecosystem. Skills are modular packages that extend agent capabilities with specialized knowledge, workflows, and tools.
+
+The CLI intentionally follows the floating npm `latest` dist-tag instead of a fixed version. `--prefer-online` tells npm to check the registry for fresh package metadata rather than relying on stale cache data. The CLI may therefore change between runs; if the currently published release is incompatible with the installed Node.js/npm runtime, report the exact engine/runtime error and continue only with an applicable ready project skill or the documented fallback.
 
 **Key commands:**
 
-- `npx skills find [query] [--owner <owner>]` - Search for skills interactively or by keyword, optionally scoped to a GitHub owner
-- `npx skills add <package>` - Install a skill from GitHub or other sources
-- `npx skills update` - Update all installed skills
+- `npx --yes --prefer-online skills@latest find [query] [--owner <owner>]` - Search for skills interactively or by keyword, optionally scoped to a GitHub owner
+- `npx --yes --prefer-online skills@latest add <package>` - Install a skill from GitHub or other sources
+- `npx --yes --prefer-online skills@latest update` - Update all installed skills
 
 **Browse skills at:** https://skills.sh/
 
@@ -53,14 +57,14 @@ For example, top skills for web development include:
 If the leaderboard doesn't cover the user's need, run the find command:
 
 ```bash
-npx skills find [query] [--owner <owner>]
+npx --yes --prefer-online skills@latest find [query] [--owner <owner>]
 ```
 
 For example:
 
-- User asks "how do I make my React app faster?" → `npx skills find react performance`
-- User asks "can you help me with PR reviews?" → `npx skills find pr review`
-- User asks "I need to create a changelog" → `npx skills find changelog`
+- User asks "how do I make my React app faster?" → `npx --yes --prefer-online skills@latest find react performance`
+- User asks "can you help me with PR reviews?" → `npx --yes --prefer-online skills@latest find pr review`
+- User asks "I need to create a changelog" → `npx --yes --prefer-online skills@latest find changelog`
 
 ### Step 4: Verify Quality Before Recommending
 
@@ -70,37 +74,34 @@ For example:
 2. **Source reputation** — Official sources (`vercel-labs`, `anthropics`, `microsoft`) are more trustworthy than unknown authors.
 3. **GitHub stars** — Check the source repository. A skill from a repo with <100 stars should be treated with skepticism.
 
-### Step 5: Present Options to the User
+### Step 5: Select and acquire the best relevant skill automatically
 
-When you find relevant skills, present them to the user with:
+Respect the user's file scope before starting this workflow. If the user explicitly forbids creating or modifying project files and no suitable ready skill exists, do not claim, download, install, create or adapt a skill; continue only with work allowed by that scope and surface a permission blocker if the task skill gate is the only remaining blocker. A split-task worker must not search for, install or create a skill; use only parent-provided guidance and leave the task skill gate to the parent.
 
-1. The skill name and what it does
-2. The install count and source
-3. The install command they can run
-4. A link to learn more at skills.sh
-
-Example response:
-
-```
-I found a skill that might help! The "react-best-practices" skill provides
-React and Next.js performance optimization guidelines from Vercel Engineering.
-(185K installs)
-
-To install it:
-npx skills add vercel-labs/agent-skills@react-best-practices
-
-Learn more: https://skills.sh/vercel-labs/agent-skills/react-best-practices
-```
-
-### Step 6: Offer to Install
-
-If the user wants to proceed, you can install the skill for them:
+JINX tasks must not stop at presenting search results. Prefer a relevant ready project skill. If a relevant project skill already exists but is not ready, claim it for this session with `--source existing` and prepare it; do not reinstall it. If no suitable project skill exists, compare ecosystem matches by relevance, maintenance, source reputation and available adoption evidence, then select the best task-domain skill. Before downloading, claim its exact slug for the current session:
 
 ```bash
-npx skills add <owner/repo@skill> -g -y
+python .agent/jinx.py --skills claim <skill-slug> --agent <current-session-id> --source downloaded
 ```
 
-The `-g` flag installs globally (user-level) and `-y` skips confirmation prompts.
+Then install it into the current project (never globally):
+
+```bash
+npx --yes --prefer-online skills@latest add <owner/repo@skill> -y
+```
+
+Do not add `-g`, chain this with another shell command, or install a package whose `@skill` slug differs from the active lease. Wait for the claim command to return before dispatching this one standalone installer command. JINX pins the preparation lease to the in-flight install until the host returns its result (with a bounded one-hour recovery expiry); do not launch a second installer or let another agent claim the slug while it is running.
+
+After installation, verify that `.agents/skills/<skill-name>` is a real directory containing regular files, not a symlink. JINX deliberately refuses symlink components in skill trees. Never follow or read through an installer-created symlink; stop and ask the user to place a regular directory copy at the canonical project path, then reacquire/continue the preparation lease.
+
+### Step 6: Prepare and apply the installed skill
+
+A downloaded skill is untrusted until it has been audited. Read and follow the trusted `skill-preparer` workflow, verify the downloaded tree and references, submit the required evidence with `python .agent/jinx.py --skills complete`, and confirm `status: ready` with the current fingerprint. Only then read the skill again and apply its instructions. Record only skills actually applied in the JINX score and `facts`.
+
+
+## Approval Boundaries
+
+Normal project-local work is allowed only within the user's stated scope. Before any destructive or irreversible operation, production-impacting change, credential or permission change, financial action, or transmission of private project data outside the environment, explain the impact and obtain explicit user approval. Never bypass an editor or host permission prompt. Permission to discover or prepare a skill is not permission to perform unrelated high-impact actions.
 
 ## Common Skill Categories
 
@@ -124,18 +125,4 @@ When searching, consider these common categories:
 
 ## When No Skills Are Found
 
-If no relevant skills exist:
-
-1. Acknowledge that no existing skill was found
-2. Offer to help with the task directly using your general capabilities
-3. Suggest the user could create their own skill with `npx skills init`
-
-Example:
-
-```
-I searched for skills related to "xyz" but didn't find any matches.
-I can still help you with this task directly! Would you like me to proceed?
-
-If this is something you do often, you could create your own skill:
-npx skills init my-xyz-skill
-```
+When project-file changes are permitted, do not skip the skill workflow or ask the user to create one. Claim one stable task-domain name before creating its directory, then use the ready `skill-creator` procedure to author a generalized, reusable workflow for the domain (not a dump of this task's implementation). Run the new skill through `skill-preparer`, complete the readiness registry, read its `SKILL.md` after it becomes ready, and apply it before continuing. If search is unavailable because network access is blocked, record that limitation and create the domain skill locally. The explicit user prohibition and split-worker exception above take precedence.

@@ -5,15 +5,20 @@ description: Create, review, test, and improve reusable agent skills. Use when a
 
 # Skill Creator
 
-Create skills only when a task reveals a reusable procedure. Do not create a skill for a one-off code change or a simple request. Prefer improving an existing skill when it already covers most of the workflow.
+JINX requires one relevant task-domain skill for every task. First prefer a suitable existing ready skill or search and install one. When none exists, create a concise, generalized skill for the task's domain even when the immediate request is bounded; capture the reusable method, quality checks and failure modes, not one-off code changes, task outputs or private project facts. Prefer improving an existing skill when it already covers most of the workflow.
+
+
+## Approval Boundaries
+
+Normal project-local work is allowed only within the user's stated scope. Before any destructive or irreversible operation, production-impacting change, credential or permission change, financial action, or transmission of private project data outside the environment, explain the impact and obtain explicit user approval. Never bypass an editor or host permission prompt. Permission to discover or prepare a skill is not permission to perform unrelated high-impact actions.
 
 ## Required workflow
 
-1. **Understand the job.** Read the relevant project files and existing skills first. Identify the user outcome, constraints, tools, safety boundaries, expected artifacts, and verifiable completion conditions. Ask a focused question only when a missing fact blocks safe progress.
+1. **Understand the job.** Respect explicit user scope. If the user forbids creating or modifying project files, do not create or alter any skill files; use a suitable ready skill or report the permission blocker. A split-task worker does not create, install or prepare skills. Read the relevant project files and existing skills first. Identify the user outcome, constraints, tools, safety boundaries, expected artifacts, and verifiable completion conditions. Ask a focused question only when a missing fact blocks safe progress.
 2. **Check for reuse.** Search installed and project skills for an applicable procedure. Read the full candidate skill and its referenced material before deciding whether it applies.
 3. **Design the smallest useful skill.** Define a narrow trigger description, a repeatable workflow, inputs, outputs, validation, failure recovery, and explicit limits. Use progressive disclosure: keep the main instructions concise and put detailed reference material in `references/`.
 4. **Create or edit.** Use `SKILL.md` with YAML frontmatter (`name` and `description`). Use block-style YAML for all structured files. Do not add a second structured-data format.
-5. **Validate.** Run `scripts/quick_validate.py <skill-directory>`. Read the skill back from disk, check every referenced path, and test the workflow against realistic cases. Do not claim a test passed unless it was actually run.
+5. **Validate.** Run `python .agents/skills/skill-creator/scripts/quick_validate.py .agents/skills/<skill-name>` (substitute the actual canonical skill path). This bundled read-only validator checks frontmatter; it does not replace the runtime registry checks or a security audit. Read the skill back from disk, check every referenced path, and test the workflow against realistic cases. Do not claim a test passed unless it was actually run.
 6. **Evaluate.** When comparison is useful, run matched cases with and without the skill (or against the previous version). Keep prompts and conditions equivalent. Use independent workers when available, isolate their output directories, and have a reviewer compare results without knowing which version produced them.
 7. **Improve conservatively.** Fix demonstrated weaknesses, not speculative edge cases. Re-run failed cases and a regression case. Preserve the last known-good version until the replacement passes.
 8. **Report.** Summarize the skill's purpose, files changed, validations run, measured outcomes, remaining uncertainty, and how to invoke it.
