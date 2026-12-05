@@ -36,7 +36,7 @@ Layout under the office root (JINX uses .agent/ipc/):
     sessions/<sid>/rounds/NNNN.yaml   its record: tree ids, checksum, files, flags, what the model said
     claims/<key>/<generation>.yaml    exclusive write leases on paths, with fencing
 
-Dependencies: the standard library, pyyaml and pydantic (JINX already needs both).
+Dependencies: the standard library, pyyaml, pydantic and filelock (JINX already needs them).
 """
 from __future__ import annotations
 
@@ -62,6 +62,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 import yaml
 from . import prompts
 from .yamlutil import load_yaml_document
+from .locking import process_lock
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 logger = logging.getLogger("jinx.mail")
@@ -264,42 +265,10 @@ def _exclusive_file_lock(path: Path, timeout: float = 5.0):
     than hanging a session forever; a lock that cannot be provided fails closed, because
     proceeding unlocked would silently lose another session's card fields.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+b")
-    held = False
-    deadline = time.monotonic() + max(0.0, timeout)
-    try:
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as exc:
-                busy = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
-                if not busy:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(prompts.MAIL_SESSION_CARD_LOCK_TIMEOUT.format(path=path)) from exc
-                time.sleep(0.02)
+    with process_lock(path, timeout) as held:
+        if not held:
+            raise TimeoutError(prompts.MAIL_SESSION_CARD_LOCK_TIMEOUT.format(path=path))
         yield
-    finally:
-        try:
-            if held:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
 
 
 def _annotate(path: Path, note: str) -> None:

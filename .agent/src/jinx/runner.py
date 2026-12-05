@@ -296,9 +296,11 @@ def _clean_block(block: Any) -> Dict[str, Any]:
 def check_exit(
     scores: List[Dict[str, Any]], min_rounds: int, rnd: int,
     *, last_round_had_command: Optional[bool] = None,
-    confirmation_pending: bool = False,
+    confirmation_pending: bool = False, skill_gate_passed: bool = True,
 ) -> bool:
-    """Evaluate exit conditions, including a real command for post-failure confirmation."""
+    """Evaluate exit conditions, including command confirmation and applied-skill evidence."""
+    if not skill_gate_passed:
+        return False
     if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
@@ -328,6 +330,35 @@ def check_exit(
         return False
 
     return True
+
+
+def _task_skill_gate_passed(
+    scores: List[Any], run_state: Optional[Dict[str, Any]],
+) -> bool:
+    """Require a scored domain skill that was read after it became registry-ready."""
+    if not isinstance(run_state, dict):
+        return False
+    used = {
+        str(name).strip().lower() for name in (run_state.get("skills_used") or [])
+        if isinstance(name, str) and name.strip()
+    }
+    if not used:
+        return False
+    from . import skill_registry
+    root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    for score in scores or []:
+        value = _get_val(score, "skill", None)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        declared = value.strip().split(" - ", 1)[0].strip()
+        if declared.casefold().startswith("none") or declared.casefold() in {
+            "task-audit", "skill-preparer", "find-skills", "skill-creator",
+        }:
+            continue
+        name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
+        if name in used and skill_registry.is_ready(name, root=root):
+            return True
+    return False
 
 
 def _ladder_open(scores: List[Any]) -> bool:
@@ -577,6 +608,7 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
@@ -587,9 +619,10 @@ def _goal_unresolved(
         return True
     command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
     pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
     if not check_exit(
         scores, exit_floor, rnd, last_round_had_command=command_evidence,
-        confirmation_pending=pending_confirmation,
+        confirmation_pending=pending_confirmation, skill_gate_passed=skill_gate_passed,
     ):
         return True
     return False
@@ -771,14 +804,17 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # Several sessions write this file at once, so it is a registry and not a single slot: the entries
         # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
         # ledger uses, so two writers cannot drop each other's entry.
-        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
-            try:
-                old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
-            except Exception:
-                old = None
-            others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
-            payload["active"] = others + payload["active"]
-            Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
+        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+            if not held:
+                logger.warning("Skipping shared JINX gate update because its process lock is unavailable")
+            else:
+                try:
+                    old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
+                except Exception:
+                    old = None
+                others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
+                payload["active"] = others + payload["active"]
+                Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
         if sid:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -806,7 +842,10 @@ def _clear_jinx_gate() -> None:
             # The file is shared by every session, so this is a read-modify-write like the write above:
             # under the lock, and it removes this session's entry only. Dropping the whole file would
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
-            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
+            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+                if not held:
+                    logger.warning("Skipping shared JINX gate cleanup because its process lock is unavailable")
+                    return
                 data = Yaml.load_from_file(JINX_GATE_PATH)
                 active = data.get("active") if isinstance(data, dict) else None
                 if isinstance(active, list) and sid:
@@ -1644,12 +1683,16 @@ def _is_noop_score(score: Any) -> bool:
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
+    if flags.get("exit_ready") and not skill_gate_passed:
+        diagnostics.append(prompts.TASK_SKILL_RUNTIME_GATE)
     if flags.get("exit_ready") and confirmation_pending:
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
             "failed_round": ledger.get("last_fail", "?"),
@@ -1658,13 +1701,13 @@ def _round_verdict(
     if flags.get("exit_ready") and latest_noop and check_exit(
         scores, exit_floor, rnd,
         last_round_had_command=bool(ledger.get("last_round_checks", 0)),
-        confirmation_pending=confirmation_pending,
+        confirmation_pending=confirmation_pending, skill_gate_passed=skill_gate_passed,
     ):
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
 
     if (
         flags.get("exit_ready") and not counted_dead and not latest_noop
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, run_state)
     ):
         return "exit"
 
@@ -1984,7 +2027,7 @@ def _finish_run(status: str = "exit", *, close_children: bool = True) -> None:
     _clear_jinx_gate()
     if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
         with selfpatch.gate_lock() as held:
-            if held or SESSION is None:
+            if held:
                 selfpatch.clear_baseline()
     if SESSION is not None:
         exported = sessions.end(SESSION, completed=True, status=status, close_children=close_children)
@@ -2669,6 +2712,7 @@ def write_llm_request(
             applied_knowledge if applied_knowledge is not None
             else carried.get("applied_knowledge") or []
         ),
+        "skills_used": list(carried.get("skills_used") or []),
         "updated_at": time.time()
     }
     if override is not None:
@@ -2728,12 +2772,13 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # takes it when it first needs to edit the framework (sessions.screen_call).
         if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
             with selfpatch.gate_lock() as held:
-                if held or SESSION is None:
+                if held:
                     selfpatch.capture_baseline()
 
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
+            "skills_used": [],
         }
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
@@ -3089,7 +3134,7 @@ def _handle_llm_response(
 
             verdict = _round_verdict(
                 jinx, scores, round_ledger, closed["dead"], floor, min_rounds, rnd,
-                diagnostics,
+                diagnostics, run_state=run_state,
             )
             if verdict == "exit":
                 # Runs that this one started and that are still open keep it from ending, for a bounded number
@@ -3239,6 +3284,25 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
+    from . import skill_registry
+    skills_used = set(run_state.get("skills_used") or [])
+    skill_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    for result in results:
+        tool_id = result.get("tool_use_id")
+        call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
+        params = call.get("params") if isinstance(call, dict) else None
+        raw_path = params.get("path") if isinstance(params, dict) else None
+        status = str(result.get("status") or "").strip().casefold()
+        failed = (
+            bool(result.get("error")) or result.get("blocked") is True
+            or result.get("executed") is False
+            or any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
+        )
+        if isinstance(call, dict) and call.get("name") == "file_read" and not failed:
+            skill_name = skill_registry.skill_name_for_path(raw_path, root=skill_root)
+            if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
+                skills_used.add(skill_name)
+    run_state["skills_used"] = sorted(skills_used)
     if SESSION is None:
         preflight = run_state.get("preflight")
         if not isinstance(preflight, dict) or preflight.get("round") != rnd:

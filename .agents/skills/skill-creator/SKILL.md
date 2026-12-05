@@ -5,7 +5,7 @@ description: Create, review, test, and improve reusable agent skills. Use when a
 
 # Skill Creator
 
-Create skills only when a task reveals a reusable procedure. Do not create a skill for a one-off code change or a simple request. Prefer improving an existing skill when it already covers most of the workflow.
+JINX requires one relevant task-domain skill for every task. First prefer a suitable existing ready skill or search and install one. When none exists, create a concise, generalized skill for the task's domain even when the immediate request is bounded; capture the reusable method, quality checks and failure modes, not one-off code changes, task outputs or private project facts. Prefer improving an existing skill when it already covers most of the workflow.
 
 ## Required workflow
 
