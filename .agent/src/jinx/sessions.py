@@ -1039,9 +1039,13 @@ def _ensure_baseline() -> None:
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses shell work before inspection, then protects other sessions' uncommitted work."""
+    """Refuses shell work before inspection, except the exact claim needed to inspect a new skill."""
     if not ctx.round.preflight_read:
-        return prompts.PREWRITE_INSPECTION_REQUIRED
+        from . import skill_registry
+        if not skill_registry.is_skill_claim_command(
+            script if isinstance(script, str) else "", ctx.sid, root=ctx.root,
+        ):
+            return prompts.PREWRITE_INSPECTION_REQUIRED
     if ctx.split_task:
         if not isinstance(script, str):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task

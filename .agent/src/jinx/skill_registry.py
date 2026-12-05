@@ -24,9 +24,9 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 import stat
 import sys
-import shlex
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -969,15 +969,107 @@ _SHELL_SKILL_INSTALL_RE = re.compile(
     r"(?i)\b(?:npx\s+)?skills?\s+(?:add|install|download)\b|\b(?:clawhub|skillhub)\s+(?:add|install)\b"
 )
 
+
+def _skill_claim_command_status(
+    script: str, agent: str, *, root: Optional[Path] = None,
+) -> Tuple[bool, bool, Optional[str]]:
+    """Classify the one shell command allowed to establish a skill's first read lease.
+
+    Returns ``(recognized, permitted, refusal)``. Recognition is tied to an actual argv token resolving to the
+    installed entry script; a grep/search command that merely mentions the example string is not intercepted. A
+    recognized but malformed or cross-session invocation is refused rather than falling through to the generic
+    mutating-shell path.
+    """
+    text = str(script or "").strip()
+    if not text:
+        return False, False, None
+    base = project_root(root)
+    expected = (base / ".agent" / "jinx.py").resolve()
+    try:
+        argv = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        # An unbalanced quote around a direct claim invocation is not eligible for the bootstrap exception.
+        hint = text.replace("\\", "/")
+        if re.search(r"(?i)(?:^|\s)\S*python\S*\s+\S*\.agent/jinx\.py\s+--skills\s+claim(?:\s|$)", hint):
+            return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+        return False, False, None
+    if not argv:
+        return False, False, None
+
+    entry_positions: List[int] = []
+    for index, token in enumerate(argv[:-2]):
+        try:
+            entry = Path(token)
+            if not entry.is_absolute():
+                entry = base / entry
+            if entry.resolve() == expected and argv[index + 1:index + 3] == ["--skills", "claim"]:
+                entry_positions.append(index)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if not entry_positions:
+        return False, False, None
+
+    # The command must be exactly: interpreter, installed entry script, --skills, claim, arguments.
+    if len(entry_positions) != 1 or entry_positions[0] != 1:
+        return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+    if any(token in text for token in ("\n", "\r", ";", "&&", "||", "|", ">", "<", "`", "$(", "${")):
+        return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+    executable = re.split(r"[\\/]", argv[0])[-1].casefold()
+    executable = executable[:-4] if executable.endswith(".exe") else executable
+    if not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)", executable):
+        return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+
+    class _ClaimParser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError(message)
+
+    parser = _ClaimParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("name")
+    parser.add_argument("--agent", required=True)
+    parser.add_argument(
+        "--source", default="existing",
+        choices=("existing", "user", "downloaded", "created", "bundled", "unknown"),
+    )
+    parser.add_argument("--path", default=None)
+    parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
+    try:
+        args = parser.parse_args(argv[4:])
+        _norm_name(args.name)
+    except (SystemExit, ValueError, SkillRegistryError):
+        return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+    if str(args.agent).strip() != str(agent or "").strip():
+        return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
+    return True, True, None
+
+
+def is_skill_claim_command(script: str, agent: str, *, root: Optional[Path] = None) -> bool:
+    """Whether ``script`` is the exact standalone claim command for this active session."""
+    recognized, permitted, _refusal = _skill_claim_command_status(script, agent, root=root)
+    return recognized and permitted
+
+
 def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None) -> Optional[str]:
     """Screen explicit shell access to a skill tree before the shell is dispatched."""
     command = str(script or "")
     base = project_root(root)
+    recognized_claim, permitted_claim, claim_refusal = _skill_claim_command_status(command, agent, root=base)
+    if recognized_claim:
+        return None if permitted_claim else claim_refusal
     # Unknown shell tools fail closed: only a single allowlisted read command
     # is treated as read-only. A command that could mutate a ready skill must
     # hold the exclusive preparation lease, which ready entries do not grant.
     read_only = _shell_command_is_read_only(command)
     mutating = not read_only
+    try:
+        shell_argv = shlex.split(command, posix=True)
+    except ValueError:
+        shell_argv = []
+    shell_executable = Path(shell_argv[0]).name.casefold() if shell_argv else ""
+    recursive_directory_read = shell_executable in ("grep", "rg", "diff", "ls") and any(
+        option in ("-r", "-R", "--recursive") or
+        (option.startswith("-") and not option.startswith("--") and "R" in option[1:])
+        for option in shell_argv[1:]
+    )
     if _SHELL_REGISTRY_PATH_RE.search(command):
         return prompts.SKILL_SHELL_REGISTRY_REFUSED
     if mutating and _SHELL_RUNTIME_GUARD_RE.search(command):
@@ -1008,6 +1100,43 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
             not _inside(candidate, base) or not lexical_name
         ):
             return prompts.SKILL_SHELL_OUTSIDE_PROJECT
+        if lexical_name:
+            # A ready skill grants read access only to files included in its
+            # verified fingerprint. Checking SKILL.md as a proxy for every
+            # shell path would let `cat skill/node_modules/...` bypass the
+            # exact-path gate used by file_read. Directories are only listable
+            # at the skill root; nested/ignored directories are not audited
+            # filesystem objects and therefore fail closed.
+            guarded_path = candidate
+            if read_only and candidate.is_dir():
+                try:
+                    relative_dir = candidate.relative_to(base)
+                except ValueError:
+                    return prompts.SKILL_SHELL_OUTSIDE_PROJECT
+                skill_root_listing = (
+                    len(relative_dir.parts) == 3
+                    and relative_dir.parts[0] in (".agents", ".claude")
+                    and relative_dir.parts[1] == "skills"
+                    and shell_executable == "ls"
+                    and not recursive_directory_read
+                )
+                if skill_root_listing:
+                    guarded_path = candidate / "SKILL.md"
+                else:
+                    # Recursive tools can traverse ignored/unfingerprinted children even when the directory's
+                    # SKILL.md is approved. A root `ls` is the only directory operation that reveals no file
+                    # contents and does not recurse into those trees.
+                    return prompts.SKILL_READ_UNTRACKED
+            try:
+                guarded_relative = guarded_path.relative_to(base).as_posix()
+            except ValueError:
+                return prompts.SKILL_SHELL_OUTSIDE_PROJECT
+            reason = (
+                guard_file_read(guarded_relative, agent, root=base)
+                if read_only else guard_file_write(guarded_relative, agent, root=base)
+            )
+            if reason:
+                return reason
 
     matches = list(_SHELL_SKILL_PATH_RE.finditer(command))
     if _SHELL_SKILL_INSTALL_RE.search(command) and not matches:
@@ -1096,5 +1225,5 @@ __all__ = [
     "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SkillRegistryError",
     "TRUSTED_BOOTSTRAP_FINGERPRINT",
     "abandon", "claim", "complete", "discover_skills", "guard_file_read",
-    "guard_file_write", "guard_shell_command", "main", "status",
+    "guard_file_write", "guard_shell_command", "is_skill_claim_command", "main", "status",
 ]

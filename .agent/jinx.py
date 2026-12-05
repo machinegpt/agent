@@ -38,6 +38,7 @@ _OPTIONS = {
     "--join": ("1", _SESSION_ID),
     "--parent": ("1", _SESSION_ID),
     "--peek": ("?", _SESSION_ID),
+    "--all": ("0", None),
     "--diff": ("0", None),
     "--full": ("0", None),
     "--export": ("*", _SESSION_ID),

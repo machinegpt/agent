@@ -176,6 +176,15 @@ def main() -> None:
             runner.bind_session(ctx)
             print(sessions.describe(ctx), flush=True)
         else:
+            # With sessions disabled every CLI invocation advances the same three YAML IPC files. Serialize the
+            # entire transition (including the overwrite refusal) so two editor callbacks cannot consume or replace
+            # the same response concurrently. The OS lock is released even when the process is interrupted.
+            shared_lock = stack.enter_context(scope.step_lock(
+                runner.RUN_STATE_PATH.parent / ".shared-run.step.lock", timeout=0.0,
+            ))
+            if not shared_lock:
+                print(prompts.SCOPE_SHARED_RUN_BUSY, flush=True)
+                sys.exit(3)
             why = sessions.shared_refusal(runner.RUN_STATE_PATH, task_str, args.force)
             if why:
                 print(prompts.CLI_REFUSED_PREFIX + str(why), flush=True)       # before the [JINX_SESSION] line: no run was started

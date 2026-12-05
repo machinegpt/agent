@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -270,21 +271,48 @@ def _save_manifest(agent: Path, version: str, files: Dict[str, str], blocks: Dic
                                         sort_keys=True, default_flow_style=False) + "\n").encode("utf-8"))
 
 
-def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
-    """What the last install wrote: {"files": {path under .agent/: digest}, "blocks": {file of the project: digest}}.
+def _reject_duplicate_json_keys(pairs):
+    """JSON object hook used only to import the pre-YAML install manifest without data loss."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON manifest key: {key!r}")
+        result[key] = value
+    return result
 
-    "blocks" holds both kinds of file of the project: the ones JINX puts a block into (instruction files, .gitignore)
-    and the ones that are JINX's from the first line to the last (the skills).
+
+def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
+    """Load the current YAML manifest, or import the pre-YAML JSON manifest once.
+
+    ``blocks`` holds both kinds of project file: instruction files/.gitignore, where JINX owns only a marked block,
+    and complete skills written by JINX. The legacy JSON file is read-only compatibility input; the next successful
+    install writes the canonical block-style ``.installed.yaml`` manifest and never creates JSON.
     """
     out: Dict[str, Dict[str, str]] = {"files": {}, "blocks": {}}
-    try:
-        data = load_yaml_document((agent / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError, yaml.YAMLError, RecursionError):
-        return out
+    manifest = agent / MANIFEST
+    if manifest.exists():
+        try:
+            data = load_yaml_document(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError, yaml.YAMLError, RecursionError):
+            return out
+    else:
+        legacy = agent / ".installed.json"
+        if not legacy.exists():
+            return out
+        try:
+            raw = legacy.read_text(encoding="utf-8-sig")
+            if len(raw.encode("utf-8")) > 2_000_000:
+                return out
+            data = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError, RecursionError):
+            return out
     for key in out:
         part = data.get(key) if isinstance(data, dict) else None
         if isinstance(part, dict):
-            out[key] = {str(k): str(v) for k, v in part.items()}
+            out[key] = {
+                str(k): str(v) for k, v in part.items()
+                if isinstance(k, str) and isinstance(v, str) and k and v
+            }
     # The manifest is a file of the project, and a project is not always one's own. An install deletes the files
     # it lists that a release no longer has, so a path that leads out of .agent/ (``../..``, absolute, or through
     # a link such as ``.agent/link`` to a folder elsewhere) is never one that it wrote: it is dropped here, before

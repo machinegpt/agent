@@ -165,10 +165,52 @@ class Yaml:
             raise SerializationError(prompts.RUNNER_YAML_LOAD_FAILED.format(path=path, error=e)) from e
 
 
+def _yaml_fenced_blocks(text: str) -> List[str]:
+    """Return Markdown YAML (or unlabeled) fenced blocks, newest last.
+
+    The editor gateway can split one assistant message into several text blocks, and models do not always use the
+    exact three-backtick/lowercase spelling shown in the prompt. Recognize CommonMark-style backtick/tilde fences,
+    case-insensitive YAML labels and a final YAML fence whose closing delimiter was truncated at end-of-message.
+    A fence with another language label is never treated as protocol state.
+    """
+    lines = str(text or "").splitlines(keepends=True)
+    found: List[str] = []
+    index = 0
+    while index < len(lines):
+        opening = lines[index].rstrip("\r\n")
+        match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", opening)
+        if not match:
+            index += 1
+            continue
+        fence, info = match.group(1), match.group(2).strip()
+        first_info = info.split(None, 1)[0].casefold() if info else ""
+        accepts_yaml = first_info in ("", "yaml", "yml")
+        if "`" in info and fence.startswith("`"):
+            accepts_yaml = False
+        close = None
+        cursor = index + 1
+        while cursor < len(lines):
+            candidate = lines[cursor].rstrip("\r\n")
+            closing = re.match(r"^[ \t]{0,3}([`~]+)[ \t]*$", candidate)
+            if (closing and closing.group(1)[0] == fence[0]
+                    and len(closing.group(1)) >= len(fence)):
+                close = cursor
+                break
+            cursor += 1
+        end = close if close is not None else len(lines)
+        # Only an explicitly YAML-labelled final fence may be recovered without its closing delimiter. An
+        # unlabelled unterminated code sample is too ambiguous to trust as protocol state.
+        if close is None and first_info not in ("yaml", "yml"):
+            accepts_yaml = False
+        if accepts_yaml:
+            found.append("".join(lines[index + 1:end]))
+        index = (close + 1) if close is not None else len(lines)
+    return found
+
+
 def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
-    """Extracts and parses the JINX state block from markdown code fences."""
-    code_block_pattern = r"[ \t]*```(?:yaml|yml)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```"
-    code_matches = list(re.finditer(code_block_pattern, text, re.DOTALL))
+    """Extract the latest valid JINX state update from Markdown YAML fences."""
+    code_matches = _yaml_fenced_blocks(text)
 
     state_keys = {"task", "facts", "scores", "debt", "open", "exit_ready", "deadlock"}
     # Strong markers — these rarely appear in prose so any one of them is a
@@ -186,8 +228,8 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
         return bool(d.get("state") or (keys & strong_marker_keys))
 
     if code_matches:
-        for match in reversed(code_matches):
-            raw = textwrap.dedent(match.group(1)).strip()
+        for body in reversed(code_matches):
+            raw = textwrap.dedent(body).strip()
             try:
                 data = load_yaml_document(raw)
                 if isinstance(data, dict):
@@ -2841,8 +2883,10 @@ def _handle_llm_response(
 
     history.append({"role": "assistant", "content": content_blocks})
 
-    full_text = "".join(
-        block.get("text", "") for block in content_blocks if block.get("type") == "text"
+    # Distinct text blocks are distinct model output segments. Joining with a newline prevents a closing fence,
+    # YAML key or scalar from being accidentally glued to the next segment at the IPC boundary.
+    full_text = "\n".join(
+        str(block.get("text", "")) for block in content_blocks if block.get("type") == "text"
     )
 
     tool_blocks = [b for b in content_blocks if b.get("type") == "tool_use"]
@@ -2918,7 +2962,16 @@ def _handle_llm_response(
                 continue
         elif SESSION is None and name in ("file_write", "bash_exec"):
             preflight = run_state.get("preflight")
-            if not isinstance(preflight, dict) or preflight.get("round") != rnd or not preflight.get("read"):
+            has_project_read = (
+                isinstance(preflight, dict) and preflight.get("round") == rnd and preflight.get("read")
+            )
+            claim_bootstrap = False
+            if name == "bash_exec" and isinstance(params, dict):
+                from . import skill_registry
+                claim_bootstrap = skill_registry.is_skill_claim_command(
+                    str(params.get("script") or ""), "single",
+                )
+            if not has_project_read and not claim_bootstrap:
                 refused_results.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id,
                      "content": prompts.PREWRITE_INSPECTION_REQUIRED}
