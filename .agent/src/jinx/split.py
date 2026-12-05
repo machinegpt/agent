@@ -445,7 +445,8 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         for task_id, item in tasks.items():
             if item.get("status") == "running" and item.get("worker") == worker.sid:
                 assignment = _assignment(plan, task_id, item)
-                worker.beat(split_team=parent_sid, split_task=task_id,
+                worker.beat(task=assignment["description"], doing=assignment["description"],
+                            split_team=parent_sid, split_task=task_id,
                             split_files=list(assignment["files"]), split_assignment=assignment)
                 return assignment
 
@@ -485,7 +486,8 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             _save(office, path, state)
             try:
                 assignment = _assignment(plan, task["id"], item)
-                worker.beat(split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
+                worker.beat(task=assignment["description"], doing=assignment["description"],
+                            split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
                             split_assignment=assignment)
             except (OSError, mail.MailError) as exc:
                 item.update(status="pending", worker="", attempts=previous_attempts, started_at=None)

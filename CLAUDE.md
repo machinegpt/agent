@@ -21,7 +21,7 @@ Agent-to-agent messages are never relayed to the user and never written as user-
 
 ## Host handling for split requests
 
-When a file-IPC request has type: team, run or resume exactly the requested worker sessions using worker_command and resume_sessions. Drive every child request through its normal llm_generate and tool_calls cycle until that child exits; only then write the parent response, optionally with a concise summary. Queue state is authoritative, so do not mark tasks complete from host output. Requests without type: team keep the existing flow.
+When a file-IPC request has type: team, treat every requested worker as part of one swarm while preserving its private session directory and transcript. Start all ready workers in the wave concurrently with worker_command, or resume every listed session concurrently. Then interleave their normal llm_generate and tool_calls file-IPC cycles: do not wait for one worker to exit before starting or polling another. The shared room board and to: room mailbox are the coordination channel; keep decisions, evidence, blockers and handoffs visible to the whole room. Each worker may write only its assigned files and must respect live file leases. After the wave exits, process the next team request until the queue is terminal; only then write the parent response with an integrated summary and verification. Queue state is authoritative, so do not mark tasks complete from host output. Requests without type: team keep the existing flow.
 
 ## Host handling for helper handoffs
 

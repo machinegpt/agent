@@ -287,6 +287,20 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     return ctx
 
 
+def _lineage_room(office: mail.Office, lineage: Dict[str, Any]) -> Optional[str]:
+    """Return the parent's shared room for a nested run; independent runs keep their own room.
+
+    ``root`` describes ancestry, while ``room`` describes the actual collaboration group. They
+    are not always the same: a helper can join an existing room without becoming its root. The
+    direct parent's room is therefore the source of truth for every nested launch.
+    """
+    parent = str(lineage.get("parent") or "")
+    if not parent:
+        return None
+    card = office.card(parent)
+    return str(card.get("room") or lineage.get("root") or parent)
+
+
 def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str, Any]:
     """The lineage fields for the card of a new session (``parent``, ``root``, ``depth``, ``via``); {} for an independent one.
 
@@ -377,8 +391,11 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                 session_id = None
             with scope.admission(office):        # serialize card publication; admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent)
+                # A child keeps its private session directory but joins the parent's room. This
+                # makes nested workers visible to the same board and reachable via to: room.
+                room = _lineage_room(office, extra)
                 sess = office.new_session(task, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
-                                          lease_s=_lease(), who=who, extra=extra)
+                                          lease_s=_lease(), room=room, who=who, extra=extra)
             ctx = Context(office, sess)
             _hold(ctx, hold)
             _seed(ctx, office)
@@ -731,10 +748,18 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
         logger.warning("Could not build the mail digest: %s", e)
         d = None
     extra = ctx.pending_notes
-    if d is None and not extra and not ctx.briefing:
+    swarm = None
+    if round_start:
+        try:
+            swarm = team.swarm_context(ctx.office, ctx.sid)
+        except (OSError, ValueError, TypeError, mail.MailError) as e:
+            logger.warning("Could not build the shared swarm context: %s", e)
+    if d is None and not extra and not ctx.briefing and not swarm:
         return None
     ctx.pending_digest = d
     parts: List[str] = []
+    if swarm:
+        parts.append(mail.dump_yaml({"swarm": swarm}))
     if ctx.briefing:
         parts.append(mail.dump_yaml({"join": ctx.briefing}))
         ctx.briefing_pending = True

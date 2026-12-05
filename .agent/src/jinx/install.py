@@ -54,7 +54,7 @@ _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
 _LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
 _VERSION = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
-_PYTHON_MIN = (3, 10)
+_PYTHON_MIN = (3, 11)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
 # AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md; Grok Build reads both files; Kimi Code CLI reads
@@ -677,7 +677,7 @@ def _run(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str]:
 
 
 def _interpreters(cwd: Path) -> List[str]:
-    """The commands that start Python 3.10 or newer on this machine, in the order the skills prefer them."""
+    """The commands that start Python 3.11 or newer on this machine, in the order the skills prefer them."""
     probe = "import sys; sys.exit(0 if sys.version_info >= %r else 1)" % (_PYTHON_MIN,)
     return [n for n in ("python", "python3", "py") if shutil.which(n) and _run([n, "-c", probe], cwd, 30)[0] == 0]
 
@@ -722,9 +722,14 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         out.append(("FAIL", "Python %d.%d or newer" % _PYTHON_MIN, "install it, and make `python` start it"))
     else:
         out.append(("ok", f"`{usable}` runs Python {_PYTHON_MIN[0]}.{_PYTHON_MIN[1]}+", ""))
-        code, why = _run([usable, "-c", "import yaml, pydantic, filelock; assert int(pydantic.VERSION.split('.')[0]) >= 2"], root, 60)
-        out.append(("ok" if code == 0 else "FAIL", "pyyaml, pydantic 2 and filelock are importable",
-                    "" if code == 0 else f"{usable} -m pip install \"pyyaml>=6.0\" \"pydantic>=2.0.0\" \"filelock>=3.13.0\"  (the first JINX run "
+        probe = (
+            "from importlib.metadata import version; import re; "
+            "v=lambda name: tuple(int(n) for n in re.findall(r'\\d+', version(name))[:3]); "
+            "assert v('pyyaml') >= (6, 0, 4) and v('pydantic') >= (2, 14, 4) and v('filelock') >= (4, 3, 3)"
+        )
+        code, why = _run([usable, "-c", probe], root, 60)
+        out.append(("ok" if code == 0 else "FAIL", "pyyaml 6.0.4+, pydantic 2.14.4+ and filelock 4.3.3+ are importable",
+                    "" if code == 0 else f"{usable} -m pip install \"pyyaml>=6.0.4\" \"pydantic>=2.14.4\" \"filelock>=4.3.3\"  (the first JINX run "
                                          "tries this itself; where Python is externally managed, use a virtual environment)"))
         if runtime and code == 0:
             code, why = _run([usable, "-c", "import sys; sys.path.insert(0, '.agent/src'); "
@@ -815,7 +820,7 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
                         f"written to {AGENT_DIR}/{_new_name(name)})"))
         elif shutil.which(python) is None:
             out.append(("FAIL", f"/jinx in {name} runs `{python}`, which this machine does not have",
-                        f"`jinx install` writes the command that works here ({usable or 'no Python 3.10+ found'})"))
+                        f"`jinx install` writes the command that works here ({usable or 'no Python 3.11+ found'})"))
         else:
             out.append(("ok", f"/jinx is in {name}", editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell"
                                                                  else "")))

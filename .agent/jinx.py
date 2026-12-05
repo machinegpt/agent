@@ -410,26 +410,47 @@ def _record_feedback(message):
 
 
 def bootstrap_dependencies():
-    """Install the runtime's declared dependencies when the current Python lacks them."""
+    """Install or upgrade the runtime's declared dependencies to their supported minimums."""
+    if sys.version_info < (3, 11):
+        print("[JINX BOOTSTRAP ERROR] JINX requires Python 3.11 or newer (filelock 4.3.3).", file=sys.stderr)
+        sys.exit(1)
+
+    requirements = {
+        "pydantic": (2, 14, 4),
+        "pyyaml": (6, 0, 4),
+        "filelock": (4, 3, 3),
+    }
     try:
-        import pydantic
-        import yaml
-        import filelock
-    except ImportError:
-        print("[JINX BOOTSTRAP] Missing dependencies. Installing pydantic, pyyaml and filelock...", file=sys.stderr)
-        import subprocess
-        try:
-            subprocess.check_call([
-                sys.executable, "-m", "pip", "install", "pydantic>=2.0.0",
-                "pyyaml>=6.0", "filelock>=3.13.0",
-            ], stdout=subprocess.DEVNULL)
-            print("[JINX BOOTSTRAP] Dependencies installed successfully.", file=sys.stderr)
-        except Exception as e:
-            print(f"[JINX BOOTSTRAP ERROR] Automatic dependency installation failed: {e}", file=sys.stderr)
-            print('Please run: "%s" -m pip install "pydantic>=2.0.0" "pyyaml>=6.0" "filelock>=3.13.0"' % sys.executable, file=sys.stderr)
-            print("If pip says the environment is externally managed, use a virtual environment: python -m venv .venv, "
-                  "activate it, install there, and start the editor from that shell.", file=sys.stderr)
-            sys.exit(1)
+        import pydantic  # noqa: F401
+        import yaml  # noqa: F401
+        import filelock  # noqa: F401
+        from importlib.metadata import version
+        installed = {
+            name: tuple(int(part) for part in re.findall(r"\d+", version(name))[:3])
+            for name in requirements
+        }
+        outdated = [name for name, minimum in requirements.items()
+                    if installed.get(name, ()) < minimum]
+    except Exception:
+        # Missing imports or package metadata mean the environment needs a repair install.
+        outdated = list(requirements)
+
+    if not outdated:
+        return
+    print("[JINX BOOTSTRAP] Installing/upgrading dependencies: %s..." % ", ".join(outdated), file=sys.stderr)
+    import subprocess
+    try:
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "--upgrade", "pydantic>=2.14.4",
+            "pyyaml>=6.0.4", "filelock>=4.3.3",
+        ], stdout=subprocess.DEVNULL)
+        print("[JINX BOOTSTRAP] Dependencies installed successfully.", file=sys.stderr)
+    except Exception as e:
+        print(f"[JINX BOOTSTRAP ERROR] Automatic dependency installation failed: {e}", file=sys.stderr)
+        print('Please run: "%s" -m pip install --upgrade "pydantic>=2.14.4" "pyyaml>=6.0.4" "filelock>=4.3.3"' % sys.executable, file=sys.stderr)
+        print("If pip says the environment is externally managed, use a virtual environment: python -m venv .venv, "
+              "activate it, install there, and start the editor from that shell.", file=sys.stderr)
+        sys.exit(1)
 
 def _utf8_output():
     """Print as UTF-8, and never fail on a character that cannot be printed.
