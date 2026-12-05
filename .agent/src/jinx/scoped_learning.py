@@ -200,7 +200,7 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     except FileNotFoundError:
         rows = []
     except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
-        logger.error("Scoped-learning migration skipped; legacy lessons could not be read safely: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped'], exc)
         return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     migrated = 0
     project_rows: List[Dict[str, Any]] = []
@@ -224,7 +224,7 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     except (ScopedLearningError, OSError) as exc:
         # A pre-existing unreadable destination is not an empty store. Skip the
         # migration rather than replacing that file or aborting the current run.
-        logger.error("Scoped-learning migration skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped_2'], exc)
         return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows), "skipped": 0}
 
@@ -236,12 +236,12 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
         try:
             sources += ((_read(path), scope),)
         except ScopedLearningError as exc:
-            logger.error("Omitting unavailable scoped-learning source: %s", exc)
+            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_scoped_learning'], exc)
     if sid:
         try:
             sources += ((_read(_session_path(sid)), "session"),)
         except ScopedLearningError as exc:
-            logger.error("Omitting unavailable session lessons: %s", exc)
+            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_session_lessons'], exc)
     for source, scope in sources:
         for raw in source:
             entry = _entry(raw, scope)
@@ -344,7 +344,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
                 _write_index(path, entries_doc)
         return True
     except (ScopedLearningError, OSError) as exc:
-        logger.error("Scoped-learning update skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_update_skipped'], exc)
         return False
 
 
@@ -371,7 +371,7 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 if changed:
                     _write(path, rows)
     except (ScopedLearningError, OSError) as exc:
-        logger.error("Scoped-learning outcome update skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_outcome_update'], exc)
         return False
     learning.update_ledger(lambda lessons: learning.record_outcome(lessons, list(keys), bool(passed)))
     return True

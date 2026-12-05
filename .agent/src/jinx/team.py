@@ -305,7 +305,7 @@ def _emit(lines: List[str], text_lines: List[str], budget: List[Optional[int]], 
         cap = min(cap, left)
     lines.extend(text_lines[:cap])
     if cap < len(text_lines):
-        lines.append(f"... {len(text_lines) - cap} more lines")
+        lines.append(prompts.RUNTIME_NOTICES["team.more_lines"].format(count=len(text_lines) - cap))
         cut[0] = True
     if left is not None:
         budget[0] = left - cap
@@ -958,7 +958,7 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--stalled", action="store_true")
     ap.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
     ap.add_argument("--min-age", type=float, default=30.0)
-    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    ap.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
     ap.add_argument("--resume-cmds", action="store_true")
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))

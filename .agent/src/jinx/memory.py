@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import learning
+from . import learning, prompts
 try:
     from . import scoped_learning as _scoped
 except Exception:
@@ -133,14 +133,14 @@ def _compact_full(
         label = str(entry.get("topic") or entry["text"])[:48]
         if state == "signal" and (_timestamp(entry.get("expires_at")) or 0) <= stamp:
             entry["state"] = "archived"
-            delta.append("expired %s" % label)
+            delta.append(prompts.RUNTIME_NOTICES["memory.expired"].format(label=label))
             continue
         if state == "candidate" and (
             len(set(_as_list(entry.get("sources")))) >= PROMOTION_SOURCES
             or len(set(_as_list(entry.get("confirmed_by")))) >= PROMOTION_SOURCES
         ):
             entry["state"] = "core"
-            delta.append("promoted %s" % label)
+            delta.append(prompts.RUNTIME_NOTICES["memory.promoted"].format(label=label))
             continue
         if state == "candidate" and not _as_list(entry.get("sources")) and not _as_list(entry.get("confirmed_by")):
             try:
@@ -149,19 +149,19 @@ def _compact_full(
                 uses = 0
             if uses >= 5 and _score(entry) >= 3:
                 entry["state"] = "core"
-                delta.append("seeded %s" % label)
+                delta.append(prompts.RUNTIME_NOTICES["memory.seeded"].format(label=label))
                 continue
         if state in ("core", "candidate") and int(entry.get("failed", 0) or 0) > int(entry.get("confirmed", 0) or 0):
             last = _timestamp(entry.get("last_seen")) or stamp
             if stamp - last >= ARCHIVE_AFTER_S:
                 entry["state"] = "archived"
-                delta.append("demoted %s" % label)
+                delta.append(prompts.RUNTIME_NOTICES["memory.demoted"].format(label=label))
         if state != "archived" and entry.get("supersedes"):
             for old in _as_list(entry.get("supersedes")):
                 target = index.get(_normalize(old))
                 if target and target is not entry and _state(target.get("state")) != "archived":
                     target["state"] = "archived"
-                    delta.append("superseded %s" % str(old)[:48])
+                    delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
 
     live = [x for x in unique if _state(x.get("state")) != "archived"]
     archived = [x for x in unique if _state(x.get("state")) == "archived"]
@@ -172,7 +172,7 @@ def _compact_full(
         for entry in dropped:
             entry["state"] = "archived"
         ranked = ranked[:cap]
-        delta.append("archived %d low-ranked" % len(dropped))
+        delta.append(prompts.RUNTIME_NOTICES["memory.archived"].format(count=len(dropped)))
     full = ranked + archived
     for entry in full:
         text = learning.normalize_lesson_text(entry.get("evidence"))

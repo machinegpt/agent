@@ -30,34 +30,30 @@ def main() -> None:
     )
 
     parser = argparse.ArgumentParser(
-        description="JINX Sovereign Agent CLI (Firmware Mode)",
+        description=prompts.CLI_TEXT['cli.jinx_sovereign_agent_cli'],
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument(
         "task",
         nargs="*",
-        help="The specific task description or objective for the agent to resolve."
+        help=prompts.CLI_TEXT['cli.specific_task_description_or']
     )
     parser.add_argument(
         "--min",
         type=int,
         default=None,
-        help="Override the minimum loop iteration rounds (loop.min) specified in JINX.yaml."
+        help=prompts.CLI_TEXT['cli.override_minimum_loop_iteration']
     )
     parser.add_argument(
         "--session",
         default=None,
-        help="Session to resume (several JINX sessions can run in one project at the same time). "
-             "Every call prints its id on the [JINX_SESSION] line; JINX_SESSION in the environment "
-             "does the same. With a task, names the new session. Not needed while JINX recognises "
-             "the calling editor (the [JINX_SESSION] line says when)."
+        help=prompts.CLI_TEXT['cli.session_resume_several_jinx']
     )
     parser.add_argument(
         "--join",
         default=None,
         metavar="SESSION",
-        help="Start a new session as a helper of another one: it joins that session's team (mail to 'room' "
-             "reaches both) and is briefed once about what the other has done. The task is optional."
+        help=prompts.CLI_TEXT['cli.start_new_session_as']
     )
     parser.add_argument(
         "--peek",
@@ -65,65 +61,59 @@ def main() -> None:
         const="*",
         default=None,
         metavar="SESSION",
-        help="Look at the other sessions without joining: with no id, a compact roster; add --all for every "
-             "working, silent and finished session; with an id, see its task and changes. Changes nothing."
+        help=prompts.CLI_TEXT['cli.look_at_other_sessions']
     )
     parser.add_argument(
         "--parent",
         default=None,
         metavar="SESSION",
-        help="Start a new session as a run inside another one: this call is made from a tool call of SESSION. JINX "
-             "finds that out by itself when it can (JINX_PARENT in the environment does the same); this says it "
-             "when it cannot. Nesting and child count have no runtime ceiling by default; a child is closed with its parent."
+        help=prompts.CLI_TEXT['cli.start_new_session_as_2']
     )
     parser.add_argument("--split-worker", action="store_true",
-                        help="Claim the next ready task from the --parent session's validated split plan.")
+                        help=prompts.CLI_TEXT['cli.claim_next_ready_task'])
     parser.add_argument(
         "--close",
         nargs="*",
         default=None,
         metavar="SESSION",
-        help="Close the named sessions, and the runs inside them, without running anything (with JINX_SESSIONS=0 "
-             "and no id: the one shared run). A session that is still alive needs --force."
+        help=prompts.CLI_TEXT['cli.close_named_sessions_runs']
     )
     parser.add_argument("--force", action="store_true",
-                        help="With --close: close a session that is still alive. With JINX_SESSIONS=0 and a task: "
-                             "replace the run that is waiting for its tool batch.")
+                        help=prompts.CLI_TEXT['cli.close_close_session_still'])
     parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
-    parser.add_argument("--diff", action="store_true", help="With --peek <id>: also show the changes themselves.")
+    parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_also_show'])
     parser.add_argument("--full", action="store_true",
-                        help="With --peek <id>: no line limits (the output is still cut at 400,000 characters).")
+                        help=prompts.CLI_TEXT['cli.peek_id_no_line'])
     parser.add_argument(
         "--export",
         nargs="*",
         default=None,
         metavar="SESSION",
-        help="Collect the rounds of the named sessions (all of them with none named) into one .mbox that "
-             "`git am` applies, one commit per round, and a .yaml that records them. Changes nothing in the project."
+        help=prompts.CLI_TEXT['cli.collect_rounds_named_sessions']
     )
-    parser.add_argument("--out", default=None, help="With --export: the folder to write to (default: .agent/export).")
+    parser.add_argument("--out", default=None, help=prompts.CLI_TEXT['cli.export_folder_write_default'])
     parser.add_argument("--wait", "--await-reply", dest="await_reply", action="store_true",
-                        help="Wait for mail/reply without hand-written polling scripts. Flushes outbox; default timeout 0 = wait forever.")
+                        help=prompts.CLI_TEXT['cli.wait_mail_reply_without'])
     parser.add_argument("--for", dest="await_for", default=None, metavar="MSGID",
-                        help="With --wait: message id to wait for; otherwise any matching awaited mail.")
+                        help=prompts.CLI_TEXT['cli.wait_message_id_wait'])
     parser.add_argument("--timeout", type=float, default=float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0")),
-                        help="With --wait: seconds to wait; 0 means forever (default: JINX_AWAIT_TIMEOUT_S or 0).")
+                        help=prompts.CLI_TEXT['cli.wait_seconds_wait_0'])
     parser.add_argument("--poll", type=float, default=float(os.getenv("JINX_AWAIT_POLL_S", "2")),
-                        help="With --wait: seconds between mailbox checks (clamped to 0.2..30).")
+                        help=prompts.CLI_TEXT['cli.wait_seconds_between_mailbox'])
     parser.add_argument("--from", dest="await_from", default=None, metavar="SID",
-                        help="With --wait: only match mail from this session.")
+                        help=prompts.CLI_TEXT['cli.wait_only_match_mail'])
     parser.add_argument("--kind", choices=("any", "tell", "ask", "reply"), default="any",
-                        help="With --wait: only match this mail kind.")
+                        help=prompts.CLI_TEXT['cli.wait_only_match_mail_2'])
     parser.add_argument("--interval", type=float, default=None,
-                        help="Alias of --poll.")
+                        help=prompts.CLI_TEXT['cli.alias_poll'])
     parser.add_argument("--ack", action="store_true",
-                        help="With --wait: consume the matched mail and clear the await entry.")
+                        help=prompts.CLI_TEXT['cli.wait_consume_matched_mail'])
     parser.add_argument("--no-ack", dest="ack", action="store_false",
-                        help="Keep matched mail unread (the default).")
+                        help=prompts.CLI_TEXT['cli.keep_matched_mail_unread'])
     parser.add_argument("--remind", action="store_true",
-                        help="With --wait: send bounded reminders to live targets (TTL/max env-controlled).")
+                        help=prompts.CLI_TEXT['cli.wait_send_bounded_reminders'])
     parser.add_argument("--close-finished", action="store_true",
-                        help="With --wait: on timeout, close awaits whose targets are finished; records terminal no-reply, not approval.")
+                        help=prompts.CLI_TEXT['cli.wait_timeout_close_awaits'])
 
     args = parser.parse_args()
 
@@ -171,7 +161,7 @@ def main() -> None:
                 print(prompts.CLI_CLOSED_PREFIX + str(e), flush=True)
                 sys.exit(1)
             except sessions.SessionError as e:
-                logger.error("%s", e)
+                logger.error(prompts.LOG_MESSAGES['cli.s'], e)
                 sys.exit(1)
             runner.bind_session(ctx)
             print(sessions.describe(ctx), flush=True)
@@ -207,10 +197,10 @@ def main() -> None:
         try:
             runner.run(task_str if task_str else None, args.min)
         except KeyboardInterrupt:
-            logger.warning("\n[JINX] Session execution interrupted by user.")
+            logger.warning(prompts.LOG_MESSAGES['cli.jinx_session_execution_interrupted'])
             sys.exit(1)
         except Exception as e:
-            logger.critical("Unexpected runtime exception encountered: %s", e, exc_info=True)
+            logger.critical(prompts.LOG_MESSAGES['cli.unexpected_runtime_exception_encountered'], e, exc_info=True)
             sys.exit(1)
 
 

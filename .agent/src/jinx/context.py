@@ -365,7 +365,7 @@ def compact_request_messages(
 
     if output_size > limit:
         logger.debug(
-            "Context budget is a soft limit: protected round/state and active exchange need %d chars (budget %d)",
+            prompts.LOG_MESSAGES['context.context_budget_soft_limit'],
             output_size, limit,
         )
     return CompactionResult(kept, dropped, initial_size, output_size, shortened)

@@ -147,7 +147,7 @@ class Yaml:
                 f.write(clean_yaml)
             replace_file(temp_path, path)
         except Exception as e:
-            logger.error("Atomic write failed on %s: %s", path, e, exc_info=True)
+            logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
             try:
                 if temp_path is not None and temp_path.exists():
                     temp_path.unlink(missing_ok=True)
@@ -244,7 +244,7 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
                 # an earlier fence that holds the real state must not be lost to a later one that does not parse.
                 continue
 
-    logger.debug("No valid state block found in response.")
+    logger.debug(prompts.LOG_MESSAGES['runner.no_valid_state_block'])
     return None
 
 
@@ -259,7 +259,7 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
     params = block.get("input") if ("input" in block) else {}
 
     if not isinstance(tool_use_id, str) or not isinstance(name, str):
-        logger.error("Malformed tool_use block: id=%r name=%r", tool_use_id, name)
+        logger.error(prompts.LOG_MESSAGES['runner.malformed_tool_use_block'], tool_use_id, name)
         return None, None, None, {
             "type": "tool_result", "tool_use_id": tool_use_id or "",
             "content": prompts.MALFORMED_TOOL_BLOCK_MSG
@@ -269,7 +269,7 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
         params = {}
 
     if not isinstance(params, dict):
-        logger.error("Malformed tool_use block input: %r", params)
+        logger.error(prompts.LOG_MESSAGES['runner.malformed_tool_use_block_2'], params)
         return None, None, None, {
             "type": "tool_result", "tool_use_id": tool_use_id,
             "content": prompts.INVALID_TOOL_BLOCK_INPUT_MSG
@@ -591,7 +591,7 @@ def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> str:
     ledger["dead_streak"] = 0
     ledger["round_calls"] = 0
     ledger["round_novel"] = 0
-    logger.warning("JINX entering recovery stage %d at round %d", stage, rnd)
+    logger.warning(prompts.LOG_MESSAGES['runner.jinx_entering_recovery_stage'], stage, rnd)
     return (
         prompts.NO_PROGRESS_RECOVERY % {
             "rnd": rnd, "streak": streak, "attempt": recoveries,
@@ -806,7 +806,7 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # ledger uses, so two writers cannot drop each other's entry.
         with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
             if not held:
-                logger.warning("Skipping shared JINX gate update because its process lock is unavailable")
+                logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate'])
             else:
                 try:
                     old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
@@ -820,7 +820,7 @@ def _write_jinx_gate(waiting_state: str) -> None:
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             Yaml.safe_atomic_write(marker_path, marker)
     except Exception as e:
-        logger.warning("Could not write JINX gate state: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['runner.not_write_jinx_gate'], e)
 
 
 def _clear_jinx_gate() -> None:
@@ -844,7 +844,7 @@ def _clear_jinx_gate() -> None:
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
             with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
                 if not held:
-                    logger.warning("Skipping shared JINX gate cleanup because its process lock is unavailable")
+                    logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate_2'])
                     return
                 data = Yaml.load_from_file(JINX_GATE_PATH)
                 active = data.get("active") if isinstance(data, dict) else None
@@ -906,7 +906,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
     """The handler of the signals that end a run: removes the IPC files if this process created them (and
     ``JINX_KEEP_IPC_ON_SIGNAL`` is not set), then ends the process."""
     try:
-        logger.info("Signal %s received: cleaning up IPC files.", signum)
+        logger.info(prompts.LOG_MESSAGES['runner.signal_s_received_cleaning'], signum)
     except Exception:
         pass
     # Escape hatch: keep the IPC files so a run interrupted mid-round can be
@@ -917,8 +917,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
     if keep:
         try:
             logger.warning(
-                "JINX_KEEP_IPC_ON_SIGNAL set: preserving IPC files (request/run-state) "
-                "for inspection."
+                prompts.LOG_MESSAGES['runner.jinx_keep_ipc_signal']
             )
         except Exception:
             pass
@@ -935,8 +934,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
             # record of the current round.
             try:
                 logger.warning(
-                    "Signal %s received in a process that does not own the JINX "
-                    "IPC files; leaving %s intact.", signum, AGENT_DIR,
+                    prompts.LOG_MESSAGES['runner.signal_s_received_process'], signum, AGENT_DIR,
                 )
             except Exception:
                 pass
@@ -1783,7 +1781,7 @@ def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
     try:
         rendered = knowledge.render_for_run(task)
     except Exception as e:  # never let the store break a round
-        logger.error("Knowledge injection failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.knowledge_injection_s'], e, exc_info=True)
         return ""
     run_state["applied_knowledge"] = list(rendered.get("applied") or [])
     run_state["knowledge_omitted"] = int(rendered.get("omitted") or 0)
@@ -1811,7 +1809,7 @@ def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
     try:
         rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
-        logger.error("Lesson injection failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.lesson_injection_s'], e, exc_info=True)
         return knowledge_text, []
     run_state["applied_lessons"] = rendered.get("applied", [])
     run_state["memory_omitted"] = rendered.get("omitted", 0)
@@ -1830,7 +1828,7 @@ def _close_lesson_bookkeeping(
     try:
         memory.record_outcome_for_run(applied, bool(passed))
     except Exception as e:
-        logger.error("Lesson bookkeeping failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.lesson_bookkeeping_s'], e, exc_info=True)
     finally:
         run_state.pop("applied_lessons", None)
 
@@ -1845,9 +1843,9 @@ def _rollback_and_report(reason: str) -> str:
     try:
         restored = selfpatch.restore_baseline()
     except Exception as e:
-        logger.error("Self-patch rollback failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.self_patch_rollback_s'], e, exc_info=True)
         return prompts.SELF_PATCH_ROLLBACK_FAILED % (reason, type(e).__name__, e)
-    logger.warning("Self-patch protection gate reverted %d file(s)", len(restored))
+    logger.warning(prompts.LOG_MESSAGES['runner.self_patch_protection_gate'], len(restored))
     return prompts.SELF_PATCH_REFUSED % (reason, ", ".join(restored) or "none")
 
 
@@ -1872,7 +1870,7 @@ def _enforce_self_patch_gate(run_state: Dict[str, Any]) -> Optional[str]:
     with selfpatch.gate_lock() as held:
         if not held:
             logger.warning(
-                "Another process is running the self-patch gate; this check waits for the next round."
+                prompts.LOG_MESSAGES['runner.another_process_running_self']
             )
             return None
         return _verify_or_revert()
@@ -1883,7 +1881,7 @@ def _verify_or_revert() -> Optional[str]:
     try:
         changed = selfpatch.baseline_changed()
     except Exception as e:
-        logger.error("Self-patch diff failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.self_patch_diff_s'], e, exc_info=True)
         return None
     if not changed:
         # Keep the baseline: it is the reference for the whole run, not a
@@ -1930,7 +1928,7 @@ def _verify_or_revert() -> Optional[str]:
         # that the brake survived, and "no evidence of a violation" is not the
         # same as "no violation": continuing would let `capture_baseline` adopt
         # whatever is on disk as the new trusted reference.
-        logger.error("Self-patch protection check failed: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.self_patch_protection_check'], e, exc_info=True)
         return _rollback_and_report(
             prompts.PROTECTION_CHECK_FAILURE % (type(e).__name__, e)
         )
@@ -1940,7 +1938,7 @@ def _verify_or_revert() -> Optional[str]:
     # tree which cannot be loaded from becoming the next trusted baseline.
     result = selfpatch.verify()
     if result["ok"]:
-        logger.info("Self-patch check passed (%s): %s", result["summary"], ", ".join(changed))
+        logger.info(prompts.LOG_MESSAGES['runner.self_patch_check_passed'], result["summary"], ", ".join(changed))
         # Adopt the structurally valid edit as the new reference so the same
         # diff is not re-checked on every later round.
         selfpatch.capture_baseline()
@@ -2009,7 +2007,7 @@ def _render_check_failures(checks: List[Dict[str, Any]]) -> str:
                 prompts.CHECK_FAILURE_LINE % (name, tail or "(no output captured)")
             )
         if tail.strip():
-            lines.append("[%s] raw tail (untruncated evidence):" % name)
+            lines.append(prompts.RUNTIME_NOTICES["runner.raw_tail_header"].format(name=name))
             if digest:
                 lines.append(_elide_tail(tail))
             else:
@@ -2166,7 +2164,7 @@ def _revalidate_retry_skill_calls(
         if reason:
             refusals.append({
                 "type": "tool_result", "tool_use_id": call.get("id"),
-                "content": "Retry refused after re-checking current skill readiness: " + reason,
+                "content": prompts.RUNTIME_NOTICES["runner.retry_refused"].format(reason=reason),
             })
         else:
             allowed.append(call)
@@ -2596,7 +2594,7 @@ def _request_messages(
     dropped.extend(compacted.dropped)
     if compacted.saved_chars:
         logger.debug(
-            "JINX context compacted %d -> %d chars (budget %d, dropped %d messages, shortened %d blocks)",
+            prompts.LOG_MESSAGES['runner.jinx_context_compacted_d'],
             compacted.input_chars, compacted.output_chars, runtime_context.budget_chars(),
             len(compacted.dropped), compacted.shortened_blocks,
         )
@@ -2954,7 +2952,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
     if not is_resuming:
         if not task:
-            logger.error("Cannot start new session without a task description.")
+            logger.error(prompts.LOG_MESSAGES['runner.cannot_start_new_session'])
             sys.exit(1)
 
         jinx = read_jinx()
@@ -3000,7 +2998,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 min_override=min_override, rounds=ledger,
             )
         except (IPCError, OSError, JinxError) as e:
-            logger.error("Failed to write initial LLM request: %s", e, exc_info=True)
+            logger.error(prompts.LOG_MESSAGES['runner.write_initial_llm_request'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -3013,14 +3011,14 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         if not isinstance(run_state, dict):
             raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
     except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
-        logger.error("Failed to load run state: %s", e)
+        logger.error(prompts.LOG_MESSAGES['runner.load_run_state_s'], e)
         clean_up_ipc_files()
         sys.exit(1)
 
     required_keys = ("rnd", "tool_depth", "history", "waiting_for", "min_rounds")
     missing = [k for k in required_keys if k not in run_state]
     if missing:
-        logger.error("Run state is incomplete. Missing keys: %s", ", ".join(missing))
+        logger.error(prompts.LOG_MESSAGES['runner.run_state_incomplete_missing'], ", ".join(missing))
         clean_up_ipc_files()
         sys.exit(1)
     rnd = run_state["rnd"]
@@ -3034,8 +3032,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     if not RESPONSE_PATH.exists():
         if _is_run_state_stale(run_state):
             logger.warning(
-                "JINX_HOST_DRIVE_REQUIRED: request type=%s timed out after %ss; reissuing in "
-                "background-safe retry mode. The editor must drive the request; resume with: %s",
+                prompts.LOG_MESSAGES['runner.jinx_host_drive_required_2'],
                 waiting_for, BACKGROUND_WAIT_TIMEOUT, _host_resume_command(),
             )
             if waiting_for == "tool_calls":
@@ -3053,8 +3050,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                               force_team=(waiting_for == "team"))
             return
         logger.error(
-            "JINX_HOST_DRIVE_REQUIRED: request type=%s has no response at %s; "
-            "the editor host must answer it, then resume with: %s",
+            prompts.LOG_MESSAGES['runner.jinx_host_drive_required'],
             waiting_for, RESPONSE_PATH, _host_resume_command(),
         )
         sys.exit(1)
@@ -3063,7 +3059,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         with open(RESPONSE_PATH, "r", encoding="utf-8") as f:
             response_data = load_yaml_document(f) or {}
     except (yaml.YAMLError, OSError, ValueError) as e:       # not UTF-8 (a file that Windows PowerShell wrote): UnicodeDecodeError
-        logger.error("Failed to read response YAML: %s", e)
+        logger.error(prompts.LOG_MESSAGES['runner.read_response_yaml_s'], e)
         sys.exit(1)
 
     RESPONSE_PATH.unlink(missing_ok=True)
@@ -3073,30 +3069,30 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             try:
                 _handle_llm_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error("IPC failure while handling LLM response: %s", e, exc_info=True)
+                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_llm_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         elif waiting_for == "tool_calls":
             try:
                 _handle_tool_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error("IPC failure while handling tool response: %s", e, exc_info=True)
+                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_tool_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         elif waiting_for == "team":
             try:
                 _handle_team_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error("IPC failure while handling team response: %s", e, exc_info=True)
+                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_team_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         else:
-            logger.error("Unexpected waiting_for state: '%s'", waiting_for)
+            logger.error(prompts.LOG_MESSAGES['runner.unexpected_waiting_state_s'], waiting_for)
             clean_up_ipc_files()
             sys.exit(1)
     except OSError as e:
         # Handle persistence failures (e.g. write_jinx -> StateManager.persist_state)
-        logger.error("File-IPC persistence error while handling response: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.file_ipc_persistence_error'], e, exc_info=True)
         # Ensure temporary IPC artifacts are removed so a stale RUN_STATE_PATH
         # cannot block future runs when the response file has already been removed.
         clean_up_ipc_files()
@@ -3172,7 +3168,7 @@ def _handle_llm_response(
                     str(params.get("path") or ""), str(params.get("content") or "")
                 )
                 if reason:
-                    logger.warning("Refused protected self-patch: %s", params.get("path"))
+                    logger.warning(prompts.LOG_MESSAGES['runner.refused_protected_self_patch'], params.get("path"))
                     refused_results.append(
                         {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
                     )
@@ -3198,7 +3194,7 @@ def _handle_llm_response(
                 else sessions.screen_call(SESSION, name, params)
             )
             if reason:
-                logger.info("Refused by the session guard: %s %s", name, params.get("path"))
+                logger.info(prompts.LOG_MESSAGES['runner.refused_session_guard_s'], name, params.get("path"))
                 refused_results.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
                 )
@@ -3227,7 +3223,7 @@ def _handle_llm_response(
             repeat_ledger, {"name": name, "params": params}
         )
         if repeat_reason:
-            logger.warning("Temporarily paused repeated inert tool call: %s", name)
+            logger.warning(prompts.LOG_MESSAGES['runner.temporarily_paused_repeated_inert'], name)
             refused_results.append(
                 {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
             )
@@ -3259,7 +3255,7 @@ def _handle_llm_response(
                     _write_llm_request_no_tools(history, rnd, run_state)
                 except (IPCError, OSError, JinxError) as e:
                     logger.error(
-                        "IPC failure after refusing or blocking tool calls: %s", e, exc_info=True
+                        prompts.LOG_MESSAGES['runner.ipc_after_refusing_or'], e, exc_info=True
                     )
                     clean_up_ipc_files()
                     sys.exit(1)
@@ -3270,7 +3266,7 @@ def _handle_llm_response(
                     rounds=_ledger_of(run_state),
                 )
             except (IPCError, OSError, JinxError) as e:
-                logger.error("IPC failure after refusing or blocking tool calls: %s", e, exc_info=True)
+                logger.error(prompts.LOG_MESSAGES['runner.ipc_after_refusing_or'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
             return
@@ -3282,7 +3278,7 @@ def _handle_llm_response(
         try:
             _write_tool_request(valid_calls, history, rnd, tool_depth + 1, min_rounds, run_state)
         except (IPCError, OSError, JinxError) as e:
-            logger.error("IPC failure while writing tool_calls request: %s", e, exc_info=True)
+            logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_tool_calls'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -3324,7 +3320,7 @@ def _handle_llm_response(
                 try:
                     memory.add_lessons_for_run(incoming)
                 except Exception as e:
-                    logger.error("Could not persist lessons: %s", e, exc_info=True)
+                    logger.error(prompts.LOG_MESSAGES['runner.not_persist_lessons_s'], e, exc_info=True)
             _close_lesson_bookkeeping(
                 run_state, bool(jinx["state"].get("scores", [{}])[-1].get("all_pass")
                                 if jinx["state"].get("scores") else False)
@@ -3354,8 +3350,7 @@ def _handle_llm_response(
                 force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
         else:
             logger.warning(
-                "State block rejected; ignoring exit_ready/deadlock flags from the "
-                "rejected response and continuing to the next round."
+                prompts.LOG_MESSAGES['runner.state_block_rejected_ignoring']
             )
 
     if round_ledger.get("confirmation_pending_round"):
@@ -3379,12 +3374,12 @@ def _handle_llm_response(
     terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
     if terminal_reached:
         print(terminal_notice or prompts.HARD_CAP_REACHED % {"rnd": rnd}, flush=True)
-        logger.error("Final run limit (%d rounds) exhausted with unfinished work.", rnd)
+        logger.error(prompts.LOG_MESSAGES['runner.final_run_limit_d'], rnd)
         _finish_run("hard_cap")
         sys.exit(2)
     if terminal_notice:
         diagnostics.append(terminal_notice)
-        logger.warning("JINX round checkpoint now %d (terminal cap %d)",
+        logger.warning(prompts.LOG_MESSAGES['runner.jinx_round_checkpoint_now'],
                        round_ledger.get("hard_cap", HARD_CAP), round_ledger.get("terminal_cap", FINAL_HARD_CAP))
     rnd += 1
 
@@ -3426,7 +3421,7 @@ def _handle_llm_response(
             rounds=round_ledger, force_team=force_recovery_handoff,
         )
     except (IPCError, OSError, JinxError) as e:
-        logger.error("IPC failure while writing next LLM request: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_next_llm'], e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
 
@@ -3551,14 +3546,14 @@ def _handle_tool_response(
         tool_results.append({"type": "text", "text": prompts.note_repeated_call(repeats)})
 
     if tool_depth >= TOOL_DEPTH_CAP:
-        logger.warning("Tool depth limit reached. Forcing state recovery.")
+        logger.warning(prompts.LOG_MESSAGES['runner.tool_depth_limit_reached'])
         tool_results.append({"type": "text", "text": TOOL_DEPTH_CRITICAL_MSG})
         history.append({"role": "user", "content": tool_results})
         run_state["rounds"] = round_ledger
         try:
             _write_llm_request_no_tools(history, rnd, run_state)
         except (IPCError, OSError, JinxError) as e:
-            logger.error("IPC failure while writing final summary request: %s", e, exc_info=True)
+            logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_final_summary'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -3587,14 +3582,14 @@ def _handle_tool_response(
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except JinxError:
-            logger.warning("Failed to persist tool result cache to run state.")
+            logger.warning(prompts.LOG_MESSAGES['runner.persist_tool_result_cache'])
     except Exception:
-        logger.debug("Unable to update tool result cache in run_state.", exc_info=True)
+        logger.debug(prompts.LOG_MESSAGES['runner.unable_update_tool_result'], exc_info=True)
 
     try:
         write_llm_request(history, rnd, tool_depth, min_rounds, rounds=round_ledger)
     except (IPCError, OSError, JinxError) as e:
-        logger.error("IPC failure while writing LLM request after tool response: %s", e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_llm_request'], e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
 

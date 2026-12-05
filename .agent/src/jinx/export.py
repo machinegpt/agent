@@ -122,23 +122,24 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
             if "mbox" not in kinds:
                 # Nothing to export, but the work is not to vanish unnoticed from the series.
                 if "patch" in kinds:
-                    why = "a round file of an older JINX (.patch): it is not part of the export"
+                    why = prompts.RUNTIME_NOTICES["export.legacy_patch"]
                 elif record.get("failed"):
-                    why = f"it changed files but could not be recorded: {record['failed']}"
+                    why = prompts.RUNTIME_NOTICES["export.unrecorded"].format(error=record["failed"])
                 else:
-                    why = "its .mbox is missing"
+                    why = prompts.RUNTIME_NOTICES["export.missing_mbox"]
                 skipped.append({"session": sid, "round": n, "why": why})
                 continue
             try:
                 data = p.read_bytes()
                 closed = float(record.get("closed") or p.stat().st_mtime)
             except (OSError, TypeError, ValueError) as e:
-                skipped.append({"session": sid, "round": n, "why": f"cannot be read: {e}"})
+                skipped.append({"session": sid, "round": n,
+                                "why": prompts.RUNTIME_NOTICES["export.read_failed"].format(error=e)})
                 continue
             want = record.get("sha256")
             if want and want != mail.checksum(data):
-                skipped.append({"session": sid, "round": n, "why": "the .mbox no longer matches the checksum in "
-                                                                    "its .yaml: it was changed after the round wrote it"})
+                skipped.append({"session": sid, "round": n,
+                                "why": prompts.RUNTIME_NOTICES["export.checksum_mismatch"]})
                 continue
             found.append(Found(sid, n, closed, data, record, bool(want)))
     found.sort(key=lambda f: (f.closed, f.sid, f.n))
@@ -170,7 +171,7 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
         r = subprocess.run(["git", "-C", str(repo), "read-tree", "HEAD" if has_head else "--empty"],
                            capture_output=True, env=env)
         if r.returncode != 0:
-            raise mail.MailError("git read-tree failed: " + r.stderr.decode(errors="replace").strip()[:MAX_DETAIL])
+            raise mail.MailError(prompts.ERROR_MESSAGES['export.git_read_tree_failed'].format(error=r.stderr.decode(errors='replace').strip()[:MAX_DETAIL]))
 
         def tree() -> str:
             """The tree that the private index holds now ('' where git cannot write it)."""

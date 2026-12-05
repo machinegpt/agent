@@ -27,7 +27,7 @@ class StrictSafeLoader(yaml.SafeLoader):
                 continue  # SafeLoader will raise its normal unhashable-key error.
             if duplicate:
                 raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark,
+                    None, None, prompts.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key), key_node.start_mark,
                 )
             seen.add(key)
         return super().construct_mapping(node, deep=deep)

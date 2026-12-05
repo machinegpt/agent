@@ -130,7 +130,7 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
             f.write(clean_yaml)
         replace_file(temp_path, path)
     except Exception as e:
-        logger.error("Atomic write failed on %s: %s", path, e, exc_info=True)
+        logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
         try:
             temp_path.unlink(missing_ok=True)
         except OSError:
@@ -231,7 +231,7 @@ class StateManager:
                 data = load_yaml_document(f, allow_flow=True)
                 return data if isinstance(data, dict) else {}
         except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
-            logger.error("Failed to read JINX.yaml at %s: %s", jinx_path, e)
+            logger.error(prompts.LOG_MESSAGES['state.read_jinx_yaml_at'], jinx_path, e)
             return {}
 
     @classmethod
@@ -390,7 +390,7 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
         seen.add(norm)
         out.append(text)
     if cap and len(out) > cap:
-        logger.debug("text list cap %d dropped %d oldest entries", cap, len(out) - cap)
+        logger.debug(prompts.LOG_MESSAGES['state.text_list_cap_d'], cap, len(out) - cap)
         out = out[-cap:]
     return out
 
@@ -566,7 +566,7 @@ def merge_state(
         validated_block = StateBlock.model_validate(update)
         validated_dict = validated_block.model_dump(exclude_none=True)
     except Exception as e:
-        logger.error("State validation failed: %s. Rejecting update.", e)
+        logger.error(prompts.LOG_MESSAGES['state.state_validation_s_rejecting'], e)
         if diagnostics is not None:
             diagnostics.append(
                 prompts.STATE_BLOCK_REJECTED

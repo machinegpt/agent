@@ -266,7 +266,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     ap.add_argument("--no-ack", dest="ack", action="store_false")
     ap.add_argument("--remind", action="store_true")
     ap.add_argument("--close-finished", dest="close_finished", action="store_true")
-    ap.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    ap.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
     ap.set_defaults(ack=False)
     args, _ = ap.parse_known_args(list(argv))
     if not args.wait_mode:

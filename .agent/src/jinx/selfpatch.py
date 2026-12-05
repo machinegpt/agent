@@ -328,7 +328,7 @@ def snapshot() -> Dict[str, str]:
             # different subpackages cannot collide on restore.
             snap[name] = path.read_text(encoding="utf-8")
         except (OSError, ValueError, UnicodeDecodeError) as e:
-            logger.warning("Could not snapshot %s: %s", path, e)
+            logger.warning(prompts.LOG_MESSAGES['selfpatch.not_snapshot_s_s'], path, e)
     return snap
 
 
@@ -360,7 +360,7 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
                 target.write_text(text, encoding="utf-8")
                 restored.append(name)
             except OSError as e:
-                logger.error("Could not restore %s: %s", name, e)
+                logger.error(prompts.LOG_MESSAGES['selfpatch.not_restore_s_s'], name, e)
     for name in current:
         if name in snap or (only is not None and not name.startswith(only)):
             continue
@@ -368,9 +368,9 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
             _target_for(name).unlink(missing_ok=True)
             restored.append("%s (deleted)" % name)
         except OSError as e:
-            logger.error("Could not remove new file %s: %s", name, e)
+            logger.error(prompts.LOG_MESSAGES['selfpatch.not_remove_new_file'], name, e)
     if restored:
-        logger.warning("Self-patch gate reverted: %s", ", ".join(restored))
+        logger.warning(prompts.LOG_MESSAGES['selfpatch.self_patch_gate_reverted'], ", ".join(restored))
     return restored
 
 
@@ -397,7 +397,7 @@ def _warn_no_lock(path: Path, why: str) -> None:
     key = str(path)
     if key not in _NO_LOCK_WARNED:
         _NO_LOCK_WARNED.add(key)
-        logger.warning("%s: %s", key, why)
+        logger.warning(prompts.LOG_MESSAGES['selfpatch.s_s'], key, why)
 
 
 @contextlib.contextmanager
@@ -458,7 +458,7 @@ def capture_baseline() -> bool:
             target.write_text(text, encoding="utf-8")
         return True
     except OSError as e:
-        logger.error("Could not capture self-patch baseline: %s", e)
+        logger.error(prompts.LOG_MESSAGES['selfpatch.not_capture_self_patch'], e)
         return False
 
 

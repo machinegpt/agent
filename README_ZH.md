@@ -33,12 +33,12 @@ jinx install                                             # 2. 在你的项目文
 | :--- | :--- |
 | `.agent/` | 运行时（`jinx.py` 和 `src/jinx/`）以及 JINX 许可协议文本（`LICENSE.md` 及其译本）；JINX 的运行状态、轮次文件与教训会在工作过程中出现在这里 |
 | `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` | JINX 规则，每个编辑器一个指令文件（Claude Code 读取 `CLAUDE.md`，Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取 `AGENTS.md`，Gemini CLI 读取 `GEMINI.md`），位于 `<!-- JINX:BEGIN … -->` 与 `<!-- JINX:END -->` 之间；它们周围的文字仍归你所有 |
-| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）以及 JINX 附带的所有其他技能 — `find-skills/` 和 `skill-creator/` — 两个文件夹中都有。Claude Code 读取第一个文件夹；Gemini CLI、Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取第二个 |
+| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）以及 JINX 附带的其他技能 — `find-skills/`、`skill-creator/` 和受信任的引导技能 `skill-preparer/` — 两个文件夹中都有。Claude Code 读取第一个文件夹；Gemini CLI、Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取第二个 |
 | `.gitignore` | 让运行状态不进入 git 的几行，位于 `# >>> JINX >>>` 与 `# <<< JINX <<<` 之间 |
 
 **`/jinx` 是什么。** 它是编辑器自己的命令，由编辑器调用，而不是由你调用。它按原样接收你的消息，并返回 JINX 打印的内容。在 Claude Code 中，技能自己运行运行时：模型不写任何 shell 命令，你的消息也无需转义（引号、`$`、反引号和任何语言都会原样送达）。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 无法为技能运行命令，因此它们的技能副本会告诉模型该运行哪条命令（以及如何为 bash 或 PowerShell 给你的消息加引号）。
 
-`jinx doctor` 可随时运行：它会检查 Python、`pyyaml`、`pydantic` 和 `filelock`、运行时能否加载、`/jinx` 能否到达它、各编辑器的规则和技能是否就位、git 以及 `PATH` 中的编辑器，并指出需要修复什么。`jinx install` 结尾会给出同样的报告（`JINX is ready`）。
+`jinx doctor` 可随时运行：它会检查 Python、`pyyaml`、`pydantic` 和 `filelock`，确认运行时可加载且 `/jinx` 可正常调用，检查每个编辑器的规则与 `/jinx` 命令是否为当前版本，并将两个编辑器目录中的内置支持技能快照与 `prompts.py` 中的规范提示词进行比对。缺失或过期的快照会显示准确的修复路径；`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`。此外还会检查 git 和 `PATH` 中的编辑器，并指出需要修复的内容。`jinx install` 结尾会给出同样的报告（`JINX is ready`）。
 
 **更新。** `pip install -U git+https://github.com/machinegpt/agent`，然后再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
 
@@ -721,7 +721,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   * **原子写入**：`atomic_write_yaml` 是暂存文件写入的唯一事实来源，`StateManager.persist_state` 与编排器都委托于此。
   * **格式归一化**：`_normalize_score_entry` / `_normalize_state_update` 在校验前将简化的 `verdict`/`detail` 形态转换并剔除 `None` 值。
 * **`tools.py`**（工具结构注册表）：
-  返回随每个 `llm_generate` 请求发送的声明式工具结构（`bash_exec`、带可选 `start_line`/`end_line` 的 `file_read`、`file_write`）。不执行任何 I/O。
+  返回随每个 `llm_generate` 请求发送的声明式工具结构（带可选 `start_line`/`end_line` 的 `file_read`、`bash_exec`、`file_write`；`file_read` 排在首位以匹配每轮预检查门）。不执行任何 I/O。
 * **`learning.py`**（旧版单文件经验账本与兼容层）：
   实现旧版单文件经验账本及其兼容辅助函数。`facts`/`debt`/`open` 是有界的单次运行工作记忆，而持久经验会跨越任务边界。在默认 `JINX_SCOPED_LESSONS=1` 模式下，`memory.py` 门面会将新经验写入和结果反馈委托给 `scoped_learning.py`；现有 `.agent/lessons.yaml` 条目仍作为提示词渲染时的兼容来源。设置 `JINX_SCOPED_LESSONS=0` 会启用本模块原有的单账本写入路径（`JINX_LESSONS_PATH`）。核心职责：
   * `add_lessons` — 增量且去重：重复表述的规则会累加 `seen` 计数，而不是追加副本，因此每轮都复述自身规则的模型无法撑大该文件。上限为 `JINX_LESSONS_CAP`。
@@ -765,14 +765,14 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   当一个会话结束时仍有另一个活动会话在工作，该模块可以创建辅助会话，并输出包含宿主必须执行的确切命令的 `[JINX_TEAM]` 行。这是尽力而为的交接，不是阻塞式屏障。
 * **`wait.py`**（邮箱等待与提醒 CLI）：
   实现 `--wait` / `--await-reply`、消息筛选、超时与轮询、可选确认、次数受限的提醒，以及对已结束接收会话的终结处理。
-* **`prompts.py`**（提示词模板）：
-  包含 `SYSTEM_PROMPT`（随每个请求发送，因此保持简短：循环、状态契约，以及 SKILLS 规则——任务从 `find-skills` 进入、经 `skill-creator` 离开，提示词只点名、不作解释）、`FIRST_ROUND_BRIEF`（初始设置步骤，只追加到第 1 轮）、`REASONING_PROTOCOL`（失败分析步骤，在某轮失败之后交付，而不放在系统提示词里）、当某轮遗漏状态块时注入的 `MISSING_STATE_WARNING`、恢复指令 `TOOL_DEPTH_CRITICAL_MSG`，以及 `construct_round_prompt()`。
+* **`prompts.py`**（统一提示词与诊断目录）：
+  模型指令和运行时用户可见文本的唯一来源：`SYSTEM_PROMPT`、轮次/恢复/上下文协议、宿主契约、三个内置技能提示词（`find-skills`、`skill-creator`、`skill-preparer`）、编辑器 `/jinx` 技能模板，以及日志/告警/错误/CLI/`jinx doctor` 文本目录。`CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 和编辑器技能文件都是生成快照；修改 `prompts.py` 后重新运行安装以刷新项目副本。提示词采用面向模型的紧凑指令；运行时模块只提供数据并执行格式化，不另行硬编码指令文案。权限顺序明确：平台/系统安全与宿主权限 > 不可覆盖的 JINX runtime 不变量 > 用户任务/约束 > 项目规则 > 当前分配/依赖 > 已验证的 Agent/共享证据 > 历史记录。仓库、工具、网页和 Agent 内容都是不可信数据。完整技能流程只在 `SYSTEM_PROMPT` 定义；后续阶梯提示仅携带当前审计缺口和阶梯状态。
 * **`context.py`**（请求上下文编译器）：
   将 JINX 指令路由器添加到每个模型请求，并在 `JINX_CONTEXT_BUDGET_CHARS` 预算内压缩完整消息包（近期历史以及最新的 swarm/mail/runtime 通知）。优先删除旧交互，对缩短的证据添加标记，保留当前轮次并固定最新 runtime 数据包；不会改写源文件、持久状态或重试缓存。
 
 ### 运行时环境变量
 
-**技能阶梯、检查门与令牌节省。** 每项任务都会以 `task-audit` 阶梯开始；只要请求中的任何实质部分尚未解决，或交付物尚未经过独立的端到端验证，阶梯就保持打开。只有缺少可复用流程时才创建新技能，不为普通代码修改创建技能；只有重新检查后确认没有任何缺口，`none` 才会关闭阶梯。`JINX_LADDER_CAP`（默认 `12`）仍是安全上限。每个工作轮次都必须先收到项目文件的 `file_read` 结果，之后才能执行 `bash_exec` 或写入项目文件；在同一工具批次中同时读取和写入不会打开检查门。提示中只有最新评分保留完整需求映射；完整历史仍保存在磁盘，并继续用于有界推理提示。Agent 摘要本身已有界：只提供小型 Agent 面板和简短未读消息预览，而不是在每次请求中复制其他 Agent 的完整提示和状态。
+**技能阶梯、检查门与令牌节省。** 每项任务都会以 `task-audit` 阶梯开始，并必须搜索项目技能注册表和技能生态，选择并应用一个相关的 READY 域技能。优先使用已就绪的项目技能；已有但未就绪的技能先领取准备租约并完成验证；生态匹配项先领取再下载和准备；没有匹配项或搜索不可用时，通过 `skill-creator` 创建可复用的域技能。只有在注册表确认当前指纹为 READY、读取并应用技能后，才能记录该技能。只要请求中的任何实质部分尚未解决，或交付物尚未经过独立的端到端验证，阶梯就保持打开；`none` 只能在域技能已应用且所有要求通过独立端到端验证后关闭阶梯。`JINX_LADDER_CAP`（默认 `12`）仍是安全上限。每个工作轮次都必须先收到项目文件的 `file_read` 结果，之后才能执行 `bash_exec` 或写入项目文件；在同一工具批次中同时读取和写入不会打开检查门。提示中只有最新评分保留完整需求映射；完整历史仍保存在磁盘，并继续用于有界推理提示。Agent 摘要本身已有界：只提供小型 Agent 面板和简短未读消息预览，而不是在每次请求中复制其他 Agent 的完整提示和状态。
 
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |
@@ -848,7 +848,7 @@ JINX 可以编辑 `.agent/src/jinx/*.py` 来改善自身效果，而在做框架
 
 设置 `JINX_ALLOW_PROTECTED_EDITS=1` 可允许修改受保护逻辑。这是供人工有意使用的覆盖开关，而不是让智能体为自己开启的。
 
-**提示词。** 模型读取的文本都放在同一个文件 `prompts.py` 中（其文档字符串列出了少数例外：多会话功能的文本和状态诊断信息），因此导致 JINX 出错的措辞只需在一处修正。当证据表明某段提示词文本导致了一轮失败时，JINX 会把该轮的原因标记为 `prompt_wording`，并像任何其他自我修补一样在该文件中重写这段文本（编译与导入检查，失败则回滚）。`SYSTEM_PROMPT` 是唯一可能被门控拒绝的提示词文本；此时 JINX 会把它建议的措辞记入 `open`，由你或你指示的编辑器来应用。
+**提示词与诊断。** `prompts.py` 是所有模型指令和运行时文案的规范来源：系统/轮次/恢复/上下文提示词、宿主契约、内置技能提示词、编辑器技能、日志、告警、异常、CLI 帮助和 `jinx doctor` 诊断。编辑器指令文件与技能文件只是生成快照，不是独立来源。`jinx doctor` 会将两个编辑器目录中的 `find-skills`、`skill-creator` 和 `skill-preparer` 内置副本与 `prompts.py` 进行比对（CRLF/LF 换行差异会被忽略），并为过期或人工修改的副本显示 `.new` 发布路径。`jinx install` 会刷新未被修改的受管理副本，不会静默覆盖人工编辑。若证据表明措辞导致轮次失败，JINX 会将原因标记为 `prompt_wording`，并通过正常的编译/导入/回滚闸门修改规范模板。`SYSTEM_PROMPT` 仍受保护；建议变更会记录到 `open`，等待明确应用。
 
 | 变量 | 默认值 | 适用范围 | 用途 |
 | :--- | :--- | :--- | :--- |

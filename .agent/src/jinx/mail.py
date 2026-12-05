@@ -354,7 +354,7 @@ class _StrictLoader(_BaseLoader):
                 continue  # the parent class raises the proper error
             if key in seen:
                 raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark)
+                    None, None, prompts.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key), key_node.start_mark)
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
@@ -1221,8 +1221,9 @@ class Session:
                     dup_dir = self.outbox / "duplicates"
                     dup_dir.mkdir(parents=True, exist_ok=True)
                     os.replace(p, self.outbox / "duplicates" / p.name)
-                    _annotate(self.outbox / "duplicates" / p.name, "duplicate draft: content already sent")
-                    results.append((p.name, True, f"duplicate of an earlier message, not sent (sig {signature[:12]})"))
+                    _annotate(self.outbox / "duplicates" / p.name, prompts.RUNTIME_NOTICES["mail.duplicate_annotation"])
+                    results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.duplicate_delivery"].format(
+                        signature=signature[:12])))
                     continue
                 sent_signatures.add(signature)
                 again = key in pending
@@ -1231,22 +1232,26 @@ class Session:
                     self._save_pending(pending)
                 receipt = self.deliver(draft, id=pending[key], retry=again)
             except OSError as e:                  # disk full, permissions: keep the draft and try again later
-                results.append((p.name, False, f"could not deliver now ({e.strerror or e}); draft kept"))
+                results.append((p.name, False, prompts.RUNTIME_NOTICES["mail.delivery_failed"].format(
+                    error=e.strerror or e)))
                 continue
             except (InvalidMail, UnknownSession) as e:
                 pending.pop(key, None)
                 os.replace(p, self.outbox / "rejected" / p.name)
-                _annotate(self.outbox / "rejected" / p.name, f"rejected: {e}")
+                _annotate(self.outbox / "rejected" / p.name,
+                          prompts.RUNTIME_NOTICES["mail.rejected_annotation"].format(error=e))
                 results.append((p.name, False, str(e)))
                 continue
             if receipt.full:
-                results.append((p.name, False, f"inbox full for {', '.join(receipt.full)}; draft kept, retry later"))
+                results.append((p.name, False, prompts.RUNTIME_NOTICES["mail.inbox_full"].format(
+                    targets=", ".join(receipt.full))))
                 continue
             pending.pop(key, None)
             dest = self._sent_dest(p.name)
             os.replace(p, dest)
             sent_paths[p.name] = dest
-            results.append((p.name, True, f"{receipt.id} -> {', '.join(receipt.delivered) or 'nobody'}"))
+            results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.delivery_success"].format(
+                message_id=receipt.id, recipients=", ".join(receipt.delivered) or "nobody")))
             summary = " ".join(str(getattr(draft, "summary", "") or "").split())
             if draft_re and (draft.kind in ("reply", "ack", "nack") or summary.upper().startswith("RESOLVED:")):
                 self._ack_by_id(draft_re)            # answering/resolving closes the thread for this session
@@ -1287,7 +1292,7 @@ class Session:
                     state.pop("awaiting", None)
                 atomic_write(self.dir / "mail.yaml", dump_yaml(state))
         except Exception as e:
-            logger.warning("Could not update awaiting mail state: %s", e)
+            logger.warning(prompts.LOG_MESSAGES['mail.not_update_awaiting_mail'], e)
         return results
 
     def _sent_dest(self, name: str) -> Path:

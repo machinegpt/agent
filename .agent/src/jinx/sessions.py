@@ -190,12 +190,12 @@ def _seed(ctx: Context, office: mail.Office) -> None:
         try:
             shutil.copyfile(base, ctx.manifest)
         except OSError as e:
-            logger.warning("Could not seed %s from %s: %s", ctx.manifest, base, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_seed_s_s'], ctx.manifest, base, e)
     try:
         for sid in scope.reap(office):             # runs started inside others that nobody drives any more
-            logger.info("Session %s was closed as lost: nobody has driven it for a long time", sid)
+            logger.info(prompts.LOG_MESSAGES['sessions.session_s_closed_as'], sid)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not look for abandoned runs: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_look_abandoned_runs'], e)
     office.sweep()
 
 
@@ -279,11 +279,11 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     try:
         ctx.briefing = team.briefing(office, project_root(), host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not prepare the briefing about %s: %s", host, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
     try:
         sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not tell %s that %s joined: %s", host, sess.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
     return ctx
 
 
@@ -387,7 +387,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
             if session_id and (office.sessions_dir / session_id).exists():
                 if not ambient:
                     raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
-                logger.info("JINX_SESSION=%s names a session that exists; the task starts a new one", session_id)
+                logger.info(prompts.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
                 session_id = None
             with scope.admission(office):        # serialize card publication; admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent)
@@ -494,7 +494,7 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
         ctx.resume_cmd = _resume_command(ctx)
         ctx.others = len(ctx.office.peers(exclude=ctx.sid))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not note which editor session %s belongs to: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_note_which_editor'], ctx.sid, e)
     return ctx
 
 
@@ -550,7 +550,7 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         try:
             ctx.round.set_round(rnd)
         except (AttributeError, TypeError, ValueError):
-            logger.warning("Could not bind the session inspection gate to round %r", rnd)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_bind_session_inspection'], rnd)
     try:
         fields: Dict[str, Any] = {"state": "working"}
         if rnd is not None:
@@ -560,7 +560,7 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         # A malformed or legacy card must not be overwritten by a heartbeat, but
         # it must not crash the active run either. The next coordinator can
         # surface the preserved card as an unreadable peer record.
-        logger.warning("Could not refresh the session heartbeat: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_refresh_session_heartbeat'], e)
 
 
 def mark_waiting(ctx: Context, kind: str) -> None:
@@ -572,7 +572,7 @@ def mark_waiting(ctx: Context, kind: str) -> None:
     try:
         ctx.session.beat(waiting=kind)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not record what session %s waits for: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_what_session'], ctx.sid, e)
 
 
 def declare_scope(ctx: Context, protocol: Any) -> None:
@@ -590,7 +590,7 @@ def declare_scope(ctx: Context, protocol: Any) -> None:
         if (ctx.session.card().get("limits") or {}) != {}:
             ctx.session.beat(limits={})
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not record the room session %s asked for: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_room_session'], ctx.sid, e)
 
 
 def _pending_peer_mail(ctx: Context) -> Tuple[List[str], List[str]]:
@@ -664,7 +664,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
     try:
         ctx.session._reconcile_awaiting()
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not reconcile awaited peer replies for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_reconcile_awaited_peer'], ctx.sid, e)
     try:
         swarm_pending = _swarm_peers_not_ready(ctx)
         if swarm_pending:
@@ -685,7 +685,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
         ctx.session.beat(exit_held=held + 1)
         return scope.hold_note(ctx.office, kids)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not check the exit hold for session %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_check_exit_hold'], ctx.sid, e)
         return None
 
 
@@ -745,7 +745,7 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
             _note_outbox(ctx, *item)
         d = ctx.session.digest(round_start=round_start, working=lambda: working_set(ctx))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not build the mail digest: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_build_mail_digest'], e)
         d = None
     extra = ctx.pending_notes
     swarm = None
@@ -753,7 +753,7 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
         try:
             swarm = team.swarm_context(ctx.office, ctx.sid)
         except (OSError, ValueError, TypeError, mail.MailError) as e:
-            logger.warning("Could not build the shared swarm context: %s", e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_build_shared_swarm'], e)
     if d is None and not extra and not ctx.briefing and not swarm:
         return None
     ctx.pending_digest = d
@@ -782,7 +782,7 @@ def commit_digest(ctx: Context) -> None:
     try:
         ctx.session.commit_digest(d)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not mark the mail as shown: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_mark_mail_as'], e)
     flush_outbox(ctx)
 
 
@@ -852,7 +852,7 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
                 st.pop("awaiting", None)
             mail.atomic_write(ctx.session.dir / "mail.yaml", mail.dump_yaml(st))
     except Exception as e:
-        logger.warning("Auto-nudge failed: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
 
 
 def flush_outbox(ctx: Context) -> None:
@@ -862,7 +862,7 @@ def flush_outbox(ctx: Context) -> None:
         for item in ctx.session.flush_outbox():
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not deliver the outbox: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_outbox_s'], e)
     _auto_nudge_awaiting(ctx)
 
 
@@ -1023,7 +1023,7 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
         res = ctx.round.claim_for_write(rel)
         return None if res.ok else _refusal(ctx, res)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Coordination failed for %s %s; refusing the operation: %s", name, raw, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.coordination_s_s_refusing'], name, raw, e)
         return prompts.SESSION_COORDINATION_REFUSED.format(path=raw, error=e)
 
 
@@ -1066,7 +1066,7 @@ def _ensure_baseline() -> bool:
                 return True
             return bool(selfpatch.capture_baseline())
     except OSError as e:
-        logger.warning("Could not capture the self-patch baseline: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_capture_self_patch'], e)
         return False
 
 
@@ -1125,7 +1125,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         pre = mail.dirty_files(ctx.root, _own_prefixes(ctx))
         if time.monotonic() - t0 > SHELL_WATCH_BUDGET_S:
             rnd.watch = False
-            logger.warning("Inspecting the working tree took %.1fs: shell changes are no longer attributed.",
+            logger.warning(prompts.LOG_MESSAGES['sessions.inspecting_working_tree_took'],
                            time.monotonic() - t0)
         rnd.shell = {
             "started": started,
@@ -1135,7 +1135,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         rnd._save()
         ctx.session.beat(shell=started)       # the others see that a batch with a shell command is out
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not record the pre-shell working tree snapshot: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_pre_shell'], e)
 
 
 def _mentions(script: str, rel: str) -> bool:
@@ -1285,7 +1285,7 @@ def after_batch(ctx: Context) -> List[str]:
             rnd.notes["shell_unattributed"] = kept[:SHELL_UNATTRIBUTED_CAP]
             rnd._save()
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not attribute the shell changes (continuing): %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_attribute_shell_changes'], e)
     return notes
 
 
@@ -1324,7 +1324,7 @@ def note_preflight_read(
             ctx.round.note_preflight_read(round_number)
             return True
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not record project inspection preflight: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_project_inspection'], e)
     return False
 
 
@@ -1357,7 +1357,7 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
                 except (mail.MailError, OSError):
                     pass
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Post-write check failed: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.post_write_check_s'], e)
     return notes
 
 
@@ -1386,7 +1386,7 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
         command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
         return split.handoff_request(ctx.office, ctx.sid, command, force=force)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-        logger.warning("Could not prepare split handoff for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
         return None
 
 
@@ -1399,7 +1399,7 @@ def split_status(ctx: Context) -> str:
                  for task_id, item in (tasks or {}).items() if isinstance(item, dict)]
         return prompts.SESSION_SPLIT_RESULTS % ("\n".join(lines) if lines else prompts.SESSION_SPLIT_RESULTS_EMPTY)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-        logger.warning("Could not read split status for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, e)
         return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % e
 
 
@@ -1414,7 +1414,7 @@ def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[s
     try:
         out = ctx.round.close(rnd, summary, evidence)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not record round %s: %s", rnd, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_round_s'], rnd, e)
         try:
             ctx.session.release_all()
         except OSError:
@@ -1439,7 +1439,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
             fields["doing"] = mail._short(summary, 100)
         ctx.session.beat(**fields)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not update the session card after round %s: %s", rnd, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_update_session_card'], rnd, e)
 
 
 def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_children: bool = True) -> str:
@@ -1466,19 +1466,19 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             from . import barrier as _barrier
             _barrier.handoff(ctx)
         except Exception as e:
-            logger.warning("Team handoff failed for %s: %s", ctx.sid, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.team_handoff_s_s'], ctx.sid, e)
     if ctx.split_team and ctx.split_task:
         try:
             result = str((ctx.session.card().get("doing") or status)[:1000])
             split.complete_task(ctx.office, ctx.split_team, ctx.session, ctx.split_task, result,
                                 failed=(not completed or status != "exit"))
         except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-            logger.warning("Could not record split task %s completion: %s", ctx.split_task, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_record_split_task'], ctx.split_task, e)
     try:
         for item in ctx.session.flush_outbox():     # drafts written in the last round still go out
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not deliver the last drafts: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_last_drafts'], e)
     try:
         if completed and ctx.office.teammates(ctx.session.sid):
             card = ctx.session.card()
@@ -1488,7 +1488,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             body: Dict[str, Any] = {"status": status, "rounds": card.get("round"), "changed_rounds": len(changed)}
             ctx.session.send("room", "tell", prompts.TEAM_FINISHED_SUMMARY.format(status=status, task=task), body=body, refs=refs)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not announce the end of the session: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_announce_end_session'], e)
     exported = ""
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
@@ -1503,19 +1503,19 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             if close_children else ([], [])
         )
         if closed:
-            logger.info("Closed with %s: %s", ctx.sid, ", ".join(closed))
+            logger.info(prompts.LOG_MESSAGES['sessions.closed_s_s'], ctx.sid, ", ".join(closed))
         if busy:
-            logger.warning("Still being advanced, so not closed with %s: %s", ctx.sid, ", ".join(busy))
+            logger.warning(prompts.LOG_MESSAGES['sessions.still_being_advanced_so'], ctx.sid, ", ".join(busy))
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not close the runs inside %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_runs_inside'], ctx.sid, e)
     try:
         ended = (scope.COMPLETE if status == "exit" else status) if completed else scope.ABORTED
         ctx.session.close(ended=ended, closed_by="self", closed_at=mail.utc_iso())
     except OSError as e:
-        logger.warning("Could not close the session cleanly: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_session_cleanly'], e)
     else:
         try:
             scope.discard_files(ctx.office, ctx.sid)
         except (OSError, ValueError, TypeError) as e:
-            logger.warning("Could not discard batch files for %s after close: %s", ctx.sid, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_discard_batch_files'], ctx.sid, e)
     return exported

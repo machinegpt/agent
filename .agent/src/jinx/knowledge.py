@@ -1318,7 +1318,7 @@ class KnowledgeStore:
         with selfpatch.file_lock(lock_path, timeout) as held:
             if not held:
                 raise KnowledgeBusy(
-                    "another session held the knowledge store lock for %ss" % timeout
+                    prompts.ERROR_MESSAGES['knowledge.lock_timeout'].format(timeout=timeout)
                 )
             yield
 
@@ -1659,7 +1659,8 @@ class KnowledgeStore:
                         message = "%s: %s" % (type(e).__name__, e)
                         summary["errors"].append({"index": index, "op": op_name, "error": message})
                         if diagnostics is not None:
-                            diagnostics.append("knowledge op %d (%s) rejected: %s" % (index, op_name, message))
+                            diagnostics.append(prompts.RUNTIME_NOTICES["knowledge.operation_rejected"].format(
+                                index=index, operation=op_name, error=message))
                         continue
                     pending.append(result)
                 # Durability first — same honesty the lessons ledger keeps: an
@@ -1672,8 +1673,8 @@ class KnowledgeStore:
                     except Exception as e:
                         summary["errors"].append({
                             "index": 0, "op": "save",
-                            "error": "persist failed after %d op(s): %s: %s"
-                            % (len(pending), type(e).__name__, e),
+                            "error": prompts.RUNTIME_NOTICES["knowledge.persist_failed"].format(
+                                count=len(pending), type=type(e).__name__, error=e),
                         })
                         return summary
                     for result in pending:
@@ -1785,33 +1786,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
 
-    parser = argparse.ArgumentParser(prog="jinx --knowledge", description="Shared cross-session knowledge store.")
+    parser = argparse.ArgumentParser(prog="jinx --knowledge", description=prompts.CLI_TEXT['knowledge.shared_cross_session_knowledge'])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    apply_parser = sub.add_parser("apply", help="validate and apply a YAML list of operations")
-    apply_parser.add_argument("--file", default="-", help="YAML file with a knowledge:/ops: list, or - for stdin")
-    apply_parser.add_argument("--yaml", action="store_true", help="print the full result as YAML")
+    apply_parser = sub.add_parser("apply", help=prompts.CLI_TEXT['knowledge.validate_apply_yaml_list'])
+    apply_parser.add_argument("--file", default="-", help=prompts.CLI_TEXT['knowledge.yaml_file_knowledge_ops'])
+    apply_parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['knowledge.print_full_result_as'])
 
-    search_parser = sub.add_parser("search", help="rank knowledge records")
-    search_parser.add_argument("query", nargs="*", help="task or question to search for")
+    search_parser = sub.add_parser("search", help=prompts.CLI_TEXT['knowledge.rank_knowledge_records'])
+    search_parser.add_argument("query", nargs="*", help=prompts.CLI_TEXT['knowledge.task_or_question_search'])
     search_parser.add_argument("--limit", type=int, default=SEARCH_LIMIT)
     search_parser.add_argument("--project", default="")
     search_parser.add_argument("--component", default="")
     search_parser.add_argument("--type", dest="types", action="append", default=[])
     search_parser.add_argument("--status", dest="statuses", action="append", default=[])
     search_parser.add_argument("--tag", dest="tags", action="append", default=[])
-    search_parser.add_argument("--yaml", action="store_true", help="print structured YAML results")
+    search_parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['knowledge.print_structured_yaml_results'])
 
-    get_parser = sub.add_parser("get", help="print one record as YAML")
+    get_parser = sub.add_parser("get", help=prompts.CLI_TEXT['knowledge.print_one_record_as'])
     get_parser.add_argument("id")
 
-    render_parser = sub.add_parser("render", help="show the block that would be injected for a task")
+    render_parser = sub.add_parser("render", help=prompts.CLI_TEXT['knowledge.show_block_would_be'])
     render_parser.add_argument("query", nargs="*")
     render_parser.add_argument("--budget", type=int, default=BUDGET_CHARS)
     render_parser.add_argument("--limit", type=int, default=INJECT_LIMIT)
 
-    sub.add_parser("stats", help="counts by type and status")
-    sub.add_parser("path", help="print the store path")
+    sub.add_parser("stats", help=prompts.CLI_TEXT['knowledge.counts_type_status'])
+    sub.add_parser("path", help=prompts.CLI_TEXT['knowledge.print_store_path'])
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     store = default_store()

@@ -400,7 +400,7 @@ def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     """Exclusively own one session transition, failing closed if locking is unavailable."""
     with process_lock(path, timeout) as held:
         if not held:
-            logger.warning("%s: session step lock is busy or unavailable; refusing concurrent transition", path)
+            logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
         yield held
 
 
@@ -415,7 +415,7 @@ def admission(office: mail.Office) -> Iterator[None]:
     """
     with step_lock(office.sessions_dir / ADMIT_LOCK, None) as held:
         if not held:
-            raise Refused("JINX could not acquire the session-admission lock; no session was started")
+            raise Refused(prompts.ERROR_MESSAGES['scope.admission_lock'])
         yield
 
 
@@ -424,7 +424,7 @@ def _remove(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError as e:
-        logger.warning("Could not remove %s: %s", path, e)
+        logger.warning(prompts.LOG_MESSAGES['scope.not_remove_s_s'], path, e)
 
 
 def discard_files(office: mail.Office, sid: str) -> None:
@@ -445,7 +445,7 @@ def _close_locked(office: mail.Office, sid: str, ended: str, by: str) -> bool:
     try:
         office.session(sid).close(ended=ended, closed_by=by, closed_at=mail.utc_iso())
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not close session %s: %s", sid, e)
+        logger.warning(prompts.LOG_MESSAGES['scope.not_close_session_s'], sid, e)
         return False
     return True
 

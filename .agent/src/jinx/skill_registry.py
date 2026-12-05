@@ -1255,7 +1255,7 @@ def _print_yaml(value: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="jinx --skills", description="Shared YAML registry and preparation gate for project skills.")
+    parser = argparse.ArgumentParser(prog="jinx --skills", description=prompts.CLI_TEXT['skill_registry.shared_yaml_registry_preparation'])
     sub = parser.add_subparsers(dest="command", required=True)
 
     status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
@@ -1296,7 +1296,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(prompts.SKILL_REGISTRY_PATH)
             return 0
         else:
-            parser.error("unknown command")
+            parser.error(prompts.ERROR_MESSAGES['skill.unknown_command'])
             return 2
         _print_yaml(result)
         return 0 if result.get("status") not in ("busy", "rejected") else 2

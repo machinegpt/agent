@@ -16,6 +16,17 @@ src_path = Path(__file__).resolve().parent / "src"
 sys.path.insert(0, str(src_path))
 
 
+def _diag(key, **values):
+    """Resolve every bootstrap/self-patch diagnostic from the canonical prompt catalog."""
+    try:
+        from jinx import prompts
+        return prompts.BOOTSTRAP_MESSAGES[key].format(**values)
+    except Exception:
+        # The catalog itself may be the broken file being restored. Keep one generic
+        # stdlib-only emergency signal rather than duplicating the diagnostic catalog.
+        return "[JINX_BOOTSTRAP_CATALOG_UNAVAILABLE] key=%s" % key
+
+
 # An editor that has JINX as a command of its own (Claude Code: the `/jinx` skill) does not build a shell command line
 # out of what the person wrote. The skill hands the words over in one piece:
 #
@@ -148,7 +159,7 @@ def _code(code):
         print(code, file=sys.stderr)
         code = 1
     if _VIA and code not in (None, 0):
-        print("[JINX_EXIT] %s" % code, flush=True)
+        print(_diag("exit_code", code=code), flush=True)
         return 0
     return code
 
@@ -234,8 +245,7 @@ def _restore_baseline_without_selfpatch():
             shutil.copyfile(saved, target)
             restored.append(str(rel).replace("\\", "/"))
         except OSError as e:
-            print("[JINX SELF-PATCH] Could not restore %s: %s" % (rel, e),
-                  file=sys.stderr)
+            print(_diag("restore_failed", rel=rel, error=e), file=sys.stderr)
     return restored
 
 
@@ -266,23 +276,17 @@ def self_patch_preflight():
         # The brake itself will not load -- most likely because a self-edit
         # broke a module it imports. Fall back to the stdlib-only restore
         # instead of giving up, so the damage can still be rolled back.
-        print("[JINX SELF-PATCH] Preflight degraded (%s); using fallback restore"
-              % e, file=sys.stderr)
+        print(_diag("preflight_degraded", error=e), file=sys.stderr)
         try:
             restored = _restore_baseline_without_selfpatch()
         except Exception as inner:
-            print("[JINX SELF-PATCH] Fallback restore unavailable: %s" % inner,
-                  file=sys.stderr)
+            print(_diag("fallback_unavailable", error=inner), file=sys.stderr)
             return
         if restored:
             _record_feedback(
-                "[JINX SELF-PATCH REVERTED] JINX's own source could not be "
-                "loaded, so its safety checks could not run. The last verified "
-                "state was restored by the fallback path: %s."
-                % ", ".join(restored)
+                _diag("fallback_reverted", files=", ".join(restored))
             )
-            print("[JINX SELF-PATCH] Fallback restored: %s" % ", ".join(restored),
-                  file=sys.stderr)
+            print(_diag("fallback_restored", files=", ".join(restored)), file=sys.stderr)
         return
     if mod is None:
         return
@@ -300,8 +304,7 @@ def self_patch_preflight():
         # together can be left half written. The lock goes away with its holder.
         with mod.gate_lock() as held:
             if not held:
-                print("[JINX SELF-PATCH] Another process is running the gate; skipping the preflight",
-                      file=sys.stderr)
+                print(_diag("gate_busy"), file=sys.stderr)
                 return
             # Looked at again under the lock: the process that held it may just have
             # verified (and adopted) or reverted exactly this change.
@@ -319,15 +322,10 @@ def self_patch_preflight():
                     for name, reasons in sorted(violations.items())
                 )
                 _record_feedback(
-                    "[JINX SELF-PATCH REFUSED] The previous round changed protected "
-                    "brake logic (%s). It was rolled back automatically and NOT "
-                    "verified: these functions are what stop a self-patch from "
-                    "removing its own safety checks, so no test result can justify "
-                    "changing them. Improve something else, or ask a human." % detail
+                    _diag("protected_refusal", detail=detail)
                 )
                 print(
-                    "[JINX SELF-PATCH] Refused and rolled back: %s"
-                    % ", ".join(restored or sorted(violations)),
+                    _diag("refused_rollback", files=", ".join(restored or sorted(violations))),
                     file=sys.stderr,
                 )
                 return
@@ -336,26 +334,19 @@ def self_patch_preflight():
             # loaded never becomes the next baseline.
             result = mod.verify()
             if result["ok"]:
-                print("[JINX SELF-PATCH] Check passed (%s): %s" % (result["summary"], ", ".join(changed)),
-                      file=sys.stderr)
+                print(_diag("check_passed", summary=result["summary"], files=", ".join(changed)), file=sys.stderr)
                 # The edit is structurally valid, so adopt it as the next
                 # reference instead of checking the same diff on every process.
                 mod.capture_baseline()
                 return
             restored = mod.restore_baseline()
     except Exception as e:
-        print("[JINX SELF-PATCH] Preflight failed: %s" % e, file=sys.stderr)
+        print(_diag("preflight_failed", error=e), file=sys.stderr)
         return
 
-    message = (
-        "[JINX SELF-PATCH REVERTED] The previous round edited JINX's own source "
-        "(%s) and failed the compile/import check, so it could not be accepted. The change was "
-        "rolled back automatically and the run continues (%s).\n%s"
-        % (
-            ", ".join(changed),
-            result["summary"],
-            "\n".join("[%s] %s" % (c["name"], c["tail"]) for c in result["checks"]),
-        )
+    message = _diag(
+        "compile_reverted", files=", ".join(changed), summary=result["summary"],
+        checks="\n".join("%s: %s" % (c["name"], c["tail"]) for c in result["checks"]),
     )
     print(message, file=sys.stderr)
     _record_feedback(message)
@@ -406,13 +397,13 @@ def _record_feedback(message):
             for old in sorted(folder.glob("*.yaml"))[:-MAX_NOTICES]:
                 old.unlink(missing_ok=True)
     except Exception as e:
-        print("[JINX SELF-PATCH] Could not record feedback: %s" % e, file=sys.stderr)
+        print(_diag("feedback_write_failed", error=e), file=sys.stderr)
 
 
 def bootstrap_dependencies():
     """Install or upgrade the runtime's declared dependencies to their supported minimums."""
     if sys.version_info < (3, 11):
-        print("[JINX BOOTSTRAP ERROR] JINX requires Python 3.11 or newer (filelock 4.3.3).", file=sys.stderr)
+        print(_diag("python_unsupported", version=sys.version.split()[0]), file=sys.stderr)
         sys.exit(1)
 
     requirements = {
@@ -437,19 +428,18 @@ def bootstrap_dependencies():
 
     if not outdated:
         return
-    print("[JINX BOOTSTRAP] Installing/upgrading dependencies: %s..." % ", ".join(outdated), file=sys.stderr)
+    print(_diag("dependencies_upgrading", packages=", ".join(outdated)), file=sys.stderr)
     import subprocess
     try:
         subprocess.check_call([
             sys.executable, "-m", "pip", "install", "--upgrade", "pydantic>=2.14.4",
             "pyyaml>=6.0.4", "filelock>=4.3.3",
         ], stdout=subprocess.DEVNULL)
-        print("[JINX BOOTSTRAP] Dependencies installed successfully.", file=sys.stderr)
+        print(_diag("dependencies_ready"), file=sys.stderr)
     except Exception as e:
-        print(f"[JINX BOOTSTRAP ERROR] Automatic dependency installation failed: {e}", file=sys.stderr)
-        print('Please run: "%s" -m pip install --upgrade "pydantic>=2.14.4" "pyyaml>=6.0.4" "filelock>=4.3.3"' % sys.executable, file=sys.stderr)
-        print("If pip says the environment is externally managed, use a virtual environment: python -m venv .venv, "
-              "activate it, install there, and start the editor from that shell.", file=sys.stderr)
+        print(_diag("dependencies_failed", error=e), file=sys.stderr)
+        print(_diag("dependencies_command", python=sys.executable), file=sys.stderr)
+        print(_diag("externally_managed"), file=sys.stderr)
         sys.exit(1)
 
 def _utf8_output():
@@ -534,7 +524,7 @@ self_patch_preflight()
 try:
     from jinx.cli import main
 except ImportError as e:
-    print(f"[JINX BOOTSTRAP ERROR] Failed to load JINX modules: {e}", file=sys.stderr)
+    print(_diag("modules_failed", error=e), file=sys.stderr)
     sys.exit(_code(1))
 
 if __name__ == "__main__":

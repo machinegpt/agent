@@ -215,7 +215,7 @@ def add_lessons(
         # equally-rated entries keep the order the ledger recorded them in.
         ranked = sorted(range(len(out)), key=lambda i: (-_score(out[i]), i))
         keep = set(ranked[:cap])
-        logger.debug("lesson cap %d dropped %d lowest-scored entries", cap, len(out) - cap)
+        logger.debug(prompts.LOG_MESSAGES['learning.lesson_cap_d_dropped'], cap, len(out) - cap)
         out = [entry for i, entry in enumerate(out) if i in keep]
     return out
 
@@ -326,7 +326,7 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
     """
     with ledger_lock() as held:
         if not held:
-            logger.warning("The lesson ledger is locked by another session; this update is skipped")
+            logger.warning(prompts.LOG_MESSAGES['learning.lesson_ledger_locked_another'])
             return False
         ledger = load_ledger(strict_archive=True)
         ledger["lessons"] = change(ledger.get("lessons"))
@@ -344,7 +344,7 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
             return []
         raise
     except (yaml.YAMLError, OSError, ValueError) as e:
-        logger.error("Failed to read lessons YAML at %s: %s", path, e)
+        logger.error(prompts.LOG_MESSAGES['learning.read_lessons_yaml_at'], path, e)
         if raise_on_error:
             raise
         return []
@@ -461,4 +461,4 @@ def save_ledger(data: Dict[str, Any]) -> None:
             except OSError:
                 pass
     except OSError as e:
-        logger.error("Failed to persist lessons ledger: %s", e)
+        logger.error(prompts.LOG_MESSAGES['learning.persist_lessons_ledger_s'], e)
