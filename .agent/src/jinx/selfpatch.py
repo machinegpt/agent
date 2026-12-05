@@ -72,9 +72,10 @@ VERIFY_TIMEOUT: int = int(os.environ.get("JINX_SELF_PATCH_TIMEOUT", "600"))
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
 # assignment that makes the ledger meaningful, ``scope.py`` because it holds
-# lineage/admission, ``skill_registry.py`` because it owns skill readiness, and
-# ``context.py`` because it is the shared instruction and compaction boundary.
-PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py", "context.py")
+# lineage/admission, ``skill_registry.py`` because it owns skill readiness,
+# ``context.py`` because it is the shared instruction/compaction boundary, and
+# ``filecache.py`` because it validates project fingerprints before cache reuse.
+PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py", "context.py", "filecache.py")
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
 # still be improved. Each entry is (filename, regex) and matches a definition
@@ -118,7 +119,12 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("prompts.py", r"^SYSTEM_PROMPT"),
     ("prompts.py", r"^RUNTIME_CONTEXT_ROUTER"),
     ("prompts.py", r"^FIRST_ROUND_BRIEF"),
-    # The request builder and live packet sources must keep routing through context.py.
+    # The request builder, history windows and live packet sources are the
+    # context-retention boundary; weakening the anchor or pair rules can make a
+    # long-running agent continue without its current task.
+    ("runner.py", r"^def _request_window_indices"),
+    ("runner.py", r"^def _persist_window"),
+    ("runner.py", r"^def compact_history_for_request"),
     ("runner.py", r"^def _request_messages"),
     ("runner.py", r"^def _runtime_system_prompt"),
     ("runner.py", r"^def _write_llm_request_no_tools"),

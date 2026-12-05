@@ -38,6 +38,16 @@ def main() -> None:
         nargs="*",
         help=prompts.CLI_TEXT['cli.specific_task_description_or']
     )
+    parser.add_argument("--context-cache-read", default=None, metavar="PATH",
+                        help=prompts.FILE_CACHE_CLI_READ_HELP)
+    parser.add_argument("--context-cache-map", nargs="?", const="", default=None, metavar="SUBSTRING",
+                        help=prompts.FILE_CACHE_CLI_MAP_HELP)
+    parser.add_argument("--context-cache-status", action="store_true",
+                        help=prompts.FILE_CACHE_CLI_STATUS_HELP)
+    parser.add_argument("--context-cache-start-line", type=int, default=None,
+                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
+    parser.add_argument("--context-cache-end-line", type=int, default=None,
+                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
     parser.add_argument(
         "--min",
         type=int,
@@ -116,6 +126,36 @@ def main() -> None:
                         help=prompts.CLI_TEXT['cli.wait_timeout_close_awaits'])
 
     args = parser.parse_args()
+
+    cache_requested = (
+        args.context_cache_read is not None or args.context_cache_map is not None
+        or args.context_cache_status or args.context_cache_start_line is not None
+        or args.context_cache_end_line is not None
+    )
+    if cache_requested:
+        other_modes = any((
+            args.task, args.session, args.join, args.parent, args.peek is not None,
+            args.split_worker, args.close is not None, args.export is not None,
+            args.await_reply,
+        ))
+        if other_modes:
+            parser.error(prompts.FILE_CACHE_STANDALONE_REQUIRED)
+        from . import filecache
+        root = sessions.project_root()
+        selected = sum((args.context_cache_read is not None, args.context_cache_map is not None,
+                        args.context_cache_status))
+        if selected != 1:
+            parser.error(prompts.FILE_CACHE_ONE_MODE_REQUIRED)
+        if args.context_cache_read is not None:
+            sys.exit(filecache.read_main(
+                args.context_cache_read, root=root,
+                start_line=args.context_cache_start_line, end_line=args.context_cache_end_line,
+            ))
+        if args.context_cache_start_line is not None or args.context_cache_end_line is not None:
+            parser.error(prompts.FILE_CACHE_LINE_READ_ONLY)
+        if args.context_cache_map is not None:
+            sys.exit(filecache.map_main(root, args.context_cache_map))
+        sys.exit(filecache.status_main(root))
 
     if args.peek is not None:
         sys.exit(team.peek_main(sys.argv[1:], AGENT_DIR))

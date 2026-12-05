@@ -1308,9 +1308,12 @@ def _record_tool_results(
             continue
         ledger["round_calls"] += 1
         if call.get("name") == "bash_exec":
-            # File reads and writes are useful work, but they are not a fresh
-            # execution check for a pass that follows a failed score.
-            ledger["round_checks"] = ledger.get("round_checks", 0) + 1
+            # Replaying an already verified file snapshot is inspection, not a
+            # fresh execution check for a pass that follows a failed score.
+            from . import filecache
+            script = str((call.get("params") or {}).get("script") or "")
+            if not filecache.looks_like_cache_read_command(script):
+                ledger["round_checks"] = ledger.get("round_checks", 0) + 1
         elif call.get("name") == "file_write":
             # A check in the same round as a write cannot prove the final file
             # version: tool batches may be reordered or executed concurrently
@@ -2222,15 +2225,26 @@ _STATE_FENCE_RE = re.compile(
 def _request_window_indices(
     history: List[Dict[str, Any]], max_messages: Optional[int] = None
 ) -> List[int]:
-    """Return original history indices retained after tool-pair boundary checks."""
+    """Keep the newest round anchor plus the recent message window.
+
+    ``HISTORY_WINDOW`` is a recent-activity window, not permission to forget the
+    current task. A single round can legitimately contain more tool exchanges
+    than the window (for example, an agent reading many files). In that case the
+    newest ROUND/CURRENT STATE message is retained as one additional anchor and
+    the older exchanges are still bounded by the request character budget.
+    """
     limit = HISTORY_WINDOW if max_messages is None else max_messages
     start = 0 if limit <= 0 or len(history) <= limit else len(history) - limit
-    indices = list(range(start, len(history)))
-    while indices and _has_unanswered_tool_use(history[indices[-1]]):
-        indices.pop()
-    while indices and _has_orphan_tool_result(history[indices[0]]):
-        indices.pop(0)
-    return indices
+    tail = list(range(start, len(history)))
+    while tail and _has_unanswered_tool_use(history[tail[-1]]):
+        tail.pop()
+    # The tail may begin halfway through an exchange. Drop only the orphan
+    # result(s) at this boundary, then keep the call/result pairs that follow.
+    while tail and _has_orphan_tool_result(history[tail[0]]):
+        tail.pop(0)
+    anchor = _newest_round_index(history)
+    prefix = [anchor] if anchor >= 0 and anchor < start else []
+    return prefix + tail
 
 
 def _truncate_result_text(raw: str, cap: int) -> str:
@@ -2496,23 +2510,23 @@ def compact_history_for_request(
 
 
 def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The newest ``HISTORY_PERSIST_WINDOW`` messages, as kept in the run state.
+    """Keep the current round anchor plus the newest persisted message window.
 
-    Unlike ``compact_history_for_request`` this keeps a trailing assistant
-    ``tool_use``. While the loop waits for the host to run the tools, that message
-    is the only record of what was asked: a stale-wait retry re-issues it
-    (``_extract_last_tool_calls``) and the ``tool_result`` appended later has to
-    follow it. Trimming it here, as the request window rightly does, left every
-    later result without its request; each of them then counted as an orphan, and
-    after a handful of tool replies the whole window was discarded. Only a leading
-    orphan ``tool_result`` is dropped.
+    The round anchor may add one message beyond ``HISTORY_PERSIST_WINDOW``. It
+    prevents a long tool-heavy round from resuming with results but without the
+    task/state that gave those results meaning. The tail still keeps a dangling
+    assistant ``tool_use`` for stale-wait retry; only leading orphan results at
+    the tail boundary are removed.
     """
     limit = HISTORY_PERSIST_WINDOW
-    window = list(history[-limit:]) if 0 < limit < len(history) else list(history)
+    start = len(history) - limit if 0 < limit < len(history) else 0
+    tail = list(history[start:])
+    anchor = _newest_round_index(history)
+    prefix = [history[anchor]] if anchor >= 0 and anchor < start else []
     idx = 0
-    while idx < len(window) and _has_orphan_tool_result(window[idx]):
+    while idx < len(tail) and _has_orphan_tool_result(tail[idx]):
         idx += 1
-    return _abridge_history_window(window[idx:])
+    return _abridge_history_window(prefix + tail[idx:])
 
 
 def _shrink_tool_inputs(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -3205,12 +3219,14 @@ def _handle_llm_response(
                 isinstance(preflight, dict) and preflight.get("round") == rnd and preflight.get("read")
             )
             claim_bootstrap = False
+            cache_preflight = False
             if name == "bash_exec" and isinstance(params, dict):
-                from . import skill_registry
-                claim_bootstrap = skill_registry.is_skill_claim_command(
-                    str(params.get("script") or ""), "single",
-                )
-            if not has_project_read and not claim_bootstrap:
+                from . import filecache, skill_registry
+                script = str(params.get("script") or "")
+                claim_bootstrap = skill_registry.is_skill_claim_command(script, "single")
+                cache_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+                cache_preflight = bool(filecache.cache_read_command_target(script, root=cache_root))
+            if not has_project_read and not claim_bootstrap and not cache_preflight:
                 refused_results.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id,
                      "content": prompts.PREWRITE_INSPECTION_REQUIRED}
@@ -3495,6 +3511,13 @@ def _handle_tool_response(
             skill_name = skill_registry.skill_name_for_path(raw_path, root=skill_root)
             if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
                 skills_used.add(skill_name)
+            # Cache only successful reads whose exact text payload matches disk;
+            # filecache also enforces path, size, encoding, symlink and secret exclusions.
+            from . import filecache
+            filecache.capture_path(
+                skill_root, str(raw_path or ""),
+                observed_content=filecache.read_payload_text(result),
+            )
     run_state["skills_used"] = sorted(skills_used)
     if SESSION is None:
         preflight = run_state.get("preflight")
@@ -3510,12 +3533,21 @@ def _handle_tool_response(
                 failed_status = any(
                     word in status for word in ("error", "fail", "blocked", "refused", "denied")
                 )
-                if (isinstance(call, dict) and call.get("name") == "file_read"
-                        and not result.get("error") and result.get("executed") is not False
-                        and result.get("blocked") is not True and not failed_status
-                        and _is_project_inspection_path(raw_path)):
+                executed_ok = (
+                    not result.get("error") and result.get("executed") is not False
+                    and result.get("blocked") is not True and result.get("synthetic") is not True
+                    and not failed_status
+                )
+                if isinstance(call, dict) and call.get("name") == "file_read" and executed_ok and _is_project_inspection_path(raw_path):
                     preflight["read"] = True
                     break
+                if isinstance(call, dict) and call.get("name") == "bash_exec" and executed_ok:
+                    from . import filecache
+                    script = str(params.get("script") or "") if isinstance(params, dict) else ""
+                    target = filecache.cache_read_command_target(script, root=skill_root)
+                    if target and filecache.result_is_cache_hit(result.get("content")):
+                        preflight["read"] = True
+                        break
         run_state["preflight"] = preflight
     if SESSION is not None:
         # A refused write did not touch the path and must not enter post-write lease checks.

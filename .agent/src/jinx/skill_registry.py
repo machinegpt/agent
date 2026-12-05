@@ -1136,6 +1136,9 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     recognized_claim, permitted_claim, claim_refusal = _skill_claim_command_status(command, agent, root=base)
     if recognized_claim:
         return None if permitted_claim else claim_refusal
+    from . import filecache
+    if filecache.looks_like_cache_read_command(command):
+        return None if filecache.cache_read_command_target(command, root=base) else prompts.FILE_CACHE_COMMAND_REFUSED
     install_command, install_name = _skill_install_target(command)
     if install_command:
         if install_name and _skill_install_permitted(install_name, agent, root=base):

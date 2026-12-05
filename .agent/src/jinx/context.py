@@ -162,27 +162,149 @@ def _string_lengths(value: Any) -> List[int]:
     return []
 
 
-def _shrink_string_tree(value: Any, cap: int, *, kind: str) -> Tuple[Any, int]:
-    """Return a compact copy of nested JSON-like values, shortening only long strings."""
+def _json_size(value: Any) -> int:
+    """Serialized size of a JSON-like payload, including containers and scalar leaves."""
+    try:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    except (TypeError, ValueError, RecursionError):
+        return len(repr(value))
+
+
+def _structure_marker(kind: str, omitted: int, unit: str) -> str:
+    return prompts.HISTORY_STRUCTURED_ITEMS_OMITTED.format(
+        kind=kind, omitted=max(1, omitted), unit=unit,
+    )
+
+
+def _shrink_string_tree(
+    value: Any, cap: int, *, kind: str, depth: int = 0,
+) -> Tuple[Any, int]:
+    """Compact strings *and container cardinality* while preserving value shape.
+
+    Earlier compaction only shortened long string leaves. A result containing
+    tens of thousands of short strings, numbers or small mappings could therefore
+    bypass the request budget entirely. Lists/dicts now keep bounded head/tail
+    samples with an explicit omission marker; nested values receive a share of
+    the remaining serialized budget. This operates only on historical payloads,
+    never on the active unanswered tool call.
+    """
+    if cap <= 0:
+        return value, 0
+    if _json_size(value) <= cap:
+        return value, 0
     if isinstance(value, str):
-        if len(value) <= cap:
-            return value, 0
-        return _marked_cut(value, cap, kind=kind), 1
-    if isinstance(value, dict):
-        out: Dict[Any, Any] = {}
-        changed = 0
-        for key, child in value.items():
-            out[key], count = _shrink_string_tree(child, cap, kind=kind)
-            changed += count
-        return out, changed
+        return _marked_cut(value, max(1, cap - 2), kind=kind), 1
+    if depth >= 10:
+        return _structure_marker(kind, 1, "nested level(s)"), 1
+
     if isinstance(value, list):
-        out_list: List[Any] = []
-        changed = 0
-        for child in value:
-            item, count = _shrink_string_tree(child, cap, kind=kind)
-            out_list.append(item)
-            changed += count
-        return out_list, changed
+        count = len(value)
+        if count == 0:
+            return value, 0
+        # Try a small balanced sample first; if nested items are still large,
+        # shrink them recursively and then reduce the sample until it fits.
+        max_keep = min(count, max(1, min(32, cap // 48)))
+        marker_text = _structure_marker(kind, max(1, count - max_keep), "item(s)")
+        marker: Any = (
+            {"type": "text", "text": marker_text}
+            if kind == "tool result" and all(isinstance(item, dict) for item in value[:min(4, count)])
+            else marker_text
+        )
+        while max_keep >= 1:
+            head_count = (max_keep + 1) // 2
+            tail_count = max_keep // 2
+            selected = list(value[:head_count])
+            if tail_count:
+                selected.extend(value[-tail_count:])
+            omitted = count - len(selected)
+            marker_text = _structure_marker(kind, omitted, "item(s)") if omitted else ""
+            marker = (
+                {"type": "text", "text": marker_text}
+                if omitted and kind == "tool result" and all(isinstance(item, dict) for item in value[:min(4, count)])
+                else marker_text
+            ) if omitted else None
+            marker_size = _json_size(marker) + 2 if marker is not None else 0
+            child_cap = max(16, (cap - marker_size - len(selected) * 4) // max(1, len(selected)))
+            compacted_items: List[Any] = []
+            changed = 1 if omitted else 0
+            for child in selected:
+                compacted, child_changes = _shrink_string_tree(
+                    child, child_cap, kind=kind, depth=depth + 1,
+                )
+                compacted_items.append(compacted)
+                changed += child_changes
+            if marker is not None:
+                out = compacted_items[:head_count] + [marker] + compacted_items[head_count:]
+            else:
+                out = compacted_items
+            if _json_size(out) <= cap:
+                return out, max(1, changed)
+            if max_keep == 1:
+                break
+            max_keep = max(1, max_keep // 2)
+        minimal = _structure_marker(kind, count, "item(s)")
+        marker_value: Any = {"type": "text", "text": minimal} if kind == "tool result" else minimal
+        if _json_size([marker_value]) <= cap:
+            return [marker_value], 1
+        return [minimal[:max(1, cap - 2)]], 1
+
+    if isinstance(value, dict):
+        items = list(value.items())
+        count = len(items)
+        if count == 0:
+            return value, 0
+        # Preserve common protocol/evidence fields even when a large mapping's
+        # middle is elided. Remaining slots are filled from both ends so the
+        # sample also retains ordering context.
+        priority_names = {
+            "path", "script", "command", "task", "state", "status", "result",
+            "summary", "error", "message", "content", "input", "output",
+            "id", "name", "type", "cwd", "files", "sha256", "round",
+        }
+        priority_keys = [key for key, _ in items if str(key).casefold() in priority_names]
+        max_keep = min(count, max(1, min(32, cap // 64)))
+        while max_keep >= 1:
+            chosen: List[Any] = []
+            for key in priority_keys:
+                if key not in chosen and len(chosen) < max_keep:
+                    chosen.append(key)
+            for key, _ in items:
+                if len(chosen) >= max_keep:
+                    break
+                if key not in chosen:
+                    chosen.append(key)
+            for key, _ in reversed(items):
+                if len(chosen) >= max_keep:
+                    break
+                if key not in chosen:
+                    chosen.append(key)
+            selected_keys = set(chosen)
+            selected = [(key, child) for key, child in items if key in selected_keys]
+            omitted = count - len(selected)
+            marker_key = "__jinx_omitted_keys__"
+            while marker_key in value:
+                marker_key = "_" + marker_key
+            marker_size = _json_size({marker_key: omitted}) + 2 if omitted else 0
+            child_cap = max(16, (cap - marker_size - len(selected) * 8) // max(1, len(selected)))
+            out: Dict[Any, Any] = {}
+            changed = 1 if omitted else 0
+            for key, child in selected:
+                compacted, child_changes = _shrink_string_tree(
+                    child, child_cap, kind=kind, depth=depth + 1,
+                )
+                out[key], changed = compacted, changed + child_changes
+            if omitted:
+                out[marker_key] = _structure_marker(kind, omitted, "key(s)")
+            if _json_size(out) <= cap:
+                return out, max(1, changed)
+            if max_keep == 1:
+                break
+            max_keep = max(1, max_keep // 2)
+        marker = {"__jinx_omitted_keys__": count}
+        return marker, 1
+
+    # Numbers and booleans are atomic. Their only compactable context is the
+    # surrounding container, handled above.
     return value, 0
 
 
@@ -203,7 +325,10 @@ def _payload_blocks(
                 continue
             value = block.get(field)
             lengths = _string_lengths(value)
-            if lengths:
+            # Numeric/null-heavy arrays and maps have no string leaves but can
+            # still dominate the serialized request. Include structured values
+            # by total JSON size, not only by the length of their text leaves.
+            if lengths or _json_size(value) > 64:
                 found.append((msg_index, block_index, value, lengths))
     return found
 
@@ -228,11 +353,11 @@ def _shrink_payloads(
     # request budget: twelve calls can still carry 18 KB of scripts. Compact the
     # nested input leaves proportionally to the number of calls in this batch.
     inputs = _payload_blocks(messages, protected, "tool_use", "input")
-    input_leaf_count = sum(len(item[3]) for item in inputs)
+    input_leaf_count = sum(max(1, len(item[3])) for item in inputs)
     input_floor = max(48, min(180, budget // max(24, input_leaf_count * 12)))
     input_cap = max(input_floor, min(900, budget // max(12, input_leaf_count * 3)))
     for msg_index, block_index, value, lengths in inputs:
-        if max(lengths, default=0) > input_cap:
+        if _json_size(value) > input_cap:
             compacted, count = _shrink_string_tree(value, input_cap, kind="tool input")
             _replace_payload(messages, msg_index, block_index, "input", compacted)
             shortened += count
@@ -242,12 +367,12 @@ def _shrink_payloads(
     # the conversation remains protocol-valid.
     while _window_size(messages) > budget:
         inputs = _payload_blocks(messages, protected, "tool_use", "input")
-        longest = max((max(item[3], default=0) for item in inputs), default=0)
-        if longest <= input_floor:
+        largest = max((_json_size(item[2]) for item in inputs), default=0)
+        if largest <= input_floor:
             break
-        next_cap = max(input_floor, int(longest * 0.65))
+        next_cap = max(input_floor, int(largest * 0.65))
         for msg_index, block_index, value, lengths in inputs:
-            if max(lengths, default=0) > next_cap:
+            if _json_size(value) > next_cap:
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool input")
                 _replace_payload(messages, msg_index, block_index, "input", compacted)
                 shortened += count
@@ -262,19 +387,19 @@ def _shrink_payloads(
         active = msg_index >= round_index
         cap_ceiling = 2_000 if active else 900
         cap = max(result_floor, min(cap_ceiling, budget // max(1, result_count * 3)))
-        if max(lengths, default=0) > cap:
+        if _json_size(value) > cap:
             compacted, count = _shrink_string_tree(value, cap, kind="tool result")
             _replace_payload(messages, msg_index, block_index, "content", compacted)
             shortened += count
 
     while _window_size(messages) > budget:
         results = _payload_blocks(messages, protected, "tool_result", "content")
-        longest = max((max(item[3], default=0) for item in results), default=0)
-        if longest <= result_floor:
+        largest = max((_json_size(item[2]) for item in results), default=0)
+        if largest <= result_floor:
             break
-        next_cap = max(result_floor, int(longest * 0.65))
+        next_cap = max(result_floor, int(largest * 0.65))
         for msg_index, block_index, value, lengths in results:
-            if max(lengths, default=0) > next_cap:
+            if _json_size(value) > next_cap:
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool result")
                 _replace_payload(messages, msg_index, block_index, "content", compacted)
                 shortened += count

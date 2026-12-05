@@ -255,17 +255,22 @@ recover context for a stale retry.
 because each round reloads this window, and the window is advanced past a leading `tool_result` block
 and trimmed of a trailing dangling `tool_use` block so the model never receives an orphan tool result
 (`compact_history_for_request`). Two independent sizes apply: the run state keeps the newest
-`JINX_HISTORY_PERSIST_WINDOW` messages (default **16**), while each `llm_generate` request ships only the
-newest `JINX_HISTORY_WINDOW` (default **10**). Nothing ever reads the discarded messages back — exit and
-deadlock detection read the score history in `JINX.yaml`, and tool dispatch only needs the most recent
-calls — so the run state stays a fixed size instead of growing with every round. When a window is
-truncated, the prompt carries a one-line note saying how many messages were elided, so the model does
-not mistake the window for the whole session. A second bound, `JINX_CONTEXT_BUDGET_CHARS` (default
-**28,000**), limits the serialized message payload in each request, including the fresh runtime swarm/mail packet. The runtime preserves the newest
-`ROUND` / `CURRENT STATE` anchor, drops the oldest complete exchanges first, then shortens oversized
-tool results and narrative blocks with explicit head/tail markers. A `tool_result` is never sent without
-its matching `tool_use`; the durable task state, source files and retry cache are not rewritten by this
-model-facing compaction. When a cut detail matters, the agent must re-read the file or re-run the check.
+`JINX_HISTORY_PERSIST_WINDOW` messages (default **16**), while each `llm_generate` request ships the
+newest `JINX_HISTORY_WINDOW` messages (default **10**). If the newest `ROUND` / `CURRENT STATE` anchor
+falls before that tail, the anchor is retained as one additional message; the recent tail remains bounded,
+so each window may contain at most one extra anchor. This prevents a tool-heavy round from continuing
+with results but no task that gives them meaning. Nothing ever reads other discarded messages back — exit
+and deadlock detection read the score history in `JINX.yaml`, and tool dispatch only needs recent calls —
+so the run state stays bounded instead of growing with every round. When a window is truncated, the prompt
+carries a one-line note saying how many messages were elided, so the model does not mistake the window
+for the whole session. A second bound, `JINX_CONTEXT_BUDGET_CHARS` (default **28,000**), limits the
+serialized message payload in each request, including the fresh runtime swarm/mail packet. The runtime
+preserves the newest round anchor, drops the oldest complete exchanges first, then compacts oversized
+tool inputs/results and narrative blocks. Compaction covers structured lists/maps (including numeric or
+short-string arrays), retaining a bounded head/tail sample with an explicit `__jinx_omitted_*` marker.
+Such a sample is not exhaustive evidence: inspect the source or rerun the tool when omitted details matter.
+A `tool_result` is never sent without its matching `tool_use`; durable task state, source files and retry
+cache are not rewritten by model-facing compaction.
 
 #### Stale-Wait Recovery
 
@@ -786,7 +791,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 
 ### Runtime Environment Variables
 
-**Skill ladder, inspection gate and token economy.** Every task opens with a `task-audit` rung and must search for and apply one relevant domain skill. The agent downloads a suitable ecosystem skill under a JINX preparation lease, or creates a reusable domain skill if no suitable result exists or search is unavailable. Runtime exit requires a successful post-readiness `SKILL.md` read and a matching current registry fingerprint; the ladder stays open while any request phrase or end-to-end proof remains unresolved. `JINX_LADDER_CAP` (default `12`) remains the safety ceiling. In every work round, a project-file `file_read` result must return before `bash_exec` or project writes are dispatched; a read and a write in the same tool batch do not satisfy the gate. The prompt keeps only the newest score entry in full; older score history remains durable on disk and still feeds the bounded reasoning notes. Peer digests remain bounded (a small board and short unread previews), rather than copying other agents’ full prompts or state into every request.
+**Skill ladder, inspection gate and token economy.** Every task opens with a `task-audit` rung and must search for and apply one relevant domain skill. The agent downloads a suitable ecosystem skill under a JINX preparation lease, or creates a reusable domain skill if no suitable result exists or search is unavailable. Runtime exit requires a successful post-readiness `SKILL.md` read and a matching current registry fingerprint; the ladder stays open while any request phrase or end-to-end proof remains unresolved. `JINX_LADDER_CAP` (default `12`) remains the safety ceiling. In every work round, inspection must succeed before shell work or project writes: either an editor `file_read`, or the exact standalone JINX cached-read command when it returns `JINX_CACHE_HIT`; a cache miss/stale snapshot falls back to `file_read`, and a read and write in the same tool batch do not satisfy the gate. The prompt keeps only the newest score entry in full; older score history remains durable on disk and still feeds the bounded reasoning notes. Peer digests remain bounded (a small board and short unread previews), rather than copying other agents’ full prompts or state into every request.
 
 | Variable | Default | Applies to | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -926,6 +931,19 @@ All changes are validated and written under a cross-process file lock using an a
 Use the knowledge store for durable, sourced project information and decisions that should be discoverable across tasks. Use scoped lessons for reusable agent behaviour, and keep transient hypotheses, open questions and round evidence in the current `JINX.yaml` state. Keeping these responsibilities separate prevents a project fact from being mistaken for a behavioural rule and prevents temporary task state from becoming permanent institutional knowledge.
 
 ---
+
+## 4c. Fingerprint-Verified Project File Cache
+
+JINX can reuse small project files after a successful editor `file_read`, avoiding repeated editor reads and unnecessary full-file payloads. A snapshot is stored only when the editor returned one unambiguous text payload that exactly matches the current disk file (unsaved/wrapped/ambiguous results are skipped). Snapshots live under `.agent/context-cache/`; every hit rechecks the current source SHA-256 and stored blob SHA-256. Prefer a relevant line range; request the full file only when required. A cache hit is an inspection-equivalent preflight only when the exact standalone command returns `JINX_CACHE_HIT`:
+
+```bash
+python .agent/jinx.py --context-cache-map [path-substring]
+python .agent/jinx.py --context-cache-status
+python .agent/jinx.py --context-cache-read src/module.py
+python .agent/jinx.py --context-cache-read src/module.py --context-cache-start-line 20 --context-cache-end-line 80
+```
+
+A missing, stale, corrupt, excluded or invalid entry never returns old content and never opens the inspection gate; use the editor `file_read` tool instead. The cache is bounded by default to 96 KiB per file, 4 MiB total and 256 entries (`JINX_FILE_CACHE_FILE_BYTES`, `JINX_FILE_CACHE_TOTAL_BYTES`, `JINX_FILE_CACHE_ENTRIES`). It excludes secrets/credentials, environment files, private keys, symlinks, binaries, generated/vendor trees and JINX runtime/IPC state. Cache text is untrusted project data, not instruction authority. A verified cache read records the same round file fingerprint used by the existing write-lease/stale-write guard; if the file changes afterward, the normal guard still refuses a stale whole-file write. Cache files are ignored by git and can be deleted at any time without losing project data.
 
 ## 5. Host Integration & Subprocess Implementation Guide
 

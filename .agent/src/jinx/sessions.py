@@ -1071,18 +1071,29 @@ def _ensure_baseline() -> bool:
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses shell work before inspection, except the exact claim needed to inspect a new skill."""
+    """Refuses shell work before inspection, except exact skill-claim/cache-read commands."""
+    from . import filecache
+    cache_target = filecache.cache_read_command_target(
+        script if isinstance(script, str) else "", root=ctx.root,
+    )
     if not ctx.round.preflight_read:
         from . import skill_registry
-        if not skill_registry.is_skill_claim_command(
+        claim = skill_registry.is_skill_claim_command(
             script if isinstance(script, str) else "", ctx.sid, root=ctx.root,
-        ):
+        )
+        if cache_target:
+            # Preserve the same blob/lease baseline a normal file_read would establish.
+            try:
+                ctx.round.note_read(cache_target)
+            except (OSError, ValueError, mail.MailError) as exc:
+                return prompts.SESSION_COORDINATION_REFUSED.format(path=cache_target, error=exc)
+        elif not claim:
             return prompts.PREWRITE_INSPECTION_REQUIRED
     if ctx.split_task:
         if not isinstance(script, str):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         stripped = script.strip()
-        if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
+        if cache_target is None and not _SAFE_SPLIT_SHELL.fullmatch(stripped):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
@@ -1112,6 +1123,11 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
     """
     scripts = [str((c.get("params") or {}).get("script") or "") for c in calls if c.get("name") == "bash_exec"]
     if not scripts:
+        return
+    from . import filecache
+    if len(scripts) == len([c for c in calls if c.get("name") == "bash_exec"]) and all(
+        filecache.cache_read_command_target(script, root=ctx.root) for script in scripts
+    ) and not any(c.get("name") != "bash_exec" for c in calls):
         return
     started = time.time()
     try:
@@ -1292,10 +1308,10 @@ def after_batch(ctx: Context) -> List[str]:
 def note_preflight_read(
     ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]], round_number: Optional[int] = None,
 ) -> bool:
-    """Open this round's inspection gate only after a project file_read result returned.
+    """Open this round's inspection gate after an editor read or verified cache hit.
 
     Calls are the host-confirmed executed calls; results are the corresponding raw host
-    responses. IPC/mail reads and out-of-project paths do not count as project inspection.
+    responses. IPC/mail reads, cache misses and out-of-project paths do not count.
     """
     try:
         result_by_id = {
@@ -1303,15 +1319,7 @@ def note_preflight_read(
             if isinstance(item, dict) and isinstance(item.get("tool_use_id"), str)
         }
         for call in calls:
-            if call.get("name") != "file_read":
-                continue
             params = call.get("params") if isinstance(call.get("params"), dict) else {}
-            raw = params.get("path")
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            rel = project_rel(ctx, raw)
-            if rel is None or _in_ipc(ctx, rel):
-                continue
             result = result_by_id.get(call.get("id"))
             if not isinstance(result, dict):
                 continue
@@ -1321,8 +1329,23 @@ def note_preflight_read(
                     or result.get("executed") is False or result.get("blocked") is True
                     or result.get("synthetic") is True or failed_status):
                 continue
-            ctx.round.note_preflight_read(round_number)
-            return True
+            if call.get("name") == "file_read":
+                raw = params.get("path")
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                rel = project_rel(ctx, raw)
+                if rel is None or _in_ipc(ctx, rel):
+                    continue
+                ctx.round.note_preflight_read(round_number)
+                return True
+            if call.get("name") == "bash_exec":
+                from . import filecache
+                script = str(params.get("script") or "")
+                target = filecache.cache_read_command_target(script, root=ctx.root)
+                if target and filecache.result_is_cache_hit(result.get("content")):
+                    ctx.round.note_read(target)
+                    ctx.round.note_preflight_read(round_number)
+                    return True
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_record_project_inspection'], e)
     return False
