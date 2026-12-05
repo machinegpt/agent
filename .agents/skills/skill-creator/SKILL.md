@@ -63,13 +63,15 @@ Use the following workspace layout; names are deliberately descriptive:
   iteration-1/
     eval-validate-required-fields/
       with_skill/
-        outputs/
-        grading.yaml
-        timing.yaml
+        run-1/
+          outputs/
+          grading.yaml
+          timing.yaml
       baseline/
-        outputs/
-        grading.yaml
-        timing.yaml
+        run-1/
+          outputs/
+          grading.yaml
+          timing.yaml
     benchmark.yaml
     benchmark.md
     review.md

@@ -174,6 +174,9 @@ def load_run_results(benchmark_dir: Path) -> dict:
                             raise yaml.YAMLError("timing document must be a YAML mapping")
                         if result["time_seconds"] is None:
                             result["time_seconds"] = _number(timing_data.get("total_duration_seconds"))
+                            if result["time_seconds"] is None:
+                                duration_ms = _number(timing_data.get("duration_ms"))
+                                result["time_seconds"] = duration_ms / 1000.0 if duration_ms is not None else None
                         if result["tokens"] is None:
                             result["tokens"] = _number(timing_data.get("total_tokens"))
                     except (yaml.YAMLError, UnicodeError, OSError, AttributeError):
@@ -295,6 +298,14 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
         for r in config
     ))
 
+    run_counts = {}
+    for config, items in results.items():
+        by_eval = {}
+        for item in items:
+            eval_key = str(item.get("eval_id"))
+            by_eval[eval_key] = by_eval.get(eval_key, 0) + 1
+        run_counts[config] = dict(sorted(by_eval.items(), key=lambda pair: pair[0]))
+
     benchmark = {
         "metadata": {
             "skill_name": skill_name or "<skill-name>",
@@ -303,7 +314,8 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
             "analyzer_model": "<model-name>",
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evals_run": eval_ids,
-            "runs_per_configuration": max((len(items) for items in results.values()), default=0)
+            # Exact counts per evaluation/configuration: repeated runs need not be balanced.
+            "runs_per_configuration": run_counts,
         },
         "runs": runs,
         "run_summary": run_summary,
@@ -325,12 +337,26 @@ def generate_markdown(benchmark: dict) -> str:
     label_a = config_a.replace("_", " ").title()
     label_b = config_b.replace("_", " ").title()
 
+    run_counts = metadata.get("runs_per_configuration", {})
+    if isinstance(run_counts, dict):
+        count_parts = []
+        for config, eval_counts in sorted(run_counts.items()):
+            if isinstance(eval_counts, dict):
+                rendered = ", ".join(f"eval {eval_id}: {count}" for eval_id, count in sorted(eval_counts.items()))
+                count_parts.append(f"{config}: {rendered or '0 runs'}")
+        runs_description = "; ".join(count_parts) or "no completed runs"
+    else:
+        # Old benchmark files stored only one aggregate count; do not imply it is
+        # the count for every evaluation.
+        runs_description = f"{run_counts} total runs per configuration (legacy aggregate)"
+
     lines = [
         f"# Skill Benchmark: {metadata['skill_name']}",
         "",
         f"**Model**: {metadata['executor_model']}",
         f"**Date**: {metadata['timestamp']}",
-        f"**Evals**: {', '.join(map(str, metadata['evals_run']))} ({metadata['runs_per_configuration']} runs each per configuration)",
+        f"**Evals**: {', '.join(map(str, metadata['evals_run'])) or 'none'}",
+        f"**Runs by evaluation/configuration**: {runs_description}",
         "",
         "## Summary",
         "",
@@ -437,7 +463,8 @@ def main():
     for config in configs:
         pr = run_summary[config]["pass_rate"]["mean"]
         label = config.replace("_", " ").title()
-        print(f"  {label}: {pr*100:.1f}% pass rate")
+        rendered_rate = f"{pr * 100:.1f}%" if pr is not None else "n/a"
+        print(f"  {label}: {rendered_rate} pass rate")
     print(f"  Delta:         {delta.get('pass_rate', '—')}")
 
 

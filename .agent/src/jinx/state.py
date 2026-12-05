@@ -228,7 +228,7 @@ class StateManager:
             return {}
         try:
             with open(jinx_path, "r", encoding="utf-8") as f:
-                data = load_yaml_document(f)
+                data = load_yaml_document(f, allow_flow=True)
                 return data if isinstance(data, dict) else {}
         except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
             logger.error("Failed to read JINX.yaml at %s: %s", jinx_path, e)

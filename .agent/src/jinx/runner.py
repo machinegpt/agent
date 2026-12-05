@@ -2052,6 +2052,35 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
     return []
 
 
+def _revalidate_retry_skill_calls(
+    calls: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Re-check the skill readiness boundary before a timed-out host batch is reissued."""
+    from . import skill_registry
+
+    allowed: List[Dict[str, Any]] = []
+    refusals: List[Dict[str, Any]] = []
+    owner = str(getattr(SESSION, "sid", "") or "single")
+    root = SESSION.root if SESSION is not None else None
+    for call in calls:
+        name = call.get("name")
+        params = call.get("params") if isinstance(call.get("params"), dict) else {}
+        reason = None
+        if name in ("file_read", "file_write"):
+            guard = skill_registry.guard_file_read if name == "file_read" else skill_registry.guard_file_write
+            reason = guard(str(params.get("path") or ""), owner, root=root)
+        elif name == "bash_exec":
+            reason = skill_registry.guard_shell_command(str(params.get("script") or ""), owner, root=root)
+        if reason:
+            refusals.append({
+                "type": "tool_result", "tool_use_id": call.get("id"),
+                "content": "Retry refused after re-checking current skill readiness: " + reason,
+            })
+        else:
+            allowed.append(call)
+    return allowed, refusals
+
+
 HISTORY_WINDOW: int = int(os.getenv("JINX_HISTORY_WINDOW", "10"))
 HISTORY_PERSIST_WINDOW: int = int(os.getenv("JINX_HISTORY_PERSIST_WINDOW", "16"))
 # A past tool call can carry a whole file (``file_write``), and the window ships it
@@ -2728,7 +2757,13 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             if waiting_for == "tool_calls":
                 tool_calls = _extract_last_tool_calls(history)
                 if tool_calls:
-                    _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
+                    tool_calls, refusals = _revalidate_retry_skill_calls(tool_calls)
+                    if refusals:
+                        history.append({"role": "user", "content": refusals})
+                    if tool_calls:
+                        _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
+                    else:
+                        write_llm_request(history, rnd, tool_depth, min_rounds, rounds=_ledger_of(run_state))
                     return
             write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
                               force_team=(waiting_for == "team"))
@@ -3184,7 +3219,7 @@ def _handle_tool_response(
             if _tool_result_was_executed(r)
             and isinstance(r.get("tool_use_id"), str) and r["tool_use_id"] in calls_by_id
         ]
-        sessions.note_preflight_read(SESSION, answered, results)
+        sessions.note_preflight_read(SESSION, answered, results, rnd)
         for note in sessions.check_writes(SESSION, answered) + sessions.after_batch(SESSION):
             tool_results.append({"type": "text", "text": note})
 
@@ -3352,6 +3387,11 @@ def _is_project_inspection_path(raw_path: Any) -> bool:
         ipc_raw = Path(sessions.ipc_dir())
         ipc = Path(os.path.realpath(ipc_raw if ipc_raw.is_absolute() else root / ipc_raw))
         if resolved == ipc or ipc in resolved.parents:
+            return False
+        # The host protocol files are control-plane state, not project-source
+        # inspection. Reading one must never unlock writes in sessionless mode.
+        control_files = {Path(os.path.realpath(path)) for path in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH)}
+        if resolved in control_files:
             return False
         return True
     except (OSError, ValueError, TypeError):

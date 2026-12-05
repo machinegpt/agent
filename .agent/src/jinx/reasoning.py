@@ -143,7 +143,7 @@ HISTORY_ENTRIES_PER_REQUIREMENT = 6
 PLAN_MAX_PATHS = 3
 PLAN_PATH_SUFFIXES = (
     ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
-    ".txt", ".sh", ".cmd", ".ps1",
+    ".txt", ".sh", ".cmd", ".ps1", ".json",
 )
 # Phrases, not words. An earlier version excused any plan containing "add", which
 # also excused "add a note in missing.py" - the plan said it was going to add

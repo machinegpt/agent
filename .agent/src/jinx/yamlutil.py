@@ -12,23 +12,44 @@ from typing import Any, Optional, Type
 import yaml
 
 
+class StrictSafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys instead of losing data."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+            except TypeError:
+                continue  # SafeLoader will raise its normal unhashable-key error.
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def _reject_nonempty_flow_collections(raw: str) -> None:
     """Reject non-empty flow maps/sequences while permitting YAML's `{}` and `[]` empties."""
-    tokens = list(yaml.scan(raw))
-    for index, token in enumerate(tokens):
+    tokens = iter(yaml.scan(raw))
+    for token in tokens:
         if isinstance(token, yaml.tokens.FlowMappingStartToken):
             end_type = yaml.tokens.FlowMappingEndToken
         elif isinstance(token, yaml.tokens.FlowSequenceStartToken):
             end_type = yaml.tokens.FlowSequenceEndToken
         else:
             continue
-        following = tokens[index + 1] if index + 1 < len(tokens) else None
+        following = next(tokens, None)
         if not isinstance(following, end_type):
             raise yaml.YAMLError("Use block-style YAML mappings and sequences")
 
 
-def load_yaml_document(source: Any, *, Loader: Optional[Type[yaml.Loader]] = None) -> Any:
-    """Load a YAML document and reject non-empty flow-style collections."""
+def load_yaml_document(
+    source: Any, *, Loader: Optional[Type[yaml.Loader]] = None, allow_flow: bool = False,
+) -> Any:
+    """Load YAML; new protocol documents require block collections unless explicitly reading legacy data."""
     raw = source.read() if hasattr(source, "read") else source
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8-sig")
@@ -37,5 +58,6 @@ def load_yaml_document(source: Any, *, Loader: Optional[Type[yaml.Loader]] = Non
     else:
         raise TypeError("YAML input must be text, bytes, or a readable stream")
 
-    _reject_nonempty_flow_collections(raw)
-    return yaml.load(raw, Loader=Loader or yaml.SafeLoader)
+    if not allow_flow:
+        _reject_nonempty_flow_collections(raw)
+    return yaml.load(raw, Loader=Loader or StrictSafeLoader)

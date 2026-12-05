@@ -472,7 +472,6 @@ if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
 #   * the editor may rewrite argv to the bare subcommand (apply/search/...);
 #   * task text after `--` must never trip this path.
 _KNOWLEDGE_SUBS = frozenset({"apply", "search", "get", "render", "stats", "path"})
-_SKILLS_SUBS = frozenset({"status", "inspect", "claim", "complete", "abandon", "path"})
 
 def _argv_before_separator(argv):
     out = []
@@ -487,7 +486,7 @@ _other_runtime = any(
     flag in _pre
     for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join", "--skills")
 )
-if "--skills" in _pre or (_pre and _pre[0] in _SKILLS_SUBS and not _other_runtime):
+if "--skills" in _pre:
     from jinx.skill_registry import main as skills_main
     skills_argv = [arg for arg in _pre if arg != "--skills"]
     sys.exit(_code(skills_main(skills_argv)))

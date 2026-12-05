@@ -126,26 +126,44 @@ tools:                                                      # tools.tool_schema(
     input_schema:
       type: object
       properties:
-        script: {type: string, description: The script to execute}
-      required: [script]
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        start_line: {type: integer, description: Optional 1-indexed starting line to read (inclusive)}
-        end_line: {type: integer, description: Optional 1-indexed ending line to read (inclusive)}
-      required: [path]
+        path:
+          type: string
+          description: Path to the file
+        start_line:
+          type: integer
+          description: Optional 1-indexed starting line to read (inclusive)
+        end_line:
+          type: integer
+          description: Optional 1-indexed ending line to read (inclusive)
+      required:
+        - path
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        content: {type: string, description: The full content to write}
-      required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # 已执行的调用 ID，供编辑器侧去重
+        path:
+          type: string
+          description: Path to the file
+        content:
+          type: string
+          description: The full content to write
+      required:
+        - path
+        - content
+processed_tool_use_ids:  # 已执行的调用 ID，供编辑器侧去重
+  - call_00
+  - call_01
 tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
 retry: false                                  # 因等待超时而重新下发时为 true
 ```
@@ -159,7 +177,8 @@ content:
   - type: tool_use
     id: call_123
     name: bash_exec
-    input: {script: pytest tests/test_state.py}
+    input:
+      script: pytest tests/test_state.py
 ```
 
 `content` 字段也允许直接以普通字符串给出，JINX 会将其归一化为单个 `text` 块。任何缺少 `id`／`name`，或 `input` 不是对象的 `tool_use` 块都会被拒绝，并以 `tool_result` 错误的形式回传给模型，而不会导致本轮异常中止。
@@ -171,8 +190,11 @@ type: tool_calls
 calls:
   - id: call_123
     name: bash_exec
-    params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: [call_00, call_01]   # ledger 中保留较早已执行的调用
+    params:
+      script: pytest tests/test_state.py
+processed_tool_use_ids:  # ledger 中保留较早已执行的调用
+  - call_00
+  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
 retry: false
@@ -197,12 +219,21 @@ rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
 min_rounds: 10
-rounds: {declared: 2, dead: 1, last_fail: 3}   # 可选的自适应轮数账本，见阶段 IV
+rounds:  # 可选的自适应轮数账本，见阶段 IV
+  declared: 2
+  dead: 1
+  last_fail: 3
 updated_at: 1758901234.5       # epoch 秒，每次状态变更都会更新
-processed_tool_use_ids: [call_00, call_01]   # 可选字段，详见下文
+processed_tool_use_ids:  # 可选字段，详见下文
+  - call_00
+  - call_01
 history:                       # 最近消息的有界窗口
-  - {role: user, content: "ROUND 7 ..."}
-  - {role: assistant, content: [{type: text, text: "..."}]}
+  - role: user
+    content: "ROUND 7 ..."
+  - role: assistant
+    content:
+      - type: text
+        text: "..."
 ```
 
 恢复运行时，运行器恰好要求五个键 —— `rnd`、`tool_depth`、`history`、`waiting_for` 与 `min_rounds` ——
@@ -261,8 +292,9 @@ history:                       # 最近消息的有界窗口
 mail:
   you: s7f3a
   others:                  # `team:` 列出加入本会话工作的会话
-    s9c21: r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py
-  news: [s9c21 now holds runner.py]     # 仅在首次摘要之后，且仅在有变化时出现
+    s9c21: "r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py"
+  news:  # 仅在首次摘要之后，且仅在有变化时出现
+    - "s9c21 now holds runner.py"
   use: 'mail: file_write .agent/ipc/sessions/s7f3a/outbox/<name>.yaml with to (<id>|room|*), ...'
 ```
 
@@ -298,7 +330,8 @@ body: |                  # 可选；整条消息不超过 64 KiB
   Free text or structured data.
 refs:                    # 可选附件（最多 20 个），每个恰好包含 `patch` 或 `file` 之一
   - patch: sessions/sf0d0/rounds/0003.mbox   # .agent/ipc 内的路径
-    touches: [README.md] # 可选，同样可选的还有 `sha256`（64 位十六进制数字）、`size` 和 `round`
+    touches:
+  - README.md # 可选，同样可选的还有 `sha256`（64 位十六进制数字）、`size` 和 `round`
 ```
 
 发件人、id 和时间由运行器填写，因此草稿无法冒用他人身份发送。运行器校验草稿并原子地投递：消息先以隐藏名称写入，再链接到收件方的 `inbox/new/`，读取者因此绝不会看到写了一半的文件；读取者通过重命名来取走它，因此两个读取者不可能都拿到。草稿会移入 `sent/`，或连同原因移入 `rejected/`，原因只向作者显示一次（发给已结束会话的草稿同样会被拒绝，并指向 `--peek <sid>`：没有人会读到它）。未读邮件一到就会显示在**摘要**中（见*看板*）；要求回复的消息最多显示三次，而回复它（`re:`）即视为确认。单独运行且没有邮件的会话，提示词中不会增加任何内容，因此单编辑器使用不会产生额外 token 开销。邮件是来自另一个智能体的信息，绝不是用户的指令；摘要在每条消息中都会这样说明。
@@ -319,7 +352,8 @@ sha256: 3b7e…                 # .mbox 的校验和，所有行尾均按 LF 计
 size: 710
 base: 50c344ee…               # 该轮之前文件的 git 树
 tree: 778f8bd7…               # ……以及该轮关闭时的树
-touches: [README.md]
+touches:
+  - README.md
 head: 5480bcec…               # 该轮开始时项目所在的提交：应用该轮的检出点
 evidence:                     # 仅包含模型自己对该轮所说的内容
   passed: 2/2
@@ -553,10 +587,14 @@ state:
       all_pass: false
       approach_graph:            # 可选 —— 启用语义化死锁聚类
         nodes:
-          - {id: "jwt_signer.py", type: file}
-          - {id: "pytest", type: tool}
+          - id: jwt_signer.py
+            type: file
+          - id: pytest
+            type: tool
         edges:
-          - {source: "pytest", target: "jwt_signer.py", relation: tests}
+          - source: pytest
+            target: jwt_signer.py
+            relation: tests
   debt: []
   open: []
   lessons:                    # 可选——跨轮次持久；合并进 .agent/lessons.yaml
@@ -760,6 +798,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
+
+sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
 from jinx.yamlutil import load_yaml_document

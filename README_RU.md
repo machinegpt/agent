@@ -126,26 +126,44 @@ tools:                                                      # tools.tool_schema(
     input_schema:
       type: object
       properties:
-        script: {type: string, description: The script to execute}
-      required: [script]
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        start_line: {type: integer, description: Optional 1-indexed starting line to read (inclusive)}
-        end_line: {type: integer, description: Optional 1-indexed ending line to read (inclusive)}
-      required: [path]
+        path:
+          type: string
+          description: Path to the file
+        start_line:
+          type: integer
+          description: Optional 1-indexed starting line to read (inclusive)
+        end_line:
+          type: integer
+          description: Optional 1-indexed ending line to read (inclusive)
+      required:
+        - path
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        content: {type: string, description: The full content to write}
-      required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # уже выполненные вызовы для дедупликации на стороне редактора
+        path:
+          type: string
+          description: Path to the file
+        content:
+          type: string
+          description: The full content to write
+      required:
+        - path
+        - content
+processed_tool_use_ids:  # уже выполненные вызовы для дедупликации на стороне редактора
+  - call_00
+  - call_01
 tool_result_cache: {}                        # llm_generate не запускает и не воспроизводит результаты инструментов
 retry: false                                  # true при перевыдаче после устаревшего ожидания
 ```
@@ -159,7 +177,8 @@ content:
   - type: tool_use
     id: call_123
     name: bash_exec
-    input: {script: pytest tests/test_state.py}
+    input:
+      script: pytest tests/test_state.py
 ```
 
 Поле `content` допускается передать и как обычную строку — JINX нормализует её в один блок `text`. Любой блок `tool_use`, в котором отсутствуют `id`/`name` либо `input` не является объектом, отклоняется и возвращается модели как ошибка в `tool_result`, вместо аварийного завершения раунда.
@@ -171,8 +190,11 @@ type: tool_calls
 calls:
   - id: call_123
     name: bash_exec
-    params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: [call_00, call_01]   # предыдущие выполненные вызовы сохраняются в ledger
+    params:
+      script: pytest tests/test_state.py
+processed_tool_use_ids:  # предыдущие выполненные вызовы сохраняются в ledger
+  - call_00
+  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
 retry: false
@@ -197,12 +219,21 @@ rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
 min_rounds: 10
-rounds: {declared: 2, dead: 1, last_fail: 3}   # необязательный журнал адаптивного числа раундов, см. Фазу IV
+rounds:  # необязательный журнал адаптивного числа раундов, см. Фазу IV
+  declared: 2
+  dead: 1
+  last_fail: 3
 updated_at: 1758901234.5       # epoch-секунды, обновляется при каждом изменении состояния
-processed_tool_use_ids: [call_00, call_01]   # необязательное поле, см. ниже
+processed_tool_use_ids:  # необязательное поле, см. ниже
+  - call_00
+  - call_01
 history:                       # ограниченное окно последних сообщений
-  - {role: user, content: "ROUND 7 ..."}
-  - {role: assistant, content: [{type: text, text: "..."}]}
+  - role: user
+    content: "ROUND 7 ..."
+  - role: assistant
+    content:
+      - type: text
+        text: "..."
 ```
 
 При возобновлении раннер требует ровно пять ключей — `rnd`, `tool_depth`, `history`, `waiting_for` и
@@ -272,8 +303,9 @@ history:                       # ограниченное окно послед�
 mail:
   you: s7f3a
   others:                  # `team:` перечисляет сессии, присоединившиеся к работе этой
-    s9c21: r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py
-  news: [s9c21 now holds runner.py]     # только после первого дайджеста и только если что-то изменилось
+    s9c21: "r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py"
+  news:  # только после первого дайджеста и только если что-то изменилось
+    - "s9c21 now holds runner.py"
   use: 'mail: file_write .agent/ipc/sessions/s7f3a/outbox/<name>.yaml with to (<id>|room|*), ...'
 ```
 
@@ -309,7 +341,8 @@ body: |                  # необязательно; всё сообщение
   Free text or structured data.
 refs:                    # необязательные вложения (не более 20), в каждом ровно одно из `patch` или `file`
   - patch: sessions/sf0d0/rounds/0003.mbox   # путь внутри .agent/ipc
-    touches: [README.md] # необязательно, как и `sha256` (64 шестнадцатеричные цифры), `size` и `round`
+    touches:  # необязательно, как и `sha256` (64 шестнадцатеричные цифры), `size` и `round`
+        - README.md
 ```
 
 Отправителя, id и время проставляет раннер, поэтому черновик нельзя отправить от чужого имени. Раннер проверяет черновик и доставляет его атомарно: сообщение записывается под скрытым именем, а затем связывается ссылкой с `inbox/new/` получателя, поэтому читатель никогда не видит наполовину записанный файл, а забирает его переименованием, так что двое не получат одно и то же. Черновик перемещается в `sent/` либо в `rejected/` с причиной, которая один раз показывается автору (черновик, адресованный завершившейся сессии, тоже отклоняется — со ссылкой на `--peek <sid>`: его не прочёл бы никто). Непрочитанная почта показывается в **дайджесте** (см. *Табло*) сразу по поступлении; сообщение, требующее ответа, показывается не более трёх раз, а ответ на него (`re:`) подтверждает получение. Сессии, которая одна и без почты, в промпт ничего не добавляется, поэтому работа с одним редактором не стоит лишних токенов. Почта — это информация от другого агента, но не указание пользователя; дайджест говорит об этом при каждом сообщении.
@@ -330,7 +363,8 @@ sha256: 3b7e…                 # от .mbox, все окончания стро
 size: 710
 base: 50c344ee…               # дерево git с файлами до раунда
 tree: 778f8bd7…               # ... и на момент закрытия
-touches: [README.md]
+touches:
+  - README.md
 head: 5480bcec…               # коммит, на котором стоял проект, когда раунд начался: чекаут, на который применяется раунд
 evidence:                     # только то, что сама модель сказала о раунде
   passed: 2/2
@@ -564,10 +598,14 @@ state:
       all_pass: false
       approach_graph:            # необязательно — включает семантическую кластеризацию дедлоков
         nodes:
-          - {id: "jwt_signer.py", type: file}
-          - {id: "pytest", type: tool}
+          - id: jwt_signer.py
+            type: file
+          - id: pytest
+            type: tool
         edges:
-          - {source: "pytest", target: "jwt_signer.py", relation: tests}
+          - source: pytest
+            target: jwt_signer.py
+            relation: tests
   debt: []
   open: []
   lessons:                    # необязательно — долговременные, между запусками; сливаются в .agent/lessons.yaml
@@ -772,6 +810,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
+
+sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
 from jinx.yamlutil import load_yaml_document

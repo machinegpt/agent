@@ -36,7 +36,7 @@ Use `--source downloaded`, `--source user`, `--source created`, or `--source bun
 
 A successful claim returns `status: claimed`. If it returns `status: ready`, the current fingerprint is already approved and no edit is needed. If it returns `status: busy`, do not edit or use the skill; coordinate with the named owner through JINX peer mail and continue other independent work. Never steal an unexpired lease. An expired lease can be claimed again. For a long audit, the same owner can repeat the claim command before expiry to extend the lease; do not let an active review outlive its lease.
 
-For a new skill, claim it before creating its directory. The default destination is `.agents/skills/<skill-name>`; pass `--path` when the skill belongs in another supported skill folder. A live lease remains visible to peers while the new directory is being created.
+For a new skill, claim it before creating its directory. The default destination is `.agents/skills/<skill-name>`; pass `--path` when the skill belongs in another supported skill folder. A live lease remains visible to peers while the new directory is being created. The lease owner may read the skill's tracked files to prepare them; that access is not permission to follow or apply the skill until the registry is `ready`. Other agents remain blocked.
 
 ### 3. Discover and inspect
 
@@ -73,11 +73,12 @@ Do not rewrite a good skill merely to show activity. A skill that already meets 
 
 ### 6. Record evidence and activate
 
-Create `.agent/tmp/skill-preparation.yaml` using block-style YAML. Replace the example findings with concise facts from the audit:
+After the final skill edits, run `python .agent/jinx.py --skills status <skill-name>` and copy the current 64-character `fingerprint` from that skill's registry row. Create the skill-specific file `.agent/tmp/<skill-name>-preparation.yaml` using block-style YAML; never share one evidence file between two concurrent preparations. Replace the example findings with concise facts from the audit:
 
 ```yaml
 schema: 1
 skill: <skill-name>
+fingerprint: <current-64-character-fingerprint-from-status>
 summary: "Prepared for reusable JINX and swarm execution"
 inspected_files:
   - .agents/skills/<skill-name>/SKILL.md
@@ -98,10 +99,10 @@ findings:
   - "Swarm ownership and side effects reviewed"
 ```
 
-The `inspected_files` list must exactly enumerate every current file in every discovered copy of the skill, using project-relative paths; the runtime compares this list with the actual tree. The `findings` must describe actual work, not generic assurances. Then run:
+The `fingerprint` must be copied from the registry after the final edits; if any skill file changes after this command, rerun `status` and update the evidence before completion. The `inspected_files` list must exactly enumerate every current file in every discovered copy of the skill, using project-relative paths; the runtime compares this list with the actual tree. The `findings` must describe actual work, not generic assurances. Then run:
 
 ```bash
-python .agent/jinx.py --skills complete <skill-name> --agent <current-session-id> --evidence .agent/tmp/skill-preparation.yaml
+python .agent/jinx.py --skills complete <skill-name> --agent <current-session-id> --evidence .agent/tmp/<skill-name>-preparation.yaml
 python .agent/jinx.py --skills status <skill-name>
 ```
 

@@ -246,6 +246,9 @@ def _text(result: Dict[str, Any]) -> str:
 
 
 def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
+    if any(str(arg) == "--json" or str(arg).startswith("--json=") for arg in argv):
+        print("[JINX_REFUSED] --json is unsupported; use --yaml", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
     ap.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true")
     ap.add_argument("--session", default=None)

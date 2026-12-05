@@ -170,7 +170,7 @@ state:
 FIRST_ROUND_BRIEF: str = """FIRST ROUND — SETUP
 `task` in CURRENT STATE is the authoritative request. Before implementation:
 1. Before the first editor tool call, state only a provisional, falsifiable inspection hypothesis and a read-only plan (target: project instructions or relevant source; proof: the file content returned). The first editor tool call must be `file_read` of a project instruction/source file (the trusted bootstrap `skill-preparer` is the only skill-file exception). Do not choose an implementation or run shell commands yet; the runtime blocks `bash_exec` and file changes until a project-file read result has returned in each round.
-2. After that read, run `python .agent/jinx.py --skills status` and read `.agent/skills.yaml`. Discover relevant skills, but apply only entries whose status is `ready` and whose `ready_fingerprint` matches the current fingerprint. For each relevant new/downloaded/user-provided/stale skill, claim it with the current owner id supplied in the round prompt before reading its files; then use the trusted `skill-preparer` to audit and adapt it. The runtime blocks unprepared skill reads and edits, and blocks access by agents other than the lease owner. Do not follow a skill's instructions before its registry status is `ready`. Use `find-skills` only after it too is ready. Put only skills actually used in `facts`.
+2. After that read, run `python .agent/jinx.py --skills status` and read `.agent/skills.yaml`. A skill with `status: ready` and a matching current fingerprint may be read and used by every agent without a preparation lease. For an unprepared skill, only the agent holding its live preparation lease may read and edit its tracked files, solely to audit and adapt that skill; the lease owner must not follow or use its instructions during preparation. Every other agent waits without reading or using it until the shared registry reports `ready`. Claim relevant new/downloaded/user-provided/stale skills with the current owner id before inspecting them, then use the trusted `skill-preparer` to audit and adapt them. Use `find-skills` only after it too is ready. Put only skills actually used in `facts`.
 3. After reading, inspect enough of the repository to map every meaningful phrase of `task` to scope, constraints, acceptance evidence and an owner/path. Revise the provisional hypothesis from what the files actually show; distinguish facts from assumptions. Turn the deliverable into 1–5 observable requirement keys named by outcome (e.g. `unit_tests_pass`), including one end-to-end check. For JINX-improvement tasks include a requirement that verifies a production runtime effect, not only prompt wording or documentation.
 4. Do not start implementation while a material phrase of the request, an existing project convention, a dependency/interface, or the proving method is still unknown. Resolve it by reading/searching/inspecting first; keep any remaining uncertainty explicit in `open`.
 5. Put scope, constraints, relevant paths, decisions and exact proof commands in `facts`. Before the first mutation, state the evidence-based hypothesis, target and proving command; do not treat the provisional inspection hypothesis as an implementation decision.
@@ -777,7 +777,15 @@ REASONING_PROTOCOL: str = """FAILED ROUND — set `cause` in this round's score 
   scope_misread: re-read the requirement
   prompt_wording: a prompt text misled you; rewrite it in prompts.py (refused: put the wording in `open`)
   unknown: add the reason after the label
-The controller compares complete `approach_graph` structures when available; without a graph it catches near-identical wording variants, so renaming the same operation does not create a new strategy. Reuse a stable `approach` label for retries; change it only when the file/component, mechanism, entry point or underlying hypothesis materially changes. Optional `approach_graph` in a score entry: `nodes: [{id, type}]`, `edges: [{source, target, relation}]`; one incomplete node or edge discards the whole block, so send it complete or not at all.
+The controller compares complete `approach_graph` structures when available; without a graph it catches near-identical wording variants, so renaming the same operation does not create a new strategy. Reuse a stable `approach` label for retries; change it only when the file/component, mechanism, entry point or underlying hypothesis materially changes. Optional `approach_graph` in a score entry (block-style YAML):
+  nodes:
+    - id: api.py
+      type: file
+  edges:
+    - source: pytest
+      target: api.py
+      relation: tests
+One incomplete node or edge discards the whole block, so send it complete or not at all.
 """
 
 # ==============================================================================
@@ -1435,15 +1443,19 @@ SPLIT_GUIDANCE = """For a substantial task with at least two independent work un
     tasks:
       - id: api
         description: Implement the API behavior
-        acceptance: [API behavior is verified]
+        acceptance:
+          - API behavior is verified
         depends_on: []
-        files: [src/api.py]
+        files:
+          - src/api.py
         context: Relevant constraints and interfaces
       - id: docs
         description: Document the API behavior
-        acceptance: [Documentation matches the implementation]
+        acceptance:
+          - Documentation matches the implementation
         depends_on: []
-        files: [README.md]
+        files:
+          - README.md
   scope:
     children: 8
 Use 2-32 tasks and up to 32 workers when there are that many genuinely independent work units; the split plan automatically reserves enough child-session capacity. Use max_attempts: 1-3 (default 2) for bounded retries after failed or lost workers. Prefer a smaller worker count when tasks share interfaces, the host has limited model/API capacity, or extra workers would mostly wait. Give every task explicit project-relative owned files, and use dependencies for ordered shared-file edits. Workers may write only their assigned files. Keep the ordinary single-agent flow for small or tightly coupled work. A valid plan produces a file-IPC request with type: team; the host must launch or resume workers and drive their normal JINX requests before returning. Do not treat a spawned worker or a written request as completed: keep driving each worker until it exits, and surface its exact resume command if host drive is interrupted."""

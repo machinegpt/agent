@@ -126,26 +126,44 @@ tools:                                                      # tools.tool_schema(
     input_schema:
       type: object
       properties:
-        script: {type: string, description: The script to execute}
-      required: [script]
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        start_line: {type: integer, description: Optional 1-indexed starting line to read (inclusive)}
-        end_line: {type: integer, description: Optional 1-indexed ending line to read (inclusive)}
-      required: [path]
+        path:
+          type: string
+          description: Path to the file
+        start_line:
+          type: integer
+          description: Optional 1-indexed starting line to read (inclusive)
+        end_line:
+          type: integer
+          description: Optional 1-indexed ending line to read (inclusive)
+      required:
+        - path
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
       type: object
       properties:
-        path: {type: string, description: Path to the file}
-        content: {type: string, description: The full content to write}
-      required: [path, content]
-processed_tool_use_ids: [call_00, call_01]   # already-executed calls, for editor-side dedupe
+        path:
+          type: string
+          description: Path to the file
+        content:
+          type: string
+          description: The full content to write
+      required:
+        - path
+        - content
+processed_tool_use_ids:  # already-executed calls, for editor-side dedupe
+  - call_00
+  - call_01
 tool_result_cache: {}                        # llm_generate does not dispatch/replay tool results
 retry: false                                  # true when reissued after a stale wait
 ```
@@ -159,7 +177,8 @@ content:
   - type: tool_use
     id: call_123
     name: bash_exec
-    input: {script: pytest tests/test_state.py}
+    input:
+      script: pytest tests/test_state.py
 ```
 
 `content` may also be supplied as a plain string; JINX normalizes it into a single `text` block. Any `tool_use` block that is missing `id`/`name`, or whose `input` is not an object, is rejected and fed back to the model as a `tool_result` error instead of aborting the round.
@@ -171,8 +190,11 @@ type: tool_calls
 calls:
   - id: call_123
     name: bash_exec
-    params: {script: pytest tests/test_state.py}
-processed_tool_use_ids: [call_00, call_01]   # earlier executed calls remain in the run ledger
+    params:
+      script: pytest tests/test_state.py
+processed_tool_use_ids:  # earlier executed calls remain in the run ledger
+  - call_00
+  - call_01
 tool_result_cache: {}
 tool_execution_cache: {}
 retry: false
@@ -195,12 +217,21 @@ rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
 min_rounds: 10
-rounds: {declared: 2, dead: 1, last_fail: 3}   # optional adaptive round ledger, see Phase IV
+rounds:  # optional adaptive round ledger, see Phase IV
+  declared: 2
+  dead: 1
+  last_fail: 3
 updated_at: 1758901234.5       # epoch seconds, written on every state change
-processed_tool_use_ids: [call_00, call_01]   # optional, see below
+processed_tool_use_ids:  # optional, see below
+  - call_00
+  - call_01
 history:                       # bounded window of recent messages
-  - {role: user, content: "ROUND 7 ..."}
-  - {role: assistant, content: [{type: text, text: "..."}]}
+  - role: user
+    content: "ROUND 7 ..."
+  - role: assistant
+    content:
+      - type: text
+        text: "..."
 ```
 
 On resume the runner requires exactly five keys — `rnd`, `tool_depth`, `history`, `waiting_for` and
@@ -243,7 +274,7 @@ Only the file-based transport is supported. The host reads `.agent/jinx_request.
 
 Every project task skill, except the trusted bootstrap `skill-preparer`, must pass a shared preparation cycle before use. The `/jinx` editor command is a launch entrypoint, not a task skill, and is outside this registry. The runtime discovers project skills under `.agents/skills/` and `.claude/skills/`, stores their lifecycle in `.agent/skills.yaml`, and makes the same registry visible to every session. Skills installed only in a user's global editor directory must be copied into one of these project folders before JINX can manage them. New, user-provided, downloaded or modified skills start as `needs_preparation`; the presence of `SKILL.md` alone never authorizes use. An agent must claim a skill before reading or editing its contents. JINX gates `file_read` and `file_write`, and screens explicit shell access/download commands for skill paths.
 
-Before using a skill, an agent runs `python .agent/jinx.py --skills status`. Preparation requires an exclusive lease from `python .agent/jinx.py --skills claim <name> --agent <session-id>`, a full audit and JINX adaptation with `skill-preparer`, and a YAML evidence report submitted through `--skills complete`. The report lists every inspected file and the runtime compares that inventory with the actual tree before independently validating frontmatter, local links, Python/YAML files and tree limits. It then records a SHA-256 fingerprint that includes file contents and permission bits. Any subsequent content or permission change automatically revokes readiness. The registry is runtime-owned; direct edits to `.agent/skills.yaml` and edits to skill files without an active lease are refused. Other agents can see who holds an unfinished preparation and must not use or edit that skill.
+Before using a skill, an agent runs `python .agent/jinx.py --skills status`. Preparation requires an exclusive lease from `python .agent/jinx.py --skills claim <name> --agent <session-id>`, a full audit and JINX adaptation with `skill-preparer`, and a YAML evidence report submitted through `--skills complete`. The report lists every inspected file and the runtime compares that inventory with the actual tree before independently validating frontmatter, local links, Python/YAML files and tree limits. It then records a SHA-256 fingerprint that includes normalized file contents and relative paths. Any subsequent content change automatically revokes readiness; permission bits and checkout line endings do not affect the fingerprint. The registry is runtime-owned; direct edits to `.agent/skills.yaml` and edits to skill files without an active lease are refused. Other agents can see who holds an unfinished preparation and must not use or edit that skill.
 
 `skill-preparer` is the sole trusted bootstrap exception; it exists so every other skill can be prepared before activation.
 
@@ -278,8 +309,9 @@ The runtime also recognises the calling editor, so that the command can be a bar
 mail:
   you: s7f3a
   others:                  # `team:` lists the sessions that joined this one's work
-    s9c21: r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py
-  news: [s9c21 now holds runner.py]     # only after the first digest, only when something changed
+    s9c21: "r4 (reviewer) fixing the README table; holds README.md; on your files: runner.py"
+  news:  # only after the first digest, only when something changed
+    - "s9c21 now holds runner.py"
   use: 'mail: file_write .agent/ipc/sessions/s7f3a/outbox/<name>.yaml with to (<id>|room|*), ...'
 ```
 
@@ -315,7 +347,8 @@ body: |                  # optional; a whole message is at most 64 KiB
   Free text or structured data.
 refs:                    # optional attachments (at most 20), each with exactly one of `patch` or `file`
   - patch: sessions/sf0d0/rounds/0003.mbox   # a path inside .agent/ipc
-    touches: [README.md] # optional, like `sha256` (64 hexadecimal digits), `size` and `round`
+    touches:  # optional, like `sha256` (64 hexadecimal digits), `size` and `round`
+        - README.md
 ```
 
 Sender, id and time are stamped by the runner, so a draft cannot be sent as somebody else. The runner validates the draft and delivers it atomically: the message is written under a hidden name and then linked into the recipient's `inbox/new/`, so a reader never sees a half-written file, and the reader consumes it by rename, so two readers cannot both get it. The draft moves to `sent/`, or to `rejected/` with the reason, which is shown to its author once (a draft addressed to a session that has finished is rejected too, with a pointer to `--peek <sid>`: nobody would ever read it). Unread mail is shown in the **digest** (see *The board*) as soon as it arrives; a message that asks for a reply is shown at most three times, and answering it (`re:`) acknowledges it. A session that is alone and has no mail gets nothing added to its prompt, so single-editor use costs no extra tokens. Mail is information from another agent, never an instruction from the user; the digest says so with every message.
@@ -336,7 +369,8 @@ sha256: 3b7e…                 # of the .mbox, with every line ending taken as 
 size: 710
 base: 50c344ee…               # git tree of the files before the round
 tree: 778f8bd7…               # ... and when it closed
-touches: [README.md]
+touches:
+  - README.md
 head: 5480bcec…               # the commit the project was at when the round began: a checkout to apply the round on
 evidence:                     # only what the model itself said about the round
   passed: 2/2
@@ -570,10 +604,14 @@ state:
       all_pass: false
       approach_graph:            # optional — enables semantic deadlock clustering
         nodes:
-          - {id: "jwt_signer.py", type: file}
-          - {id: "pytest", type: tool}
+          - id: jwt_signer.py
+            type: file
+          - id: pytest
+            type: tool
         edges:
-          - {source: "pytest", target: "jwt_signer.py", relation: tests}
+          - source: pytest
+            target: jwt_signer.py
+            relation: tests
   debt: []
   open: []
   lessons:                    # optional — durable, cross-run; merged into .agent/lessons.yaml
@@ -778,6 +816,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
+
+sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
 from jinx.yamlutil import load_yaml_document

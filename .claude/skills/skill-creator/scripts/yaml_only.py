@@ -7,6 +7,25 @@ from typing import Any
 import yaml
 
 
+class StrictSafeLoader(yaml.SafeLoader):
+    """Safe loader that reports duplicate keys instead of silently discarding data."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+            except TypeError:
+                continue
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_yaml_document(source: Any) -> Any:
     raw = source.read() if hasattr(source, "read") else source
     if isinstance(raw, bytes):
@@ -16,15 +35,15 @@ def load_yaml_document(source: Any) -> Any:
     else:
         raise TypeError("YAML input must be text, bytes, or a readable stream")
 
-    tokens = list(yaml.scan(raw))
-    for index, token in enumerate(tokens):
+    tokens = iter(yaml.scan(raw))
+    for token in tokens:
         if isinstance(token, yaml.tokens.FlowMappingStartToken):
             end_type = yaml.tokens.FlowMappingEndToken
         elif isinstance(token, yaml.tokens.FlowSequenceStartToken):
             end_type = yaml.tokens.FlowSequenceEndToken
         else:
             continue
-        following = tokens[index + 1] if index + 1 < len(tokens) else None
+        following = next(tokens, None)
         if not isinstance(following, end_type):
             raise yaml.YAMLError("Use block-style YAML mappings and sequences")
-    return yaml.safe_load(raw)
+    return yaml.load(raw, Loader=StrictSafeLoader)

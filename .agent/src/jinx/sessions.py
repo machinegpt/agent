@@ -496,13 +496,21 @@ def describe_shared() -> str:
 
 
 def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
-    """Tells the other sessions that this one is working (in round ``rnd``); a failure to write it is only logged."""
+    """Tells the other sessions that this one is working and binds the inspection gate to ``rnd``."""
+    if rnd is not None:
+        try:
+            ctx.round.set_round(rnd)
+        except (AttributeError, TypeError, ValueError):
+            logger.warning("Could not bind the session inspection gate to round %r", rnd)
     try:
         fields: Dict[str, Any] = {"state": "working"}
         if rnd is not None:
             fields["round"] = rnd
         ctx.session.beat(**fields)
-    except OSError as e:
+    except (OSError, mail.MailError) as e:
+        # A malformed or legacy card must not be overwritten by a heartbeat, but
+        # it must not crash the active run either. The next coordinator can
+        # surface the preserved card as an unreadable peer record.
         logger.warning("Could not refresh the session heartbeat: %s", e)
 
 
@@ -900,9 +908,19 @@ def project_rel(ctx: Context, raw: str) -> Optional[str]:
 
 
 def _in_ipc(ctx: Context, rel: str) -> bool:
-    """Whether ``rel`` (a path relative to the project) is the folder of the sessions' files or lies inside it."""
-    ipc = ctx.rel(ipc_dir())
-    return rel == ipc or rel.startswith(ipc + "/")
+    """Compare resolved paths so symlinked project/IPC roots cannot bypass exclusion."""
+    try:
+        candidate = Path(rel)
+        if not candidate.is_absolute():
+            candidate = ctx.root / candidate
+        resolved = candidate.resolve()
+        ipc_path = Path(ipc_dir())
+        if not ipc_path.is_absolute():
+            ipc_path = ctx.root / ipc_path
+        ipc_resolved = ipc_path.resolve()
+        return resolved == ipc_resolved or ipc_resolved in resolved.parents
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str]:
@@ -1211,7 +1229,7 @@ def after_batch(ctx: Context) -> List[str]:
 
 
 def note_preflight_read(
-    ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]],
+    ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]], round_number: Optional[int] = None,
 ) -> bool:
     """Open this round's inspection gate only after a project file_read result returned.
 
@@ -1242,7 +1260,7 @@ def note_preflight_read(
                     or result.get("executed") is False or result.get("blocked") is True
                     or result.get("synthetic") is True or failed_status):
                 continue
-            ctx.round.note_preflight_read()
+            ctx.round.note_preflight_read(round_number)
             return True
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning("Could not record project inspection preflight: %s", e)

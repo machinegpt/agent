@@ -47,7 +47,7 @@ SCHEMA_VERSION = 1
 BOOTSTRAP_SKILL = "skill-preparer"
 # Pinned fingerprint for the trusted bootstrap skill shipped with this runtime. A
 # user-provided directory with the same name must not inherit the bootstrap bypass.
-TRUSTED_BOOTSTRAP_FINGERPRINT = "f4a15fbeacda03131dab95749cb3e27d4ac8a797eaf660df399c349ea1dd331a"
+TRUSTED_BOOTSTRAP_FINGERPRINT = "fc717a37f276ae5718fc0167a838f86500ea5f67321d0967239094a43d006c7c"
 # These are the project-level skill locations JINX/editor integrations use.
 # User-installed and downloaded skills in either tree are discovered equally.
 SKILL_ROOTS: Tuple[str, ...] = (".agents/skills", ".claude/skills")
@@ -191,23 +191,32 @@ def _skill_name_from_path(root: Path, path: Path) -> Optional[str]:
 
 
 def _tree_files(skill_dir: Path) -> List[Path]:
+    """List only bounded, fingerprinted files and prune ignored trees before descent."""
     files: List[Path] = []
-    for path in sorted(skill_dir.rglob("*")):
+    pending = [skill_dir]
+    while pending:
+        folder = pending.pop()
         try:
-            if any(part in IGNORED_PARTS for part in path.parts) or path.name in IGNORED_NAMES:
-                continue
-            if path.is_symlink():
-                # Symlinks make the fingerprint and the trust boundary ambiguous.
-                raise SkillRegistryError("skill contains a symbolic link: %s" % path)
-            if path.is_file():
-                files.append(path)
-                if len(files) > MAX_FILES:
-                    raise SkillRegistryError("skill contains more than %d files" % MAX_FILES)
-            elif not path.is_dir() and path.exists():
-                raise SkillRegistryError("skill contains a non-regular filesystem entry: %s" % path)
+            with os.scandir(folder) as scan:
+                for item in scan:
+                    if item.name in IGNORED_PARTS or item.name in IGNORED_NAMES:
+                        continue
+                    path = Path(item.path)
+                    if item.is_symlink():
+                        raise SkillRegistryError("skill contains a symbolic link: %s" % path)
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif item.is_file(follow_symlinks=False):
+                        files.append(path)
+                        if len(files) > MAX_FILES:
+                            raise SkillRegistryError("skill contains more than %d files" % MAX_FILES)
+                    else:
+                        raise SkillRegistryError("skill contains a non-regular filesystem entry: %s" % path)
+        except SkillRegistryError:
+            raise
         except OSError as exc:
-            raise SkillRegistryError("cannot inspect skill file %s: %s" % (path, exc)) from exc
-    return files
+            raise SkillRegistryError("cannot inspect skill directory %s: %s" % (folder, exc)) from exc
+    return sorted(files, key=lambda path: path.relative_to(skill_dir).as_posix())
 
 
 def _fingerprint(skill_dirs: Sequence[Path]) -> str:
@@ -223,21 +232,36 @@ def _fingerprint(skill_dirs: Sequence[Path]) -> str:
                 metadata = path.stat()
                 if not stat.S_ISREG(metadata.st_mode):
                     raise SkillRegistryError("skill contains a non-regular file: %s" % path)
-                data = path.read_bytes()
+                remaining = MAX_BYTES - total
+                if metadata.st_size > remaining:
+                    raise SkillRegistryError("skill tree is larger than %d bytes" % MAX_BYTES)
+                with path.open("rb") as stream:
+                    data = stream.read(remaining + 1)
+                if len(data) > remaining:
+                    raise SkillRegistryError("skill tree is larger than %d bytes" % MAX_BYTES)
                 after = path.stat()
-                stable_before = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_mode)
-                stable_after = (after.st_ino, after.st_size, after.st_mtime_ns, after.st_mode)
+                stable_before = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+                stable_after = (after.st_ino, after.st_size, after.st_mtime_ns)
                 if stable_before != stable_after or len(data) != after.st_size:
                     raise SkillRegistryError("skill file changed while it was being fingerprinted: %s" % path)
+            except SkillRegistryError:
+                raise
             except OSError as exc:
                 raise SkillRegistryError("cannot read %s: %s" % (path, exc)) from exc
             total += len(data)
-            if total > MAX_BYTES:
-                raise SkillRegistryError("skill tree is larger than %d bytes" % MAX_BYTES)
+            # Text skills may be checked out with CRLF on Windows. Normalize only
+            # valid UTF-8 text; binary assets remain byte-for-byte fingerprinted.
+            normalized = data
+            if b"\0" not in data:
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+                else:
+                    normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
             digest.update(relative.encode("utf-8", "replace") + b"\0")
-            digest.update(stat.S_IMODE(metadata.st_mode).to_bytes(4, "big"))
-            digest.update(len(data).to_bytes(8, "big"))
-            digest.update(data)
+            digest.update(len(normalized).to_bytes(8, "big"))
+            digest.update(normalized)
     return digest.hexdigest()
 
 
@@ -519,8 +543,16 @@ def claim(
         else:
             selected_rel = discovered[0]
 
-        if entry.get("status") == "ready" and entry.get("ready_fingerprint") == entry.get("fingerprint"):
-            return {"status": "ready", "name": skill_name, "message": "skill is already prepared and unchanged"}, False
+        audited_paths = set(entry.get("paths") or [])
+        if (entry.get("status") == "ready"
+                and entry.get("ready_fingerprint") == entry.get("fingerprint")
+                and set(discovered).issubset(audited_paths)
+                and selected_rel in audited_paths):
+            return {
+                "status": "ready", "name": skill_name,
+                "fingerprint": entry.get("ready_fingerprint"),
+                "message": "skill is already prepared and unchanged at the requested path",
+            }, False
 
         expiry = _parse_expiry(entry.get("lease_until"))
         current_owner = str(entry.get("owner") or "")
@@ -558,8 +590,9 @@ def claim(
         entries[skill_name] = entry
         return {
             "status": "claimed", "name": skill_name, "owner": owner,
-            "paths": discovered, "lease_seconds": lease,
-            "message": "inspect and adapt the complete skill tree before marking it ready",
+            "paths": discovered, "fingerprint": claimed_fingerprint,
+            "lease_seconds": lease,
+            "message": "inspect and adapt the complete skill tree before marking it ready; refresh the fingerprint after the final edits",
         }, True
 
     return _locked_update(base, operation, refresh_names=[skill_name])
@@ -653,7 +686,10 @@ def _mechanical_checks(root: Path, paths: Sequence[str], expected_name: str) -> 
                     errors.append("%s: %s" % (file_path.relative_to(root).as_posix(), exc))
                     continue
                 for link in _MD_LINK_RE.findall(text):
-                    target = unquote(link.strip().split()[0].split("#", 1)[0])
+                    link_parts = link.strip().split(maxsplit=1)
+                    if not link_parts:
+                        continue
+                    target = unquote(link_parts[0].split("#", 1)[0])
                     if not target or target.startswith(("http://", "https://", "mailto:", "tel:")):
                         continue
                     if target.startswith("#"):
@@ -692,6 +728,9 @@ def complete(
         raise SkillRegistryError("cannot read preparation evidence: %s" % exc) from exc
     if not isinstance(evidence, dict) or evidence.get("schema") != 1 or _norm_name(evidence.get("skill")) != skill_name:
         raise SkillRegistryError("evidence must be a schema: 1 mapping for this skill")
+    evidence_fingerprint = evidence.get("fingerprint")
+    if not isinstance(evidence_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence_fingerprint):
+        raise SkillRegistryError("evidence must include the current 64-character skill fingerprint")
     checks = evidence.get("checks")
     if not isinstance(checks, dict):
         raise SkillRegistryError("evidence must contain a checks mapping")
@@ -725,6 +764,12 @@ def complete(
         after_validation = _fingerprint(_entry_paths(base, current_paths))
         if current_paths != paths or before_validation != after_validation:
             raise SkillRegistryError("skill tree changed during validation; keep the lease and retry against a stable tree")
+        if evidence_fingerprint != before_validation:
+            raise SkillRegistryError(
+                "preparation evidence fingerprint is stale; run --skills status after the final edits and refresh the evidence"
+            )
+        if _parse_expiry(entry.get("lease_until")) <= _epoch():
+            raise SkillRegistryError("preparation lease expired during validation; claim the skill again before completing it")
         expected_files = set(mechanical.get("files") or [])
         inspected_files = {item.strip() for item in inspected}
         if inspected_files != expected_files:
@@ -860,8 +905,14 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
     if _has_symlink_component(base, target):
         return "SKILL READ REFUSED: skill paths containing symbolic links are not readable; remove the link and prepare a regular file."
     if skill_name == BOOTSTRAP_SKILL:
-        if _is_trusted_bootstrap_target(base, target):
-            return None
+        for prefix in SKILL_ROOTS:
+            bootstrap_dir = (base / prefix / BOOTSTRAP_SKILL).resolve()
+            if _inside(target_resolved, bootstrap_dir) and _is_trusted_bootstrap_dir(bootstrap_dir):
+                try:
+                    if target_resolved in {item.resolve() for item in _tree_files(bootstrap_dir)}:
+                        return None
+                except (OSError, SkillRegistryError):
+                    break
         return "UNTRUSTED BOOTSTRAP REFUSED: restore skill-preparer from the JINX distribution; do not read a same-name replacement."
     owner = str(agent or "").strip()
     try:
@@ -870,6 +921,15 @@ def guard_file_read(path_value: str, agent: str, *, root: Optional[Path] = None)
         return "SKILL READ REFUSED: readiness registry could not be verified: %s" % exc
     rows = current.get("skills") or []
     entry = rows[0] if rows else {}
+    readable_paths: set[Path] = set()
+    try:
+        for rel in entry.get("paths") or []:
+            skill_dir = _safe_skill_path(base, rel)
+            readable_paths.update(item.resolve() for item in _tree_files(skill_dir))
+    except (OSError, SkillRegistryError) as exc:
+        return "SKILL READ REFUSED: skill file tree could not be verified: %s" % exc
+    if target_resolved not in readable_paths:
+        return "SKILL READ REFUSED: only regular files included in the audited skill fingerprint can be read; ignored or untracked paths are blocked."
     if entry.get("status") == "ready" and entry.get("ready_fingerprint") == entry.get("fingerprint"):
         return None
     if (entry.get("status") == "preparing"
@@ -919,14 +979,6 @@ def _shell_command_is_read_only(command: str) -> bool:
     return executable in _SHELL_READ_ONLY_COMMANDS
 
 
-_SHELL_MUTATION_RE = re.compile(
-    r"(?is)(?:\b(?:mkdir|touch|cp|mv|rm|rmdir|install|wget|curl|git\s+clone|unzip|tar)\b"
-    r"|\b(?:tee|sed|perl)\b[^\n]*(?:-i|--in-place)"
-    r"|\b(?:write_text|write_bytes|unlink|rmdir|rename|replace|mkdir)\s*\("
-    r"|\bopen\s*\([^)\n]*,\s*['\"](?:w|a|x|wb|ab)['\"]"
-    r"|\bshutil\.(?:copy|copy2|copytree|move|rmtree)\s*\("
-    r"|(?:>|>>|\|\s*tee)\s*[^|&;]*\.?(?:agents|claude)/skills)"
-)
 _SHELL_SKILL_INSTALL_RE = re.compile(
     r"(?i)\b(?:npx\s+)?skills?\s+(?:add|install|download)\b|\b(?:clawhub|skillhub)\s+(?:add|install)\b"
 )
@@ -938,11 +990,8 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     # Unknown shell tools fail closed: only a single allowlisted read command
     # is treated as read-only. A command that could mutate a ready skill must
     # hold the exclusive preparation lease, which ready entries do not grant.
-    mutating = bool(
-        _SHELL_MUTATION_RE.search(command)
-        or _SHELL_SKILL_INSTALL_RE.search(command)
-        or not _shell_command_is_read_only(command)
-    )
+    read_only = _shell_command_is_read_only(command)
+    mutating = not read_only
     if _SHELL_REGISTRY_PATH_RE.search(command):
         return "SKILL REGISTRY SHELL ACCESS REFUSED: use `file_read` to inspect `.agent/skills.yaml` and `python .agent/jinx.py --skills ...` to update it."
     if mutating and _SHELL_RUNTIME_GUARD_RE.search(command):

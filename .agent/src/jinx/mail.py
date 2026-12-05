@@ -429,7 +429,7 @@ def load_yaml(text: "str | bytes", limit: int = MAX_YAML_BYTES) -> Any:
     try:
         doc = raw.decode("utf-8")
         _reject_aliases(doc)
-        return load_yaml_document(doc, Loader=_StrictLoader)
+        return load_yaml_document(doc, Loader=_StrictLoader, allow_flow=True)
     except UnicodeDecodeError:
         raise InvalidMail(prompts.MAIL_INVALID_UTF8) from None
     except ValueError as e:        # a date or timestamp that cannot exist (2026-02-30): the constructor's own ValueError
@@ -764,12 +764,23 @@ class Office:
         except FileNotFoundError:
             return []
 
+    def _read_card(self, sid: str) -> Dict[str, Any]:
+        path = self.sessions_dir / sid / "card.yaml"
+        if not path.exists():
+            return {}
+        try:
+            data = load_yaml(path.read_text("utf-8", errors="replace"))
+        except (OSError, InvalidMail) as exc:
+            raise InvalidMail("cannot safely update existing session card %s: %s" % (sid, exc)) from exc
+        if not isinstance(data, dict):
+            raise InvalidMail("existing session card %s is not a YAML mapping" % sid)
+        return data
+
     def card(self, sid: str) -> Dict[str, Any]:
         try:
-            data = load_yaml((self.sessions_dir / sid / "card.yaml").read_text("utf-8", errors="replace"))
+            return self._read_card(sid)
         except (OSError, InvalidMail):
             return {}
-        return data if isinstance(data, dict) else {}
 
     def alive(self, sid: str, card: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> bool:
         c = card if card is not None else self.card(sid)
@@ -1043,7 +1054,7 @@ class Session:
         local_lock = _CARD_WRITE_LOCKS[hash(lock_key) % len(_CARD_WRITE_LOCKS)]
         with local_lock:
             with _exclusive_file_lock(self.dir / ".card.lock"):
-                c = self.card()
+                c = self.office._read_card(self.sid)
                 for k, v in fields.items():
                     if v is None:
                         c.pop(k, None)
@@ -2187,8 +2198,14 @@ class Round:
         self.base: Dict[str, Optional[List[str]]] = dict(data.get("base") or {})
         self.seen: Dict[str, Optional[str]] = dict(data.get("seen") or {})   # path -> blob id the model last read
         self.notes: Dict[str, Any] = dict(data.get("notes") or {})          # the flags of this round's files (see FLAGS)
-        # True only after a project file_read result returned in this work round.
-        self.preflight_read: bool = data.get("preflight_read") is True
+        # The gate is valid only for the exact round that recorded a successful read.
+        stored_preflight_round = data.get("preflight_read_round")
+        self.preflight_read_round: Optional[int] = (
+            stored_preflight_round if isinstance(stored_preflight_round, int)
+            and not isinstance(stored_preflight_round, bool) and stored_preflight_round >= 0 else None
+        )
+        self.current_round: Optional[int] = None
+        self.preflight_read: bool = False
         self.watch: bool = bool(data.get("watch", True))                    # attribute shell changes (see sessions.py)
         raw_shell_generation = data.get("shell_write_generation", 0)
         self.shell_write_generation: int = (
@@ -2213,6 +2230,7 @@ class Round:
     def _save(self) -> None:
         data: Dict[str, Any] = {"started": self.started, "base": self.base, "seen": self.seen,
                                 "notes": self.notes, "preflight_read": self.preflight_read,
+                                "preflight_read_round": self.preflight_read_round,
                                 "watch": self.watch,
                                 "shell_write_generation": self.shell_write_generation}
         if self.head is not None:
@@ -2244,10 +2262,25 @@ class Round:
         self._see(p, e[1] if e else None)
         self._save()
 
-    def note_preflight_read(self) -> None:
-        """Remember that a project-file read result has returned in this work round."""
-        if not self.preflight_read:
+    def set_round(self, round_number: int) -> None:
+        """Bind this process to its current work round and discard stale read permission."""
+        if isinstance(round_number, bool) or not isinstance(round_number, int) or round_number < 0:
+            raise ValueError("round number must be a non-negative integer")
+        self.current_round = round_number
+        self.preflight_read = self.preflight_read_round == round_number
+        if not self.preflight_read and self.preflight_read_round is not None:
+            self.preflight_read_round = None
+            self._save()
+
+    def note_preflight_read(self, round_number: Optional[int] = None) -> None:
+        """Remember a successful project-file read for this exact work round."""
+        current = self.current_round if round_number is None else round_number
+        if current is None or isinstance(current, bool) or not isinstance(current, int) or current < 0:
+            return
+        self.current_round = current
+        if not self.preflight_read or self.preflight_read_round != current:
             self.preflight_read = True
+            self.preflight_read_round = current
             self._save()
 
     def _recorded(self, prev: Optional[Dict[str, Any]]) -> Tuple[bool, Entry]:
@@ -2397,6 +2430,8 @@ class Round:
             finally:
                 self.base, self.notes, self.head = {}, {}, None
                 self.preflight_read = False
+                self.preflight_read_round = None
+                self.current_round = None
                 self._save()
         return out
 
