@@ -31,7 +31,6 @@ self-improving" become indistinguishable. See :data:`PROTECTED_SYMBOLS`.
 """
 
 import contextlib
-import errno
 import logging
 import os
 import re
@@ -44,6 +43,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import prompts
+from .locking import process_lock
 
 logger = logging.getLogger("jinx.selfpatch")
 
@@ -384,79 +384,20 @@ _NO_LOCK_WARNED: set = set()
 
 
 def _warn_no_lock(path: Path, why: str) -> None:
-    """Say once per lock file (not once per round) that it cannot be used and work goes on without it."""
+    """Say once per lock file (not once per round) that the protected update was skipped."""
     key = str(path)
     if key not in _NO_LOCK_WARNED:
         _NO_LOCK_WARNED.add(key)
-        logger.warning("%s: %s; continuing without the lock", key, why)
+        logger.warning("%s: %s", key, why)
 
 
 @contextlib.contextmanager
 def file_lock(path: Path, timeout: float = 10.0) -> Iterator[bool]:
-    """An exclusive lock between processes that disappears with its holder.
-
-    Several JINX sessions can run at once and each transition is its own process, so two of
-    them can reach the same read-modify-write at the same moment (the lesson ledger, the
-    self-patch baseline). The lock is an OS file lock (``flock``, ``msvcrt.locking`` on
-    Windows), so a process that is killed while holding it frees it: there is no stale lock to
-    detect or break, which is what makes lock files fragile everywhere else.
-
-    Yields True when the caller may go ahead and False when another process kept the lock for the
-    whole ``timeout`` seconds; the caller then skips its cycle. A lock that cannot exist here at all
-    (the lock file cannot be opened, or the file system or platform has no file locks) is not a lock
-    that somebody else holds: it is warned about once and the caller goes ahead without it, as a
-    single process would. Treating it as busy would switch the self-patch gate and the lesson ledger
-    off for good. It never raises for a locking problem.
-    """
-    held = False
-    handle = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "a+b")
-    except OSError as e:
-        _warn_no_lock(path, "cannot open the lock file: %s" % e)
-        yield True
-        return
-    usable = True
-    try:
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as e:
-                busy = e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
-                if not busy or time.monotonic() >= deadline:
-                    if not busy:
-                        usable = False
-                        _warn_no_lock(path, "file locks are not usable here: %s" % e)
-                    break
-                time.sleep(0.02)
-            except ImportError:
-                usable = False
-                _warn_no_lock(path, "this platform has no file locks")
-                break
-        yield held or not usable
-    finally:
-        if held:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except (OSError, ImportError):
-                pass
-        handle.close()
+    """Acquire a fail-closed cross-process lock for shared JINX state."""
+    with process_lock(path, timeout) as held:
+        if not held:
+            _warn_no_lock(path, "lock is busy or unavailable; the protected update was skipped")
+        yield held
 
 
 def gate_lock(timeout: float = 30.0) -> "contextlib.AbstractContextManager[bool]":

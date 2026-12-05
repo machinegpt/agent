@@ -26,7 +26,7 @@ from .yamlutil import load_yaml_document
 from . import prompts
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
-    AGENT_SET_KEY, CONFIG_MIN_KEY, is_count, merge_state, read_jinx, replace_file, write_jinx,
+    AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, write_jinx,
 )
 from .tools import tool_schema
 from . import evidence, knowledge, learning, memory, selfpatch, sessions
@@ -296,9 +296,11 @@ def _clean_block(block: Any) -> Dict[str, Any]:
 def check_exit(
     scores: List[Dict[str, Any]], min_rounds: int, rnd: int,
     *, last_round_had_command: Optional[bool] = None,
-    confirmation_pending: bool = False,
+    confirmation_pending: bool = False, skill_gate_passed: bool = True,
 ) -> bool:
-    """Evaluate exit conditions, including a real command for post-failure confirmation."""
+    """Evaluate exit conditions, including command confirmation and applied-skill evidence."""
+    if not skill_gate_passed:
+        return False
     if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
@@ -328,6 +330,35 @@ def check_exit(
         return False
 
     return True
+
+
+def _task_skill_gate_passed(
+    scores: List[Any], run_state: Optional[Dict[str, Any]],
+) -> bool:
+    """Require a scored domain skill that was read after it became registry-ready."""
+    if not isinstance(run_state, dict):
+        return False
+    used = {
+        str(name).strip().lower() for name in (run_state.get("skills_used") or [])
+        if isinstance(name, str) and name.strip()
+    }
+    if not used:
+        return False
+    from . import skill_registry
+    root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    for score in scores or []:
+        value = _get_val(score, "skill", None)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        declared = value.strip().split(" - ", 1)[0].strip()
+        if declared.casefold().startswith("none") or declared.casefold() in {
+            "task-audit", "skill-preparer", "find-skills", "skill-creator",
+        }:
+            continue
+        name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
+        if name in used and skill_registry.is_ready(name, root=root):
+            return True
+    return False
 
 
 def _ladder_open(scores: List[Any]) -> bool:
@@ -577,6 +608,7 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
@@ -587,9 +619,10 @@ def _goal_unresolved(
         return True
     command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
     pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
     if not check_exit(
         scores, exit_floor, rnd, last_round_had_command=command_evidence,
-        confirmation_pending=pending_confirmation,
+        confirmation_pending=pending_confirmation, skill_gate_passed=skill_gate_passed,
     ):
         return True
     return False
@@ -771,14 +804,17 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # Several sessions write this file at once, so it is a registry and not a single slot: the entries
         # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
         # ledger uses, so two writers cannot drop each other's entry.
-        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
-            try:
-                old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
-            except Exception:
-                old = None
-            others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
-            payload["active"] = others + payload["active"]
-            Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
+        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+            if not held:
+                logger.warning("Skipping shared JINX gate update because its process lock is unavailable")
+            else:
+                try:
+                    old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
+                except Exception:
+                    old = None
+                others = _gate_keep(old.get("active") if isinstance(old, dict) else None, sid, marker["updated_at"])
+                payload["active"] = others + payload["active"]
+                Yaml.safe_atomic_write(JINX_GATE_PATH, payload)
         if sid:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -806,7 +842,10 @@ def _clear_jinx_gate() -> None:
             # The file is shared by every session, so this is a read-modify-write like the write above:
             # under the lock, and it removes this session's entry only. Dropping the whole file would
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
-            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0):
+            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+                if not held:
+                    logger.warning("Skipping shared JINX gate cleanup because its process lock is unavailable")
+                    return
                 data = Yaml.load_from_file(JINX_GATE_PATH)
                 active = data.get("active") if isinstance(data, dict) else None
                 if isinstance(active, list) and sid:
@@ -1097,6 +1136,13 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         calls = raw.get("calls")
         if isinstance(calls, dict):
             for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
+                if isinstance(entry, str):
+                    # New run-state files store each triple in one scalar to avoid
+                    # three YAML list items per fingerprint. Read the former list
+                    # representation as well for sessions created by older builds.
+                    parts = entry.split("|")
+                    if len(parts) == 3 and parts[0] and parts[1].isdigit() and parts[2].isdigit():
+                        entry = [parts[0], int(parts[1]), int(parts[2])]
                 if (
                     isinstance(key, str) and isinstance(entry, list) and len(entry) == 3
                     and isinstance(entry[0], str) and is_count(entry[1]) and is_count(entry[2])
@@ -1644,12 +1690,16 @@ def _is_noop_score(score: Any) -> bool:
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
+    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
+    if flags.get("exit_ready") and not skill_gate_passed:
+        diagnostics.append(prompts.TASK_SKILL_RUNTIME_GATE)
     if flags.get("exit_ready") and confirmation_pending:
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
             "failed_round": ledger.get("last_fail", "?"),
@@ -1658,13 +1708,13 @@ def _round_verdict(
     if flags.get("exit_ready") and latest_noop and check_exit(
         scores, exit_floor, rnd,
         last_round_had_command=bool(ledger.get("last_round_checks", 0)),
-        confirmation_pending=confirmation_pending,
+        confirmation_pending=confirmation_pending, skill_gate_passed=skill_gate_passed,
     ):
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
 
     if (
         flags.get("exit_ready") and not counted_dead and not latest_noop
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, run_state)
     ):
         return "exit"
 
@@ -1984,7 +2034,7 @@ def _finish_run(status: str = "exit", *, close_children: bool = True) -> None:
     _clear_jinx_gate()
     if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
         with selfpatch.gate_lock() as held:
-            if held or SESSION is None:
+            if held:
                 selfpatch.clear_baseline()
     if SESSION is not None:
         exported = sessions.end(SESSION, completed=True, status=status, close_children=close_children)
@@ -2165,7 +2215,11 @@ def _has_unanswered_tool_use(msg: Dict[str, Any]) -> bool:
 
 
 _ROUND_PROMPT_RE = re.compile(r"(?:^|\n)ROUND (\d+)")
-_STATE_FENCE_RE = re.compile(r"```ya?ml[ \t]*\r?\n(.*?)```", re.DOTALL)
+_STATE_FENCE_RE = re.compile(
+    r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(?:yaml|yml)[ \t]*\r?\n"
+    r"(.*?)^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
 
 def _request_window_indices(
     history: List[Dict[str, Any]], max_messages: Optional[int] = None
@@ -2309,31 +2363,52 @@ def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 def _elide_state_echo_text(text: str) -> str:
-    """A reply text whose *applied* state block is replaced by a short marker.
+    """Replace a previously applied JINX state fence with one short marker.
 
-    Only fences that look like a JINX state block (``state:`` wrapper or strong
-    marker keys the merger recognises) are elided. A yaml code fence that was
-    never applied — parse failure, example dump, tool payload — must stay so the
-    model can see what it tried and correct it. CURRENT STATE in the next round
-    prompt remains authoritative for applied values.
+    The previous fast path required ``exit_ready`` even though the state parser
+    accepts a normal update containing ``facts``/``scores``/``debt``. That left
+    the largest part of many assistant replies in history, where the following
+    ROUND prompt repeated it as CURRENT STATE. Only an explicitly YAML-labelled
+    fence with a state wrapper or strong state key is elided; ordinary
+    examples and unrelated YAML remain intact.
     """
-    if "exit_ready:" not in text or "```" not in text:
+    if not text or not ("```" in text or "~~~" in text):
         return text
-    # Strong markers mirrored from the state-block detector in this module /
-    # state.merge path: a bare exit_ready inside unrelated yaml is not enough.
-    _strong = ("scores:", "facts:", "debt:", "exit_ready:", "deadlock:")
 
-    def _replace(match: "re.Match[str]") -> str:
-        body = match.group(1)
-        if "exit_ready:" not in body:
-            return match.group(0)
-        has_state_wrap = "\nstate:" in body or body.lstrip().startswith("state:")
-        has_strong = sum(1 for k in _strong if k in body) >= 2
-        if not (has_state_wrap or has_strong):
-            return match.group(0)
-        return prompts.STATE_ECHO_ELIDED
+    _strong = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    applied_fence = None
+    for match in _STATE_FENCE_RE.finditer(text):
+        opening, body, closing = match.groups()
+        if opening[0] != closing[0] or len(closing) < len(opening):
+            continue
+        try:
+            parsed = load_yaml_document(textwrap.dedent(body).strip())
+        except (yaml.YAMLError, ValueError, RecursionError, TypeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        nested = parsed.get("state")
+        looks_like_state = bool(nested) or bool(set(parsed) & _strong)
+        if not looks_like_state:
+            continue
+        candidate = nested if isinstance(nested, dict) else parsed
+        # A state-looking example is not enough: only discard a block that the
+        # same schema used by merge_state would accept. Invalid/partial attempts
+        # remain visible so the model can diagnose and repair them on retry.
+        try:
+            StateBlock.model_validate(candidate)
+        except Exception:
+            continue
+        # parse_state_block applies the last valid state block in the reply.
+        # Earlier YAML examples are not authoritative and must remain visible.
+        applied_fence = match
 
-    return _STATE_FENCE_RE.sub(_replace, text)
+    if applied_fence is None:
+        return text
+    return (
+        text[:applied_fence.start()] + prompts.STATE_ECHO_ELIDED
+        + text[applied_fence.end():]
+    )
 
 
 def _elide_state_echoes(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -2349,6 +2424,10 @@ def _elide_state_echoes(message: Dict[str, Any]) -> Dict[str, Any]:
         text = _elide_state_echo_text(content)
         return dict(message, content=text) if text != content else message
     if isinstance(content, list):
+        # State in a reply that also requests tools is not applied by the runner:
+        # tool-call turns return before parse_state_block/merge_state. Preserve it.
+        if any(isinstance(block, dict) and block.get("type") == "tool_use" for block in content):
+            return message
         blocks: List[Any] = []
         changed = False
         for block in content:
@@ -2367,16 +2446,47 @@ def _elide_state_echoes(message: Dict[str, Any]) -> Dict[str, Any]:
     return message
 
 
+def _elide_duplicate_assistant_text(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Replace exact repeated assistant text with a pointer to its first copy.
+
+    This is applied only inside an already-selected history window, so the
+    referenced message is guaranteed to remain present. Tool blocks and user
+    messages are never rewritten: a duplicate tool request can carry side
+    effects, and repeated user instructions may be intentional emphasis.
+    """
+    first_seen: Dict[str, int] = {}
+    out: List[Dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            out.append(message)
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            out.append(message)
+            continue
+        previous = first_seen.get(content)
+        if previous is None:
+            first_seen[content] = index + 1
+            out.append(message)
+            continue
+        out.append(dict(
+            message,
+            content=prompts.DUPLICATE_ASSISTANT_TEXT % previous,
+        ))
+    return out
+
+
 def _abridge_history_window(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The deduplication both the request window and the persisted window apply."""
+    """Apply bounded, loss-aware deduplication to request and persisted history."""
     capped = _cap_tool_results(messages)
     elided = _elide_round_prompts(capped)
-    return [
+    state_elided = [
         _elide_state_echoes(message)
         if isinstance(message, dict) and message.get("role") == "assistant"
         else message
         for message in elided
     ]
+    return _elide_duplicate_assistant_text(state_elided)
 
 def compact_history_for_request(
     history: List[Dict[str, Any]], max_messages: Optional[int] = None
@@ -2564,6 +2674,88 @@ def _tool_execution_cache_for_calls(
     return {tool_id: executed for tool_id, executed in cache.items() if tool_id in call_ids}
 
 
+def _clean_processed_tool_ids(value: Any) -> List[str]:
+    """Return unique tool-use IDs in arrival order; history filtering bounds storage."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    cleaned: List[str] = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str) or not item or item in seen:
+            continue
+        seen.add(item)
+        cleaned.append(item)
+    # Do not apply the result-cache cap here. The ID list is the host's fallback
+    # dedupe ledger for every tool_use still visible in persisted history. It is
+    # already bounded by that history window; truncating it independently could
+    # re-run an older side effect whose tool_use remains in the window.
+    return cleaned
+
+
+def _processed_ids_for_history(value: Any, history: List[Dict[str, Any]]) -> List[str]:
+    """Keep processed IDs only while their tool-use request remains in this history."""
+    visible = set(_tool_calls_in(history))
+    return [tool_id for tool_id in _clean_processed_tool_ids(value) if tool_id in visible]
+
+
+def _compact_run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Write a compact storage view without changing the live in-memory state.
+
+    Tool IDs/results are useful only while the matching ``tool_use`` still exists
+    in the bounded persisted history. Pruning all three caches against that same
+    set prevents IDs from growing for the lifetime of a long run while preserving
+    the retry path for every call that can still be re-issued. The call ledger's
+    internal three-value rows are encoded as a single scalar; ``_ledger_of`` reads
+    both this encoding and the legacy YAML list format.
+    """
+    stored = dict(run_state)
+    history = stored.get("history")
+    if isinstance(history, list):
+        visible_ids = set(_tool_calls_in(history))
+        stored["processed_tool_use_ids"] = [
+            tool_id for tool_id in _clean_processed_tool_ids(
+                stored.get("processed_tool_use_ids")
+            ) if tool_id in visible_ids
+        ]
+        raw_results = stored.get("tool_result_cache")
+        if isinstance(raw_results, dict):
+            kept_results = [
+                (key, value) for key, value in raw_results.items()
+                if isinstance(key, str) and key in visible_ids and isinstance(value, str)
+            ]
+            stored["tool_result_cache"] = dict(
+                kept_results[-TOOL_RESULT_CACHE_CAP:]
+                if TOOL_RESULT_CACHE_CAP > 0 else []
+            )
+        raw_execution = _clean_tool_execution_cache(stored.get("tool_execution_cache"))
+        kept_execution = [
+            (key, value) for key, value in raw_execution.items() if key in visible_ids
+        ]
+        stored["tool_execution_cache"] = dict(
+            kept_execution[-TOOL_RESULT_CACHE_CAP:]
+            if TOOL_RESULT_CACHE_CAP > 0 else []
+        )
+
+    rounds = stored.get("rounds")
+    if isinstance(rounds, dict):
+        compact_rounds = dict(rounds)
+        raw_calls = compact_rounds.get("calls")
+        if isinstance(raw_calls, dict):
+            compact_calls: Dict[str, Any] = {}
+            for key, entry in raw_calls.items():
+                if (
+                    isinstance(key, str) and isinstance(entry, list) and len(entry) == 3
+                    and isinstance(entry[0], str) and bool(entry[0]) and "|" not in entry[0]
+                    and is_count(entry[1]) and is_count(entry[2])
+                ):
+                    compact_calls[key] = "%s|%d|%d" % (entry[0], entry[1], entry[2])
+                else:
+                    compact_calls[key] = entry
+            compact_rounds["calls"] = compact_calls
+        stored["rounds"] = compact_rounds
+    return stored
+
+
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
@@ -2599,7 +2791,9 @@ def write_llm_request(
     except Exception:
         carried = {}
 
-    processed_ids: List[str] = carried.get("processed_tool_use_ids", []) or []
+    processed_ids: List[str] = _clean_processed_tool_ids(
+        carried.get("processed_tool_use_ids")
+    )
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
     override = min_override if min_override is not None else carried.get("min_override")
@@ -2612,8 +2806,11 @@ def write_llm_request(
             waiting_state = "team"
 
     # The notice describes what the MODEL was not shown, so it is measured against
-    # the send window; the persist window is deliberately larger.
+    # the send window; the persist window is deliberately larger. A processed ID
+    # needs to cross the host boundary only while its matching call is in the
+    # actual request window; the wider retry cache is kept in run_state separately.
     messages = _request_messages(history)
+    request_processed_ids = _processed_ids_for_history(processed_ids, messages)
 
     feedback = None
     mail_msg = None
@@ -2639,7 +2836,7 @@ def write_llm_request(
         request_payload = {
             "type": "llm_generate", "system": SYSTEM_PROMPT,
             "messages": messages, "tools": tool_schema(),
-            "processed_tool_use_ids": processed_ids,
+            "processed_tool_use_ids": request_processed_ids,
             "tool_result_cache": {}, "retry": bool(retry)
         }
     try:
@@ -2669,6 +2866,7 @@ def write_llm_request(
             applied_knowledge if applied_knowledge is not None
             else carried.get("applied_knowledge") or []
         ),
+        "skills_used": list(carried.get("skills_used") or []),
         "updated_at": time.time()
     }
     if override is not None:
@@ -2683,7 +2881,7 @@ def write_llm_request(
     if feedback:
         run_state["self_patch_feedback"] = feedback
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -2728,12 +2926,13 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # takes it when it first needs to edit the framework (sessions.screen_call).
         if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
             with selfpatch.gate_lock() as held:
-                if held or SESSION is None:
+                if held:
                     selfpatch.capture_baseline()
 
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
+            "skills_used": [],
         }
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
@@ -3089,7 +3288,7 @@ def _handle_llm_response(
 
             verdict = _round_verdict(
                 jinx, scores, round_ledger, closed["dead"], floor, min_rounds, rnd,
-                diagnostics,
+                diagnostics, run_state=run_state,
             )
             if verdict == "exit":
                 # Runs that this one started and that are still open keep it from ending, for a bounded number
@@ -3239,6 +3438,25 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
+    from . import skill_registry
+    skills_used = set(run_state.get("skills_used") or [])
+    skill_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    for result in results:
+        tool_id = result.get("tool_use_id")
+        call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
+        params = call.get("params") if isinstance(call, dict) else None
+        raw_path = params.get("path") if isinstance(params, dict) else None
+        status = str(result.get("status") or "").strip().casefold()
+        failed = (
+            bool(result.get("error")) or result.get("blocked") is True
+            or result.get("executed") is False
+            or any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
+        )
+        if isinstance(call, dict) and call.get("name") == "file_read" and not failed:
+            skill_name = skill_registry.skill_name_for_path(raw_path, root=skill_root)
+            if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
+                skills_used.add(skill_name)
+    run_state["skills_used"] = sorted(skills_used)
     if SESSION is None:
         preflight = run_state.get("preflight")
         if not isinstance(preflight, dict) or preflight.get("round") != rnd:
@@ -3307,15 +3525,14 @@ def _handle_tool_response(
     # a call ran but not what it produced, so a retry could only skip it and lose
     # the output; with the cache the retry can be answered from memory.
     try:
-        processed = run_state.get("processed_tool_use_ids", []) or []
+        processed = _clean_processed_tool_ids(run_state.get("processed_tool_use_ids"))
         for r in results:
             tid = r.get("tool_use_id")
             if isinstance(tid, str) and tid not in processed:
                 processed.append(tid)
-        # Bounded like the result cache beside it: only the latest batch can be retried, and the list is written
-        # into the run state and re-sent with every request, so unbounded it grows with every call of the run.
-        if len(processed) > TOOL_RESULT_CACHE_CAP:
-            del processed[: len(processed) - TOOL_RESULT_CACHE_CAP]
+        # The persisted-history window bounds this ledger. Do not cap it to the
+        # result-cache size: IDs without cached output are still needed by hosts
+        # that fall back to processed_tool_use_ids to prevent duplicate effects.
         run_state["processed_tool_use_ids"] = processed
         run_state["tool_result_cache"] = _update_tool_result_cache(
             run_state.get("tool_result_cache"), results
@@ -3324,7 +3541,7 @@ def _handle_tool_response(
             run_state.get("tool_execution_cache"), results
         )
         try:
-            Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+            Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except JinxError:
             logger.warning("Failed to persist tool result cache to run state.")
     except Exception:
@@ -3344,7 +3561,10 @@ def _write_tool_request(
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""
-    processed_ids: List[str] = run_state.get("processed_tool_use_ids", []) or []
+    persisted_history = _persist_window(history)
+    processed_ids: List[str] = _processed_ids_for_history(
+        run_state.get("processed_tool_use_ids"), persisted_history
+    )
     result_cache: Dict[str, str] = _update_tool_result_cache(
         run_state.get("tool_result_cache"), []
     )
@@ -3369,13 +3589,14 @@ def _write_tool_request(
 
     run_state.update({
         "tool_depth": tool_depth,
-        "history": _persist_window(history),
+        "history": persisted_history,
+        "processed_tool_use_ids": processed_ids,
         "waiting_for": "tool_calls", "updated_at": time.time(),
         "tool_result_cache": result_cache,
         "tool_execution_cache": execution_cache,
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 
@@ -3405,7 +3626,7 @@ def _write_llm_request_no_tools(
         "updated_at": time.time()
     })
     try:
-        Yaml.safe_atomic_write(RUN_STATE_PATH, run_state)
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except JinxError as e:
         raise IPCError(prompts.RUNNER_RUN_STATE_WRITE_FAILED.format(error=e)) from e
 

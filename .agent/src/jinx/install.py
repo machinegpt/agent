@@ -722,9 +722,9 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         out.append(("FAIL", "Python %d.%d or newer" % _PYTHON_MIN, "install it, and make `python` start it"))
     else:
         out.append(("ok", f"`{usable}` runs Python {_PYTHON_MIN[0]}.{_PYTHON_MIN[1]}+", ""))
-        code, why = _run([usable, "-c", "import yaml, pydantic; assert int(pydantic.VERSION.split('.')[0]) >= 2"], root, 60)
-        out.append(("ok" if code == 0 else "FAIL", "pyyaml and pydantic 2 are importable",
-                    "" if code == 0 else f"{usable} -m pip install \"pyyaml>=6.0\" \"pydantic>=2.0.0\"  (the first JINX run "
+        code, why = _run([usable, "-c", "import yaml, pydantic, filelock; assert int(pydantic.VERSION.split('.')[0]) >= 2"], root, 60)
+        out.append(("ok" if code == 0 else "FAIL", "pyyaml, pydantic 2 and filelock are importable",
+                    "" if code == 0 else f"{usable} -m pip install \"pyyaml>=6.0\" \"pydantic>=2.0.0\" \"filelock>=3.13.0\"  (the first JINX run "
                                          "tries this itself; where Python is externally managed, use a virtual environment)"))
         if runtime and code == 0:
             code, why = _run([usable, "-c", "import sys; sys.path.insert(0, '.agent/src'); "

@@ -190,6 +190,20 @@ def _skill_name_from_path(root: Path, path: Path) -> Optional[str]:
     return None
 
 
+def skill_name_for_path(path_value: Any, *, root: Optional[Path] = None) -> Optional[str]:
+    """Return the project skill name only for a canonical ``SKILL.md`` file."""
+    base = project_root(root)
+    text = str(path_value or "").strip().replace("\\", "/")
+    if not text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    if candidate.name.casefold() != "skill.md":
+        return None
+    return _skill_name_from_path(base, candidate)
+
+
 def _tree_files(skill_dir: Path) -> List[Path]:
     """List only bounded, fingerprinted files and prune ignored trees before descent."""
     files: List[Path] = []
@@ -502,6 +516,24 @@ def status(root: Optional[Path] = None, name: Optional[str] = None) -> Dict[str,
         return _status_payload(doc, target), False
 
     return _locked_update(base, operation, refresh_names=([target] if target else None))
+
+
+def is_ready(name: str, *, root: Optional[Path] = None) -> bool:
+    """True only when the registry and current on-disk fingerprint both say ready."""
+    try:
+        payload = status(root=root, name=name)
+    except (OSError, SkillRegistryError):
+        return False
+    rows = payload.get("skills") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    fingerprint = row.get("fingerprint")
+    return bool(
+        row.get("status") == "ready"
+        and isinstance(fingerprint, str) and fingerprint
+        and row.get("ready_fingerprint") == fingerprint
+    )
 
 
 def claim(
@@ -1048,6 +1080,55 @@ def is_skill_claim_command(script: str, agent: str, *, root: Optional[Path] = No
     return recognized and permitted
 
 
+def _skill_install_target(script: str) -> Tuple[bool, Optional[str]]:
+    """Recognize only a standalone, project-local Skills CLI install command."""
+    if not _SHELL_SKILL_INSTALL_RE.search(str(script or "")):
+        return False, None
+    text = str(script or "").strip()
+    if any(token in text for token in ("\n", "\r", ";", "&&", "||", "|", ">", "<", "`", "$(", "${")):
+        return True, None
+    try:
+        argv = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        return True, None
+    # Keep installs inside the project, require an exact skill slug and skip all
+    # optional flags except the non-interactive confirmation flag. In particular,
+    # global installs are not permitted by the runtime.
+    executable = Path(argv[0]).name.casefold() if argv else ""
+    if executable.endswith((".cmd", ".exe", ".bat")):
+        executable = executable.rsplit(".", 1)[0]
+    if (len(argv) != 5 or executable != "npx"
+            or argv[1:3] != ["skills", "add"] or argv[4] not in ("-y", "--yes")):
+        return True, None
+    package = re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@([A-Za-z0-9._-]+)", argv[3])
+    if not package:
+        return True, None
+    try:
+        return True, _norm_name(package.group(1))
+    except SkillRegistryError:
+        return True, None
+
+
+def _skill_install_permitted(name: str, agent: str, *, root: Path) -> bool:
+    """A downloaded skill can be installed only under its live preparation lease."""
+    try:
+        payload = status(root=root, name=name)
+    except (OSError, SkillRegistryError):
+        return False
+    rows = payload.get("skills") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return False
+    entry = rows[0]
+    paths = entry.get("paths") if isinstance(entry.get("paths"), list) else []
+    return bool(
+        entry.get("status") == "preparing"
+        and entry.get("source") == "downloaded"
+        and str(entry.get("owner") or "") == str(agent or "")
+        and paths == [".agents/skills/%s" % name]
+        and _parse_expiry(entry.get("lease_until")) > _epoch()
+    )
+
+
 def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None) -> Optional[str]:
     """Screen explicit shell access to a skill tree before the shell is dispatched."""
     command = str(script or "")
@@ -1055,6 +1136,11 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     recognized_claim, permitted_claim, claim_refusal = _skill_claim_command_status(command, agent, root=base)
     if recognized_claim:
         return None if permitted_claim else claim_refusal
+    install_command, install_name = _skill_install_target(command)
+    if install_command:
+        if install_name and _skill_install_permitted(install_name, agent, root=base):
+            return None
+        return prompts.SKILL_DOWNLOAD_REFUSED
     # Unknown shell tools fail closed: only a single allowlisted read command
     # is treated as read-only. A command that could mutate a ready skill must
     # hold the exclusive preparation lease, which ready entries do not grant.
@@ -1139,8 +1225,6 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
                 return reason
 
     matches = list(_SHELL_SKILL_PATH_RE.finditer(command))
-    if _SHELL_SKILL_INSTALL_RE.search(command) and not matches:
-        return prompts.SKILL_DOWNLOAD_REFUSED
     if not matches:
         return None
     checked = set()

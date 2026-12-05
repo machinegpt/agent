@@ -59,6 +59,7 @@ written so that any failure means no note rather than no notes.
 
 from __future__ import annotations
 
+import copy
 import difflib
 import re
 import tempfile
@@ -741,7 +742,9 @@ def open_rung(scores: List[Any]) -> str:
 def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     keep = max(0, keep)
     if isinstance(state_dump, dict):
-        data = state_dump
+        # Never compact the caller's live state in place: the same object may be
+        # used by the exit/ladder probes later in this request.
+        data = copy.deepcopy(state_dump)
     else:
         try:
             data = load_yaml_document(state_dump)
@@ -752,32 +755,70 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     wrapper = isinstance(data.get("state"), dict)
     state = data["state"] if wrapper else data
     scores = state.get("scores")
+    omitted = 0
+    history_note = ""
     if isinstance(scores, list) and len(scores) > keep:
-        abridged = []
-        split_at = len(scores) - keep
-        for index, entry in enumerate(scores[:split_at]):
-            if isinstance(entry, dict):
-                item = {
-                    "round": entry.get("round"),
-                    "approach": str(entry.get("approach", "unspecified"))[:80],
-                    "pass_count": entry.get("pass_count", 0),
-                    "all_pass": entry.get("all_pass", False),
-                    "abridged": True,
-                }
-                # Requirement maps are the repeated payload. Keep recent rung labels
-                # separately so compaction does not erase the ladder's unresolved gap.
-                skill = entry.get("skill")
-                if (split_at - index) <= LADDER_CLIMBED_SHOWN and isinstance(skill, str) and skill.strip():
-                    item["skill"] = skill[:200]
-                abridged.append(item)
-        state["scores"] = abridged + scores[split_at:]
+        omitted = len(scores) - keep
+        # The runner merges score entries by round and preserves omitted rounds.
+        # The protocol asks the model to send only this round's entry, so copying
+        # one abridged dictionary per historical round adds tokens without adding
+        # writable state or useful reasoning (the bounded reasoning notes below
+        # already summarize the full durable score history).
+        # Keep any `abridged: true` marker on a retained row: merge_scores uses
+        # it to prevent a historical summary from being promoted into real state.
+        state["scores"] = copy.deepcopy(scores[-keep:]) if keep else []
+        # Preserve a compact overview of the recent historical attempts as a
+        # YAML comment. Comments are not parsed back into state, so this cannot
+        # overwrite durable score rows when the model echoes the current entry.
+        summary_rows = []
+        for entry in scores[:omitted][-8:]:
+            if not isinstance(entry, dict):
+                continue
+            number = entry.get("round")
+            approach = " ".join(str(entry.get("approach") or "unspecified").split())[:36]
+            passed = entry.get("pass_count", 0)
+            requirements = entry.get("requirements")
+            total = len(requirements) if isinstance(requirements, dict) else None
+            score = "%s/%s" % (passed, total) if total is not None else "%sp" % passed
+            verdict = (
+                "+" if entry.get("all_pass") is True
+                else "!" if entry.get("all_pass") is False else "?"
+            )
+            summary_rows.append((number, approach, score, verdict))
+
+        # Consecutive rounds that repeat the same approach and score can share a
+        # single range label (e.g. r6-7 stable-no-edit 5/5+).
+        grouped = []
+        for number, approach, score, verdict in summary_rows:
+            signature = (approach, score, verdict)
+            if (
+                grouped and isinstance(number, int) and not isinstance(number, bool)
+                and isinstance(grouped[-1]["end"], int)
+                and number == grouped[-1]["end"] + 1
+                and grouped[-1]["signature"] == signature
+            ):
+                grouped[-1]["end"] = number
+            else:
+                grouped.append({
+                    "start": number, "end": number, "signature": signature,
+                })
+        summaries = []
+        for item in grouped:
+            start, end = item["start"], item["end"]
+            round_label = "r%s" % start if start == end else "r%s-%s" % (start, end)
+            approach, score, verdict = item["signature"]
+            summaries.append("%s %s %s%s" % (round_label, approach, score, verdict))
+        older_hidden = max(0, omitted - min(8, omitted))
+        prefix = ("%d earlier round(s) hidden; " % older_hidden) if older_hidden else ""
+        history_note = prefix + "; ".join(summaries)
     compact = yaml.dump(
         data, allow_unicode=True, sort_keys=False, width=1000, default_flow_style=False
     ).strip()
-    if isinstance(scores, list) and len(scores) > keep:
+    if omitted:
         text = _prompts()
         if text is not None:
-            compact = "# " + (text.SCORES_ABRIDGED_MARK % keep) + "\n" + compact
+            detail = history_note or ("%d earlier entries retained" % omitted)
+            compact = text.SCORES_HISTORY_MARK % detail + "\n" + compact
     return compact
 
 

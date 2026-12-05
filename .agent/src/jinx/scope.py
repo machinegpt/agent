@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import logging
 import math
 import os
@@ -63,6 +62,7 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
+from .locking import process_lock
 
 logger = logging.getLogger("jinx.scope")
 
@@ -397,65 +397,11 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
 # --------------------------------------------------------------------------- one step of a session at a time
 @contextlib.contextmanager
 def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
-    """An exclusive lock on the right to advance one session, held for the whole call and freed by the system.
-
-    ``jinx.py`` does one transition per call, and nothing used to stop two calls from doing it at the same moment
-    on one session: a double resume, or a command that runs inside a tool batch of the very session it resumes.
-    Both would read the same run state and each write its own successor. The lock is an operating-system file lock
-    (``flock``, ``msvcrt.locking`` on Windows), so a call that is killed frees it and there is no stale lock to break.
-
-    Yields True when the caller holds the lock, and False when another call kept it for the whole ``timeout``. A lock
-    that cannot exist here at all (the file cannot be opened, the platform has no file locks) is not held by anybody
-    else: that is warned about and the caller goes ahead, as a single process would. It never raises.
-    """
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "a+b")
-    except OSError as e:
-        logger.warning("%s: cannot open the step lock (%s); going on without it", path, e)
-        yield True
-        return
-    held = False
-    usable = True
-    try:
-        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as e:
-                if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
-                    usable = False
-                    logger.warning("%s: file locks are not usable here (%s); going on without the step lock", path, e)
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-            except ImportError:
-                usable = False
-                logger.warning("%s: this platform has no file locks; going on without the step lock", path)
-                break
-        yield held or not usable
-    finally:
-        if held:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except (OSError, ImportError):
-                pass
-        handle.close()
+    """Exclusively own one session transition, failing closed if locking is unavailable."""
+    with process_lock(path, timeout) as held:
+        if not held:
+            logger.warning("%s: session step lock is busy or unavailable; refusing concurrent transition", path)
+        yield held
 
 
 @contextlib.contextmanager
@@ -465,10 +411,11 @@ def admission(office: mail.Office) -> Iterator[None]:
     A fan-out may start any number of child processes at once. Every launcher waits for the same OS lock, checks the
     current session state, and publishes its own card before the next launcher checks. The lock is released by the OS
     when its process exits, so waiting has no stale timeout and cannot let a crowded launch batch skip coordination.
-    If the platform cannot provide file locks at all, :func:`step_lock` records that limitation and retains its
-    documented single-process fallback.
+    If the lock cannot be acquired, admission is refused rather than publishing an uncoordinated session card.
     """
-    with step_lock(office.sessions_dir / ADMIT_LOCK, None):
+    with step_lock(office.sessions_dir / ADMIT_LOCK, None) as held:
+        if not held:
+            raise Refused("JINX could not acquire the session-admission lock; no session was started")
         yield
 
 

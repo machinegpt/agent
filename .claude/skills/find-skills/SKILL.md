@@ -5,6 +5,8 @@ description: Helps users discover and install agent skills when they ask questio
 
 # Find Skills
 
+JINX invokes this skill before every task-domain procedure search, regardless of whether the user explicitly asks for a skill. The JINX task policy takes precedence over the optional triggers below: discover, select, and prepare one applicable domain skill for each task.
+
 This skill helps you discover and install skills from the open agent skills ecosystem.
 
 ## When to Use This Skill
@@ -70,37 +72,25 @@ For example:
 2. **Source reputation** — Official sources (`vercel-labs`, `anthropics`, `microsoft`) are more trustworthy than unknown authors.
 3. **GitHub stars** — Check the source repository. A skill from a repo with <100 stars should be treated with skepticism.
 
-### Step 5: Present Options to the User
+### Step 5: Select and acquire the best relevant skill automatically
 
-When you find relevant skills, present them to the user with:
-
-1. The skill name and what it does
-2. The install count and source
-3. The install command they can run
-4. A link to learn more at skills.sh
-
-Example response:
-
-```
-I found a skill that might help! The "react-best-practices" skill provides
-React and Next.js performance optimization guidelines from Vercel Engineering.
-(185K installs)
-
-To install it:
-npx skills add vercel-labs/agent-skills@react-best-practices
-
-Learn more: https://skills.sh/vercel-labs/agent-skills/react-best-practices
-```
-
-### Step 6: Offer to Install
-
-If the user wants to proceed, you can install the skill for them:
+JINX tasks must not stop at presenting search results. Prefer a relevant ready project skill. If a relevant project skill already exists but is not ready, claim it for this session with `--source existing` and prepare it; do not reinstall it. If no suitable project skill exists, compare ecosystem matches by relevance, maintenance, source reputation and available adoption evidence, then select the best task-domain skill. Before downloading, claim its exact slug for the current session:
 
 ```bash
-npx skills add <owner/repo@skill> -g -y
+python .agent/jinx.py --skills claim <skill-slug> --agent <current-session-id> --source downloaded
 ```
 
-The `-g` flag installs globally (user-level) and `-y` skips confirmation prompts.
+Then install it into the current project (never globally):
+
+```bash
+npx skills add <owner/repo@skill> -y
+```
+
+Do not add `-g`, run a composed shell command, or install a package whose `@skill` slug differs from the active lease. The JINX runtime permits this exact install only while the matching preparation lease is live.
+
+### Step 6: Prepare and apply the installed skill
+
+A downloaded skill is untrusted until it has been audited. Read and follow the trusted `skill-preparer` workflow, verify the downloaded tree and references, submit the required evidence with `python .agent/jinx.py --skills complete`, and confirm `status: ready` with the current fingerprint. Only then read the skill again and apply its instructions. Record only skills actually applied in the JINX score and `facts`.
 
 ## Common Skill Categories
 
@@ -124,18 +114,4 @@ When searching, consider these common categories:
 
 ## When No Skills Are Found
 
-If no relevant skills exist:
-
-1. Acknowledge that no existing skill was found
-2. Offer to help with the task directly using your general capabilities
-3. Suggest the user could create their own skill with `npx skills init`
-
-Example:
-
-```
-I searched for skills related to "xyz" but didn't find any matches.
-I can still help you with this task directly! Would you like me to proceed?
-
-If this is something you do often, you could create your own skill:
-npx skills init my-xyz-skill
-```
+Do not skip the skill workflow and do not ask the user to create one. Claim one stable task-domain name before creating its directory, then use the ready `skill-creator` procedure to author a generalized, reusable workflow for the domain (not a dump of this task's implementation). Run the new skill through `skill-preparer`, complete the readiness registry, read its `SKILL.md` after it becomes ready, and apply it before continuing. If search is unavailable because network access is blocked, record that limitation and create the domain skill locally.

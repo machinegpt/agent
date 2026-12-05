@@ -410,19 +410,23 @@ def _record_feedback(message):
 
 
 def bootstrap_dependencies():
-    """Installs pydantic and pyyaml with pip when they are missing; exits with a hint when that fails."""
+    """Install the runtime's declared dependencies when the current Python lacks them."""
     try:
         import pydantic
         import yaml
+        import filelock
     except ImportError:
-        print("[JINX BOOTSTRAP] Missing dependencies. Installing pydantic and pyyaml...", file=sys.stderr)
+        print("[JINX BOOTSTRAP] Missing dependencies. Installing pydantic, pyyaml and filelock...", file=sys.stderr)
         import subprocess
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "pydantic>=2.0.0", "pyyaml>=6.0"], stdout=subprocess.DEVNULL)
+            subprocess.check_call([
+                sys.executable, "-m", "pip", "install", "pydantic>=2.0.0",
+                "pyyaml>=6.0", "filelock>=3.13.0",
+            ], stdout=subprocess.DEVNULL)
             print("[JINX BOOTSTRAP] Dependencies installed successfully.", file=sys.stderr)
         except Exception as e:
             print(f"[JINX BOOTSTRAP ERROR] Automatic dependency installation failed: {e}", file=sys.stderr)
-            print('Please run: "%s" -m pip install "pydantic>=2.0.0" "pyyaml>=6.0"' % sys.executable, file=sys.stderr)
+            print('Please run: "%s" -m pip install "pydantic>=2.0.0" "pyyaml>=6.0" "filelock>=3.13.0"' % sys.executable, file=sys.stderr)
             print("If pip says the environment is externally managed, use a virtual environment: python -m venv .venv, "
                   "activate it, install there, and start the editor from that shell.", file=sys.stderr)
             sys.exit(1)

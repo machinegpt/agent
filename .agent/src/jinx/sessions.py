@@ -17,9 +17,10 @@ wipe each other's work. Here each session gets a directory of its own,
 and the sessions talk to each other through ``mail.py``: they see who else is running, take
 exclusive write leases on files, and exchange short YAML messages.
 
-The runner is the only caller. Every function here either returns text for the model or does
-bookkeeping; none of them raises for an I/O problem, because coordination must never be what
-stops a run that would otherwise succeed (a failure is logged and the work goes on, unprotected).
+The runner is the only caller. Most functions return model-facing diagnostics or do bookkeeping.
+Critical file and session transitions fail closed: if the runtime cannot verify a path lease or
+session lock, the operation is refused instead of being dispatched without coordination. Non-critical
+observability failures are logged and may omit a digest or diagnostic, but never grant write access.
 """
 
 import contextlib
@@ -681,11 +682,11 @@ def shared_refusal(run_state: Path, task: str, force: bool) -> Optional[str]:
 
 
 def alone(ctx: Context) -> bool:
-    """Whether no other session is running (True where that cannot be found out)."""
+    """Whether no other session is running; unknown state is never treated as alone."""
     try:
         return ctx.session.alone()
     except OSError:
-        return True
+        return False
 
 
 def self_patch_allowed(ctx: Context) -> bool:
@@ -693,7 +694,7 @@ def self_patch_allowed(ctx: Context) -> bool:
     try:
         return ctx.session.alone() or ctx.session.holds_claim(FRAMEWORK_CLAIM)
     except OSError:
-        return True
+        return False
 
 
 # ------------------------------------------------------------------------------ mail in the request
@@ -945,7 +946,9 @@ def _in_ipc(ctx: Context, rel: str) -> bool:
         ipc_resolved = ipc_path.resolve()
         return resolved == ipc_resolved or ipc_resolved in resolved.parents
     except (OSError, RuntimeError, ValueError):
-        return False
+        # If a path cannot be resolved, treat it as protected IPC rather than allowing a
+        # write through an unknown alias.
+        return True
 
 
 def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str]:
@@ -995,8 +998,8 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
         res = ctx.round.claim_for_write(rel)
         return None if res.ok else _refusal(ctx, res)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Coordination failed for %s %s (continuing unprotected): %s", name, raw, e)
-        return None
+        logger.warning("Coordination failed for %s %s; refusing the operation: %s", name, raw, e)
+        return prompts.SESSION_COORDINATION_REFUSED.format(path=raw, error=e)
 
 
 def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
@@ -1008,34 +1011,38 @@ def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
 
 
 def _framework_refusal(ctx: Context) -> Optional[str]:
-    """Editing JINX's own source is for a session that has it to itself; None means go ahead."""
-    if ctx.session.holds_claim(FRAMEWORK_CLAIM):
-        return None
-    others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
-    if others:
-        return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
-    res = ctx.session.claim(FRAMEWORK_CLAIM)
-    if not res.ok:
-        return res.explain()
-    _ensure_baseline()
-    return None
+    """Editing JINX's own source requires exclusive ownership and a usable baseline."""
+    if not ctx.session.holds_claim(FRAMEWORK_CLAIM):
+        others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
+        if others:
+            return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
+        res = ctx.session.claim(FRAMEWORK_CLAIM)
+        if not res.ok:
+            return res.explain()
+    return None if _ensure_baseline() else prompts.SELF_PATCH_BASELINE_UNAVAILABLE
 
 
-def _ensure_baseline() -> None:
+def _ensure_baseline() -> bool:
     """Make sure a self-patch baseline exists before the edit that is about to be dispatched.
 
     A session that started while others were running did not take one (see the runner), and the
     previous owner may have dropped it when it finished. The gate verifies against it and
     restores from it, so an edit made without one would go unchecked.
     """
-    if not selfpatch.SELF_PATCH_ENABLED or selfpatch.BASELINE_DIR.exists():
-        return
+    if not selfpatch.SELF_PATCH_ENABLED:
+        return True
     try:
+        if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+            return True
         with selfpatch.gate_lock() as held:
-            if held and not selfpatch.BASELINE_DIR.exists():
-                selfpatch.capture_baseline()
+            if not held:
+                return False
+            if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+                return True
+            return bool(selfpatch.capture_baseline())
     except OSError as e:
         logger.warning("Could not capture the self-patch baseline: %s", e)
+        return False
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
@@ -1103,7 +1110,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         rnd._save()
         ctx.session.beat(shell=started)       # the others see that a batch with a shell command is out
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not look at the tree before the shell command (continuing unprotected): %s", e)
+        logger.warning("Could not record the pre-shell working tree snapshot: %s", e)
 
 
 def _mentions(script: str, rel: str) -> bool:
