@@ -293,17 +293,37 @@ def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str,
     nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``; ``JINX_PARENT`` is
     read here too (see scope.resolve_parent).
     """
+    env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
+    if env_parent and not mail._SID_RE.fullmatch(env_parent):
+        env_parent = None
     if parent:
         # Split workers and explicit child launches already know their parent. Reading every
         # project card for each worker made a large fan-out quadratic in the session count.
         cards = scope.ancestry_cards(office, parent)
+    elif env_parent:
+        # Dynamic launch scripts often identify their caller only through JINX_PARENT.
+        # When that exact caller is live and waiting, its ancestry is enough; otherwise keep
+        # the full project scan so unambiguous pending-batch discovery remains available.
+        hinted = office.card(env_parent)
+        try:
+            hinted_is_parent = bool(
+                hinted
+                and hinted.get("state") != "done"
+                and hinted.get("waiting") == "tool_calls"
+                and office.alive(env_parent, hinted)
+            )
+        except (OSError, TypeError, ValueError, OverflowError):
+            hinted_is_parent = False
+        if hinted_is_parent:
+            cards = scope.ancestry_cards(office, env_parent)
+        else:
+            cards = scope.cards_of(office)
+            env_parent = None
     else:
-        # Implicit batch discovery must inspect the project: exactly one live waiting caller
-        # is required before JINX may infer lineage.
+        # Without a trustworthy hint, implicit batch discovery must inspect the project:
+        # exactly one live waiting caller is required before JINX may infer lineage.
         cards = scope.cards_of(office)
-    link = scope.resolve_parent(office, cards, flag=parent,
-                                env=(os.environ.get("JINX_PARENT") or "").strip() or None,
-                                task=task)
+    link = scope.resolve_parent(office, cards, flag=parent, env=env_parent, task=task)
     return scope.admit(office, cards, task, link)
 
 

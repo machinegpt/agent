@@ -143,7 +143,7 @@ def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
     """Read only ``sid`` and its ancestors; missing cards and malformed cycles stop the walk."""
     out: Dict[str, Dict[str, Any]] = {}
     seen: set[str] = set()
-    while sid and sid not in seen:
+    while sid and mail._SID_RE.fullmatch(sid) and sid not in seen:
         seen.add(sid)
         card = office.card(sid)
         if not card:
