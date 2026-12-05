@@ -32,8 +32,10 @@ def process_lock(path: PathLike, timeout: Optional[float] = 5.0) -> Iterator[boo
     try:
         lock_path = Path(path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(lock_path), timeout=_timeout(timeout), poll_interval=POLL_INTERVAL)
-        lock.acquire()
+        # ``poll_interval`` is supplied to ``acquire`` for compatibility with the
+        # supported filelock range (3.15+); it is not a constructor option.
+        lock = FileLock(str(lock_path), timeout=_timeout(timeout))
+        lock.acquire(poll_interval=POLL_INTERVAL)
     except (Timeout, OSError):
         yield False
         return
@@ -51,10 +53,8 @@ async def async_process_lock(
     try:
         lock_path = Path(path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = AsyncFileLock(
-            str(lock_path), timeout=_timeout(timeout), poll_interval=POLL_INTERVAL,
-        )
-        await lock.acquire()
+        lock = AsyncFileLock(str(lock_path), timeout=_timeout(timeout))
+        await lock.acquire(poll_interval=POLL_INTERVAL)
     except (Timeout, OSError):
         yield False
         return

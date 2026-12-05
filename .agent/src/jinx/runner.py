@@ -347,6 +347,11 @@ def _task_skill_gate_passed(
     applied. `skills_applied` is recorded only when a later tool batch performs
     a project command or writes a project artifact after the ready SKILL.md read.
     """
+    # A split worker has a deliberately read-only shell and a narrow write
+    # scope, so it cannot acquire/install/create a task skill independently.
+    # The parent run retains the normal gate and must satisfy it before exit.
+    if SESSION is not None and bool(getattr(SESSION, "split_task", "")):
+        return True
     if not isinstance(run_state, dict):
         return False
     used = {
@@ -360,18 +365,29 @@ def _task_skill_gate_passed(
     if not used or not applied:
         return False
     from . import skill_registry
-    root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+    fingerprints = run_state.get("skills_fingerprints")
+    fingerprints = fingerprints if isinstance(fingerprints, dict) else {}
     for score in scores or []:
         value = _get_val(score, "skill", None)
         if not isinstance(value, str) or not value.strip():
             continue
         declared = value.strip().split(" - ", 1)[0].strip()
-        if declared.casefold().startswith("none") or declared.casefold() in {
+        if declared.casefold() == "none" or declared.casefold() in {
             "task-audit", "skill-preparer", "find-skills", "skill-creator",
         }:
             continue
         name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
-        if name in used and name in applied and skill_registry.is_ready(name, root=root):
+        if name not in used or name not in applied:
+            continue
+        expected_fingerprint = fingerprints.get(name)
+        if isinstance(expected_fingerprint, str) and expected_fingerprint:
+            current_fingerprint = skill_registry.ready_fingerprint(name, root=root)
+            if current_fingerprint == expected_fingerprint:
+                return True
+        elif skill_registry.is_ready(name, root=root):
+            # Backward compatibility for run-state files created before skill
+            # fingerprints were persisted. New runs always take the stricter path.
             return True
     return False
 
@@ -397,10 +413,9 @@ def _is_skill_application_call(call: Dict[str, Any]) -> bool:
     params = call.get("params") if isinstance(call.get("params"), dict) else {}
     if name == "bash_exec":
         script = str(params.get("script") or "").strip()
-        lowered = script.casefold()
         # Skill discovery, installation and registry bookkeeping are preparation,
         # not application of the selected domain procedure to the user's task.
-        if not script or "npx skills " in lowered or "--skills " in lowered:
+        if not script:
             return False
         # Pure inspection is not application of a procedure. Keep this list
         # deliberately narrow: build/test/format/run commands and unknown
@@ -410,17 +425,51 @@ def _is_skill_application_call(call: Dict[str, Any]) -> bool:
             "sed", "grep", "rg", "find", "stat", "file", "wc", "which",
             "where", "whoami", "env", "printenv", "echo", "printf", "command", "test",
         }
-        segments = re.split(r"\s*(?:&&|\|\||;|\n)\s*", script)
+        from . import skill_registry
+        try:
+            segments = skill_registry._shell_segments(script)
+        except ValueError:
+            return False
         for segment in segments:
-            try:
-                tokens = shlex.split(segment, comments=True, posix=True)
-            except ValueError:
-                tokens = segment.strip().split()
-            while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-                tokens.pop(0)
+            tokens = skill_registry._unwrap_shell_argv(segment)
             if not tokens:
                 continue
             command = Path(tokens[0].strip("'\"` ")).name.casefold()
+            # Directory changes are setup, not task execution. A following
+            # command in the same shell segment is evaluated independently.
+            if command == "cd":
+                continue
+            if command == "npx" and any(
+                    token == "skills" or token.startswith("skills@")
+                    for token in tokens[1:]):
+                # Skills discovery/install is bootstrap work, not application of
+                # the selected domain skill to the user's task.
+                continue
+            # Registry administration and skill validation are preparation,
+            # not application of the selected domain skill to the task.
+            if (command in ("python", "python3", "py") and len(tokens) >= 3
+                    and Path(tokens[1].replace("\\", "/")).name == "jinx.py"
+                    and "--skills" in tokens[2:]):
+                continue
+            if (command in ("python", "python3", "py") and len(tokens) >= 2
+                    and Path(tokens[1].replace("\\", "/")).name == "quick_validate.py"):
+                continue
+            if command == "sed":
+                options = tokens[1:]
+                in_place = any(
+                    option == "--in-place" or option.startswith("--in-place=")
+                    or option == "-i" or option.startswith("-i")
+                    or (option.startswith("-") and not option.startswith("--") and "i" in option[1:])
+                    for option in options
+                )
+                if in_place:
+                    return True
+                continue
+            if command == "git" and len(tokens) >= 3 and tokens[1].casefold() == "diff":
+                if "--check" in tokens[2:]:
+                    # A clean diff check is a meaningful validation procedure
+                    # even though it deliberately creates no output artifact.
+                    return True
             if command in {"git", "hg", "svn"} and len(tokens) > 1:
                 if tokens[1].casefold() in {
                     "status", "diff", "log", "show", "branch", "rev-parse", "grep", "ls-files",
@@ -1064,7 +1113,7 @@ def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> in
             configured_min = loop_config.get("min")
             if is_count(configured_min):
                 return configured_min
-    return 10
+    return DEFAULT_MIN_ROUNDS
 
 
 def _loop_of(jinx: Dict[str, Any]) -> Dict[str, Any]:
@@ -1670,7 +1719,7 @@ def _objective_progressed(
     # A previously passing requirement may not regress, and newly introduced
     # requirements must already be passing to count as a productive state change.
     no_requirement_regression = all(
-        value or after_req.get(name, False)
+        (not value) or after_req.get(name, False)
         for name, value in before_req.items()
     ) and all(
         value for name, value in after_req.items() if name not in before_req
@@ -2837,6 +2886,9 @@ def write_llm_request(
         "skills_used": list(carried.get("skills_used") or []),
         "skills_applied": list(carried.get("skills_applied") or []),
         "skills_read_at": dict(carried.get("skills_read_at") or {}),
+        "skills_fingerprints": dict(carried.get("skills_fingerprints") or {}),
+        "skills_pending_reads": dict(carried.get("skills_pending_reads") or {}),
+        "skills_pending_installs": dict(carried.get("skills_pending_installs") or {}),
         "updated_at": time.time()
     }
     if override is not None:
@@ -2895,14 +2947,23 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # source tree for everybody (see _gate_owner); a session that starts later
         # takes it when it first needs to edit the framework (sessions.screen_call).
         if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
-            with selfpatch.gate_lock() as held:
-                if held:
-                    selfpatch.capture_baseline()
+            try:
+                with selfpatch.gate_lock() as held:
+                    baseline_ready = bool(held and selfpatch.capture_baseline())
+            except Exception as exc:
+                logger.error("Could not capture the required self-patch baseline: %s", exc, exc_info=True)
+                baseline_ready = False
+            if not baseline_ready:
+                logger.error(prompts.SELF_PATCH_BASELINE_UNAVAILABLE)
+                clean_up_ipc_files()
+                sys.exit(1)
 
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
             "skills_used": [], "skills_applied": [], "skills_read_at": {},
+            "skills_fingerprints": {}, "skills_pending_reads": {},
+            "skills_pending_installs": {},
         }
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
@@ -2917,6 +2978,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
+            split_worker=bool(SESSION is not None and getattr(SESSION, "split_task", "")),
         )
         user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
         try:
@@ -3137,8 +3199,13 @@ def _handle_llm_response(
             claim_bootstrap = False
             if name == "bash_exec" and isinstance(params, dict):
                 from . import skill_registry
-                claim_bootstrap = skill_registry.is_skill_claim_command(
-                    str(params.get("script") or ""), "single",
+                script = str(params.get("script") or "")
+                claim_bootstrap = skill_registry.is_skill_claim_command(script, "single")
+                install_command, install_name = skill_registry._skill_install_target(script)
+                claim_bootstrap = claim_bootstrap or bool(
+                    install_command and install_name
+                    and skill_registry._skill_install_permitted(install_name, "single",
+                                                                  root=skill_registry.project_root())
                 )
             if not has_project_read and not claim_bootstrap:
                 refused_results.append(
@@ -3158,6 +3225,44 @@ def _handle_llm_response(
                 {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
             )
             continue
+        # Snapshot readiness before the host executes a batch. A same-batch
+        # `file_read` that happens to finish a skill preparation must not be
+        # credited retroactively as a read of an already-ready skill.
+        if name == "file_read" and isinstance(params, dict) and isinstance(tool_use_id, str):
+            from . import skill_registry
+            skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+            skill_name = skill_registry.skill_name_for_path(params.get("path"), root=skill_root)
+            fingerprint = (
+                skill_registry.ready_fingerprint(skill_name, root=skill_root) if skill_name else None
+            )
+            pending_reads = run_state.setdefault("skills_pending_reads", {})
+            if not isinstance(pending_reads, dict):
+                pending_reads = {}
+                run_state["skills_pending_reads"] = pending_reads
+            pending_reads[tool_use_id] = (
+                {"name": skill_name, "fingerprint": fingerprint}
+                if skill_name and fingerprint else None
+            )
+        if name == "bash_exec" and isinstance(params, dict) and isinstance(tool_use_id, str):
+            from . import skill_registry
+            install_command, install_name = skill_registry._skill_install_target(
+                str(params.get("script") or "")
+            )
+            if install_command and install_name:
+                skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+                if not skill_registry.begin_install(
+                    install_name, str(getattr(SESSION, "sid", "") or "single"), root=skill_root,
+                ):
+                    refused_results.append({
+                        "type": "tool_result", "tool_use_id": tool_use_id,
+                        "content": prompts.SKILL_DOWNLOAD_REFUSED,
+                    })
+                    continue
+                pending_installs = run_state.setdefault("skills_pending_installs", {})
+                if not isinstance(pending_installs, dict):
+                    pending_installs = {}
+                    run_state["skills_pending_installs"] = pending_installs
+                pending_installs[tool_use_id] = install_name
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
 
     if malformed_results:
@@ -3331,6 +3436,7 @@ def _handle_llm_response(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
         split_capable=(SESSION is not None and sessions.enabled()),
+        split_worker=bool(SESSION is not None and getattr(SESSION, "split_task", "")),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
@@ -3419,10 +3525,24 @@ def _handle_tool_response(
     skills_applied = set(run_state.get("skills_applied") or [])
     raw_skill_reads = run_state.get("skills_read_at")
     skills_read_at = dict(raw_skill_reads) if isinstance(raw_skill_reads, dict) else {}
-    skill_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
+    skill_root = skill_registry.project_root(SESSION.root if SESSION is not None else None)
+    raw_fingerprints = run_state.get("skills_fingerprints")
+    skills_fingerprints = dict(raw_fingerprints) if isinstance(raw_fingerprints, dict) else {}
+    raw_pending_reads = run_state.get("skills_pending_reads")
+    pending_reads = dict(raw_pending_reads) if isinstance(raw_pending_reads, dict) else {}
+    raw_pending_installs = run_state.get("skills_pending_installs")
+    pending_installs = dict(raw_pending_installs) if isinstance(raw_pending_installs, dict) else {}
     successful_calls: List[Dict[str, Any]] = []
     for result in results:
         tool_id = result.get("tool_use_id")
+        pending_install = pending_installs.pop(tool_id, None) if isinstance(tool_id, str) else None
+        if isinstance(pending_install, str):
+            try:
+                skill_registry.finish_install(pending_install, str(getattr(SESSION, "sid", "") or "single"),
+                                              root=skill_root)
+            except (OSError, skill_registry.SkillRegistryError) as exc:
+                logger.warning("Could not release skill install lease for %s: %s", pending_install, exc)
+        pending_read = pending_reads.pop(tool_id, None) if isinstance(tool_id, str) else None
         call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
         if not isinstance(call, dict):
             continue
@@ -3437,27 +3557,40 @@ def _handle_tool_response(
             continue
         successful_calls.append(call)
         if call.get("name") == "file_read":
-            skill_name = skill_registry.skill_name_for_path(
-                params.get("path"), root=skill_root,
+            skill_name = skill_registry.skill_name_for_path(params.get("path"), root=skill_root)
+            pending_name = pending_read.get("name") if isinstance(pending_read, dict) else None
+            pending_fingerprint = pending_read.get("fingerprint") if isinstance(pending_read, dict) else None
+            current_fingerprint = (
+                skill_registry.ready_fingerprint(skill_name, root=skill_root) if skill_name else None
             )
-            if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
+            if (skill_name and skill_name == pending_name and isinstance(pending_fingerprint, str)
+                    and current_fingerprint == pending_fingerprint):
                 skills_used.add(skill_name)
                 skills_applied.discard(skill_name)
-                skills_read_at[skill_name] = {"round": rnd, "tool_depth": tool_depth}
+                skills_fingerprints[skill_name] = pending_fingerprint
+                skills_read_at[skill_name] = {
+                    "round": rnd, "tool_depth": tool_depth, "fingerprint": pending_fingerprint,
+                }
 
     # A ready SKILL.md read alone must not satisfy the task-domain gate. Require
     # a successful project command or project artifact write in a later tool
     # batch, after that read. Preparation and skill-install commands do not count.
     if successful_calls:
         for skill_name, read_at in list(skills_read_at.items()):
+            current_fingerprint = skill_registry.ready_fingerprint(skill_name, root=skill_root)
             if (not _tool_batch_after_skill_read(read_at, rnd, tool_depth)
-                    or not skill_registry.is_ready(skill_name, root=skill_root)):
+                    or not current_fingerprint
+                    or current_fingerprint != read_at.get("fingerprint")
+                    or skills_fingerprints.get(skill_name) != current_fingerprint):
                 continue
             if any(_is_skill_application_call(call) for call in successful_calls):
                 skills_applied.add(skill_name)
     run_state["skills_used"] = sorted(skills_used)
     run_state["skills_applied"] = sorted(skills_applied)
     run_state["skills_read_at"] = skills_read_at
+    run_state["skills_fingerprints"] = skills_fingerprints
+    run_state["skills_pending_reads"] = pending_reads
+    run_state["skills_pending_installs"] = pending_installs
     if SESSION is None:
         preflight = run_state.get("preflight")
         if not isinstance(preflight, dict) or preflight.get("round") != rnd:

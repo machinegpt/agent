@@ -29,6 +29,7 @@ AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
 # task runs long. Oldest entries are dropped first.
 FACTS_CAP: int = int(os.environ.get("JINX_FACTS_CAP", "60"))
 TEXT_ITEM_CHARS: int = int(os.environ.get("JINX_TEXT_ITEM_CHARS", "400"))
+OBLIGATION_ITEM_CHARS: int = 1200
 SKILL_CHARS: int = int(os.environ.get("JINX_SKILL_CHARS", "200"))
 
 
@@ -263,7 +264,11 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
 
     round_number = entry.get("round")
     skill_value = entry.get("skill")
-    closes_ladder = isinstance(skill_value, str) and skill_value.strip().casefold().startswith("none")
+    skill_label = (
+        skill_value.strip().casefold().split(" - ", 1)[0].strip()
+        if isinstance(skill_value, str) else ""
+    )
+    closes_ladder = skill_label == "none"
     verdict_pass = str(entry.get("verdict") or "").strip().casefold() in (
         "pass", "passed", "ok", "true", "1",
     )
@@ -395,8 +400,8 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
     :func:`merge_state`; they are not replaced here. Near-duplicate entries
     collapse to one, and ``facts`` is capped, oldest dropped first.
 
-    Duplicate detection ignores case, punctuation and whitespace, so
-    "Doesn't work." and "doesnt work" collapse into a single entry.
+    Duplicate detection ignores case and punctuation and normalizes runs of
+    whitespace, but preserves word boundaries ("deploy key" != "deploykey").
     """
     out: List[str] = []
     seen = set()
@@ -406,13 +411,22 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
         text = raw.strip()
         if not text:
             continue
+        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
+        marker_prefix, marker_suffix = prompts.TEXT_ITEM_TRUNCATED.split("%d", 1)
+        marker_head, marker_found, marker_tail = text.rpartition(marker_prefix)
+        already_truncated = bool(
+            marker_found and marker_tail.endswith(marker_suffix)
+            and marker_tail[:-len(marker_suffix)].isdigit()
+        )
+        if limit > 0 and len(text) > limit and not already_truncated:
+            cut = len(text) - limit
+            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
+        # Normalize the stored representation, not the pre-truncation input.
+        # Otherwise a long item changes identity each time it is merged and can
+        # reappear as a duplicate on every subsequent round.
         norm = _normalize_fact(text)
         if norm in seen:
             continue
-        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
-        if limit > 0 and len(text) > limit:
-            cut = len(text) - limit
-            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
         seen.add(norm)
         out.append(text)
     if cap and len(out) > cap:
@@ -424,8 +438,8 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
 def _normalize_fact(text: str) -> str:
     """Normalizes a fact for near-duplicate detection.
 
-    Case, punctuation and whitespace are ignored, so "Doesn't work." and
-    "doesnt work" collapse to one entry.
+    Case and punctuation are ignored and whitespace is collapsed, but
+    whitespace between words remains significant.
     """
     lowered = text.lower()
     stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
@@ -649,16 +663,30 @@ def merge_state(
 
     resolved = set()
     if "resolved" in update:
-        resolved = {
-            _normalize_fact(item)
-            for item in normalize_text_list(validated_dict.get("resolved") or [])
-        }
+        raw_resolved = validated_dict.get("resolved") or []
+        for item in normalize_text_list(
+            raw_resolved, item_chars=OBLIGATION_ITEM_CHARS,
+        ):
+            resolved.add(_normalize_fact(item))
+        # Older releases truncated open/debt entries at TEXT_ITEM_CHARS. Build
+        # that legacy fingerprint from the untruncated acknowledgement so the
+        # original removed-character count is preserved even for very long items.
+        for raw in raw_resolved:
+            original = str(raw or "").strip()
+            if len(original) > TEXT_ITEM_CHARS:
+                legacy = (
+                    original[:TEXT_ITEM_CHARS]
+                    + prompts.TEXT_ITEM_TRUNCATED % (len(original) - TEXT_ITEM_CHARS)
+                )
+                resolved.add(_normalize_fact(legacy))
     for key in ("debt", "open"):
         if key not in update and not resolved:
             continue
         prior = s.get(key) if isinstance(s.get(key), list) else []
         incoming = validated_dict.get(key) if key in update else []
-        combined = normalize_text_list(list(prior) + list(incoming or []))
+        combined = normalize_text_list(
+            list(prior) + list(incoming or []), item_chars=OBLIGATION_ITEM_CHARS,
+        )
         s[key] = [item for item in combined if _normalize_fact(item) not in resolved]
 
     if "scores" in s and isinstance(s["scores"], list) and len(s["scores"]) > 5:

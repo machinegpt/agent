@@ -57,6 +57,9 @@ MAX_FILES = 400
 MAX_BYTES = 12 * 1024 * 1024
 MAX_LEASE_SECONDS = 3600
 DEFAULT_LEASE_SECONDS = 1800
+# Follow the moving npm latest dist-tag and ask npm to re-check registry metadata.
+# This intentionally favors freshness over reproducible CLI versions.
+SKILLS_CLI_PACKAGE = "skills@latest"
 
 # Semantic checks are supplied in a short YAML evidence document by the
 # preparing agent. Mechanical checks below are independently computed here.
@@ -199,9 +202,21 @@ def skill_name_for_path(path_value: Any, *, root: Optional[Path] = None) -> Opti
     candidate = Path(text)
     if not candidate.is_absolute():
         candidate = base / candidate
-    if candidate.name.casefold() != "skill.md":
-        return None
-    return _skill_name_from_path(base, candidate)
+    lexical = _lexical_path(candidate)
+    for prefix in SKILL_ROOTS:
+        try:
+            relative = lexical.relative_to(_lexical_path(base / prefix))
+        except ValueError:
+            continue
+        # A nested references/SKILL.md is supporting material, not the skill's
+        # entrypoint. Only <root>/<slug>/SKILL.md can satisfy the skill gate.
+        if len(relative.parts) != 2 or relative.parts[1].casefold() != "skill.md":
+            return None
+        try:
+            return _norm_name(relative.parts[0])
+        except SkillRegistryError:
+            return None
+    return None
 
 
 def _tree_files(skill_dir: Path) -> List[Path]:
@@ -347,6 +362,14 @@ def _parse_expiry(value: Any) -> float:
         return 0.0
 
 
+def _install_live(entry: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """Whether an already-dispatched installer still owns the skill slug."""
+    return bool(
+        entry.get("install_in_progress_by")
+        and _parse_expiry(entry.get("install_in_progress_until")) > (now if now is not None else _epoch())
+    )
+
+
 def _entry_paths(root: Path, paths: Sequence[str]) -> List[Path]:
     result: List[Path] = []
     for rel in paths:
@@ -413,7 +436,7 @@ def _refresh_doc(root: Path, doc: Dict[str, Any], names: Optional[Sequence[str]]
                 # but it does not prevent other skills from being inspected.
                 lease_live = (
                     entry.get("status") == "preparing"
-                    and _parse_expiry(entry.get("lease_until")) > now
+                    and (_parse_expiry(entry.get("lease_until")) > now or _install_live(entry, now))
                     and bool(entry.get("owner"))
                 )
                 entry.update({
@@ -445,7 +468,7 @@ def _refresh_doc(root: Path, doc: Dict[str, Any], names: Optional[Sequence[str]]
                 changed = True
             elif entry.get("status") == "preparing":
                 expiry = _parse_expiry(entry.get("lease_until"))
-                if expiry <= now:
+                if expiry <= now and not _install_live(entry, now):
                     entry.update({"status": "needs_preparation", "reason": "preparation_lease_expired"})
                     entry.pop("owner", None)
                     entry.pop("lease_until", None)
@@ -458,7 +481,9 @@ def _refresh_doc(root: Path, doc: Dict[str, Any], names: Optional[Sequence[str]]
             # exists. Keep that live lease across status refreshes so a peer cannot
             # revoke the creator's ownership simply by asking for the registry.
             preparing = entry.get("status") == "preparing"
-            lease_live = preparing and _parse_expiry(entry.get("lease_until")) > now
+            lease_live = preparing and (
+                _parse_expiry(entry.get("lease_until")) > now or _install_live(entry, now)
+            )
             if not lease_live:
                 if entry.get("status") != "missing":
                     entry.update({"status": "missing", "reason": "skill_not_found"})
@@ -520,20 +545,24 @@ def status(root: Optional[Path] = None, name: Optional[str] = None) -> Dict[str,
 
 def is_ready(name: str, *, root: Optional[Path] = None) -> bool:
     """True only when the registry and current on-disk fingerprint both say ready."""
+    return bool(ready_fingerprint(name, root=root))
+
+
+def ready_fingerprint(name: str, *, root: Optional[Path] = None) -> Optional[str]:
+    """Return the current fingerprint only when registry and disk both agree it is ready."""
     try:
         payload = status(root=root, name=name)
     except (OSError, SkillRegistryError):
-        return False
+        return None
     rows = payload.get("skills") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-        return False
+        return None
     row = rows[0]
     fingerprint = row.get("fingerprint")
-    return bool(
-        row.get("status") == "ready"
-        and isinstance(fingerprint, str) and fingerprint
-        and row.get("ready_fingerprint") == fingerprint
-    )
+    if (row.get("status") == "ready" and isinstance(fingerprint, str) and fingerprint
+            and row.get("ready_fingerprint") == fingerprint):
+        return fingerprint
+    return None
 
 
 def claim(
@@ -588,6 +617,15 @@ def claim(
 
         expiry = _parse_expiry(entry.get("lease_until"))
         current_owner = str(entry.get("owner") or "")
+        if _install_live(entry):
+            return {
+                "status": "busy", "name": skill_name,
+                "owner": str(entry.get("install_in_progress_by") or current_owner),
+                "lease_until": entry.get("install_in_progress_until"),
+                "message": prompts.SKILL_PREPARING_BY_OTHER_MESSAGE,
+            }, False
+        entry.pop("install_in_progress_by", None)
+        entry.pop("install_in_progress_until", None)
         if entry.get("status") == "preparing" and expiry > _epoch() and current_owner and current_owner != owner:
             return {
                 "status": "busy", "name": skill_name, "owner": current_owner,
@@ -628,6 +666,62 @@ def claim(
         }, True
 
     return _locked_update(base, operation, refresh_names=[skill_name])
+
+
+def begin_install(name: str, agent: str, *, root: Optional[Path] = None) -> bool:
+    """Pin a downloaded skill's lease for the lifetime of an installer command."""
+    base = project_root(root)
+    skill_name = _norm_name(name)
+    owner = str(agent or "").strip()[:100]
+    if not owner:
+        return False
+
+    def operation(doc):
+        entries = doc.setdefault("skills", {})
+        entry = dict(entries.get(skill_name) or {})
+        now = _epoch()
+        paths = entry.get("paths") if isinstance(entry.get("paths"), list) else []
+        if not (
+            entry.get("status") == "preparing"
+            and entry.get("source") == "downloaded"
+            and str(entry.get("owner") or "") == owner
+            and paths == [".agents/skills/%s" % skill_name]
+            and _parse_expiry(entry.get("lease_until")) > now
+        ):
+            return False, False
+        if _install_live(entry, now):
+            return False, False
+        entry["install_in_progress_by"] = owner
+        entry["install_in_progress_until"] = now + MAX_LEASE_SECONDS
+        # Extend the regular lease as well. The separate marker keeps the
+        # owner pinned after that lease expires while the host runs the command.
+        entry["lease_until"] = max(_parse_expiry(entry.get("lease_until")), now + MAX_LEASE_SECONDS)
+        entries[skill_name] = entry
+        return True, True
+
+    try:
+        return bool(_locked_update(base, operation, refresh_names=[skill_name]))
+    except (OSError, SkillRegistryError):
+        return False
+
+
+def finish_install(name: str, agent: str, *, root: Optional[Path] = None) -> None:
+    """Release an install pin after the host has returned the installer result."""
+    base = project_root(root)
+    skill_name = _norm_name(name)
+    owner = str(agent or "").strip()[:100]
+
+    def operation(doc):
+        entries = doc.setdefault("skills", {})
+        entry = dict(entries.get(skill_name) or {})
+        if str(entry.get("install_in_progress_by") or "") != owner:
+            return None, False
+        entry.pop("install_in_progress_by", None)
+        entry.pop("install_in_progress_until", None)
+        entries[skill_name] = entry
+        return None, True
+
+    _locked_update(base, operation, refresh_names=[skill_name])
 
 
 def _frontmatter(skill_file: Path) -> Tuple[Dict[str, Any], str]:
@@ -997,9 +1091,38 @@ def _shell_command_is_read_only(command: str) -> bool:
     return executable in _SHELL_READ_ONLY_COMMANDS
 
 
-_SHELL_SKILL_INSTALL_RE = re.compile(
-    r"(?i)\b(?:npx\s+)?skills?\s+(?:add|install|download)\b|\b(?:clawhub|skillhub)\s+(?:add|install)\b"
-)
+def _safe_skill_validator_target(script: str, root: Path) -> Optional[Path]:
+    """Recognize the bundled read-only validator, never an arbitrary Python script."""
+    try:
+        segments = _shell_segments(script)
+    except ValueError:
+        return None
+    if len(segments) != 1:
+        return None
+    argv = segments[0]
+    if len(argv) != 3:
+        return None
+    executable = Path(argv[0]).name.casefold()
+    if not re.fullmatch(r"(?:python|python3|py)(?:\d+(?:\.\d+)*)?", executable):
+        return None
+    validator = Path(argv[1])
+    validator = _lexical_path(validator if validator.is_absolute() else root / validator)
+    trusted = {
+        _lexical_path(root / prefix / "skill-creator" / "scripts" / "quick_validate.py")
+        for prefix in SKILL_ROOTS
+    }
+    if validator not in trusted or not validator.is_file() or validator.is_symlink():
+        return None
+    target = Path(argv[2])
+    target = _lexical_path(target if target.is_absolute() else root / target)
+    for prefix in SKILL_ROOTS:
+        try:
+            relative = target.relative_to(_lexical_path(root / prefix))
+        except ValueError:
+            continue
+        if len(relative.parts) == 1 and not target.is_symlink():
+            return target
+    return None
 
 
 def _skill_claim_command_status(
@@ -1080,27 +1203,119 @@ def is_skill_claim_command(script: str, agent: str, *, root: Optional[Path] = No
     return recognized and permitted
 
 
+def _shell_segments(script: str) -> List[List[str]]:
+    """Tokenize shell commands, respecting line comments and quoted search text."""
+    segments: List[List[str]] = []
+    # Parse one physical line at a time so a comment cannot consume commands on
+    # the next line. Newlines are command separators in the host shell; a quoted
+    # multiline command is rejected as malformed rather than guessed at.
+    for line in str(script or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        lexer = shlex.shlex(line, posix=(os.name != "nt"), punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        current: List[str] = []
+        for token in lexer:
+            if token and all(char in ";&|<>" for char in token):
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(token)
+        if current:
+            segments.append(current)
+    return segments
+
+
+def _unwrap_shell_argv(argv: Sequence[str]) -> List[str]:
+    """Remove harmless env/command prefixes and leading shell assignments."""
+    tokens = list(argv)
+    while tokens:
+        executable = Path(tokens[0]).name.casefold()
+        if executable.endswith((".cmd", ".exe", ".bat")):
+            executable = executable.rsplit(".", 1)[0]
+        if executable == "env":
+            tokens = tokens[1:]
+            while tokens:
+                item = tokens[0]
+                if item == "--":
+                    tokens = tokens[1:]
+                    break
+                if item in ("-i", "--ignore-environment"):
+                    tokens = tokens[1:]
+                elif item in ("-u", "--unset", "-C", "--chdir"):
+                    tokens = tokens[2:] if len(tokens) > 1 else []
+                elif item.startswith(("--unset=", "--chdir=")) or re.match(r"^-C.+", item):
+                    tokens = tokens[1:]
+                elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", item):
+                    tokens = tokens[1:]
+                else:
+                    break
+            continue
+        if executable == "command":
+            tokens = tokens[1:]
+            while tokens and tokens[0] in ("-p", "-v", "-V"):
+                tokens = tokens[1:]
+            if tokens[:1] == ["--"]:
+                tokens = tokens[1:]
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            tokens = tokens[1:]
+            continue
+        break
+    return tokens
+
+
 def _skill_install_target(script: str) -> Tuple[bool, Optional[str]]:
-    """Recognize only a standalone, project-local Skills CLI install command."""
-    if not _SHELL_SKILL_INSTALL_RE.search(str(script or "")):
-        return False, None
+    """Recognize Skills CLI installers; permit only the standalone latest-tag command."""
     text = str(script or "").strip()
-    if any(token in text for token in ("\n", "\r", ";", "&&", "||", "|", ">", "<", "`", "$(", "${")):
-        return True, None
+    if not text:
+        return False, None
     try:
-        argv = shlex.split(text, posix=(os.name != "nt"))
+        segments = _shell_segments(text)
     except ValueError:
+        return False, None
+
+    install_segments: List[Tuple[List[str], List[str]]] = []
+    install_actions = ("add", "install", "download")
+    for segment in segments:
+        argv = _unwrap_shell_argv(segment)
+        if not argv:
+            continue
+        executable = Path(argv[0]).name.casefold()
+        if executable.endswith((".cmd", ".exe", ".bat")):
+            executable = executable.rsplit(".", 1)[0]
+
+        if executable == "npx":
+            # Detect bare, pinned and floating-tag Skills CLI invocations so that
+            # unsupported spellings fail closed instead of bypassing this guard.
+            for index in range(1, len(argv) - 1):
+                package_token = argv[index]
+                if (
+                    package_token == "skills" or package_token.startswith("skills@")
+                ) and argv[index + 1] in install_actions:
+                    install_segments.append((segment, argv))
+                    break
+        elif executable in ("skills", "clawhub", "skillhub") and len(argv) >= 2 \
+                and argv[1] in install_actions:
+            install_segments.append((segment, argv))
+
+    if not install_segments:
+        return False, None
+    # Only the exact standalone latest-tag npx invocation is allowed. A shell
+    # composition, wrapper, second command or alternative CLI is refused.
+    if len(segments) != 1 or len(install_segments) != 1:
         return True, None
-    # Keep installs inside the project, require an exact skill slug and skip all
-    # optional flags except the non-interactive confirmation flag. In particular,
-    # global installs are not permitted by the runtime.
-    executable = Path(argv[0]).name.casefold() if argv else ""
+    original, argv = install_segments[0]
+    if original != argv or len(argv) != 7:
+        return True, None
+    executable = Path(argv[0]).name.casefold()
     if executable.endswith((".cmd", ".exe", ".bat")):
         executable = executable.rsplit(".", 1)[0]
-    if (len(argv) != 5 or executable != "npx"
-            or argv[1:3] != ["skills", "add"] or argv[4] not in ("-y", "--yes")):
+    expected_prefix = ["--yes", "--prefer-online", SKILLS_CLI_PACKAGE, "add"]
+    if (executable != "npx" or argv[1:5] != expected_prefix
+            or argv[6] not in ("-y", "--yes")):
         return True, None
-    package = re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@([A-Za-z0-9._-]+)", argv[3])
+    package = re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@([A-Za-z0-9._-]+)", argv[5])
     if not package:
         return True, None
     try:
@@ -1138,13 +1353,23 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
         return None if permitted_claim else claim_refusal
     install_command, install_name = _skill_install_target(command)
     if install_command:
+        try:
+            install_argv = shlex.split(command, posix=(os.name != "nt"))
+        except ValueError:
+            install_argv = []
+        executable = Path(install_argv[0]) if install_argv else None
+        if executable is not None and (executable.is_absolute() or "/" in str(executable).replace("\\", "/")):
+            executable_path = _lexical_path(executable if executable.is_absolute() else base / executable)
+            if _skill_name_from_path(base, executable_path) or _has_named_skill_root_segment(executable_path):
+                return prompts.SKILL_SHELL_OUTSIDE_PROJECT
         if install_name and _skill_install_permitted(install_name, agent, root=base):
             return None
         return prompts.SKILL_DOWNLOAD_REFUSED
     # Unknown shell tools fail closed: only a single allowlisted read command
     # is treated as read-only. A command that could mutate a ready skill must
     # hold the exclusive preparation lease, which ready entries do not grant.
-    read_only = _shell_command_is_read_only(command)
+    validator_target = _safe_skill_validator_target(command, base)
+    read_only = _shell_command_is_read_only(command) or validator_target is not None
     mutating = not read_only
     try:
         shell_argv = shlex.split(command, posix=True)
@@ -1195,24 +1420,24 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
             # filesystem objects and therefore fail closed.
             guarded_path = candidate
             if read_only and candidate.is_dir():
-                try:
-                    relative_dir = candidate.relative_to(base)
-                except ValueError:
-                    return prompts.SKILL_SHELL_OUTSIDE_PROJECT
-                skill_root_listing = (
-                    len(relative_dir.parts) == 3
-                    and relative_dir.parts[0] in (".agents", ".claude")
-                    and relative_dir.parts[1] == "skills"
-                    and shell_executable == "ls"
-                    and not recursive_directory_read
-                )
-                if skill_root_listing:
+                if validator_target is not None and candidate == validator_target:
                     guarded_path = candidate / "SKILL.md"
                 else:
-                    # Recursive tools can traverse ignored/unfingerprinted children even when the directory's
-                    # SKILL.md is approved. A root `ls` is the only directory operation that reveals no file
-                    # contents and does not recurse into those trees.
-                    return prompts.SKILL_READ_UNTRACKED
+                    try:
+                        relative_dir = candidate.relative_to(base)
+                    except ValueError:
+                        return prompts.SKILL_SHELL_OUTSIDE_PROJECT
+                    skill_root_listing = (
+                        len(relative_dir.parts) == 3
+                        and relative_dir.parts[0] in (".agents", ".claude")
+                        and relative_dir.parts[1] == "skills"
+                        and shell_executable == "ls"
+                        and not recursive_directory_read
+                    )
+                    if skill_root_listing:
+                        guarded_path = candidate / "SKILL.md"
+                    else:
+                        return prompts.SKILL_READ_UNTRACKED
             try:
                 guarded_relative = guarded_path.relative_to(base).as_posix()
             except ValueError:

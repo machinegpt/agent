@@ -1046,12 +1046,17 @@ def _ensure_baseline() -> bool:
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses shell work before inspection, except the exact claim needed to inspect a new skill."""
+    """Refuses shell work before inspection, except exact skill-preparation bootstrap commands."""
     if not ctx.round.preflight_read:
         from . import skill_registry
-        if not skill_registry.is_skill_claim_command(
-            script if isinstance(script, str) else "", ctx.sid, root=ctx.root,
-        ):
+        text = script if isinstance(script, str) else ""
+        claim_bootstrap = skill_registry.is_skill_claim_command(text, ctx.sid, root=ctx.root)
+        install_command, install_name = skill_registry._skill_install_target(text)
+        install_bootstrap = bool(
+            install_command and install_name
+            and skill_registry._skill_install_permitted(install_name, ctx.sid, root=ctx.root)
+        )
+        if not claim_bootstrap and not install_bootstrap:
             return prompts.PREWRITE_INSPECTION_REQUIRED
     if ctx.split_task:
         if not isinstance(script, str):
