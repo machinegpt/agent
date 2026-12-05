@@ -71,9 +71,10 @@ VERIFY_TIMEOUT: int = int(os.environ.get("JINX_SELF_PATCH_TIMEOUT", "600"))
 
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
-# assignment that makes the ledger meaningful, and ``scope.py`` because it holds
-# lineage, recursive-task protection, admission and session-close coordination.
-PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py")
+# assignment that makes the ledger meaningful, ``scope.py`` because it holds
+# lineage/admission, ``skill_registry.py`` because it owns skill readiness, and
+# ``context.py`` because it is the shared instruction and compaction boundary.
+PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py", "context.py")
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
 # still be improved. Each entry is (filename, regex) and matches a definition
@@ -115,7 +116,15 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("mail.py", r"^class Round"),
     # The prompt contract and the first-round / ladder instructions backed by the runtime gates.
     ("prompts.py", r"^SYSTEM_PROMPT"),
+    ("prompts.py", r"^RUNTIME_CONTEXT_ROUTER"),
     ("prompts.py", r"^FIRST_ROUND_BRIEF"),
+    # The request builder and live packet sources must keep routing through context.py.
+    ("runner.py", r"^def _request_messages"),
+    ("runner.py", r"^def _runtime_system_prompt"),
+    ("runner.py", r"^def _write_llm_request_no_tools"),
+    ("sessions.py", r"^def digest_message"),
+    ("team.py", r"^def _bound_swarm_context"),
+    ("team.py", r"^def swarm_context"),
     ("prompts.py", r"^PREWRITE_INSPECTION_REQUIRED"),
     ("prompts.py", r"^def note_skill_ladder"),
 )

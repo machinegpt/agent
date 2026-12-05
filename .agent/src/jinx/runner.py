@@ -23,7 +23,7 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from . import prompts
+from . import prompts, context as runtime_context
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, write_jinx,
@@ -2577,17 +2577,60 @@ def summarize_dropped_history(
         notice = notice.replace(".agent/JINX.yaml", SESSION.rel(SESSION.manifest))
     return {"role": "user", "content": notice}
 
-def _request_messages(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Build the model-visible window and accurately report messages it omitted."""
+def _request_messages(
+    history: List[Dict[str, Any]], *, suffix_messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+    """Build one bounded request, including and pinning fresh runtime packets."""
     indices = _request_window_indices(history)
     kept_indices = set(indices)
-    send_window = compact_history_for_request(history)
+    send_window = _shrink_tool_inputs(compact_history_for_request(history))
     dropped = [message for index, message in enumerate(history) if index not in kept_indices]
-    messages = _shrink_tool_inputs(send_window)
+
+    # The fresh packet is appended before compaction and pinned as a whole. It
+    # contains current assignment/mail that cannot be reconstructed from a
+    # private transcript after its history has been elided.
+    fresh = [dict(message) for message in (suffix_messages or []) if isinstance(message, dict)]
+    candidate = send_window + fresh
+    compacted = runtime_context.compact_request_messages(candidate, protected_tail=len(fresh))
+    send_window = compacted.messages
+    dropped.extend(compacted.dropped)
+    if compacted.saved_chars:
+        logger.debug(
+            "JINX context compacted %d -> %d chars (budget %d, dropped %d messages, shortened %d blocks)",
+            compacted.input_chars, compacted.output_chars, runtime_context.budget_chars(),
+            len(compacted.dropped), compacted.shortened_blocks,
+        )
+
     notice = summarize_dropped_history(dropped, send_window)
     if notice:
-        messages.insert(0, notice)
-    return messages
+        # The elision notice is part of the actual request too. Reserve space for
+        # it and compact once more; previously it was inserted after compaction,
+        # making the configured budget a guaranteed undercount whenever history
+        # had been dropped.
+        reserve = runtime_context._message_size(notice) + 64
+        target = max(512, runtime_context.budget_chars() - reserve)
+        refined = runtime_context.compact_request_messages(
+            send_window, budget=target, protected_tail=len(fresh),
+        )
+        send_window = refined.messages
+        dropped.extend(refined.dropped)
+        notice = summarize_dropped_history(dropped, send_window) or notice
+        if runtime_context._message_size(notice) + 32 > reserve:
+            reserve = runtime_context._message_size(notice) + 64
+            target = max(512, runtime_context.budget_chars() - reserve)
+            refined = runtime_context.compact_request_messages(
+                send_window, budget=target, protected_tail=len(fresh),
+            )
+            send_window = refined.messages
+            dropped.extend(refined.dropped)
+            notice = summarize_dropped_history(dropped, send_window) or notice
+        send_window.insert(0, notice)
+    return send_window
+
+
+def _runtime_system_prompt() -> str:
+    """All JINX-managed instruction routing passes through the runtime envelope."""
+    return runtime_context.system_prompt(SYSTEM_PROMPT)
 
 
 def _update_tool_result_cache(
@@ -2809,11 +2852,9 @@ def write_llm_request(
     # the send window; the persist window is deliberately larger. A processed ID
     # needs to cross the host boundary only while its matching call is in the
     # actual request window; the wider retry cache is kept in run_state separately.
-    messages = _request_messages(history)
-    request_processed_ids = _processed_ids_for_history(processed_ids, messages)
-
     feedback = None
     mail_msg = None
+    fresh_messages: List[Dict[str, Any]] = []
     if request_payload is None:
         # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
         # notices folder. Only consume it for an llm_generate payload: a team handoff must not lose
@@ -2822,7 +2863,7 @@ def write_llm_request(
         if not (isinstance(feedback, str) and feedback):
             feedback = _take_notices()
         if feedback:
-            messages.insert(0, {"role": "user", "content": feedback})
+            fresh_messages.append({"role": "user", "content": feedback})
 
         if SESSION is not None:
             if retry and isinstance(carried.get("mail_digest"), dict):
@@ -2830,11 +2871,14 @@ def write_llm_request(
             else:
                 mail_msg = sessions.digest_message(SESSION, round_start=(tool_depth == 0))
             if mail_msg:
-                messages.append(mail_msg)
+                fresh_messages.append(mail_msg)
+
+    messages = _request_messages(history, suffix_messages=fresh_messages)
+    request_processed_ids = _processed_ids_for_history(processed_ids, messages)
 
     if request_payload is None:
         request_payload = {
-            "type": "llm_generate", "system": SYSTEM_PROMPT,
+            "type": "llm_generate", "system": _runtime_system_prompt(),
             "messages": messages, "tools": tool_schema(),
             "processed_tool_use_ids": request_processed_ids,
             "tool_result_cache": {}, "retry": bool(retry)
@@ -3611,7 +3655,7 @@ def _write_llm_request_no_tools(
 ) -> None:
     """Writes an LLM request with empty tools list (for final summary)."""
     request_payload = {
-        "type": "llm_generate", "system": SYSTEM_PROMPT,
+        "type": "llm_generate", "system": _runtime_system_prompt(),
         "messages": _request_messages(history), "tools": []
     }
     try:

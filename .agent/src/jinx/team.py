@@ -450,6 +450,184 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     return text
 
 
+def _swarm_context_budget() -> int:
+    """Character budget for the live room snapshot; malformed settings use the safe default."""
+    try:
+        value = int(os.environ.get("JINX_SWARM_CONTEXT_CHARS", "10000"))
+    except (TypeError, ValueError, OverflowError):
+        value = 10_000
+    return max(2_500, min(100_000, value))
+
+
+def _bound_swarm_context(
+    result: Dict[str, Any], session_id: str, room: str, *, files_source: str = "",
+) -> Dict[str, Any]:
+    """Keep the live swarm packet inside its budget without losing durable references."""
+    budget = _swarm_context_budget()
+
+    def size() -> int:
+        return len(mail.dump_yaml(result))
+
+    if size() <= budget:
+        return result
+    result["context_compacted"] = prompts.SWARM_CONTEXT_COMPACTED
+    queues = result.get("split_queues") if isinstance(result.get("split_queues"), list) else []
+
+    # Queue detail is a live index, not the source of truth. Reduce it first while
+    # preserving the current agent's own assignment in `you`.
+    for queue in queues:
+        if isinstance(queue, dict):
+            tasks = queue.get("active_tasks")
+            if isinstance(tasks, list) and len(tasks) > 4:
+                queue["active_tasks"] = tasks[:4]
+                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - 4
+            outcomes = queue.get("recent_outcomes")
+            if isinstance(outcomes, list) and len(outcomes) > 2:
+                queue["recent_outcomes"] = outcomes[:2]
+    if size() <= budget:
+        return result
+
+    for queue in queues:
+        if isinstance(queue, dict):
+            tasks = queue.get("active_tasks")
+            if isinstance(tasks, list) and len(tasks) > 2:
+                queue["active_tasks"] = tasks[:2]
+                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - 2
+            queue.pop("recent_outcomes", None)
+    if size() <= budget:
+        return result
+
+    members = result.get("members") if isinstance(result.get("members"), list) else []
+    pinned_ids = {room, session_id}
+    pinned = [m for m in members if isinstance(m, dict) and str(m.get("id") or "") in pinned_ids]
+    rest = [m for m in members if isinstance(m, dict) and str(m.get("id") or "") not in pinned_ids]
+    result["members"] = pinned + rest[:2]
+    result["more_members"] = max(0, int(result.get("member_count") or len(members)) - len(result["members"]))
+    for member in result["members"]:
+        if str(member.get("id") or "") not in pinned_ids:
+            member.pop("doing", None)
+            member.pop("holds", None)
+            member.pop("changed", None)
+    if size() <= budget:
+        return result
+
+    # Keep only the room queue and the current worker's parent queue. The omitted
+    # queues remain durable and can be reopened from the shared IPC directory.
+    you = result.get("you") if isinstance(result.get("you"), dict) else {}
+    keep_owners = {room}
+    if you.get("parent"):
+        keep_owners.add(str(you["parent"]))
+    result["split_queues"] = [
+        q for q in queues if isinstance(q, dict) and str(q.get("parent") or "") in keep_owners
+    ][:2]
+    result["more_split_queues"] = max(
+        int(result.get("more_split_queues") or 0), len(queues) - len(result["split_queues"]), 0,
+    )
+    if len(result["split_queues"]) == 1:
+        result["split_queue"] = result["split_queues"][0]
+    else:
+        result.pop("split_queue", None)
+    if size() <= budget:
+        return result
+
+    # A worker may legitimately own a very large file set. Do not copy thousands
+    # of paths into every model request: carry a small exact sample and a pointer
+    # to the authoritative plan. The write-scope gate still retains the complete
+    # path set in the worker's private runtime state and is not weakened.
+    assignment = you.get("assignment") if isinstance(you.get("assignment"), dict) else None
+    if assignment is not None:
+        files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
+        assignment.setdefault("files_total", len(files))
+        assignment.setdefault("files_omitted", max(0, int(assignment.get("files_total") or 0) - len(files)))
+        long_paths = any(not isinstance(path, str) or len(path) > 180 for path in files)
+        if len(files) > 12 or long_paths:
+            exact_sample = [path for path in files[:12] if isinstance(path, str) and len(path) <= 180]
+            assignment["files"] = exact_sample
+            assignment["files_total"] = len(files)
+            assignment["files_omitted"] = max(0, len(files) - len(exact_sample))
+            if files_source:
+                assignment["files_source"] = files_source
+            assignment["files_note"] = (
+                "Only an exact sample is shown. Read the referenced shared split plan for the complete "
+                "file list before choosing an unlisted path; the runtime write gate enforces full ownership."
+            )
+        dependencies = assignment.get("depends_on")
+        if isinstance(dependencies, list) and len(dependencies) > 12:
+            assignment["depends_on_total"] = len(dependencies)
+            assignment["depends_on"] = dependencies[:12]
+        acceptance = assignment.get("acceptance")
+        if isinstance(acceptance, list) and len(acceptance) > 4:
+            assignment["acceptance_total"] = len(acceptance)
+            assignment["acceptance"] = acceptance[:4]
+        if isinstance(assignment.get("context"), str):
+            assignment["context"] = mail._short(assignment["context"], 360)
+        if isinstance(assignment.get("retry_context"), str):
+            assignment["retry_context"] = mail._short(assignment["retry_context"], 220)
+    if isinstance(result.get("mission"), str):
+        result["mission"] = mail._short(result["mission"], 180)
+    if isinstance(you.get("task"), str):
+        you["task"] = mail._short(you["task"], 140)
+    if size() <= budget:
+        return result
+
+    # Final progressive reduction: retain identity, mission, this assignment's
+    # id/attempt and a pointer to every omitted durable list; drop secondary peers
+    # and queue prose before ever clipping the current agent's task identity.
+    result["members"] = pinned[:2]
+    result.pop("more_members", None)
+    result["split_queues"] = [
+        {key: value for key, value in queue.items() if key in ("parent", "status", "counts", "more_tasks")}
+        for queue in result.get("split_queues", [])[:2] if isinstance(queue, dict)
+    ]
+    result.pop("split_queue", None)
+    result["coordination"] = [
+        "The room is one swarm; private transcripts remain separate.",
+        "Respect task ownership and write leases; read the live split plan for omitted details.",
+        "Send concise verified findings and blockers to `room`.",
+    ]
+    if assignment is not None:
+        current_files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
+        assignment["files"] = current_files[:6]
+        if isinstance(assignment.get("files_total"), int):
+            assignment["files_omitted"] = max(0, assignment["files_total"] - len(assignment["files"]))
+        if isinstance(assignment.get("context"), str):
+            assignment["context"] = mail._short(assignment["context"], 180)
+        if isinstance(assignment.get("retry_context"), str):
+            assignment["retry_context"] = mail._short(assignment["retry_context"], 100)
+    result["mission"] = mail._short(result.get("mission"), 120)
+    you["task"] = mail._short(you.get("task"), 100)
+
+    if size() > budget:
+        # Last-resort packet: bounded identity and durable pointers only. Full
+        # assignment, acceptance criteria and file ownership remain on disk.
+        minimal_you: Dict[str, Any] = {
+            key: you.get(key) for key in ("id", "role", "parent", "task") if you.get(key) is not None
+        }
+        if assignment is not None:
+            minimal_assignment = {
+                key: assignment.get(key) for key in (
+                    "id", "attempt", "files_total", "files_omitted", "files_source", "files_note",
+                )
+                if assignment.get(key) is not None
+            }
+            minimal_assignment["files"] = (assignment.get("files") or [])[:3]
+            if isinstance(minimal_assignment.get("files_total"), int):
+                minimal_assignment["files_omitted"] = max(
+                    0, minimal_assignment["files_total"] - len(minimal_assignment["files"]),
+                )
+            minimal_you["assignment"] = minimal_assignment
+        compact_mission = mail._short(result.get("mission", ""), 120)
+        result.clear()
+        result.update({
+            "room": room,
+            "mission": compact_mission,
+            "you": minimal_you,
+            "members": [{"id": m.get("id"), "role": m.get("role")} for m in pinned[:2]],
+            "context_compacted": prompts.SWARM_CONTEXT_COMPACTED,
+        })
+    return result
+
+
 # --------------------------------------------------------------------------- the briefing of a helper
 def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = 16,
                   task_limit: int = 16, queue_limit: int = 8) -> Optional[Dict[str, Any]]:
@@ -500,13 +678,42 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = 1
             item["changed"] = mail._names(sorted(touched, key=lambda path: (-touched[path], path)), 4)
         shown_members.append(item)
 
+    own_assignment = card.get("split_assignment")
+    own_assignment = own_assignment if isinstance(own_assignment, dict) else {}
+    own_role = "worker" if card.get("split_task") else ("coordinator" if session_id == room else "agent")
+    own_context: Dict[str, Any] = {
+        "id": session_id,
+        "role": own_role,
+        "parent": str(card.get("parent") or ""),
+        "task": mail._short(own_assignment.get("description") or card.get("task"), 180),
+    }
+    if card.get("split_task"):
+        own_context["assignment"] = {
+            "id": str(card.get("split_task")),
+            "context": mail._short(own_assignment.get("context"), 700),
+            "acceptance": [mail._short(x, 180) for x in list(own_assignment.get("acceptance") or [])[:6]],
+            "acceptance_total": len(list(own_assignment.get("acceptance") or [])),
+            "depends_on": list(own_assignment.get("depends_on") or []),
+            # Keep the exact ownership set in the live card, but the model-facing
+            # packet may replace a large list with a sample and durable plan pointer.
+            "files": list(card.get("split_files") or own_assignment.get("files") or []),
+            "files_total": len(card.get("split_files") or own_assignment.get("files") or []),
+            "files_omitted": 0,
+            "attempt": int(own_assignment.get("attempt") or 1),
+        }
+        retry_context = mail._short(own_assignment.get("retry_context"), 500)
+        if retry_context:
+            own_context["assignment"]["retry_context"] = retry_context
+
     result: Dict[str, Any] = {
         "room": room,
         "mission": mission,
+        "you": own_context,
         "members": shown_members,
         "member_count": len(members),
         "coordination": [
             "All sessions in this room are one swarm with one mission; their transcripts and manifests remain private.",
+            "The `you` field is this session's authoritative live assignment; the room mission is the shared outcome.",
             "Use file_write to send concise decisions, findings, evidence, blockers and handoffs to: room; never assume peers saw private context.",
             "Keep each session's transcript and IPC private; do not read or write a peer's session files outside an explicitly driven child cycle.",
             "Respect each worker's assigned files and live write leases; do not duplicate or overwrite another worker's lane.",
@@ -574,6 +781,23 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = 1
         queue_view["active_tasks"] = visible_tasks[:max(1, task_limit)]
         if len(visible_tasks) > len(queue_view["active_tasks"]):
             queue_view["more_tasks"] = len(visible_tasks) - len(queue_view["active_tasks"])
+        terminal = []
+        for task in plan_tasks:
+            task_id = str(task.get("id") or "")
+            state = tasks.get(task_id) or {}
+            status = str(state.get("status") or "unknown") if isinstance(state, dict) else "unknown"
+            if status not in ("completed", "failed", "blocked"):
+                continue
+            summary = state.get("result") or state.get("last_error") or task.get("description")
+            try:
+                finished_at = float(state.get("finished_at") or 0) if isinstance(state, dict) else 0.0
+            except (TypeError, ValueError, OverflowError):
+                finished_at = 0.0
+            terminal.append((finished_at,
+                             {"id": task_id, "status": status, "summary": mail._short(summary, 180)}))
+        terminal.sort(key=lambda row: row[0], reverse=True)
+        if terminal:
+            queue_view["recent_outcomes"] = [row[1] for row in terminal[:4]]
         if len(queue_views) < max(1, queue_limit):
             queue_views.append(queue_view)
         else:
@@ -585,7 +809,12 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = 1
             result["split_queue"] = queue_views[0]
     if more_queues:
         result["more_split_queues"] = more_queues
-    return result
+    plan_owner = str(card.get("split_team") or card.get("parent") or room)
+    try:
+        files_source = office.path("sessions", plan_owner, "split.yaml")
+    except AttributeError:
+        files_source = f".agent/ipc/sessions/{plan_owner}/split.yaml"
+    return _bound_swarm_context(result, session_id, room, files_source=files_source)
 
 
 def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = None) -> Dict[str, Any]:
