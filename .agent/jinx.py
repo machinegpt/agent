@@ -30,8 +30,8 @@ sys.path.insert(0, str(src_path))
 # What each option takes after it, as cli.py declares them: (how many values, what a value looks like). The "how many" is
 # "0", "1", "?" (at most one) or "*". This file cannot import cli.py (the self-patch preflight below has to run before
 # anything of the package does), so the id of a session is written out here as it is in mail._SID_RE.
-_SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,15}")
-_MSG_ID = re.compile(r"[a-z][a-z0-9]{2,15}-\d+")
+_SESSION_ID = re.compile(r"[a-z][a-z0-9]{2,31}")
+_MSG_ID = re.compile(r"[a-z][a-z0-9]{2,31}-\d+")
 _NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _OPTIONS = {
     "--session": ("1", _SESSION_ID),

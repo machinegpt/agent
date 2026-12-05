@@ -1135,10 +1135,8 @@ class Session:
             elif x == "room":
                 mates = [p["id"] for p in self.office.teammates(self.sid)]
                 if not mates and len(to) == 1:
-                    # No team yet does not mean no other agent: broadcast instead of forcing a user relay.
-                    mates = [s for s in self.office.session_ids() if s != self.sid and self.office.alive(s)]
-                    if not mates:
-                        raise UnknownSession(prompts.MAIL_NO_RECIPIENTS)
+                    raise UnknownSession(prompts.MAIL_NO_RECIPIENTS)
+                # A room is strictly the current team. Broadcast is an explicit '*' recipient.
                 out.extend(mates)
             else:
                 if not (self.office.sessions_dir / x / "inbox" / "new").is_dir():

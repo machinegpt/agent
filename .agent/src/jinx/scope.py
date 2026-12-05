@@ -139,6 +139,20 @@ def cards_of(office: mail.Office) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
+    """Read only ``sid`` and its ancestors; missing cards and malformed cycles stop the walk."""
+    out: Dict[str, Dict[str, Any]] = {}
+    seen: set[str] = set()
+    while sid and sid not in seen:
+        seen.add(sid)
+        card = office.card(sid)
+        if not card:
+            break
+        out[sid] = card
+        sid = str(card.get("parent") or "")
+    return out
+
+
 def _num(value: Any, default: float = 0.0) -> float:
     """``value`` as a number; ``default`` for what a card should never hold (a hand-edited or damaged card)."""
     try:
@@ -513,10 +527,10 @@ def closed_above(office: mail.Office, card: Dict[str, Any]) -> Optional[Tuple[st
     Read from the files as they are now: the question is asked when a session is resumed, and a close can have been
     made a moment ago.
     """
-    seen: List[str] = []
+    seen: set[str] = set()
     above = str(card.get("parent") or "")
     while above and above not in seen:
-        seen.append(above)
+        seen.add(above)
         up = office.card(above)
         if not up:
             return None                    # archived: nothing says that it was closed

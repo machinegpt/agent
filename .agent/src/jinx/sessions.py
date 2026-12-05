@@ -270,7 +270,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or f"Help session {host}: {hcard.get('task') or ''}".strip()
     with scope.admission(office):
-        scope.admit(office, scope.cards_of(office), text, None)  # a helper is no child, but it is one more open session
+        scope.admit(office, {}, text, None)  # a joined helper has no lineage; session ceilings are disabled
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
                                   lease_s=_lease(), room=hcard.get("room") or host, who=who)
     ctx = Context(office, sess)
@@ -293,8 +293,16 @@ def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str,
     nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``; ``JINX_PARENT`` is
     read here too (see scope.resolve_parent).
     """
-    cards = scope.cards_of(office)
-    link = scope.resolve_parent(office, cards, flag=parent, env=(os.environ.get("JINX_PARENT") or "").strip() or None,
+    if parent:
+        # Split workers and explicit child launches already know their parent. Reading every
+        # project card for each worker made a large fan-out quadratic in the session count.
+        cards = scope.ancestry_cards(office, parent)
+    else:
+        # Implicit batch discovery must inspect the project: exactly one live waiting caller
+        # is required before JINX may infer lineage.
+        cards = scope.cards_of(office)
+    link = scope.resolve_parent(office, cards, flag=parent,
+                                env=(os.environ.get("JINX_PARENT") or "").strip() or None,
                                 task=task)
     return scope.admit(office, cards, task, link)
 
@@ -571,6 +579,12 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
     """
     out: List[str] = []
     try:
+        own_card = ctx.session.card()
+        room = str(own_card.get("room") or ctx.sid)
+        # A joined helper shares its host's room. Only the room owner coordinates
+        # team readiness; helpers must not wait for that owner to finish first.
+        if room != ctx.sid:
+            return out
         mates = ctx.office.teammates(ctx.sid)
     except (OSError, ValueError, TypeError, mail.MailError):
         return out
@@ -593,9 +607,8 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
             ready = bool(isinstance(state, dict) and state.get("exit_ready"))
         except (OSError, ValueError, TypeError):
             ready = False
-        parent = str(ctx.session.card().get("parent") or "")
-        is_helper = str(peer.get("parent") or "") == ctx.sid
-        if pending_ipc or unread or (not ready and sid != parent and not is_helper):
+        parent = str(own_card.get("parent") or "")
+        if pending_ipc or unread or (not ready and sid != parent):
             out.append(sid)
     return out
 
@@ -863,7 +876,7 @@ def await_reply(ctx: Context, target: Optional[str] = None, timeout: float = 600
             print(prompts.WAIT_NO_USABLE_MESSAGE_ID, flush=True)
             return 1
         target = sorted(entries)[-1][1]
-    if not isinstance(target, str) or not re.fullmatch(r"[a-z][a-z0-9]{3,7}-\d+", target):
+    if not isinstance(target, str) or not mail._MSGID_RE.fullmatch(target):
         print(prompts.WAIT_BAD_MESSAGE_ID.format(message_id=target), flush=True)
         return 1
     deadline = time.time() + timeout_s
