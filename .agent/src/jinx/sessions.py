@@ -38,6 +38,11 @@ from .yamlutil import load_yaml_document
 
 from . import export, identity, mail, prompts, scope, selfpatch, split, team
 from .state import AGENT_DIR
+from .config import (
+    LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
+    SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP, SHELL_APPEND_CAP,
+    SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS,
+)
 
 logger = logging.getLogger("jinx.sessions")
 
@@ -55,12 +60,6 @@ FRAMEWORK_CLAIM = ".agent/src/jinx"
 # compared before and after (git status), and what changed is attributed to the round. The other sessions
 # learn from the card whether such a batch is out (``shell``: when it began) and when the last one ended
 # (``shell_ended``), which is how they tell whether they overlapped it.
-SHELL_STALE_S = 3600                   # a batch that has been "out" this long is not running: its session lost its record
-SHELL_UNATTRIBUTED_CAP = 20            # paths named in a round's record as "changed, but not attributable"
-SHELL_ADOPT_CAP = 100              # a command that changes more files than this is not an edit (npm install...)
-SHELL_APPEND_CAP = 1_000_000       # bytes: larger files are not compared to see whether a change only appended
-SHELL_WATCH_BUDGET_S = 2.5         # a tree that takes longer than this to inspect is left alone from then on
-SHELL_SCRIPT_KEEP = 8000           # characters of the script kept to see which files it names
 
 MAIL_EXIT_HOLDS = 2  # kept for compatibility; peer mail no longer releases swarm exit after N rounds
 
@@ -85,7 +84,7 @@ class SessionError(Exception):
 
 def enabled() -> bool:
     """Multi-session mode is the default; JINX_SESSIONS=0 restores the single shared set of files."""
-    return os.environ.get("JINX_SESSIONS", "1").strip().lower() not in ("0", "false", "no", "off")
+    return SESSIONS_ENABLED
 
 
 def ipc_dir() -> Path:
@@ -168,10 +167,7 @@ def _office() -> mail.Office:
 
 def _lease() -> int:
     """The seconds a heartbeat of a session holds: ``JINX_LEASE_S`` (at least 30), else the default."""
-    try:
-        return max(30, int(float(os.environ.get("JINX_LEASE_S", mail.DEFAULT_LEASE_S))))
-    except (ValueError, OverflowError):
-        return mail.DEFAULT_LEASE_S
+    return LEASE_S
 
 
 def _active(office: mail.Office) -> List[str]:
@@ -715,7 +711,7 @@ def self_patch_allowed(ctx: Context) -> bool:
 
 
 # ------------------------------------------------------------------------------ mail in the request
-RECENT_READS = 12          # of the files the model has read, this many (the latest) count as the ones it works with
+# RECENT_READS is configured centrally in config.py.
 
 
 def working_set(ctx: Context) -> List[str]:
@@ -800,8 +796,8 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
         if not awaiting:
             return
         now = time.time()
-        ttl = float(os.getenv("JINX_MAIL_NUDGE_TTL_SEC", "300"))
-        max_nudges = int(os.getenv("JINX_MAIL_NUDGE_MAX", "1"))
+        ttl = MAIL_NUDGE_TTL_S
+        max_nudges = MAIL_NUDGE_MAX
         changed = False
         for mid, info in list(awaiting.items()):
             if not isinstance(info, dict):
@@ -1146,7 +1142,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         rnd.shell = {
             "started": started,
             "dirty": {p: (list(e) if e else None) for p, e in pre.items()},
-            "script": "\n".join(scripts)[:SHELL_SCRIPT_KEEP],
+            "script": "\n".join(scripts)[:SHELL_SCRIPT_KEEP_CHARS],
         }
         rnd._save()
         ctx.session.beat(shell=started)       # the others see that a batch with a shell command is out

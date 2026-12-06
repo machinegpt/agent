@@ -37,7 +37,6 @@ things keep it flat:
 
 import contextlib
 import logging
-import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -46,7 +45,11 @@ import yaml
 from .yamlutil import load_yaml_document
 from . import prompts
 
-from .state import AGENT_DIR, atomic_write_yaml
+from .state import atomic_write_yaml
+from .config import (
+    LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
+    LESSONS_BUDGET_CHARS, LESSONS_REBUILD_INTERVAL_S, LESSONS_RELEVANT_LIMIT,
+)
 from . import selfpatch
 
 # LEARNED_RULES_HEADER lives in prompts.py with every other model-facing phrase.
@@ -56,30 +59,8 @@ from .prompts import LEARNED_RULES_HEADER
 
 logger = logging.getLogger("jinx.learning")
 
-# The ledger deliberately lives outside JINX.yaml: that file is reset when a new
-# task starts, and the whole point here is to survive that.
-LESSONS_PATH: Path = Path(
-    os.environ.get("JINX_LESSONS_PATH", str(AGENT_DIR / "lessons.yaml"))
-)
-LESSONS_ARCHIVE_PATH: Path = Path(
-    os.environ.get("JINX_LESSONS_ARCHIVE_PATH", str(LESSONS_PATH.with_name(LESSONS_PATH.stem + ".archive.yaml")))
-)
-
-# Ceiling on stored lessons. Oldest are evicted first, but only after the
-# credit ranking below has had a chance to drop them.
-LESSONS_CAP: int = int(os.environ.get("JINX_LESSONS_CAP", "40"))
-
-# How many lessons are injected into a round prompt at most.
-LESSONS_INJECT_LIMIT: int = int(os.environ.get("JINX_LESSONS_INJECT_LIMIT", "12"))
-
-# Character budget for the injected block. A count limit alone is not a real
-# bound: five 500-character rules cost more than forty 40-character ones.
-LESSONS_BUDGET_CHARS: int = int(os.environ.get("JINX_LESSONS_BUDGET_CHARS", "1200"))
-
-# Scalability: rebuild/inject lessons at most every N seconds unless dirty.
-LESSONS_REBUILD_INTERVAL_S: int = int(os.environ.get("JINX_LESSONS_REBUILD_INTERVAL_S", "30"))
-# Relevance filter: inject core + lessons overlapping task tokens/topics.
-LESSONS_RELEVANT_LIMIT: int = int(os.environ.get("JINX_LESSONS_RELEVANT_LIMIT", "20"))
+# Paths and tuning limits are centralized in ``config.py``. These imported names
+# preserve the public ``jinx.learning`` API used by other modules.
 
 VALID_KINDS = ("rule", "skill", "antipattern")
 

@@ -15,6 +15,7 @@ import sys
 
 from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
+from .config import AWAIT_TIMEOUT_S, AWAIT_POLL_S
 
 # Setup a dedicated stderr logger for internal CLI logs
 logger = logging.getLogger("jinx.cli")
@@ -106,9 +107,9 @@ def main() -> None:
                         help=prompts.CLI_TEXT['cli.wait_mail_reply_without'])
     parser.add_argument("--for", dest="await_for", default=None, metavar="MSGID",
                         help=prompts.CLI_TEXT['cli.wait_message_id_wait'])
-    parser.add_argument("--timeout", type=float, default=float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0")),
+    parser.add_argument("--timeout", type=float, default=AWAIT_TIMEOUT_S,
                         help=prompts.CLI_TEXT['cli.wait_seconds_wait_0'])
-    parser.add_argument("--poll", type=float, default=float(os.getenv("JINX_AWAIT_POLL_S", "2")),
+    parser.add_argument("--poll", type=float, default=AWAIT_POLL_S,
                         help=prompts.CLI_TEXT['cli.wait_seconds_between_mailbox'])
     parser.add_argument("--from", dest="await_from", default=None, metavar="SID",
                         help=prompts.CLI_TEXT['cli.wait_only_match_mail'])

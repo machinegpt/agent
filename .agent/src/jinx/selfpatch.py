@@ -43,39 +43,30 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import prompts
+from .config import (
+    SELF_PATCH_SRC_DIR as SRC_DIR, SELF_PATCH_ENABLED,
+    SELF_PATCH_ALLOW_PROTECTED as ALLOW_PROTECTED,
+    SELF_PATCH_VERIFY_TIMEOUT_S as VERIFY_TIMEOUT,
+    SELF_PATCH_BASELINE_DIR as BASELINE_DIR,
+)
 from .locking import process_lock
 
 logger = logging.getLogger("jinx.selfpatch")
 
-# The source tree JINX is allowed to self-patch.
-SRC_DIR: Path = Path(
-    os.environ.get("JINX_SRC_DIR", str(Path(__file__).resolve().parent))
-)
-
-# Set to 0 to disable the gate entirely (protection and rollback).
-SELF_PATCH_ENABLED: bool = os.environ.get("JINX_SELF_PATCH", "1") not in (
-    "0",
-    "false",
-    "False",
-)
-
-# Set to 1 to allow edits that touch protected symbols. Off by default: this is
-# the escape hatch for a human maintainer, not for the agent.
-ALLOW_PROTECTED: bool = os.environ.get("JINX_ALLOW_PROTECTED_EDITS", "0") in (
-    "1",
-    "true",
-    "True",
-)
-
-VERIFY_TIMEOUT: int = int(os.environ.get("JINX_SELF_PATCH_TIMEOUT", "600"))
+# Self-patch paths and operator-controlled flags/timeouts are configured in
+# ``config.py``; these imported names preserve the module's public API.
 
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
 # assignment that makes the ledger meaningful, ``scope.py`` because it holds
 # lineage/admission, ``skill_registry.py`` because it owns skill readiness,
-# ``context.py`` because it is the shared instruction/compaction boundary, and
-# ``filecache.py`` because it validates project fingerprints before cache reuse.
-PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py", "context.py", "filecache.py")
+# ``context.py`` because it is the shared instruction/compaction boundary,
+# ``filecache.py`` because it validates project fingerprints before cache reuse,
+# and ``config.py`` because its limits and switches are operator-owned.
+PROTECTED_FILES = (
+    "selfpatch.py", "learning.py", "scope.py", "skill_registry.py",
+    "context.py", "filecache.py", "config.py",
+)
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
 # still be improved. Each entry is (filename, regex) and matches a definition
@@ -387,12 +378,6 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
 # tree would make it grow with the codebase — the same unbounded-growth defect
 # this feature is meant to coexist with.
 
-BASELINE_DIR: Path = Path(
-    os.environ.get(
-        "JINX_SELF_PATCH_BASELINE",
-        str(Path(__file__).resolve().parent.parent.parent / ".selfpatch_baseline"),
-    )
-)
 
 
 _NO_LOCK_WARNED: set = set()

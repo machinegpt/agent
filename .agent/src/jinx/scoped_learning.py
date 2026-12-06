@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -9,22 +8,19 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from jinx.state import AGENT_DIR, atomic_write_yaml
+from jinx.state import atomic_write_yaml
 from jinx import learning, prompts, selfpatch
+from .config import (
+    SCOPED_LESSONS_DIR as ROOT, SCOPED_SESSION_CAP as SESSION_CAP,
+    SCOPED_PROJECT_CAP as PROJECT_CAP, SCOPED_CORE_CAP as CORE_CAP,
+    SCOPED_INDEX_SHARDS as INDEX_SHARDS, SCOPED_INDEX_ENTRY_CAP as INDEX_ENTRY_CAP,
+    SCOPED_PROJECT_AFTER as PROJECT_AFTER, SCOPED_CORE_AFTER as CORE_AFTER,
+    SCOPED_INJECT_LIMIT as INJECT_LIMIT, SCOPED_BUDGET_CHARS as BUDGET_CHARS,
+    SCOPED_LESSON_PRIORITY as SCOPE_PRIORITY,
+)
 
 logger = logging.getLogger("jinx.scoped_learning")
 
-ROOT: Path = Path(os.environ.get("JINX_SCOPED_LESSONS_DIR", str(AGENT_DIR / "lessons")))
-SESSION_CAP: int = int(os.environ.get("JINX_SCOPED_SESSION_CAP", "60"))
-PROJECT_CAP: int = int(os.environ.get("JINX_SCOPED_PROJECT_CAP", "80"))
-CORE_CAP: int = int(os.environ.get("JINX_SCOPED_CORE_CAP", "80"))
-INDEX_SHARDS: int = max(1, int(os.environ.get("JINX_SCOPED_INDEX_SHARDS", "256")))
-INDEX_ENTRY_CAP: int = max(1, int(os.environ.get("JINX_SCOPED_INDEX_ENTRY_CAP", "128")))
-PROJECT_AFTER: int = max(1, int(os.environ.get("JINX_SCOPED_PROJECT_AFTER", "3")))
-CORE_AFTER: int = max(PROJECT_AFTER, int(os.environ.get("JINX_SCOPED_CORE_AFTER", "10")))
-INJECT_LIMIT: int = max(1, int(os.environ.get("JINX_SCOPED_INJECT_LIMIT", str(learning.LESSONS_INJECT_LIMIT))))
-BUDGET_CHARS: int = max(1, int(os.environ.get("JINX_SCOPED_BUDGET_CHARS", str(learning.LESSONS_BUDGET_CHARS))))
-SCOPE_PRIORITY: Dict[str, float] = {"core": 1.0, "project": 2.0, "session": 3.0}
 
 
 class ScopedLearningError(RuntimeError):

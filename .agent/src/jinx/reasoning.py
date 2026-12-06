@@ -69,14 +69,28 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .yamlutil import load_yaml_document
+from .config import (
+    RUN_LADDER_CAP as DEFAULT_LADDER_CAP,
+    REASONING_LADDER_CLIMBED_SHOWN as LADDER_CLIMBED_SHOWN,
+    REASONING_LADDER_NAME_CHARS as LADDER_NAME_CHARS,
+    REASONING_FACTS_BUDGET_ITEMS as FACTS_BUDGET_ITEMS,
+    REASONING_FACTS_BUDGET_CHARS as FACTS_BUDGET_CHARS,
+    REASONING_COMPACT_KEEP_SCORES as COMPACT_KEEP_SCORES,
+    REASONING_DEADLOCK_ABORT_CLUSTERS as DEADLOCK_ABORT_CLUSTERS,
+    APPROACH_GRAPH_SIMILARITY_THRESHOLD as SIMILARITY_THRESHOLD,
+    APPROACH_TEXT_SIMILARITY_THRESHOLD as TEXT_SIMILARITY_THRESHOLD,
+    REASONING_MIN_CHECKS_FOR_RECORD as MIN_CHECKS_FOR_RECORD,
+    REASONING_MAX_NAMES_IN_NOTE as MAX_NAMES_IN_NOTE,
+    REASONING_HISTORY_REQUIREMENTS as HISTORY_REQUIREMENTS,
+    REASONING_HISTORY_ENTRIES_PER_REQUIREMENT as HISTORY_ENTRIES_PER_REQUIREMENT,
+    REASONING_PLAN_MAX_PATHS as PLAN_MAX_PATHS,
+    REASONING_CITATION_MAX_FILES as CITATION_MAX_FILES,
+    REASONING_CITATION_MAX_CITATIONS as CITATION_MAX_CITATIONS,
+    REASONING_MAX_NOTE_CHARS as MAX_NOTE_CHARS,
+    REASONING_SCORE_CONTRADICTION_WINDOW as SCORE_CONTRADICTION_WINDOW,
+)
 
 SCHEMA: str = "jinx.reasoning/1"
-DEFAULT_LADDER_CAP = 12
-LADDER_CLIMBED_SHOWN = 6
-LADDER_NAME_CHARS = 40
-FACTS_BUDGET_ITEMS = 24
-FACTS_BUDGET_CHARS = 2400
-COMPACT_KEEP_SCORES = 1
 _CLOSING_RUNG = re.compile(r"none(?=$|[\s:;,.])", re.IGNORECASE)
 _RUNG_NAME_END = re.compile(r"\s+[-–—]\s+|:\s|;")
 
@@ -107,41 +121,14 @@ CAUSE_LABELS: Tuple[str, ...] = (
     "unknown",
 )
 
-# check_deadlock aborts a run on the third structurally distinct failing cluster
-# for a requirement. The cluster just below that is the last point at which
-# changing course is still free, which is where the warning belongs.
-DEADLOCK_ABORT_CLUSTERS = 3
-
-# Same threshold and same weighting as runner._are_approaches_similar, kept in
-# step deliberately: a cluster counted here has to be the cluster the abort check
-# will count, or the warning fires one round away from the real thing.
-SIMILARITY_THRESHOLD = 0.7
-TEXT_SIMILARITY_THRESHOLD = 0.88
+# Deadlock and similarity thresholds are shared with runner.py and live in
+# config.py so both implementations always use the same values.
 _APPROACH_RESULT_NOISE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b|0x[0-9a-fA-F]+"
     r"|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?"
 )
 
-# One checked prediction says nothing about calibration; two can still be a
-# coincidence, so a record is only worth the tokens once two exist.
-MIN_CHECKS_FOR_RECORD = 2
-
-# Requirement names quoted in one note, so a round that renamed ten of them does
-# not crowd out the other notes.
-MAX_NAMES_IN_NOTE = 4
-
-# How much of the live score history the mirror probe compares: the widest few
-# requirements, and only the most recent entries of each, because that is the
-# region the deadlock check is counting clusters in. Both bounds exist so the
-# probe cannot grow with the length of a run.
-HISTORY_REQUIREMENTS = 4
-HISTORY_ENTRIES_PER_REQUIREMENT = 6
-
-# The plan probe is the only part of this module that touches the filesystem, so
-# it is the part with the hardest bounds: how many paths one plan may contribute,
-# what counts as a path, and which plans are excused because a missing file is
-# exactly what they said they were going to produce.
-PLAN_MAX_PATHS = 3
+# Bounded diagnostic and history budgets are imported from config.py.
 PLAN_PATH_SUFFIXES = (
     ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
     ".txt", ".sh", ".cmd", ".ps1", ".json",
@@ -161,20 +148,8 @@ PLAN_NEW_FILE_PHRASES = (
 
 CITATION_PATTERN = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+)")
 
-# The facts are read in every round and are written from memory, so a citation is
-# the only falsifiable claim the state makes about the code. Both sides of the
-# walk are bounded: how many files may be opened, and how many problems one round
-# is told about.
-CITATION_MAX_FILES = 3
-CITATION_MAX_CITATIONS = 3
-
-# How many recent entries the self-contradiction check reads. Three, because that
-# is the window check_exit takes its plateau rule from, so a contradiction outside
-# it changes no brake decision. The comment is not evidence: the cases below are
-# run against the protected check_exit every round and _observed_plateau_window
-# derives the window it actually uses, so a change there is drift rather than a
-# stale constant nobody notices.
-SCORE_CONTRADICTION_WINDOW = 3
+# The fallback window is centrally configured; the runtime probe derives the
+# active plateau window from protected check_exit logic whenever possible.
 
 # Score histories whose verdict depends on the plateau window, used to derive that
 # window from the protected code. Each row is (pass counts, round numbers, min
@@ -188,11 +163,6 @@ PLATEAU_WINDOW_CASES: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], int], ...] =
     ((0, 0, 1, 0, 0), (1, 2, 3, 4, 5), 0),
     ((0, 0, 0, 1, 0, 0), (1, 2, 3, 4, 5, 6), 0),
 )
-
-# Character budget for the whole note block. Counted rather than sliced, so a
-# note is never handed over cut off mid-sentence, and spent in priority order:
-# what stops the run, then what was lost, then this round's advice, then the rest.
-MAX_NOTE_CHARS = 1800
 
 
 def _val(entry: Any, key: str, default: Any = None) -> Any:

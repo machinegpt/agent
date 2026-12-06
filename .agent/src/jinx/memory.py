@@ -19,19 +19,18 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import learning, prompts
+
+from .config import (
+    SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
+    CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,
+)
 try:
     from . import scoped_learning as _scoped
 except Exception:
     _scoped = None
-
-SCOPED_ENABLED = os.environ.get("JINX_SCOPED_LESSONS", "1").strip().lower() not in ("0", "false", "no", "off")
 
 VALID_STATES = ("core", "signal", "candidate", "archived")
-SIGNAL_TTL_S = int(os.environ.get("JINX_SIGNAL_TTL_S", str(7 * 24 * 3600)))
-PROMOTION_SOURCES = int(os.environ.get("JINX_CORE_PROMOTION_SOURCES", "2"))
-ARCHIVE_AFTER_S = int(os.environ.get("JINX_LESSON_ARCHIVE_S", str(30 * 24 * 3600)))
-
-
+
 def _normalize(text: Any) -> str:
     lowered = str(text).lower()
     stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())

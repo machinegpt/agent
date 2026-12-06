@@ -61,27 +61,19 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 
 import yaml
 from . import prompts
+from .config import (
+    PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
+    DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN, DEDUP_WINDOW_S,
+    DEDUP_CAP, BOARD_REFRESH_ROUNDS, MAX_BOARD, MAX_TOUCHED, DOING_CHARS,
+    MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
+)
 from .yamlutil import load_yaml_document
 from .locking import process_lock
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 logger = logging.getLogger("jinx.mail")
 
-PROTOCOL = 1
-MAX_YAML_BYTES = 64 * 1024      # one message; anything larger travels as a .mbox/file reference
-MAX_SUMMARY = 160               # the one line other agents see in their digest
-MAX_UNREAD = None               # unlimited by default; an explicit Office(max_unread=...) may opt into backpressure
-TMP_MAX_AGE_S = 600             # leaked temporary files older than this are swept
-DEFAULT_LEASE_S = 900           # a session counts as alive this long after its last heartbeat
-DEFAULT_TTL_S = 3600            # an unread message older than this is discarded
-SEQ_BLOCK = 1                   # message numbers are reserved one at a time: each JINX transition is a new process
-MAX_SHOWN = 3                   # a message that wants a reply is shown this many times, then counts as read
-DEDUP_WINDOW_S = 24 * 3600      # content sent/received twice in this window is treated as a duplicate
-DEDUP_CAP = 2000                # bounded signature ledger: drop the oldest when it grows past this
-BOARD_REFRESH_ROUNDS = 3        # the list of the other sessions is repeated at a round start at least this often
-MAX_BOARD = 6                   # peers named in one digest; the rest are counted
-MAX_TOUCHED = 8                 # files a card remembers from the last rounds of its session
-DOING_CHARS = 56                # what a session says it is doing, as far as the board repeats it
+# Mail defaults are imported from config.py above.
 # Model-facing mail wording is defined centrally in prompts.py.
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
@@ -333,7 +325,7 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
 # --------------------------------------------------------------------------- YAML in and out
 # libyaml (the C parser) is about ten times faster than the pure-Python one, and it ships in the
 # standard PyYAML wheels. Without it everything still works, just slower.
-_LIBYAML = bool(getattr(yaml, "__with_libyaml__", False)) and not os.environ.get("JINX_MAIL_PURE_YAML")
+_LIBYAML = bool(getattr(yaml, "__with_libyaml__", False)) and not MAIL_FORCE_PURE_YAML
 _BaseLoader = yaml.CSafeLoader if _LIBYAML else yaml.SafeLoader
 _BaseDumper = yaml.CSafeDumper if _LIBYAML else yaml.SafeDumper
 
@@ -1886,7 +1878,6 @@ def apply_check(repo: "str | Path", patch_file: "str | Path", *, reverse: bool =
 # ``failed`` and no .mbox (``write_failed_round``), so that the export can name it.
 # Several of them concatenated are one mbox, which is what `jinx.py --export` makes (export.py).
 FLAGS = ("lost_claims", "shell_unattributed", "includes_unrecorded", "shell_unrecorded")   # see Round
-MAX_RECORDED_TOUCHES = 200      # paths a record names (a Ref takes no more)
 _AUTHOR = "JINX"
 # `git am` takes off a leading "Re:" and any leading [bracket] of a subject, and a leading colon or space:
 _SUBJECT_UNSAFE = re.compile(r"^(?:\s|:|\[|re:)", re.I)
@@ -2164,7 +2155,7 @@ class Round:
     at the same moment. A full-tree snapshot diff could not tell them apart.
     """
 
-    SEEN_CAP = 300                   # paths remembered across rounds; the oldest are forgotten first
+    SEEN_CAP = MAIL_SEEN_CAP       # paths remembered across rounds; oldest are forgotten first
 
     def __init__(self, session: Session, repo: "str | Path", tmp_dir: "str | Path"):
         self.s, self.repo, self.tmp = session, Path(repo), Path(tmp_dir)

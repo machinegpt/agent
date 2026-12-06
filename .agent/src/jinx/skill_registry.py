@@ -37,6 +37,11 @@ import yaml
 
 from . import prompts, selfpatch
 from .state import AGENT_DIR, atomic_write_yaml
+from .config import (
+    SKILL_REGISTRY_MAX_FILES as MAX_FILES, SKILL_REGISTRY_MAX_BYTES as MAX_BYTES,
+    SKILL_REGISTRY_MAX_LEASE_SECONDS as MAX_LEASE_SECONDS,
+    SKILL_REGISTRY_DEFAULT_LEASE_SECONDS as DEFAULT_LEASE_SECONDS,
+)
 from .yamlutil import load_yaml_document
 
 logger = logging.getLogger("jinx.skill_registry")
@@ -53,10 +58,6 @@ TRUSTED_BOOTSTRAP_FINGERPRINT = "b7b18f15bf71410414bb86c5c3f16b526e0bb9dbac43610
 SKILL_ROOTS: Tuple[str, ...] = (".agents/skills", ".claude/skills")
 IGNORED_PARTS = frozenset((".git", "__pycache__", ".venv", "node_modules"))
 IGNORED_NAMES = frozenset((".DS_Store",))
-MAX_FILES = 400
-MAX_BYTES = 12 * 1024 * 1024
-MAX_LEASE_SECONDS = 3600
-DEFAULT_LEASE_SECONDS = 1800
 
 # Semantic checks are supplied in a short YAML evidence document by the
 # preparing agent. Mechanical checks below are independently computed here.
@@ -968,6 +969,23 @@ _SHELL_REGISTRY_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])\.agent/skills\.(?:yam
 _SHELL_RUNTIME_GUARD_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])\.agent[\\/]src[\\/]jinx[\\/]skill_registry\.py(?![A-Za-z0-9_.-])"
 )
+# Agent shell commands may inspect configuration, but changing runtime code or
+# injecting process-level JINX overrides would bypass the operator-controlled
+# config boundary. The explicit context-cache read and skill-claim commands are
+# handled above, before this generic mutating-command gate.
+_SHELL_JINX_ENV_WRITE_RE = re.compile(
+    r"(?i)(?:\bJINX_[A-Z0-9_]+\s*=|"
+    r"\bos\s*\.\s*environ\s*\[\s*['\"]JINX_[A-Z0-9_]+['\"]\s*\]\s*=|"
+    r"\bdel\s+os\s*\.\s*environ\s*\[\s*['\"]JINX_[A-Z0-9_]+['\"]\s*\]|"
+    r"\bos\s*\.\s*environ\s*\.\s*(?:pop|update|setdefault)\s*\([^)]*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bos\s*\.\s*putenv\s*\(\s*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bos\s*\.\s*unsetenv\s*\(\s*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bJINX_[A-Z0-9_]+['\"]\s*:)"
+)
+_SHELL_RUNTIME_SOURCE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])\.agent[\s,'\"+/\\()]*src[\s,'\"+/\\()]*jinx"
+    r"(?=$|[\s,'\"/\\;])"
+)
 _SHELL_SKILL_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?P<root>\.agents[\\/]skills|\.claude[\\/]skills)(?:[\\/](?P<name>[A-Za-z0-9][A-Za-z0-9._-]*))?"
 )
@@ -1138,7 +1156,13 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
         return None if permitted_claim else claim_refusal
     from . import filecache
     if filecache.looks_like_cache_read_command(command):
-        return None if filecache.cache_read_command_target(command, root=base) else prompts.FILE_CACHE_COMMAND_REFUSED
+        target = filecache.cache_read_command_target(command, root=base)
+        if not target:
+            return prompts.FILE_CACHE_COMMAND_REFUSED
+        # A cached copy is still the same skill content: fingerprint validity
+        # does not grant trust. Preserve the normal readiness lease before
+        # allowing the fast path to expose a skill file.
+        return guard_file_read(target, agent, root=base)
     install_command, install_name = _skill_install_target(command)
     if install_command:
         if install_name and _skill_install_permitted(install_name, agent, root=base):
@@ -1161,6 +1185,10 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     )
     if _SHELL_REGISTRY_PATH_RE.search(command):
         return prompts.SKILL_SHELL_REGISTRY_REFUSED
+    if mutating and _SHELL_JINX_ENV_WRITE_RE.search(command):
+        return prompts.SKILL_SHELL_CONFIG_ENV_REFUSED
+    if mutating and _SHELL_RUNTIME_SOURCE_RE.search(command):
+        return prompts.SKILL_SHELL_RUNTIME_SOURCE_REFUSED
     if mutating and _SHELL_RUNTIME_GUARD_RE.search(command):
         return prompts.SKILL_SHELL_RUNTIME_REFUSED
     # Resolve explicit path-like arguments as well: otherwise `cat docs/alias/SKILL.md`

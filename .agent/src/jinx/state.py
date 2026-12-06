@@ -19,17 +19,13 @@ from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator
 
 from . import prompts
+from .config import (
+    AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS, SKILL_CHARS,
+    STATE_REASON_MAX_FIELDS as REASON_MAX_FIELDS,
+    STATE_REASON_INPUT_CHARS as REASON_INPUT_CHARS,
+)
 
 logger = logging.getLogger("jinx.state")
-
-AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
-
-# Hard ceiling on how many prose facts are carried in the state block. Facts are
-# re-sent every round, so an uncapped list is the dominant per-round cost once a
-# task runs long. Oldest entries are dropped first.
-FACTS_CAP: int = int(os.environ.get("JINX_FACTS_CAP", "60"))
-TEXT_ITEM_CHARS: int = int(os.environ.get("JINX_TEXT_ITEM_CHARS", "400"))
-SKILL_CHARS: int = int(os.environ.get("JINX_SKILL_CHARS", "200"))
 
 
 def one_line_skill(value: Any) -> Optional[str]:
@@ -422,10 +418,6 @@ def write_jinx(data: Dict[str, Any]) -> None:
 # A rejection reason names at most this many failing fields and quotes at most
 # this many characters of each received value, so one bad block cannot make the
 # diagnostic larger than the state it is about.
-REASON_MAX_FIELDS: int = 3
-REASON_INPUT_CHARS: int = 40
-
-
 def _error_path(loc: Any, prefix: str = "") -> str:
     """Renders a pydantic location the way the model wrote it: state.scores[0].all_pass."""
     path = prefix

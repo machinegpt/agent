@@ -17,6 +17,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from . import prompts
+from .config import EVIDENCE_MAX_GROUPS as DEFAULT_MAX_GROUPS, EVIDENCE_MAX_EXAMPLES as DEFAULT_MAX_EXAMPLES
 
 SCHEMA: str = "jinx.evidence/1"
 
@@ -51,8 +52,6 @@ _VOLATILE_RE = re.compile(
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _RULE_RE = re.compile(r"^[=_\-]{3,}\s*$")
 
-DEFAULT_MAX_GROUPS: int = 8
-DEFAULT_MAX_EXAMPLES: int = 3
 
 
 def strip_noise(line: str) -> str:

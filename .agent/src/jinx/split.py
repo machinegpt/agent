@@ -17,15 +17,14 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
+from .config import (
+    SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
+    SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS, SPLIT_MAX_CRITERIA as MAX_CRITERIA,
+    SPLIT_MAX_TEXT_CHARS as MAX_TEXT, SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
+)
 
 
 PROTOCOL_VERSION = 1
-DEFAULT_MAX_ATTEMPTS = 2
-MAX_ATTEMPTS = 3
-MAX_CRITERIA = 20
-MAX_TEXT = 8_000
-SPLIT_LOCK_TIMEOUT_S = 60.0
-SPLIT_LOCK_POLL_MAX_S = 0.20
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _TERMINAL = frozenset(("completed", "failed", "blocked"))
 

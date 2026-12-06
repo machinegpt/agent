@@ -19,19 +19,21 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .config import (
+    CONTEXT_DEFAULT_BUDGET_CHARS as DEFAULT_BUDGET_CHARS,
+    CONTEXT_MIN_BUDGET_CHARS as MIN_BUDGET_CHARS,
+    CONTEXT_MAX_BUDGET_CHARS as MAX_BUDGET_CHARS,
+    CONTEXT_BUDGET_CHARS,
+)
 
 logger = logging.getLogger("jinx.context")
 
 ROUND_RE = re.compile(r"(?:^|\n)ROUND (\d+)")
-DEFAULT_BUDGET_CHARS = 28_000
-MIN_BUDGET_CHARS = 4_000
-MAX_BUDGET_CHARS = 2_000_000
 
 
 @dataclass(frozen=True)
@@ -50,13 +52,8 @@ class CompactionResult:
 
 
 def budget_chars() -> int:
-    """Return the bounded request-history budget; malformed env values are harmless."""
-    raw = os.environ.get("JINX_CONTEXT_BUDGET_CHARS", str(DEFAULT_BUDGET_CHARS))
-    try:
-        value = int(raw)
-    except (TypeError, ValueError, OverflowError):
-        value = DEFAULT_BUDGET_CHARS
-    return max(MIN_BUDGET_CHARS, min(MAX_BUDGET_CHARS, value))
+    """Return the centrally configured, bounded request-history budget."""
+    return CONTEXT_BUDGET_CHARS
 
 
 def system_prompt(base: str) -> str:

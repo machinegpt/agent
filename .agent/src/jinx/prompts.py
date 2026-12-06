@@ -50,6 +50,8 @@ wording now; change it deliberately.
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from .config import REPEAT_CALL_HARD
+
 # The self-patch gate treats this text as brake logic. Keep the contract compact:
 # durable behaviour belongs here, while situation-specific guidance is injected
 # only when its condition fires.
@@ -591,6 +593,14 @@ SKILL_READ_NOT_READY: str = (
 )
 SKILL_SHELL_REGISTRY_REFUSED: str = "SKILL REGISTRY SHELL ACCESS REFUSED: use `file_read` to inspect `.agent/skills.yaml` and `python .agent/jinx.py --skills ...` to update it."
 SKILL_SHELL_RUNTIME_REFUSED: str = "JINX RUNTIME GUARD REFUSED: `skill_registry.py` is protected runtime code; do not modify it through shell commands."
+SKILL_SHELL_CONFIG_ENV_REFUSED: str = (
+    "JINX CONFIG GUARD REFUSED: mutating shell commands may not set or override `JINX_*` "
+    "runtime variables; configuration is operator-controlled at process startup."
+)
+SKILL_SHELL_RUNTIME_SOURCE_REFUSED: str = (
+    "JINX RUNTIME GUARD REFUSED: mutating shell commands may not alter `.agent/src/jinx`; "
+    "inspect settings and propose an operator-reviewed patch instead."
+)
 SKILL_SHELL_ALIAS_REFUSED: str = "SKILL SHELL ACCESS REFUSED: symbolic links or aliases into skill trees are not accessible through shell commands."
 SKILL_SHELL_OUTSIDE_PROJECT: str = "SKILL SHELL ACCESS REFUSED: only skills in this project's direct `.agents/skills/<name>` or `.claude/skills/<name>` folders are managed."
 SKILL_DOWNLOAD_REFUSED: str = (
@@ -1477,9 +1487,7 @@ def note_mirror_drift(keys: List[str]) -> str:
 # ------------------------------------------------------------------------------
 
 # From this many identical results the notice stops asking and starts forbidding.
-REPEAT_CALL_HARD: int = 5
-
-
+# The threshold is defined centrally in config.py.
 def note_repeated_call(items: List[Tuple[str, int]]) -> str:
     """The same call returning the same result again, which cannot change anything.
 

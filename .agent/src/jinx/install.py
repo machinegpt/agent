@@ -639,6 +639,15 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
         done_skills, skill_progress = install_skills(root, release_skills(kit), blocks, force, skill_progress)
+        # Keep the short settings skill and its canonical source immediately
+        # available through the fingerprint-verified project file cache.
+        from . import filecache
+        for rel in (
+            ".agents/skills/jinx-config/SKILL.md",
+            ".claude/skills/jinx-config/SKILL.md",
+            ".agent/src/jinx/config.py",
+        ):
+            filecache.seed_path(root, rel)
         for rel in [rel for rel in blocks if _is_support_skill(rel)]:
             del blocks[rel]
         blocks.update(skill_progress)

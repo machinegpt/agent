@@ -33,23 +33,17 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from . import prompts
+from .config import (
+    FILE_CACHE_MAX_FILE_BYTES as MAX_FILE_BYTES,
+    FILE_CACHE_MAX_TOTAL_BYTES as MAX_TOTAL_BYTES,
+    FILE_CACHE_MAX_ENTRIES as MAX_ENTRIES,
+    FILE_CACHE_LOCK_TIMEOUT_S as LOCK_TIMEOUT,
+)
 from .locking import process_lock
 from .state import atomic_write_yaml
 
 
-def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError, OverflowError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
 SCHEMA = 1
-MAX_FILE_BYTES = _env_int("JINX_FILE_CACHE_FILE_BYTES", 96 * 1024, minimum=1024, maximum=2 * 1024 * 1024)
-MAX_TOTAL_BYTES = _env_int("JINX_FILE_CACHE_TOTAL_BYTES", 4 * 1024 * 1024, minimum=64 * 1024, maximum=64 * 1024 * 1024)
-MAX_ENTRIES = _env_int("JINX_FILE_CACHE_ENTRIES", 256, minimum=8, maximum=4096)
-LOCK_TIMEOUT = 5.0
 
 _SKIP_DIRS = frozenset((
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
@@ -295,6 +289,24 @@ def capture_path(
     return {"status": "cached", "path": rel, "sha256": digest, "size": len(raw)}
 
 
+def seed_path(root: Optional[Path | str], raw_path: str) -> Dict[str, Any]:
+    """Seed a trusted, already-installed project file into the bounded snapshot cache.
+
+    This is used by the installer for the compact settings skill and its source
+    catalog. The normal path still applies every path, size, encoding, symlink,
+    fingerprint and secret-content check used for editor-read captures.
+    """
+    base = _root(root)
+    target, rel, reason = _safe_target(base, raw_path)
+    if target is None or rel is None:
+        return {"status": "skipped", "reason": reason}
+    try:
+        observed = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {"status": "skipped", "reason": "unreadable"}
+    return capture_path(base, rel, observed_content=observed)
+
+
 def _entry(root: Path, raw_path: str, *, verify_blob: bool = True) -> Dict[str, Any]:
     target, rel, reason = _safe_target(root, raw_path)
     if target is None or rel is None:
@@ -535,7 +547,7 @@ def status_main(root: Optional[Path | str]) -> int:
 
 
 __all__ = [
-    "CacheReadCommand", "capture_path", "cache_read_command_target", "looks_like_cache_read_command", "read_payload_text",
+    "CacheReadCommand", "capture_path", "seed_path", "cache_read_command_target", "looks_like_cache_read_command", "read_payload_text",
     "map_main", "map_text", "parse_cache_read_command", "read_cached", "read_main",
     "render_read", "result_is_cache_hit", "status_main", "status_text",
 ]

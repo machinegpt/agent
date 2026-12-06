@@ -37,12 +37,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, team
+from .config import (
+    EXPORT_MAX_DETAIL_CHARS as MAX_DETAIL,
+    EXPORT_MAX_LABEL_SESSIONS as MAX_LABEL_SESSIONS,
+    EXPORT_DIR_NAME as EXPORT_DIR,
+)
 
 logger = logging.getLogger("jinx.export")
 
-EXPORT_DIR = "export"           # under .agent/
-MAX_DETAIL = 240                # characters of git's complaint kept in the record
-MAX_LABEL_SESSIONS = 3          # more sessions than this are called "all" in the file name
 _DROP = ("jinx", "kind", "patch", "size")     # what a round's record says that the series does not need to repeat
 _PLAIN_WORD = re.compile(r"[\w@%+=:,./-]+")      # a path a shell reads as one word, with no quotes
 

@@ -51,46 +51,26 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import prompts, selfpatch
 from .state import AGENT_DIR, atomic_write_yaml
+from .config import (
+    KNOWLEDGE_STORE_PATH as STORE_PATH, KNOWLEDGE_ENABLED as ENABLED,
+    KNOWLEDGE_MAX_RECORDS as MAX_RECORDS, KNOWLEDGE_MAX_HISTORY as MAX_HISTORY,
+    KNOWLEDGE_MAX_RELATIONS as MAX_RELATIONS, KNOWLEDGE_MAX_TAGS as MAX_TAGS,
+    KNOWLEDGE_INJECT_LIMIT as INJECT_LIMIT, KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
+    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT, KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
+    KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
+    KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
+    KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
+    KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
+    KNOWLEDGE_FIELD_WEIGHTS as _FIELD_WEIGHTS, KNOWLEDGE_PROJECT,
+)
 
 SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
 
 logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
-# one memory a project shares across sessions, not a per-run file.
-def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
-    """Parse an integer env var without crashing package import on garbage values.
-
-    Knowledge is optional (JINX_KNOWLEDGE=0). A typo in JINX_KNOWLEDGE_CAP must not
-    prevent ``import jinx`` — the same contract memory/selfpatch keep for their toggles.
-    """
-    raw = os.environ.get(name)
-    try:
-        value = int(raw) if raw is not None and str(raw).strip() != "" else default
-    except (TypeError, ValueError):
-        value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
-
-
-STORE_PATH: Path = Path(
-    os.environ.get("JINX_KNOWLEDGE_PATH", str(AGENT_DIR / "knowledge" / "store.yaml"))
-)
-ENABLED: bool = os.environ.get("JINX_KNOWLEDGE", "1").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-MAX_RECORDS: int = _env_int("JINX_KNOWLEDGE_CAP", 5000, minimum=50)
-MAX_HISTORY: int = _env_int("JINX_KNOWLEDGE_HISTORY_CAP", 500, minimum=50)
-MAX_RELATIONS: int = _env_int("JINX_KNOWLEDGE_RELATIONS_CAP", 64, minimum=4)
-MAX_TAGS: int = _env_int("JINX_KNOWLEDGE_TAGS_CAP", 24, minimum=4)
-INJECT_LIMIT: int = _env_int("JINX_KNOWLEDGE_INJECT_LIMIT", 8, minimum=1)
-BUDGET_CHARS: int = _env_int("JINX_KNOWLEDGE_BUDGET_CHARS", 1800, minimum=200)
-SEARCH_LIMIT: int = _env_int("JINX_KNOWLEDGE_SEARCH_LIMIT", 10, minimum=1)
-GRAPH_DEPTH: int = _env_int("JINX_KNOWLEDGE_GRAPH_DEPTH", 2, minimum=0, maximum=2)
-RECORD_LINE_CHARS: int = _env_int("JINX_KNOWLEDGE_LINE_CHARS", 320, minimum=80)
+# one memory a project shares across sessions, not a per-run file. Settings live
+# in ``config.py``; aliases above preserve this module's public API.
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
@@ -106,16 +86,6 @@ CANONICAL_PREDICATES: Tuple[str, ...] = (
 )
 SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
 STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
-PREDICATE_WEIGHT: Dict[str, float] = {
-    "confirms": 1.0, "contradicts": 1.0, "depends_on": 0.9,
-    "derived_from": 0.9, "refines": 0.8, "supersedes": 0.7,
-    "used_in": 0.6, "related_to": 0.5,
-}
-STATUS_BOOST: Dict[str, float] = {
-    "active": 2.0, "disputed": 1.0, "archived": -2.0,
-    "superseded": -4.0, "retracted": -4.0,
-}
-
 # Search deliberately has no language-specific stopword list. Every query token
 # is retained; corpus statistics decide how informative it is.
 
@@ -185,7 +155,7 @@ def _age_days(value: Any) -> float:
 
 def default_project() -> str:
     """The project name a new record is filed under when the caller gives none."""
-    env = os.environ.get("JINX_KNOWLEDGE_PROJECT", "").strip()
+    env = KNOWLEDGE_PROJECT
     if env:
         return env
     root = os.environ.get("JINX_PROJECT_ROOT", "").strip()
@@ -639,23 +609,6 @@ class Hit:
     score: float = 0.0
     reasons: List[str] = field(default_factory=list)
 
-
-_FIELD_WEIGHTS: Tuple[Tuple[str, float], ...] = (
-    # Structured fields are stronger evidence than free-form explanations.
-    ("id", 2.4),
-    ("subject", 3.2),
-    ("object", 3.0),
-    ("relation", 2.2),
-    ("tags", 2.4),
-    ("type", 1.2),
-    ("body", 1.0),
-    ("context", 1.1),
-    ("evidence", 0.65),
-    ("source", 0.55),
-)
-
-_BM25_K1 = 1.2
-_BM25_B = 0.75
 
 
 @dataclass

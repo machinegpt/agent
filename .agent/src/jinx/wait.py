@@ -10,6 +10,10 @@ import yaml
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import mail, prompts
+from .config import (
+    MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, AWAIT_TIMEOUT_S, AWAIT_POLL_S,
+    AWAIT_NUDGE_EVERY_S,
+)
 
 KINDS = ("any", "tell", "ask", "reply")
 
@@ -150,8 +154,8 @@ def _remind(session: mail.Session, office: mail.Office, ids: Iterable[str]) -> L
     awaiting = state.get("awaiting")
     if not isinstance(awaiting, dict):
         return []
-    ttl = float(os.getenv("JINX_MAIL_NUDGE_TTL_SEC", "300"))
-    max_nudges = int(os.getenv("JINX_MAIL_NUDGE_MAX", "1"))
+    ttl = MAIL_NUDGE_TTL_S
+    max_nudges = MAIL_NUDGE_MAX
     now = time.time()
     sent: List[str] = []
     for mid in ids:
@@ -273,8 +277,8 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.WAIT_USAGE_REFUSAL)
         return 1
 
-    timeout = args.timeout if args.timeout is not None else float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0"))
-    interval = args.interval if args.interval is not None else float(os.getenv("JINX_AWAIT_POLL_S", "2"))
+    timeout = args.timeout if args.timeout is not None else AWAIT_TIMEOUT_S
+    interval = args.interval if args.interval is not None else AWAIT_POLL_S
     # timeout<=0 means wait forever (no human babysitting)
     timeout = float(timeout)
     interval = min(30.0, max(0.2, float(interval)))
@@ -291,7 +295,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     found: List[Tuple[Path, mail.Message]] = []
     reminded: List[str] = []
     last_nudge = 0.0
-    nudge_every = float(os.getenv("JINX_AWAIT_NUDGE_EVERY_S", os.getenv("JINX_MAIL_NUDGE_TTL_SEC", "300")))
+    nudge_every = AWAIT_NUDGE_EVERY_S
     while True:
         try:
             session.flush_outbox()

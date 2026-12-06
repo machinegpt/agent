@@ -37,20 +37,18 @@ import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, split
+from .config import (
+    SWARM_CONTEXT_CHARS, TEAM_MAX_OUT_CHARS as MAX_OUT,
+    TEAM_MAX_FULL_CHARS as MAX_FULL, TEAM_DIFF_LINES as DIFF_LINES,
+    TEAM_FILE_DIFF_LINES as FILE_DIFF_LINES, TEAM_DIFF_ROUNDS as DIFF_ROUNDS,
+    TEAM_ROUNDS_SHOWN as ROUNDS_SHOWN, TEAM_LIST_SHOWN as LIST_SHOWN,
+    TEAM_SYNCHRONIZE_BYTES as SYNCHRONIZE, TEAM_MAX_FILE_BYTES as MAX_FILE_BYTES,
+    TEAM_MAX_PATCH_BYTES as MAX_PATCH_BYTES,
+)
 
-MAX_OUT = 12_000                # characters printed without --full
-MAX_FULL = 400_000              # ... and with it: a diff nobody can read is no help either
-DIFF_LINES = 160                # lines of diff shown with --diff
-FILE_DIFF_LINES = 80            # ... of which at most this many per file
-DIFF_ROUNDS = 3                 # rounds whose diff --diff shows (newest first)
-ROUNDS_SHOWN = 8                # rounds listed in the status
-LIST_SHOWN = 12                 # sessions listed by a bare --peek
 DRIVABLE_REQUEST_TYPES = {"llm_generate", "tool_calls", "team"}
-SYNCHRONIZE = 0x00100000        # Windows: WaitForSingleObject access
 WAIT_TIMEOUT = 0x00000102       # Windows: object still active
 ERROR_INVALID_PARAMETER = 87    # Windows: no such process
-MAX_FILE_BYTES = 400_000        # a larger file is only counted, not diffed
-MAX_PATCH_BYTES = 5_000_000     # a larger round .mbox is listed from its .yaml only (no diff, no checksum)
 
 
 # --------------------------------------------------------------------------- reading what a session left
@@ -452,11 +450,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
 
 def _swarm_context_budget() -> int:
     """Character budget for the live room snapshot; malformed settings use the safe default."""
-    try:
-        value = int(os.environ.get("JINX_SWARM_CONTEXT_CHARS", "10000"))
-    except (TypeError, ValueError, OverflowError):
-        value = 10_000
-    return max(2_500, min(100_000, value))
+    return SWARM_CONTEXT_CHARS
 
 
 def _bound_swarm_context(

@@ -11,8 +11,9 @@ from typing import AsyncIterator, Iterator, Optional, Union
 
 from filelock import AsyncFileLock, FileLock, Timeout
 
+from .config import LOCK_POLL_INTERVAL_S as POLL_INTERVAL
+
 PathLike = Union[str, Path]
-POLL_INTERVAL = 0.02
 
 
 def _timeout(value: Optional[float]) -> float:

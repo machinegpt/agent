@@ -62,6 +62,7 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
+from .config import LEASE_S, SESSIONS_ENABLED, SCOPE_REAP_AFTER_S as REAP_AFTER_S, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP
 from .locking import process_lock
 
 logger = logging.getLogger("jinx.scope")
@@ -74,10 +75,8 @@ DEFAULT_MAX_CHILDREN = 0
 DEFAULT_MAX_SESSIONS = 0
 CEILING = {"children": math.inf, "depth": math.inf}
 EXIT_HOLDS = 1
-REAP_AFTER_S = 3600.0
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
-REQUEST_READ_CAP = 2_000_000
 LOCK_NAME = ".step.lock"
 ADMIT_LOCK = ".admit.lock"
 
@@ -671,7 +670,7 @@ def shared_refusal(run_state: Path, task: str, lease_s: float, force: bool, cmd:
 # --------------------------------------------------------------------------- jinx.py --close
 def _sessions_off() -> bool:
     """The same rule as ``sessions.enabled()`` (this module cannot import it: it runs before the runner does)."""
-    return os.environ.get("JINX_SESSIONS", "1").strip().lower() in ("0", "false", "no", "off")
+    return not SESSIONS_ENABLED
 
 
 def close_main(argv: Sequence[str], agent_dir: Path) -> int:
@@ -760,10 +759,7 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
         if (error or state is None) and not force:
             print(prompts.SCOPE_SHARED_RUN_UNREADABLE.format(path=state_path, command=cmd))
             return 1
-        try:
-            lease = max(30, int(os.environ.get("JINX_LEASE_S", str(mail.DEFAULT_LEASE_S))))
-        except (TypeError, ValueError, OverflowError):
-            lease = mail.DEFAULT_LEASE_S
+        lease = LEASE_S
         if state is not None:
             age = max(0.0, time.time() - state["updated_at"])
             if state["waiting_for"] in _SHARED_WAITING_STATES and age < lease and not force:

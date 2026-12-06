@@ -30,13 +30,25 @@ from .state import (
 )
 from .tools import tool_schema
 from . import evidence, knowledge, learning, memory, selfpatch, sessions
+from .config import (
+    RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
+    RUN_REPEAT_WRITE_COOLDOWN_S as REPEAT_WRITE_COOLDOWN_S,
+    RUN_TOOL_DEPTH_CAP as TOOL_DEPTH_CAP, RUN_DEFAULT_MIN_ROUNDS as DEFAULT_MIN_ROUNDS,
+    RUN_SIZING_ROUNDS as SIZING_ROUNDS, RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
+    RUN_DEAD_ROUND_CAP as DEAD_ROUND_CAP, RUN_NO_PROGRESS_CAP as NO_PROGRESS_CAP,
+    RUN_NO_STATE_CAP as NO_STATE_CAP, RUN_LADDER_CAP as LADDER_CAP,
+    RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
+    RUN_BACKGROUND_WAIT_TIMEOUT_S as BACKGROUND_WAIT_TIMEOUT,
+    RUN_HISTORY_WINDOW as HISTORY_WINDOW, RUN_HISTORY_PERSIST_WINDOW as HISTORY_PERSIST_WINDOW,
+    RUN_HISTORY_TOOL_INPUT_CHARS as HISTORY_TOOL_INPUT_CHARS,
+    RUN_HISTORY_RESULT_CHARS as JINX_HISTORY_RESULT_CHARS,
+    RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
+    APPROACH_GRAPH_SIMILARITY_THRESHOLD, APPROACH_TEXT_SIMILARITY_THRESHOLD,
+    GATE_ACTIVE_TTL_S, DEFAULT_RAW_TAIL_LINES, EVIDENCE_CHARS, EVIDENCE_FAILED,
+)
 
 logger = logging.getLogger("jinx.runner")
 
-HARD_CAP: int = 40
-FINAL_HARD_CAP: int = max(HARD_CAP, int(os.getenv("JINX_FINAL_HARD_CAP", "120")))
-REPEAT_WRITE_COOLDOWN_S: int = max(1, int(os.getenv("JINX_REPEAT_WRITE_COOLDOWN_S", "30")))
-TOOL_DEPTH_CAP: int = 20
 
 # Adaptive round count.
 #
@@ -57,25 +69,15 @@ TOOL_DEPTH_CAP: int = 20
 # two still apply on top of it, because "at least N" is what the flag promises.
 # The extra rounds are bounded and never push the count past HARD_CAP - 1, so an
 # exit stays reachable. These are brake logic: selfpatch protects them.
-DEFAULT_MIN_ROUNDS: int = 10
-SIZING_ROUNDS: int = 2
-CONFIRM_ROUNDS: int = 1
-DEAD_ROUND_CAP: int = 4
 # No-progress detection is a recovery trigger, not a terminal condition. It is
 # checked after the round verdict so verified completion still has priority.
 # Recovery counters live in the run ledger and survive File-IPC restarts.
-NO_PROGRESS_CAP: int = 4
-NO_STATE_CAP: int = 4
 # The task-audit rung opens the skill ladder in round 1; check_exit waits for a
 # closing "none" after every task phrase is verified. LADDER_CAP keeps exit reachable.
-LADDER_CAP: int = int(os.getenv("JINX_LADDER_CAP", "12"))
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
-REPEAT_NOTICE_AFTER: int = 3
-CALL_LEDGER_CAP: int = 48
 
 # IPC configuration (can be overridden via environment)
-BACKGROUND_WAIT_TIMEOUT = int(os.getenv("JINX_BACKGROUND_WAIT_TIMEOUT", "30"))
 
 
 class Dumper(yaml.SafeDumper):
@@ -606,10 +608,10 @@ def _are_approaches_similar(entry1: Any, entry2: Any) -> bool:
             node_sim = len(nodes1 & nodes2) / len(node_union) if node_union else None
             edge_sim = len(edges1 & edges2) / len(edge_union) if edge_union else None
             available = [value for value in (node_sim, edge_sim) if value is not None]
-            return bool(available) and (sum(available) / len(available)) >= 0.7
+            return bool(available) and (sum(available) / len(available)) >= APPROACH_GRAPH_SIMILARITY_THRESHOLD
 
     # A wording-only change must not automatically create a new strategy cluster.
-    return _text_strategy_similarity(entry1, entry2) >= 0.88
+    return _text_strategy_similarity(entry1, entry2) >= APPROACH_TEXT_SIMILARITY_THRESHOLD
 
 
 def _select_representative(cluster: List[Any], entry: Any) -> Any:
@@ -736,7 +738,6 @@ def _goal_unresolved(
     return False
 
 
-AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
 REQUEST_PATH: Path = AGENT_DIR / "jinx_request.yaml"
 RESPONSE_PATH: Path = AGENT_DIR / "jinx_response.yaml"
 RUN_STATE_PATH: Path = AGENT_DIR / "jinx_run_state.yaml"
@@ -806,7 +807,6 @@ def _take_notices() -> str:
 
 JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.yaml"
 _JINX_GATE_TOKEN: Optional[str] = None
-GATE_ACTIVE_TTL_S = 3600.0        # a gate entry nobody refreshed this long names a driver that is gone
 
 
 def _gate_keep(active: Any, sid: str, now: float) -> List[Dict[str, Any]]:
@@ -1021,7 +1021,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
     # inspected or resumed. Deleting them on Ctrl+C destroys the only record of
     # what the model was last told, which is usually exactly what you need when
     # a loop is misbehaving. Set JINX_KEEP_IPC_ON_SIGNAL=1 to preserve them.
-    keep = os.environ.get("JINX_KEEP_IPC_ON_SIGNAL", "").strip().lower() in ("1", "true", "yes", "on")
+    keep = KEEP_IPC_ON_SIGNAL
     if keep:
         try:
             logger.warning(
@@ -1842,7 +1842,7 @@ def _round_verdict(
             not previous_reference
             or _text_strategy_similarity(
                 {"approach": previous_reference}, {"approach": claim_reference}
-            ) < 0.88
+            ) < APPROACH_TEXT_SIMILARITY_THRESHOLD
         )
     )
     if claim_is_new:
@@ -2069,9 +2069,6 @@ def _verify_or_revert() -> Optional[str]:
     return _rollback_and_report(revert_notice)
 
 
-DEFAULT_RAW_TAIL_LINES: int = 12
-
-
 def _elide_tail(tail: str, max_lines: int = DEFAULT_RAW_TAIL_LINES) -> str:
     """Shortens a captured tail to its head and tail, marking what was dropped.
 
@@ -2157,10 +2154,6 @@ def _round_summary(scores: List[Any]) -> str:
     last = scores[-1] if scores else None
     text = _get_val(last, "approach", "") if last is not None else ""
     return " ".join(str(text or "").split())
-
-
-EVIDENCE_CHARS = 300                   # per field of a round's evidence
-EVIDENCE_FAILED = 8                    # failed requirements named
 
 
 def _round_evidence(scores: List[Any]) -> Dict[str, Any]:
@@ -2282,17 +2275,12 @@ def _revalidate_retry_skill_calls(
     return allowed, refusals
 
 
-HISTORY_WINDOW: int = int(os.getenv("JINX_HISTORY_WINDOW", "10"))
-HISTORY_PERSIST_WINDOW: int = int(os.getenv("JINX_HISTORY_PERSIST_WINDOW", "16"))
 # A past tool call can carry a whole file (``file_write``), and the window ships it
 # again in every request until it scrolls out. Strings in the ``tool_use`` inputs of
 # the REQUEST window are cut to this many characters; 0 disables the cut. The run
 # state keeps full inputs, because a call that has to be re-issued needs them.
-HISTORY_TOOL_INPUT_CHARS: int = int(os.getenv("JINX_HISTORY_TOOL_INPUT_CHARS", "1500"))
-JINX_HISTORY_RESULT_CHARS: int = int(os.getenv("JINX_HISTORY_RESULT_CHARS", "800"))
 # Bound on the memoized tool results kept in the run state. Large enough to cover
 # a deep tool loop, small enough that the cache never dominates the file.
-TOOL_RESULT_CACHE_CAP: int = int(os.getenv("JINX_TOOL_RESULT_CACHE_CAP", "64"))
 
 
 def _has_orphan_tool_result(msg: Dict[str, Any]) -> bool:
