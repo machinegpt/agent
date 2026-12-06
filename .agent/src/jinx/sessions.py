@@ -42,7 +42,7 @@ from .state import AGENT_DIR
 from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
     SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP, SHELL_APPEND_CAP,
-    SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS,
+    SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
 )
 
 logger = logging.getLogger("jinx.sessions")
@@ -62,7 +62,6 @@ FRAMEWORK_CLAIM = ".agent/src/jinx"
 # learn from the card whether such a batch is out (``shell``: when it began) and when the last one ended
 # (``shell_ended``), which is how they tell whether they overlapped it.
 
-MAIL_EXIT_HOLDS = 2  # kept for compatibility; peer mail no longer releases swarm exit after N rounds
 
 # What `git` commands throw away other sessions' uncommitted work. Best effort: it is a pattern, not a sandbox.
 _DESTRUCTIVE_GIT = re.compile(
@@ -263,7 +262,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
         raise SessionError(prompts.SESSION_JOIN_CLOSED.format(session=host, command=office.cmd))
     if session_id and (office.sessions_dir / session_id).exists():
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
-    text = " ".join((task or "").split()) or f"Help session {host}: {hcard.get('task') or ''}".strip()
+    text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
     with scope.admission(office):
         scope.admit(office, {}, text, None)  # a joined helper has no lineage; session ceilings are disabled
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
@@ -572,8 +571,8 @@ def mark_waiting(ctx: Context, kind: str) -> None:
 def declare_scope(ctx: Context, protocol: Any) -> None:
     """Puts what the model asked for in ``protocol.scope`` on the card, where the launches of the runs inside this one read it.
 
-    The model sizes its rounds in its state block, and nobody has to set the room it needs for runs inside it either
-    (``scope.sized``). A run that never asks has no ``scope`` in its manifest and costs nothing here; a failure to write
+    The model sizes its rounds in its state block; legacy numeric scope limits are ignored. A run that never asks has no
+    ``scope`` in its manifest and costs nothing here; a failure to write
     is only logged, and the defaults go on applying.
     """
     try:
@@ -649,7 +648,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
     """The note that holds back the end while peer mail, swarm work, or runs it started are open.
 
     Unread mail and unanswered asks are held first; swarm mode does not release peer-mail holds after N rounds.
-    Open child runs are not released after ``scope.EXIT_HOLDS`` while swarm work remains. Counters live on the card.
+    Open child runs are awaited by inspecting their live state; no per-round release counter is used.
     The session's own outbox is flushed first, and answered asks are reconciled, so a model does not need
     to ask the user to relay agent-to-agent mail. Swarm work is checked before any bounded mail release:
     no final message while an active teammate is working or not ready.
@@ -820,12 +819,12 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=mid)
             body = {
                 "STATUS": "waiting",
-                "DONE": f"Asked {mid}: {str(info.get('summary',''))[:120]}",
+                "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(info.get("summary", ""))[:120]),
                 "NOW": prompts.MAIL_REMINDER_NOW,
                 "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
                 "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
                 "FILES": "none",
-                "EVIDENCE": f"awaiting since {sent}, reminders={reminders}",
+                "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=sent, reminders=reminders),
             }
             try:
                 receipt = ctx.session.send(live, "tell", summary, body=body, re=mid)
@@ -858,86 +857,6 @@ def flush_outbox(ctx: Context) -> None:
     except (OSError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_outbox_s'], e)
     _auto_nudge_awaiting(ctx)
-
-
-def _is_reply_to(env: Any, target: str) -> bool:
-    """A message that answers the ask it names, by the one rule ``--wait`` and the digest also close on."""
-    return bool(target) and str(getattr(env, "re", "") or "") == str(target) and mail.closes_ask(env)
-
-
-def _find_replies(session: mail.Session, target: str) -> List[Tuple[Path, Any]]:
-    """Look in both unread and already-shown mail: a reply may have arrived before the wait began."""
-    found: List[Tuple[Path, Any]] = []
-    for folder in (session.new, session.cur):
-        try:
-            names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-        except OSError:
-            continue
-        for name in names:
-            path = folder / name
-            try:
-                env = mail.parse_envelope(path.read_bytes())
-            except Exception:
-                continue
-            if _is_reply_to(env, target):
-                found.append((path, env))
-    return found
-
-
-def await_reply(ctx: Context, target: Optional[str] = None, timeout: float = 600, poll: float = 1.0) -> int:
-    """Wait for a reply to an ask without writing a waiting script. 0 = reply, 1 = bad input, 2 = timeout.
-
-    The session's outbox is flushed first, so an ask written as a draft is delivered before the wait starts.
-    Mail is not consumed here: the next JINX round must still see the answer.
-    """
-    try:
-        timeout_s = max(0.0, float(timeout))
-        poll_s = min(30.0, max(0.2, float(poll)))
-    except (TypeError, ValueError):
-        print(prompts.WAIT_TIMEOUT_POLL_NUMBERS, flush=True)
-        return 1
-    flush_outbox(ctx)
-    state = ctx.session._mail_state()
-    awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
-    if not target:
-        if not awaiting:
-            print(prompts.WAIT_NO_UNANSWERED_ASK, flush=True)
-            return 1
-        entries = []
-        for mid, info in awaiting.items():
-            if not isinstance(info, dict):
-                continue
-            try:
-                sent = mail.parse_iso(str(info.get("sent") or ""))
-            except Exception:
-                sent = 0.0
-            entries.append((sent, str(mid)))
-        if not entries:
-            print(prompts.WAIT_NO_USABLE_MESSAGE_ID, flush=True)
-            return 1
-        target = sorted(entries)[-1][1]
-    if not isinstance(target, str) or not mail._MSGID_RE.fullmatch(target):
-        print(prompts.WAIT_BAD_MESSAGE_ID.format(message_id=target), flush=True)
-        return 1
-    deadline = time.time() + timeout_s
-    print(prompts.WAIT_START.format(message_id=target, timeout=int(timeout_s)), flush=True)
-    while True:
-        found = _find_replies(ctx.session, target)
-        if found:
-            for _path, env in found:
-                print(prompts.WAIT_REPLY.format(id=env.id, reply_to=env.re, sender=env.frm, kind=env.kind, summary=env.summary), flush=True)
-                if env.body not in (None, "", {}, []):
-                    print(mail.dump_yaml({"body": env.body}).rstrip(), flush=True)
-            return 0
-        now = time.time()
-        if now >= deadline:
-            print(prompts.WAIT_REPLY_TIMEOUT.format(message_id=target, timeout=int(timeout_s)), flush=True)
-            return 2
-        try:
-            ctx.session.beat()
-        except Exception:
-            pass
-        time.sleep(min(poll_s, max(0.0, deadline - now)))
 
 
 # ------------------------------------------------------------------------------ files: claims
@@ -1284,7 +1203,7 @@ def after_batch(ctx: Context) -> List[str]:
             if not ours and foreign and named and not _only_appended(ctx, p, before):
                 notes.append(prompts.SHELL_CONFLICT % (p, holder))
                 try:
-                    ctx.session.send(holder, "conflict", f"{p}: a shell command of mine changed it while you hold it",
+                    ctx.session.send(holder, "conflict", prompts.SHELL_CONFLICT_MAIL.format(path=p),
                                      body={"path": p}, needs="reply")
                 except (mail.MailError, OSError):
                     pass
@@ -1449,7 +1368,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
         for p in ctx.round.last_touched:
             touched.pop(p, None)
             touched[p] = rnd                       # re-inserted last: the dict is ordered by recency
-        while len(touched) > mail.MAX_TOUCHED:
+        while len(touched) > MAX_TOUCHED:
             touched.pop(next(iter(touched)))
         fields: Dict[str, Any] = {"touched": touched}
         if summary:

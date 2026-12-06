@@ -169,6 +169,7 @@ def _relevance(entry: Dict[str, Any], task_tokens: set) -> float:
     return learning.lesson_score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
 
 
+
 def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     path = legacy_path or learning.LESSONS_PATH
     rows = []
@@ -207,6 +208,7 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
         logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped_2'], exc)
         return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows), "skipped": 0}
+
 
 
 def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], task: str = "") -> Dict[str, Any]:

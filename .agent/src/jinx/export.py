@@ -42,6 +42,7 @@ from .config import (
     EXPORT_MAX_DETAIL_CHARS as MAX_DETAIL,
     EXPORT_MAX_LABEL_SESSIONS as MAX_LABEL_SESSIONS,
     EXPORT_DIR_NAME as EXPORT_DIR,
+    EXPORT_UNCOMMITTED_PATH_CAP,
 )
 
 logger = logging.getLogger("jinx.export")
@@ -84,13 +85,6 @@ class Result:
 
 
 # --------------------------------------------------------------------------- finding the rounds
-def _number(path: Path, record: Dict[str, Any]) -> int:
-    """The number of a round: the one its record gives, else the one its file name starts with (0 where neither is a
-    number)."""
-    try:
-        return int(record["round"] if record.get("round") is not None else path.name.split(".")[0])
-    except (KeyError, TypeError, ValueError):
-        return 0
 
 
 def _stem_number(stem: str, record: Dict[str, Any]) -> int:
@@ -230,26 +224,26 @@ def check_series(repo: Path, rounds: Sequence[Found]) -> Tuple[str, str, bool]:
                 return "yes", "", keep
         for keep, ds in variants:
             if _apply_chain(repo, ds, reverse=True)[0] is None:
-                return "already", "HEAD already holds these changes", keep
+                return "already", prompts.EXPORT_CHECK_HEAD_ALREADY_HAS, keep
         failures: List[Tuple[int, str, bool]] = []      # (round that fails, git's complaint, the reading's keep_cr)
         for keep, ds in variants:
             bad, noops = _apply_chain(repo, ds, reverse=False, three_way=True)
             if bad is not None:
                 failures.append((bad[0], bad[1], keep))
             elif len(noops) == len(ds):
-                return "already", "HEAD already holds these changes", keep
+                return "already", prompts.EXPORT_CHECK_HEAD_ALREADY_HAS, keep
             elif noops:
                 f = rounds[noops[0]]
-                return "no", (f"round {f.n} of {f.sid} is in HEAD already, and `git am` stops at a patch that changes "
-                              "nothing (`git am --skip` goes on)"), keep
+                return "no", prompts.EXPORT_CHECK_ROUND_ALREADY_APPLIED.format(round=f.n, session=f.sid), keep
             else:
                 return "yes", "", keep
         # The reading that got further is the one that was meant, and its keep_cr is the one to print (the plain
         # reading on a tie): `--keep-cr` taken from the other reading would break the command on an LF repository.
         i, why, keep = max(failures, key=lambda b: b[0])
-        return "no", f"round {rounds[i].n} of {rounds[i].sid} does not apply to HEAD: {why}", keep
+        return "no", prompts.EXPORT_CHECK_ROUND_NOT_APPLICABLE.format(
+            round=rounds[i].n, session=rounds[i].sid, error=why), keep
     except (OSError, mail.MailError) as e:
-        return "unknown", f"could not check: {e}", has_cr
+        return "unknown", prompts.EXPORT_CHECK_FAILED.format(error=e), has_cr
 
 
 # --------------------------------------------------------------------------- writing
@@ -314,8 +308,8 @@ def _together(office: mail.Office, root: Path, found: Sequence[Found], sids: Seq
     if len(every) == len(found) or check_series(root, every)[0] != "yes":
         return res.applies, res.detail
     names = sorted({f.sid for f in every} - set(res.sessions))
-    return "together", (f"these rounds build on files that the sessions {', '.join(names)} changed first, so they apply "
-                        f"only together with theirs: {res.all_cmd}")
+    return "together", prompts.EXPORT_TOGETHER_DETAIL.format(
+        sessions=", ".join(names), command=res.all_cmd)
 
 
 def _command_path(path: Path, root: Path) -> str:
@@ -374,7 +368,7 @@ def _touched(f: Found) -> List[str]:
     return out
 
 
-def uncommitted(root: Path, rounds: Sequence[Found], cap: int = 400) -> List[str]:
+def uncommitted(root: Path, rounds: Sequence[Found], cap: int = EXPORT_UNCOMMITTED_PATH_CAP) -> List[str]:
     """Paths these rounds change that the working tree has changed too, uncommitted: ``git am`` will not overwrite them.
 
     That is the normal state right after a session ran in this very tree: its work is in the files already, and the
@@ -392,17 +386,15 @@ def uncommitted(root: Path, rounds: Sequence[Found], cap: int = 400) -> List[str
 
 # --------------------------------------------------------------------------- command line
 def add_export_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register the export-mode options on a CLI parser."""
-    parser.add_argument("--export", nargs="*", default=None, metavar="SESSION",
-                        help=prompts.CLI_TEXT['cli.collect_rounds_named_sessions'])
-    parser.add_argument("--out", default=None, help=prompts.CLI_TEXT['cli.export_folder_write_default'])
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_export_arguments as register
+    register(parser)
 
 
 def export_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --export [SESSION ...] [--out DIR]``: collect, print what was made, return an exit code."""
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    add_export_arguments(ap)
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_export_args
+    args = parse_export_args(argv)
     agent_dir = Path(agent_dir)
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
@@ -433,7 +425,7 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
         return 0
     if res.mbox:
         print(line(res, root))
-        base = f" (on a checkout of {res.head[:10]})" if res.head else ""
+        base = prompts.EXPORT_CHECKOUT_BASE.format(head=res.head[:10]) if res.head else ""
         print(prompts.EXPORT_COMMIT_INSTRUCTIONS.format(command=apply_command(res, root), base=base))
         if res.applies == "yes":
             print(prompts.EXPORT_APPLIES_HEAD)

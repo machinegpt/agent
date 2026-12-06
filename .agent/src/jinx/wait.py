@@ -16,7 +16,6 @@ from .config import (
     AWAIT_NUDGE_EVERY_S,
 )
 
-KINDS = ("any", "tell", "ask", "reply")
 
 
 def _office(agent_dir: Path) -> mail.Office:
@@ -45,7 +44,7 @@ def _awaiting_ids(session: mail.Session) -> Set[str]:
 
 
 def _is_reply(env: mail.Envelope) -> bool:
-    """A message that answers an ask: the same rule the digest and ``await_reply`` close on (mail.closes_ask)."""
+    """A message that answers an ask: the same rule the digest uses (mail.closes_ask)."""
     return mail.closes_ask(env)
 
 
@@ -178,12 +177,12 @@ def _remind(session: mail.Session, office: mail.Office, ids: Iterable[str]) -> L
             continue
         session.send(targets, "tell", prompts.MAIL_REMINDER_SUMMARY.format(mid=mid), re=mid, body={
             "STATUS": "waiting",
-            "DONE": f"Asked {mid}: {str(info.get('summary', ''))[:120]}",
+            "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(info.get("summary", ""))[:120]),
             "NOW": prompts.MAIL_REMINDER_NOW,
             "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
             "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
             "FILES": "none",
-            "EVIDENCE": f"awaiting since {since}, reminders={reminders}",
+            "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=since, reminders=reminders),
         })
         info["reminders"] = reminders + 1
         info["last_nudge"] = mail.utc_iso()
@@ -259,41 +258,18 @@ def add_wait_arguments(
     parser: argparse.ArgumentParser, *, include_session: bool = True, include_yaml: bool = True,
     timeout_default: Optional[float] = None, poll_default: Optional[float] = None,
 ) -> None:
-    """Register the wait-mode options; the top-level CLI reuses this contract."""
-    parser.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_mail_reply_without'])
-    if include_session:
-        parser.add_argument("--session", default=None)
-    parser.add_argument("--for", dest="for_id", default=None, metavar="MSGID",
-                        help=prompts.CLI_TEXT['cli.wait_message_id_wait'])
-    parser.add_argument("--from", dest="sender", default=None, metavar="SID",
-                        help=prompts.CLI_TEXT['cli.wait_only_match_mail'])
-    parser.add_argument("--kind", choices=KINDS, default="any",
-                        help=prompts.CLI_TEXT['cli.wait_only_match_mail_2'])
-    parser.add_argument("--timeout", type=float, default=timeout_default,
-                        help=prompts.CLI_TEXT['cli.wait_seconds_wait_0'])
-    parser.add_argument("--poll", "--interval", dest="interval", type=float, default=poll_default,
-                        help=prompts.CLI_TEXT['cli.wait_seconds_between_mailbox'])
-    parser.add_argument("--ack", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_consume_matched_mail'])
-    parser.add_argument("--no-ack", dest="ack", action="store_false",
-                        help=prompts.CLI_TEXT['cli.keep_matched_mail_unread'])
-    parser.add_argument("--remind", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_send_bounded_reminders'])
-    parser.add_argument("--close-finished", dest="close_finished", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_timeout_close_awaits'])
-    if include_yaml:
-        parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
-    parser.set_defaults(ack=False)
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_wait_arguments as register
+    register(parser, include_session=include_session, include_yaml=include_yaml,
+             timeout_default=timeout_default, poll_default=poll_default)
 
 
 def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     if any(str(arg) == "--json" or str(arg).startswith("--json=") for arg in argv):
         print(prompts.WAIT_JSON_REFUSAL, file=sys.stderr)
         return 2
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    add_wait_arguments(ap)
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_wait_args
+    args = parse_wait_args(argv)
     if not args.wait_mode:
         print(prompts.WAIT_USAGE_REFUSAL)
         return 1

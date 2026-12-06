@@ -43,7 +43,7 @@ This module computes all eleven from the state the model itself wrote and render
 them as a bounded block for the round prompt. It adds no state, decides nothing,
 and imports nothing from the rest of the package: ``runner`` imports the prompt
 module, so importing the runner from here would be circular.
-``check_exit`` and ``check_deadlock`` remain the only things that end a run.
+``check_exit`` validates readiness; ``runner._round_verdict`` owns the final exit/deadlock decision.
 
 The note renderers are pure functions over score dictionaries, in the same spirit
 as ``evidence.py``, with two exceptions, both of them deliberate and both bounded.
@@ -344,10 +344,6 @@ def _requirement_history(scores: List[Any]) -> Dict[str, List[Tuple[Any, bool]]]
     return hist
 
 
-def failing_entries(scores: List[Any], req: str) -> List[Any]:
-    """Every entry in which ``req`` was recorded as failing."""
-    return [entry for entry in scores or [] if _requirements(entry).get(req) is False]
-
 
 def render_calibration_note(scores: List[Any]) -> str:
     """Tells the model how well its own predictions about this code have held.
@@ -370,7 +366,7 @@ def render_calibration_note(scores: List[Any]) -> str:
 
 
 def render_deadlock_risk_note(scores: List[Any]) -> str:
-    """Warns one cluster before check_deadlock aborts the run.
+    """Warns one cluster before _round_verdict aborts the run.
 
     The abort needs three structurally distinct approaches to have failed on the
     same requirement, and says nothing at two. This is the warning for the round
@@ -438,7 +434,7 @@ def render_regression_note(scores: List[Any]) -> str:
     """Names work that an earlier round had already achieved and this one lost.
 
     Two signals, because the loop checks neither. ``check_exit`` reads
-    ``all_pass`` of the latest entry and ``check_deadlock`` counts failing
+    ``all_pass`` of the latest entry and ``_round_verdict`` counts failing
     clusters, so a requirement that went from true to false moves no number the
     model can see; and a lower ``pass_count`` is only a regression when the round
     measured the same requirement set as the round it is being compared against.
@@ -502,7 +498,7 @@ def render_attribution_note(scores: List[Any]) -> str:
     """Catches the model's two descriptions of its own approach disagreeing.
 
     The approach graph and the approach sentence are written in the same response
-    and are meant to describe the same attempt. ``check_deadlock`` clusters on the
+    and are meant to describe the same attempt. ``_round_verdict`` clusters on the
     graph alone, so when the graph claims more variety than the sentences do, the
     abort is counting attempts the model itself cannot tell apart, and three
     rewrites of one idea will abort the run as a deadlock; when the graph claims
@@ -542,7 +538,7 @@ def _approach_text(entry: Any) -> str:
 def _same_attempt(one: Any, other: Any) -> bool:
     """Whether two entries describe the same attempt, for repetition purposes.
 
-    Wider than the deadlock check's notion in one deliberate way. ``check_deadlock``
+    Wider than the deadlock check's notion in one deliberate way. ``_round_verdict``
     counts *structurally different* approaches, so a model that retries one idea
     forever is a single cluster and never trips it; this is the question that does
     catch it. Two graphs are compared by the shared similarity rule; without graphs
@@ -589,7 +585,7 @@ def repeat_streak(scores: List[Any]) -> List[Any]:
 def render_repeat_note(scores: List[Any]) -> str:
     """Tells the model it is retrying the same attempt, and that this cannot work.
 
-    Neither brake sees this. ``check_deadlock`` aborts on three structurally
+    Neither brake sees this. ``_round_verdict`` aborts on three structurally
     *different* failed approaches, so one approach repeated for thirty rounds is a
     single cluster and burns the whole round budget without a word being said; the
     repeated-cause note needs the model to have labelled each failure the same way.
@@ -632,7 +628,7 @@ def render_confirm_note(scores: List[Any]) -> str:
 def render_requirement_note(scores: List[Any]) -> str:
     """Reports requirement keys that were being measured and then were not.
 
-    Scoring compares literal keys and check_deadlock clusters failures by literal
+    Scoring compares literal keys and _round_verdict clusters failures by literal
     key, so a key that disappears silently leaves both: its earlier passes stop
     counting toward exit and its earlier failures stop feeding the abort check.
 
@@ -1193,7 +1189,7 @@ def _contradictions(entry: Any) -> List[str]:
     ``all_pass`` - and the two protected brakes read them separately:
     ``check_exit`` takes ``all_pass`` on its own to decide whether the run looks
     finished and ``pass_count`` on its own to compute its plateau rule, while
-    ``check_deadlock`` reads the map. Nothing in the package cross-checks them,
+    ``_round_verdict`` reads the map. Nothing in the package cross-checks them,
     and no validator can: each field is individually well typed, so a pydantic
     model accepts an entry whose three claims cannot all be true.
 

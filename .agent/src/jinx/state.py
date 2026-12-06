@@ -11,7 +11,7 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
@@ -74,9 +74,6 @@ def _resolve_jinx_path() -> Path:
 
     return Path.cwd() / ".agent" / "JINX.yaml"
 
-
-# Module-level constant — replaces the fragile __getattr__ pattern.
-JINX_PATH: Path = _resolve_jinx_path()
 
 
 def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:

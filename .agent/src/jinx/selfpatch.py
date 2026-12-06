@@ -32,13 +32,11 @@ self-improving" become indistinguishable. See :data:`PROTECTED_SYMBOLS`.
 
 import contextlib
 import logging
-import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -48,6 +46,7 @@ from .config import (
     SELF_PATCH_ALLOW_PROTECTED as ALLOW_PROTECTED,
     SELF_PATCH_VERIFY_TIMEOUT_S as VERIFY_TIMEOUT,
     SELF_PATCH_BASELINE_DIR as BASELINE_DIR,
+    SELF_PATCH_FILE_LOCK_TIMEOUT_S, SELF_PATCH_GATE_LOCK_TIMEOUT_S,
 )
 from .locking import process_lock
 
@@ -71,7 +70,7 @@ logger = logging.getLogger("jinx.selfpatch")
 PROTECTED_FILES = (
     "selfpatch.py", "learning.py", "scope.py", "skill_registry.py",
     "context.py", "filecache.py", "config.py", "yamlutil.py",
-    "fileops.py", "tools.py", "timeutil.py", "pathutil.py",
+    "fileops.py", "tools.py", "timeutil.py", "pathutil.py", "cli.py",
 )
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
@@ -90,7 +89,7 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("state.py", r"^def _normalize_score_entry"),
     # Exit / deadlock policy and the flags gate in the YAML file transport.
     ("runner.py", r"^def check_exit"),
-    ("runner.py", r"^def check_deadlock"),
+    ("runner.py", r"^def _deadlock_signature"),
     ("runner.py", r"^def _resolve_min_rounds"),
     ("runner.py", r"^def _handle_llm_response"),
     ("runner.py", r"^def _handle_tool_response"),
@@ -131,9 +130,6 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("prompts.py", r"^PREWRITE_INSPECTION_REQUIRED"),
     ("prompts.py", r"^def note_skill_ladder"),
 )
-
-class ProtectionError(RuntimeError):
-    """Raised when a self-patch would modify protected brake logic."""
 
 
 def _protected_blocks(text: str, pattern: str) -> Tuple[str, ...]:
@@ -333,8 +329,6 @@ def snapshot() -> Dict[str, str]:
         except (OSError, ValueError, UnicodeDecodeError) as e:
             logger.warning(prompts.LOG_MESSAGES['selfpatch.not_snapshot_s_s'], path, e)
     return snap
-
-
 def changed_files(snap: Dict[str, str]) -> List[str]:
     """Names of framework files that differ from the snapshot (or are new)."""
     changed: List[str] = []
@@ -398,15 +392,15 @@ def _warn_no_lock(path: Path, why: str) -> None:
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, timeout: float = 10.0) -> Iterator[bool]:
+def file_lock(path: Path, timeout: float = SELF_PATCH_FILE_LOCK_TIMEOUT_S) -> Iterator[bool]:
     """Acquire a fail-closed cross-process lock for shared JINX state."""
     with process_lock(path, timeout) as held:
         if not held:
-            _warn_no_lock(path, "lock is busy or unavailable; the protected update was skipped")
+            _warn_no_lock(path, prompts.SELF_PATCH_LOCK_UNAVAILABLE)
         yield held
 
 
-def gate_lock(timeout: float = 30.0) -> "contextlib.AbstractContextManager[bool]":
+def gate_lock(timeout: float = SELF_PATCH_GATE_LOCK_TIMEOUT_S) -> "contextlib.AbstractContextManager[bool]":
     """The lock every baseline operation runs under (capture, verify-and-restore, clear).
 
     Two processes working on the baseline at once could leave it half written, and
@@ -511,9 +505,9 @@ def _run(cmd: List[str], cwd: Path, timeout: int) -> Tuple[bool, str]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return False, "timed out after %ss" % timeout
+        return False, prompts.SELF_PATCH_COMMAND_TIMEOUT % timeout
     except OSError as e:
-        return False, "could not launch: %s" % e
+        return False, prompts.SELF_PATCH_COMMAND_LAUNCH_FAILED % e
     output = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0, output
 

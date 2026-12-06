@@ -24,12 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
-from .config import (
-    CONTEXT_DEFAULT_BUDGET_CHARS as DEFAULT_BUDGET_CHARS,
-    CONTEXT_MIN_BUDGET_CHARS as MIN_BUDGET_CHARS,
-    CONTEXT_MAX_BUDGET_CHARS as MAX_BUDGET_CHARS,
-    CONTEXT_BUDGET_CHARS,
-)
+from .config import CONTEXT_BUDGET_CHARS, CONTEXT_MAX_BUDGET_CHARS
 
 logger = logging.getLogger("jinx.context")
 
@@ -468,7 +463,7 @@ def compact_request_messages(
     """
     source = [_copy_message(message) for message in messages if isinstance(message, dict)]
     initial_size = _window_size(source)
-    limit = budget_chars() if budget is None else max(512, min(MAX_BUDGET_CHARS, int(budget)))
+    limit = budget_chars() if budget is None else max(512, min(CONTEXT_MAX_BUDGET_CHARS, int(budget)))
     try:
         pinned_tail = max(0, min(len(source), int(protected_tail)))
     except (TypeError, ValueError, OverflowError):

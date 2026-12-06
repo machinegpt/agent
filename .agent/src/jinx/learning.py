@@ -35,10 +35,9 @@ things keep it flat:
    being injected, so the store self-prunes instead of growing.
 """
 
-import contextlib
 import logging
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ContextManager, Dict, List, Optional
 
 import yaml
 
@@ -48,7 +47,7 @@ from . import prompts
 from .state import atomic_write_yaml
 from .config import (
     LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
-    LESSONS_BUDGET_CHARS, LESSONS_REBUILD_INTERVAL_S, LESSONS_RELEVANT_LIMIT,
+    LESSONS_BUDGET_CHARS, DEFAULT_FILE_LOCK_TIMEOUT_S,
 )
 from . import selfpatch
 
@@ -275,7 +274,7 @@ def render_lessons(
     return {"text": "%s\n%s" % (LEARNED_RULES_HEADER, "\n".join(lines)), "applied": applied}
 
 
-def ledger_lock(timeout: float = 5.0) -> "contextlib.AbstractContextManager[bool]":
+def ledger_lock(timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S) -> ContextManager[bool]:
     """Lock for one load-modify-save cycle of the ledger.
 
     The ledger is shared by every JINX session in the project, and each of them rewrites the

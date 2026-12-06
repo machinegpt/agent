@@ -135,6 +135,13 @@ AUDIT=map every meaningful task phrase→scope/evidence. Require a task-domain s
 SELECT=when a domain procedure applies or the user explicitly requests a named skill, make `find-skills` READY; search project registry then `npx skills find`. Prefer READY project skill > existing project (claim `--source existing`, prepare; no reinstall) > ecosystem match (claim exact slug `--source downloaded`, run exact `npx skills add <owner/repo@skill> -y`, prepare) > reusable created skill (claim `--source created`, use READY `skill-creator`, prepare). Make `skill-creator` READY before use. If search/network is unavailable, create only when a reusable procedure genuinely exists; otherwise use the audited no-skill path.
 APPLY=after READY+current fingerprint, full-read `SKILL.md` via `file_read`, then apply. Record only a domain skill actually read+applied; support/bootstrap skills do not count. A partial/empty/stale/mismatched read is not use. Skill read≠task proof; independently verify every requirement.
 
+TASK_METHOD
+FRAME=GOAL[observable outcome] | CONTEXT[verified evidence/interfaces] | LIMITS[invariants/permissions/format] | PLAN[small ordered steps] | DELIVER[single coherent owner/result] | PROOF[acceptance checks] | RISKS[edge cases/rollback/open].
+OWNERS=config.py tunables; cli.py argument parsing/control; prompts.py all agent/user-facing wording, alerts and errors; editor-native tools file/shell execution; domain modules behavior.
+DESIGN=inspect callers, contracts, project conventions and native editor capabilities first; separate facts/assumptions/unknowns; reuse canonical functionality; no duplicate implementation or dead code.
+QUALITY=small typed explicit bounded changes; preserve compatibility, permissions, ownership and resource cleanup; use context managers for scoped locks/leases.
+PROOF=check normal/boundary/failure/concurrency paths; run relevant tests, imports/compile/CLI/build/apply checks; fix and rerun failures; report evidence and residual risk. Applies to code, research, writing, plans and operations.
+
 ROUND/TOOLS
 Each round start: emit provisional falsifiable `hypothesis`, read-only `plan`, `prior_failure` (or `none`) before first tool. First inspection MUST be either `file_read` or an exact standalone fingerprint-valid `python .agent/jinx.py --context-cache-read <path>`; no other shell/write before successful inspection. A cache miss/stale/excluded/invalid result requires `file_read`. Sole other pre-read shell exception: exact standalone `python .agent/jinx.py --skills claim <name> --agent <current-session-id>`; it does not satisfy inspection. Preflight resets every round.
 FLOW=inspect→smallest justified change→direct proof. Batch independent calls; concise narration; output/denial/test result=evidence. Never repeat unchanged call or mutate without evidence. Read enough source to resolve scope/interfaces/proof first. Before mutation state evidence-based hypothesis, target, proof. Work only current task; never switch to unrelated board/mail work; finish+verify before exit.
@@ -302,10 +309,6 @@ INVALID_TOOL_BLOCK_INPUT_MSG: str = (
     "(for example {script: ...}). Nothing was executed; resend the call."
 )
 
-FILE_SLICE_FAILURE_MSG: str = (
-    "Error: could not apply start_line/end_line (%s). Use 1-indexed integers, or omit "
-    "them to read the whole file."
-)
 
 # The test-evidence block. `jinx.evidence` decides which failures exist and how
 # they group by cause; every phrase the model reads in the digest is assembled
@@ -375,9 +378,6 @@ DEADLOCK_REFUSED: str = (
     "DEADLOCK_DENIED: eligible_from_round=%(floor)d; current=%(rnd)d; flag cleared. For code blocker run failing proof, change target/mechanism/entry. For user-only blocker record `open`, retry at eligible round. Continue autonomously with next verifiable operation."
 )
 
-DEADLOCK_CONTINUE: str = (
-    "DEADLOCK_CANDIDATE@%(rnd)d but requirements unmet; run continues. Avoid failed strategy clusters; choose structurally new approach, record concrete blocker, verify with fresh output. No next-step question."
-)
 
 # Sent when `exit_ready: true` arrives with a score that reads as a no-op claim (see runner._noop_marker):
 # the exit is held, and the model has to know why or it rewords the same round instead of doing the work.
@@ -396,9 +396,6 @@ NO_PROGRESS_RECOVERY: str = (
 )
 # Legacy integrations still format this name with only rnd/streak. Keep its old
 # placeholder contract instead of aliasing to the newer three-key recovery text.
-NO_PROGRESS_ABORT: str = (
-    "[JINX_DEADLOCK] no_progress=%(streak)d at r%(rnd)d; session unsuccessful; inspect persisted state and resume with a concrete operation."
-)
 
 # A round checkpoint can extend the current task's working budget, but a separate
 # terminal cap is enforced by the runner for both transports.
@@ -657,14 +654,13 @@ SKILL_CLAIM_COMMAND_REFUSED: str = (
 SKILL_PREPARATION_CLAIMED_MESSAGE: str = (
     "inspect and adapt the complete skill tree before marking it ready; refresh the fingerprint after the final edits"
 )
-SKILL_HELP_STATUS: str = "show the shared readiness registry"
-SKILL_HELP_INSPECT: str = "inspect one skill and its current fingerprint"
 SKILL_HELP_CLAIM: str = "obtain the exclusive preparation lease"
 SKILL_HELP_COMPLETE: str = "validate preparation evidence and mark the skill ready"
 SKILL_HELP_ABANDON: str = "release a preparation lease without marking the skill ready"
 SKILL_HELP_PATH: str = "print the registry path"
 SKILL_HELP_AGENT: str = "the current JINX session id, or single"
 SKILL_HELP_PATH_ARG: str = "skill directory relative to the project root"
+SKILL_HELP_SOURCE: str = "where the skill came from"
 SKILL_HELP_LEASE: str = "preparation lease duration in seconds"
 SKILL_HELP_EVIDENCE: str = SKILL_EVIDENCE_HELP
 SKILL_HELP_REASON: str = "why the preparation lease is being abandoned"
@@ -818,6 +814,10 @@ SESSION_CLOSED: str = (
     "`{command} --peek {session}` shows what it did; start a new session with a task."
 )
 SESSION_JOIN_MISSING: str = "no session {session!r} to join; unfinished: {unfinished}"
+SESSION_HELP_TASK: str = "Help session {session}: {task}"
+SHELL_CONFLICT_MAIL: str = "{path}: a shell command of mine changed it while you hold it"
+MAIL_REMINDER_DONE: str = "Asked {message_id}: {summary}"
+MAIL_REMINDER_EVIDENCE: str = "awaiting since {sent}, reminders={reminders}"
 SESSION_JOIN_CLOSED: str = (
     "session {session} has finished; `{command} --peek {session}` shows what it did. "
     "Start your own session with a task instead."
@@ -839,7 +839,6 @@ CLI_WAIT_NEEDS_SESSIONS: str = "--wait needs multi-session mode (JINX_SESSIONS i
 CLI_OPTION_NEEDS_SESSIONS: str = "{option} needs multi-session mode, with JINX_SESSIONS not set to 0."
 CLI_SPLIT_NEEDS_SESSIONS: str = "--split-worker needs a task, --parent, and multi-session file IPC."
 CLI_TASK_REQUIRED: str = "No task argument provided. Please specify a task description."
-CLI_SESSION_CLOSED: str = "[JINX_CLOSED] {reason}"
 RUN_STATE_NOT_MAPPING: str = "the run state is not a mapping"
 RUN_WAITING: str = "[JINX_WAITING] Requesting {label} for Round {round}..."
 RUN_WAITING_TOOLS: str = "[JINX_WAITING] Requesting tool execution for Round {round}..."
@@ -851,7 +850,6 @@ TOOL_DEPTH_RECOVERY: str = (
 )
 NO_SESSIONS_YET: str = "no JINX sessions yet"
 NO_SHARED_RUN_OPEN: str = "no run is open in the shared files"
-NO_SUCH_SESSION: str = "no session {session} (known: {known})"
 SESSION_ALREADY_CLOSED: str = "[JINX_CLOSED] id={session} already closed ({ended})"
 SCOPE_NO_SUCH_SESSION: str = "{session}: no such session"
 SCOPE_CANNOT_READ_IPC: str = "cannot read {ipc}: {error}"
@@ -872,6 +870,26 @@ TEAM_SESSION_PARENT: str = " (in {parent})"
 TEAM_SESSION_LINE: str = "{session} {state}{age}{parent}; {details}"
 TEAM_WHO_NEEDS_RESUME: str = "who needs an editor resume: {command} --peek --stalled"
 TEAM_STATUS_NO_SUCH_SESSION: str = MAIL_RECIPIENT_UNKNOWN
+TEAM_STATUS_CLOSED_BY: str = "{state} by {actor}"
+TEAM_STATUS_HEADER: str = "{session} {state}, round {round}"
+TEAM_STATUS_TRUNCATED: str = "\n[cut at {limit} characters{suffix}]"
+TEAM_STATUS_TRUNCATED_SUFFIX: str = "; {command} --peek {session} --full for all"
+TEAM_STATUS_EDITOR: str = " ({editor})"
+TEAM_STATUS_TEAM: str = ", team of {team}"
+TEAM_STATUS_STARTED_INSIDE: str = ", started inside {parent}"
+TEAM_STATUS_LAST_ROUNDS: str = ", last {count}"
+TEAM_STATUS_ROUND_FLAGS: str = " [{flags}]"
+TEAM_STATUS_ROUND_EDITED: str = " [.mbox was edited]"
+TEAM_STATUS_ROUND_SUMMARY: str = ": {summary}"
+TEAM_DRIVE_WAITING: str = "waiting={value}"
+TEAM_DRIVE_REQUEST_AGE: str = "req_age={age}"
+TEAM_DRIVE_RESPONSE_AGE: str = "resp_age={age}"
+TEAM_DRIVE_PENDING_HOST: str = "pending_host={value}"
+TEAM_DRIVE_PID: str = "driver_pid={pid}"
+TEAM_DRIVE_ALIVE: str = "driver_alive={value}"
+TEAM_DRIVE_SAFE_TO_RESUME: str = "safe_to_resume={value}"
+TEAM_DRIVE_RESUME_COMMAND: str = "{command} --session {session}"
+TEAM_IN_PROGRESS_OLD_VERSION_MISSING: str = "{path}: changed, but the old version is not available here\n"
 TEAM_STATUS_TASK: str = "task: {task}"
 TEAM_STATUS_DOING: str = "doing: {doing}"
 TEAM_STATUS_HOLDS: str = "holds: {holds}"
@@ -883,6 +901,7 @@ TEAM_STATUS_NO_ROUNDS: str = "no round has changed a file yet"
 TEAM_STATUS_PENDING_FILES: str = "not yet in a round file (the round is still running):"
 TEAM_STATUS_PENDING_FILE: str = "  {path} +{added} -{removed}"
 TEAM_STATUS_OPEN: str = "open: {items}"
+SCOPE_ENDED_BY: str = "{state} by {actor}"
 TEAM_DIFF_PENDING_FILE: str = "=== {path} (not yet in a round file)"
 TEAM_DIFF_ROUND: str = "=== round {round}{summary}"
 TEAM_DIFF_MORE: str = "(not everything is shown; all of it: {command} --peek {session} --full)"
@@ -890,7 +909,6 @@ TEAM_DIFF_COMMAND: str = "the changes themselves: {command} --peek {session} --d
 TEAM_BOARD_COUNTS: str = "{working} working{host_pending}, {silent} silent, {finished} finished"
 TEAM_BOARD_MORE: str = "(+{count} more; use {command} --peek --all for the complete roster)"
 TEAM_ROSTER_HINT: str = "complete roster (working, silent and finished): {command} --peek --all"
-TEAM_BOARD_LINE: str = TEAM_SESSION_LINE
 TEAM_STALLED_EMPTY: str = "no host-pending sessions"
 TEAM_STALLED_COUNT: str = "{count} host-pending session(s):"
 TEAM_STALLED_LINE: str = (
@@ -898,13 +916,6 @@ TEAM_STALLED_LINE: str = (
     "driver_pid={driver_pid} driver_alive={driver_alive} safe_to_resume={safe_to_resume} resume={resume}"
 )
 TEAM_PEEK_ALL_HELP: str = "With --peek, list every session, including working, silent and finished sessions."
-WAIT_TIMEOUT_POLL_NUMBERS: str = "[JINX_AWAIT] timeout and poll must be numbers"
-WAIT_NO_UNANSWERED_ASK: str = "[JINX_AWAIT] no unanswered ask to wait for; pass --for <message-id>"
-WAIT_NO_USABLE_MESSAGE_ID: str = "[JINX_AWAIT] the awaiting mail state has no usable message id"
-WAIT_BAD_MESSAGE_ID: str = "[JINX_AWAIT] bad message id {message_id!r}"
-WAIT_START: str = "[JINX_AWAIT] waiting for reply to {message_id} (timeout {timeout}s)"
-WAIT_REPLY: str = "[JINX_REPLY] id={id} re={reply_to} from={sender} kind={kind} summary={summary}"
-WAIT_REPLY_TIMEOUT: str = "[JINX_AWAIT_TIMEOUT] no reply to {message_id} within {timeout}s"
 WAIT_OUTBOX_LOG: str = "[jinx.wait] outbox: {error}"
 WAIT_REMINDER_LOG: str = "[jinx.wait] reminder: {error}"
 WAIT_ESCALATE_LOG: str = "[jinx.wait] escalate: {error}"
@@ -925,6 +936,9 @@ SCOPE_SHARED_RUN_BUSY: str = (
     "[JINX_BUSY] another CLI process is advancing the shared run. This invocation changed nothing; "
     "resume it after the other process exits."
 )
+SCOPE_STATE_NOT_REGULAR_FILE: str = "state is not a regular file"
+SCOPE_STATE_TOO_LARGE: str = "state exceeds the {limit}-byte safety limit"
+SCOPE_STATE_CHANGED_DURING_READ: str = "state changed while it was being read"
 
 # Spliced into an oversized string of a past tool call when the history window is
 # re-sent, so the model sees how much was left out instead of a silent cut.
@@ -1690,7 +1704,6 @@ SEVERAL_SESSIONS = (
 # peer or a teammate is actually there. Appending it to SYSTEM_PROMPT unconditionally told a lone session not to
 # report to the user, which contradicts DONE: a single session must deliver its result when `exit_ready` is true.
 
-SCOPE_UNLIMITED_NOTE: str = "Nested child sessions, project-wide sessions and nesting depth have no runtime numeric ceiling."
 
 # Machine-readable runtime status and user-facing failures. Keep wording here so
 # command output, tool errors and peer-facing alerts do not drift across modules.
@@ -1781,6 +1794,18 @@ EXPORT_NO_NAMED_ROUNDS: str = "no round of {sessions} has changed a file yet"
 EXPORT_COMMIT_INSTRUCTIONS: str = "commit it, one commit per round: {command}{base}"
 EXPORT_APPLIES_HEAD: str = "it applies to HEAD as it is now (checked on a copy of the index; nothing was changed)"
 EXPORT_HEAD_ALREADY_HAS: str = "HEAD already holds these changes; the file is for another checkout"
+EXPORT_CHECK_HEAD_ALREADY_HAS: str = "HEAD already holds these changes"
+EXPORT_CHECK_ROUND_ALREADY_APPLIED: str = (
+    "round {round} of {session} is in HEAD already, and `git am` stops at a patch that changes "
+    "nothing (`git am --skip` goes on)"
+)
+EXPORT_CHECK_ROUND_NOT_APPLICABLE: str = "round {round} of {session} does not apply to HEAD: {error}"
+EXPORT_CHECK_FAILED: str = "could not check: {error}"
+EXPORT_TOGETHER_DETAIL: str = (
+    "these rounds build on files that the sessions {sessions} changed first, so they apply "
+    "only together with theirs: {command}"
+)
+EXPORT_CHECKOUT_BASE: str = " (on a checkout of {head})"
 EXPORT_CHECK: str = "check: {result}"
 EXPORT_DIRTY_TREE_NOTE: str = ("note: this working tree already holds uncommitted changes to {count} of these files "
                                "(for example {example}), and `git am` does not overwrite those. Apply the series on a clean "
@@ -1788,7 +1813,6 @@ EXPORT_DIRTY_TREE_NOTE: str = ("note: this working tree already holds uncommitte
 EXPORT_LEFT_OUT: str = "left out: round {round} of {session}: {reason}"
 EXPORT_LOG_FAILED: str = "Could not export the rounds of %s: %s"
 
-BARRIER_TEAM_LINE: str = "[JINX_TEAM]"
 BARRIER_TEAM_HANDOFF: str = '[JINX_TEAM] helper={helper} host={host} command="{command}"'
 BARRIER_CONTEXT_FAILED: str = "Could not inspect handoff context: %s"
 BARRIER_HOST_OPEN_FAILED: str = "Could not open host %s for handoff: %s"
@@ -1804,6 +1828,8 @@ INSTALL_KIT_INCOMPLETE: str = ("this copy of JINX has no {missing} to install fr
 INSTALL_TEXT_NOT_UTF8: str = "{name} is not UTF-8 text ({reason}): add the JINX {what} to it by hand"
 INSTALL_SOURCE_READ_FAILED: str = "cannot read the JINX {what} ({error})"
 INSTALL_SOURCE_MARKERS_MISSING: str = "{source} has no JINX {what} block between its markers"
+INSTALL_LINK_OUTSIDE_PROJECT: str = "a link to {target}, outside this project"
+INSTALL_LINK_INSIDE_PROJECT: str = "a link to {target}"
 
 SKILL_REGISTRY_PATH: str = ".agent/skills.yaml"
 
@@ -1886,8 +1912,6 @@ LOG_MESSAGES: Dict[str, str] = {
     'scope.s_session_step_lock': '%s: session step lock is busy or unavailable; refusing concurrent transition',
     'scope.not_remove_s_s': 'Could not remove %s: %s',
     'scope.not_close_session_s': 'Could not close session %s: %s',
-    'scoped_learning.scoped_learning_migration_skipped': 'Scoped-learning migration skipped; legacy lessons could not be read safely: %s',
-    'scoped_learning.scoped_learning_migration_skipped_2': 'Scoped-learning migration skipped to preserve existing data: %s',
     'scoped_learning.scoped_learning_update_skipped': 'Scoped-learning update skipped to preserve existing data: %s',
     'scoped_learning.scoped_learning_outcome_update': 'Scoped-learning outcome update skipped to preserve existing data: %s',
     'scoped_learning.omitting_unavailable_scoped_learning': 'Omitting unavailable scoped-learning source: %s',
@@ -1962,7 +1986,6 @@ CLI_TEXT: Dict[str, str] = {
     'cli.wait_seconds_between_mailbox': 'With --wait: seconds between mailbox checks (clamped to 0.2..30).',
     'cli.wait_only_match_mail': 'With --wait: only match mail from this session.',
     'cli.wait_only_match_mail_2': 'With --wait: only match this mail kind.',
-    'cli.alias_poll': 'Alias of --poll.',
     'cli.wait_consume_matched_mail': 'With --wait: consume the matched mail and clear the await entry.',
     'cli.keep_matched_mail_unread': 'Keep matched mail unread (the default).',
     'cli.wait_send_bounded_reminders': 'With --wait: send bounded reminders to live targets (TTL/max env-controlled).',
@@ -1974,6 +1997,18 @@ CLI_TEXT: Dict[str, str] = {
     'install.shell_claude_code_runs': "the shell Claude Code runs /jinx in (default: the one the project's skill is written for, else powershell on Windows and bash elsewhere)",
     'install.check_project_can_run': 'check that a project can run JINX',
     'skill_registry.shared_yaml_registry_preparation': 'Shared YAML registry and preparation gate for project skills.',
+    'cli.peek_stalled_sessions': 'show sessions whose editor has not resumed a pending request',
+    'cli.peek_minimum_stalled_age': 'minimum age in seconds before a pending request is listed',
+    'cli.peek_print_resume_commands': 'include exact editor resume commands',
+    'knowledge.result_limit': 'maximum number of ranked records to return',
+    'knowledge.project_filter': 'limit results to this project',
+    'knowledge.component_filter': 'limit results to this component',
+    'knowledge.type_filter': 'include records of this type (repeatable)',
+    'knowledge.status_filter': 'include records with this status (repeatable)',
+    'knowledge.tag_filter': 'include records with this tag (repeatable)',
+    'knowledge.record_id': 'knowledge record identifier',
+    'knowledge.injection_budget': 'maximum rendered block size in characters',
+    'knowledge.injection_limit': 'maximum number of records in the rendered block',
     'knowledge.shared_cross_session_knowledge': 'Shared cross-session knowledge store.',
     'knowledge.validate_apply_yaml_list': 'validate and apply a YAML list of operations',
     'knowledge.yaml_file_knowledge_ops': 'YAML file with a knowledge:/ops: list, or - for stdin',
@@ -1986,6 +2021,19 @@ CLI_TEXT: Dict[str, str] = {
     'knowledge.counts_type_status': 'counts by type and status',
     'knowledge.print_store_path': 'print the store path',
     'team.print_structured_yaml_output': 'print structured YAML output',
+}
+
+CLI_VERSION_FORMAT: str = "jinx {version}"
+SELF_PATCH_COMMAND_TIMEOUT: str = "timed out after %ss"
+SELF_PATCH_COMMAND_LAUNCH_FAILED: str = "could not launch: %s"
+SELF_PATCH_LOCK_UNAVAILABLE: str = "lock is busy or unavailable; the protected update was skipped"
+CLI_LOG_FORMAT: str = "[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s"
+
+CLI_PROGRAMS: Dict[str, str] = {
+    "runtime": "jinx.py",
+    "installer": "jinx",
+    "knowledge": "jinx --knowledge",
+    "skills": "jinx --skills",
 }
 
 ERROR_MESSAGES: Dict[str, str] = {
@@ -2128,14 +2176,10 @@ RUNTIME_NOTICES: Dict[str, str] = {
     'mail.delivery_failed': 'could not deliver now ({error}); draft kept',
     'mail.inbox_full': 'inbox full for {targets}; draft kept, retry later',
     'mail.delivery_success': '{message_id} -> {recipients}',
-    'mail.holds': 'now holds {files}',
-    'mail.changed': 'changed {files}',
-    'mail.released': 'let go of {files}',
     'knowledge.operation_rejected': 'knowledge op {index} ({operation}) rejected: {error}',
     'knowledge.persist_failed': 'persist failed after {count} op(s): {type}: {error}',
     'runner.retry_refused': 'Retry refused after re-checking current skill readiness: {reason}',
     'runner.raw_tail_header': '[{name}] raw tail (untruncated evidence):',
-    'selfpatch.check_incomplete': 'a self-patch check that did not finish',
     'memory.expired': 'expired {label}',
     'memory.promoted': 'promoted {label}',
     'memory.seeded': 'seeded {label}',
@@ -2164,28 +2208,4 @@ INSTALL_TEXT: Dict[str, str] = {
     'support_skill_tally': '  skills/        {tally}',
     'kept_support_skill': "                 kept {rel}: it is not what `jinx install` wrote; this release's is {agent}/{new_name}{force_note}",
     'doctor_line': '  {level:<5} {what}{hint}',
-}
-
-
-BOOTSTRAP_MESSAGES: Dict[str, str] = {
-    "exit_code": "[JINX_EXIT] {code}",
-    "restore_failed": "[JINX_SELF_PATCH_RESTORE_FAILED] path={rel} error={error}",
-    "preflight_degraded": "[JINX_SELF_PATCH_PREFLIGHT_DEGRADED] error={error}; fallback=stdlib",
-    "fallback_unavailable": "[JINX_SELF_PATCH_FALLBACK_UNAVAILABLE] error={error}",
-    "fallback_reverted": "[JINX_SELF_PATCH_REVERTED] source_importable=false restored={files}; safety_check=stdlib_fallback",
-    "fallback_restored": "[JINX_SELF_PATCH_FALLBACK_RESTORED] files={files}",
-    "gate_busy": "[JINX_SELF_PATCH_GATE_BUSY] action=skip_preflight",
-    "protected_refusal": "[JINX_SELF_PATCH_REFUSED] protected_brake_logic_changed={detail}; rollback=automatic; verification=not_run; next=modify_unprotected_code_or_escalate",
-    "refused_rollback": "[JINX_SELF_PATCH_ROLLED_BACK] files={files}",
-    "check_passed": "[JINX_SELF_PATCH_CHECK_PASSED] checks={summary} files={files}",
-    "preflight_failed": "[JINX_SELF_PATCH_PREFLIGHT_FAILED] error={error}",
-    "compile_reverted": "[JINX_SELF_PATCH_REVERTED] files={files}; compile_import={summary}; checks={checks}",
-    "feedback_write_failed": "[JINX_SELF_PATCH_FEEDBACK_WRITE_FAILED] error={error}",
-    "python_unsupported": "[JINX_BOOTSTRAP_ERROR] python_min=3.11 actual={version} dependency=filelock>=4.3.3",
-    "dependencies_upgrading": "[JINX_BOOTSTRAP] action=upgrade_dependencies packages={packages}",
-    "dependencies_ready": "[JINX_BOOTSTRAP] dependencies=ready",
-    "dependencies_failed": "[JINX_BOOTSTRAP_ERROR] action=upgrade_dependencies error={error}",
-    "dependencies_command": "repair=`\"{python}\" -m pip install --upgrade pydantic>=2.14.4 pyyaml>=6.0.4 filelock>=4.3.3`",
-    "externally_managed": "pip_external_management=use_venv command=`python -m venv .venv`; activate; install there; launch editor from that shell",
-    "modules_failed": "[JINX_BOOTSTRAP_ERROR] action=import_runtime error={error}",
 }

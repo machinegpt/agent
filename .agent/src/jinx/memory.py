@@ -24,6 +24,7 @@ from .timeutil import utc_timestamp_iso
 from .config import (
     SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
     CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,
+    LESSONS_REBUILD_INTERVAL_S,
 )
 try:
     from . import scoped_learning as _scoped
@@ -200,7 +201,7 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
     """Rebuild/compact ledger, but skip heavy work when unchanged and within interval."""
     stamp = time.time() if now is None else now
     mtime, amtime = _ledger_mtimes()
-    interval = max(0, int(getattr(learning, 'LESSONS_REBUILD_INTERVAL_S', 30)))
+    interval = LESSONS_REBUILD_INTERVAL_S
     cache = _REBUILD_CACHE
     if not force and cache.get("mtime") == mtime and cache.get("archive_mtime") == amtime and (stamp - float(cache.get("ts") or 0)) < interval:
         return list(cache.get("active") or []), list(cache.get("delta") or [])

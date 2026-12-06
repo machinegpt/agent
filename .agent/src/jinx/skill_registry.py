@@ -18,7 +18,6 @@ content or injecting those contents into every agent prompt.
 
 from __future__ import annotations
 
-import argparse
 import ast
 import hashlib
 import logging
@@ -26,7 +25,6 @@ import os
 import re
 import shlex
 import stat
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -46,8 +44,9 @@ from .yamlutil import load_yaml_document
 
 logger = logging.getLogger("jinx.skill_registry")
 
+SKILL_SOURCES: Tuple[str, ...] = ("existing", "user", "downloaded", "created", "bundled", "unknown")
+
 REGISTRY_PATH = AGENT_DIR / "skills.yaml"
-REGISTRY_LOCK = REGISTRY_PATH.with_suffix(".lock")
 SCHEMA_VERSION = 1
 BOOTSTRAP_SKILL = "skill-preparer"
 # Pinned fingerprint for the trusted bootstrap skill shipped with this runtime. A
@@ -1065,21 +1064,9 @@ def _skill_claim_command_status(
     if not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)", executable):
         return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
 
-    class _ClaimParser(argparse.ArgumentParser):
-        def error(self, message):
-            raise ValueError(message)
-
-    parser = _ClaimParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("name")
-    parser.add_argument("--agent", required=True)
-    parser.add_argument(
-        "--source", default="existing",
-        choices=("existing", "user", "downloaded", "created", "bundled", "unknown"),
-    )
-    parser.add_argument("--path", default=None)
-    parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
     try:
-        args = parser.parse_args(argv[4:])
+        from .cli import parse_skill_claim_args
+        args = parse_skill_claim_args(argv[4:])
         _norm_name(args.name)
     except (SystemExit, ValueError, SkillRegistryError):
         return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
@@ -1282,34 +1269,8 @@ def _print_yaml(value: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="jinx --skills", description=prompts.CLI_TEXT['skill_registry.shared_yaml_registry_preparation'])
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
-    status_parser.add_argument("name", nargs="?", help=prompts.SKILL_STATUS_NAME_HELP)
-    inspect_parser = sub.add_parser("inspect", help=prompts.SKILL_INSPECT_HELP)
-    inspect_parser.add_argument("name")
-
-    claim_parser = sub.add_parser("claim", help=prompts.SKILL_HELP_CLAIM)
-    claim_parser.add_argument("name")
-    claim_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    claim_parser.add_argument("--source", default="existing", choices=("existing", "user", "downloaded", "created", "bundled", "unknown"))
-    claim_parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
-    claim_parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
-
-    complete_parser = sub.add_parser("complete", help=prompts.SKILL_HELP_COMPLETE)
-    complete_parser.add_argument("name")
-    complete_parser.add_argument("--agent", required=True)
-    complete_parser.add_argument("--evidence", required=True, help=prompts.SKILL_EVIDENCE_HELP)
-
-    abandon_parser = sub.add_parser("abandon", help=prompts.SKILL_HELP_ABANDON)
-    abandon_parser.add_argument("name")
-    abandon_parser.add_argument("--agent", required=True)
-    abandon_parser.add_argument("--reason", required=True)
-
-    path_parser = sub.add_parser("path", help=prompts.SKILL_HELP_PATH)
-
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    from .cli import parse_skill_registry_args
+    args = parse_skill_registry_args(argv)
     try:
         if args.command in ("status", "inspect"):
             result = status(name=args.name if args.command == "status" else args.name)
@@ -1323,8 +1284,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(prompts.SKILL_REGISTRY_PATH)
             return 0
         else:
-            parser.error(prompts.ERROR_MESSAGES['skill.unknown_command'])
-            return 2
+            raise SkillRegistryError(prompts.ERROR_MESSAGES['skill.unknown_command'])
         _print_yaml(result)
         return 0 if result.get("status") not in ("busy", "rejected") else 2
     except (SkillRegistryError, OSError, ValueError) as exc:
@@ -1333,7 +1293,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 __all__ = [
-    "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SkillRegistryError",
+    "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SKILL_SOURCES", "SkillRegistryError",
     "TRUSTED_BOOTSTRAP_FINGERPRINT",
     "abandon", "claim", "complete", "discover_skills", "guard_file_read",
     "guard_file_write", "guard_shell_command", "is_skill_claim_command", "main", "status",

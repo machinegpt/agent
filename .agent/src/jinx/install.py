@@ -28,7 +28,6 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 """
 from __future__ import annotations
 
-import argparse
 import fnmatch
 import hashlib
 import json
@@ -43,6 +42,7 @@ import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .config import INSTALL_COMMAND_TIMEOUT_S
 from .fileops import replace_file
 from .yamlutil import load_yaml_document
 
@@ -503,8 +503,9 @@ def _write_target(root: Path, name: str) -> Tuple[Optional[Path], str]:
     if real == path:
         return path, ""
     if real != root and root not in real.parents:
-        return None, f"a link to {real}, outside this project"
-    return real, f"a link to {real.relative_to(root).as_posix()}"
+        return None, prompts.INSTALL_LINK_OUTSIDE_PROJECT.format(target=real)
+    return real, prompts.INSTALL_LINK_INSIDE_PROJECT.format(
+        target=real.relative_to(root).as_posix())
 
 
 def _block(source: Path, pattern: "re.Pattern[str]", what: str) -> str:
@@ -680,7 +681,7 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
 Check = Tuple[str, str, str]            # (ok | warn | FAIL, what, hint)
 
 
-def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str, str]:
+def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S) -> Tuple[int, str, str]:
     """Runs a command in ``cwd``: (its exit code, what it printed, what it printed as an error). 127 where it does not start."""
     try:
         r = subprocess.run(list(cmd), cwd=str(cwd), capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -689,7 +690,7 @@ def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, s
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
-def _run(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str]:
+def _run(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S) -> Tuple[int, str]:
     """Runs a command in ``cwd``: (its exit code, what it said: the error text if there is one, else the output)."""
     code, stdout, stderr = _run_full(cmd, cwd, timeout)
     return code, (stderr or stdout)
@@ -903,20 +904,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args_in and args_in[0].lower() in ("install", "init", "doctor"):       # `jinx Install` is `jinx install`; `init` is its old name
         args_in[0] = {"init": "install"}.get(args_in[0].lower(), args_in[0].lower())
     kit_version = read_version(PKG / "__init__.py") or "unknown"
-    ap = argparse.ArgumentParser(
-        prog="jinx", description=prompts.CLI_TEXT['install.install_jinx_into_project'],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=prompts.CLI_TEXT['install.two_commands_install_it'])
-    ap.add_argument("--version", action="version", version=f"jinx {kit_version}")
-    sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("install", help=prompts.CLI_TEXT['install.put_jinx_into_project'])
-    p.add_argument("dir", nargs="?", default=".")
-    p.add_argument("--force", action="store_true", help=prompts.CLI_TEXT['install.replace_runtime_files_even'])
-    p.add_argument("--claude-shell", choices=("bash", "powershell"), default=None,
-                   help=prompts.CLI_TEXT['install.shell_claude_code_runs'])
-    p = sub.add_parser("doctor", help=prompts.CLI_TEXT['install.check_project_can_run'])
-    p.add_argument("dir", nargs="?", default=".")
-    args = ap.parse_args(args_in)
+    from .cli import parse_install_args
+    args = parse_install_args(args_in, kit_version)
+    if args is None:
+        return 2
     if args.cmd == "install":
         return install(Path(args.dir), force=args.force, shell=args.claude_shell)
     if args.cmd == "doctor":
@@ -926,7 +917,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except InstallError:
             kit = None
         return 0 if report(check(root, kit)) else 1
-    ap.print_help()
     return 2
 
 

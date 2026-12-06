@@ -29,7 +29,6 @@ every field; a malformed operation is rejected without losing the store.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import hashlib
 import logging
@@ -42,7 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -59,6 +58,8 @@ from .config import (
     KNOWLEDGE_INJECT_LIMIT as INJECT_LIMIT, KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
     KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT, KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
     KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
+    KNOWLEDGE_TOKEN_MATCH_LIMIT, KNOWLEDGE_SLUG_MAX_CHARS, KNOWLEDGE_CHAR_NGRAM_SIZE,
+    DEFAULT_FILE_LOCK_TIMEOUT_S,
     KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
     KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
     KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
@@ -77,14 +78,6 @@ VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
 )
 DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
-CANONICAL_TYPES: Tuple[str, ...] = (
-    "technical_fact", "decision", "hypothesis", "pattern", "research",
-    "project_map", "incident", "preference", "agent_experience", "note",
-)
-CANONICAL_PREDICATES: Tuple[str, ...] = (
-    "confirms", "contradicts", "derived_from", "depends_on", "used_in",
-    "supersedes", "refines", "related_to",
-)
 SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
 STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
 # Search deliberately has no language-specific stopword list. Every query token
@@ -105,7 +98,7 @@ def _norm(value: Any) -> str:
     return " ".join(stripped.split())
 
 
-def _slug(value: Any, limit: int = 40) -> str:
+def _slug(value: Any, limit: int = KNOWLEDGE_SLUG_MAX_CHARS) -> str:
     text = _norm(value).replace(" ", "_")
     text = re.sub(r"[^0-9a-zа-яё_]+", "_", text, flags=re.IGNORECASE).strip("_")
     return text[:limit] or ""
@@ -637,7 +630,7 @@ def _field_text(record: KnowledgeRecord) -> Dict[str, str]:
     }
 
 
-def _char_ngrams(token: str, size: int = 3) -> set:
+def _char_ngrams(token: str, size: int = KNOWLEDGE_CHAR_NGRAM_SIZE) -> set:
     if len(token) < size:
         return {token} if token else set()
     return {token[i:i + size] for i in range(len(token) - size + 1)}
@@ -737,7 +730,11 @@ def _token_similarity(left: str, right: str) -> float:
     return 0.0
 
 
-def _best_token_matches(query_token: str, index: _SearchIndex, limit: int = 8) -> List[Tuple[str, float]]:
+def _best_token_matches(
+    query_token: str,
+    index: _SearchIndex,
+    limit: int = KNOWLEDGE_TOKEN_MATCH_LIMIT,
+) -> List[Tuple[str, float]]:
     """Return exact and nearby word forms, with exact matches ranked first."""
     if len(query_token) < 4 or not index.vocabulary:
         return [(query_token, 1.0)] if query_token in index.vocabulary else []
@@ -920,18 +917,6 @@ def _passes_filters(
     return True
 
 
-def _neighbors(record: KnowledgeRecord, records: Dict[str, KnowledgeRecord]) -> Iterable[Tuple[str, str, KnowledgeRecord]]:
-    """Yield ``(predicate, direction, other)`` for outgoing and incoming edges."""
-    for edge in record.relations:
-        other = records.get(edge.target)
-        if other is not None:
-            yield edge.predicate, "out", other
-    for other in records.values():
-        if other.id == record.id:
-            continue
-        for edge in other.relations:
-            if edge.target == record.id:
-                yield edge.predicate, "in", other
 
 
 def search(
@@ -1261,7 +1246,7 @@ class KnowledgeStore:
         self.actor = actor or self.session or os.environ.get("JINX_AGENT", "") or "jinx"
 
     @contextlib.contextmanager
-    def locked(self, timeout: float = 5.0):
+    def locked(self, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S):
         """One load-modify-save cycle under an OS file lock shared by sessions."""
         lock_path = self.path.with_name(self.path.name + ".lock")
         with selfpatch.file_lock(lock_path, timeout) as held:
@@ -1688,10 +1673,6 @@ def apply_ops(ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str,
     return default_store().apply_ops(ops, diagnostics=diagnostics)
 
 
-def search_records(query: str = "", **kwargs: Any) -> List[Hit]:
-    return search(default_store(), query, **kwargs)
-
-
 def render_for_run(task: str, **kwargs: Any) -> Dict[str, Any]:
     return render_for_task(default_store(), task, **kwargs)
 
@@ -1735,35 +1716,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
 
-    parser = argparse.ArgumentParser(prog="jinx --knowledge", description=prompts.CLI_TEXT['knowledge.shared_cross_session_knowledge'])
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    apply_parser = sub.add_parser("apply", help=prompts.CLI_TEXT['knowledge.validate_apply_yaml_list'])
-    apply_parser.add_argument("--file", default="-", help=prompts.CLI_TEXT['knowledge.yaml_file_knowledge_ops'])
-    apply_parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['knowledge.print_full_result_as'])
-
-    search_parser = sub.add_parser("search", help=prompts.CLI_TEXT['knowledge.rank_knowledge_records'])
-    search_parser.add_argument("query", nargs="*", help=prompts.CLI_TEXT['knowledge.task_or_question_search'])
-    search_parser.add_argument("--limit", type=int, default=SEARCH_LIMIT)
-    search_parser.add_argument("--project", default="")
-    search_parser.add_argument("--component", default="")
-    search_parser.add_argument("--type", dest="types", action="append", default=[])
-    search_parser.add_argument("--status", dest="statuses", action="append", default=[])
-    search_parser.add_argument("--tag", dest="tags", action="append", default=[])
-    search_parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['knowledge.print_structured_yaml_results'])
-
-    get_parser = sub.add_parser("get", help=prompts.CLI_TEXT['knowledge.print_one_record_as'])
-    get_parser.add_argument("id")
-
-    render_parser = sub.add_parser("render", help=prompts.CLI_TEXT['knowledge.show_block_would_be'])
-    render_parser.add_argument("query", nargs="*")
-    render_parser.add_argument("--budget", type=int, default=BUDGET_CHARS)
-    render_parser.add_argument("--limit", type=int, default=INJECT_LIMIT)
-
-    sub.add_parser("stats", help=prompts.CLI_TEXT['knowledge.counts_type_status'])
-    sub.add_parser("path", help=prompts.CLI_TEXT['knowledge.print_store_path'])
-
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    from .cli import parse_knowledge_args
+    args = parse_knowledge_args(argv)
     store = default_store()
 
     try:

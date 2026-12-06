@@ -39,12 +39,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import mail, prompts, split
 from .pathutil import relative_posix
 from .config import (
-    SWARM_CONTEXT_CHARS, TEAM_MAX_OUT_CHARS as MAX_OUT,
+    SWARM_CONTEXT_CHARS, TEAM_STALLED_MIN_AGE_S, TEAM_MAX_OUT_CHARS as MAX_OUT,
     TEAM_MAX_FULL_CHARS as MAX_FULL, TEAM_DIFF_LINES as DIFF_LINES,
     TEAM_FILE_DIFF_LINES as FILE_DIFF_LINES, TEAM_DIFF_ROUNDS as DIFF_ROUNDS,
     TEAM_ROUNDS_SHOWN as ROUNDS_SHOWN, TEAM_LIST_SHOWN as LIST_SHOWN,
     TEAM_SYNCHRONIZE_BYTES as SYNCHRONIZE, TEAM_MAX_FILE_BYTES as MAX_FILE_BYTES,
-    TEAM_MAX_PATCH_BYTES as MAX_PATCH_BYTES,
+    TEAM_MAX_PATCH_BYTES as MAX_PATCH_BYTES, TEAM_METADATA_MAX_BYTES,
+    TEAM_SWARM_MEMBER_LIMIT, TEAM_SWARM_TASK_LIMIT, TEAM_SWARM_QUEUE_LIMIT,
 )
 
 DRIVABLE_REQUEST_TYPES = {"llm_generate", "tool_calls", "team"}
@@ -67,7 +68,7 @@ def session_dir(office: mail.Office, sid: str) -> Optional[Path]:
     return hits[-1] if hits else None
 
 
-def _load(path: Path, limit: int = 1_000_000) -> Dict[str, Any]:
+def _load(path: Path, limit: int = TEAM_METADATA_MAX_BYTES) -> Dict[str, Any]:
     """The mapping in a YAML file of a session; {} where the file cannot be read, is not valid or holds something else."""
     try:
         data = mail.load_yaml(path.read_text("utf-8", errors="replace"), limit=limit)
@@ -209,7 +210,7 @@ def in_progress(root: Path, d: Path) -> List[Tuple[str, str]]:
             except (mail.MailError, OSError, IndexError):
                 before = None
             if before is None:
-                out.append((rel, f"{rel}: changed, but the old version is not available here\n"))
+                out.append((rel, prompts.TEAM_IN_PROGRESS_OLD_VERSION_MISSING.format(path=rel)))
                 continue
         full = root / rel
         try:
@@ -336,7 +337,8 @@ def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, 
             "driver_pid": driver_pid,
             "driver_alive": driver_alive,
             "safe_to_resume": driver_alive is not True,
-            "resume": f"{office.cmd} --session {card.get('id') or d.name}",
+            "resume": prompts.TEAM_DRIVE_RESUME_COMMAND.format(
+                command=office.cmd, session=card.get("id") or d.name),
         })
     return drive
 
@@ -357,14 +359,15 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     word = state_word(card, now)
     by = str(card.get("closed_by") or "")
     if card.get("state") == "done" and by not in ("", "self"):
-        word += " by " + by.replace(":", " ")              # cancelled by user, orphaned by parent s1 (scope.py)
-    head = f"{sid} {word}, round {int(card.get('round') or 0)}"
+        word = prompts.TEAM_STATUS_CLOSED_BY.format(state=word, actor=by.replace(":", " "))              # cancelled by user, orphaned by parent s1 (scope.py)
+    head = prompts.TEAM_STATUS_HEADER.format(
+        session=sid, state=word, round=int(card.get("round") or 0))
     if card.get("editor"):
-        head += f" ({mail._short(card['editor'], 16)})"
+        head += prompts.TEAM_STATUS_EDITOR.format(editor=mail._short(card["editor"], 16))
     if card.get("room") and card["room"] != sid:
-        head += f", team of {card['room']}"
+        head += prompts.TEAM_STATUS_TEAM.format(team=card["room"])
     if card.get("parent"):
-        head += f", started inside {card['parent']}"
+        head += prompts.TEAM_STATUS_STARTED_INSIDE.format(parent=card["parent"])
     lines = [head, prompts.TEAM_STATUS_TASK.format(task=mail._short(st.get("task") or card.get("task"), 200))]
     if card.get("doing"):
         lines.append(prompts.TEAM_STATUS_DOING.format(doing=mail._short(card["doing"], 120)))
@@ -373,30 +376,33 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         lines.append(prompts.TEAM_STATUS_HOLDS.format(holds=mail._names(holds, 6)))
     drive = _host_drive(office, d, card, now, root)
     if drive.get("waiting_for") or drive.get("req_age_s") is not None:
-        bits = [f"waiting={drive.get('waiting_for') or '-'}"]
+        bits = [prompts.TEAM_DRIVE_WAITING.format(value=drive.get("waiting_for") or "-")]
         if drive.get("req_age_s") is not None:
-            bits.append(f"req_age={_ago(float(drive['req_age_s']))}")
+            bits.append(prompts.TEAM_DRIVE_REQUEST_AGE.format(age=_ago(float(drive["req_age_s"]))))
         if drive.get("resp_age_s") is not None:
-            bits.append(f"resp_age={_ago(float(drive['resp_age_s']))}")
-        bits.append(f"pending_host={'yes' if drive.get('pending_host') else 'no'}")
+            bits.append(prompts.TEAM_DRIVE_RESPONSE_AGE.format(age=_ago(float(drive["resp_age_s"]))))
+        bits.append(prompts.TEAM_DRIVE_PENDING_HOST.format(
+            value="yes" if drive.get("pending_host") else "no"))
         if drive.get("pending_host"):
             alive = drive.get("driver_alive")
             alive_word = "unknown" if alive is None else str(alive).lower()
-            bits.append(f"driver_pid={drive.get('driver_pid', 0)}")
-            bits.append(f"driver_alive={alive_word}")
-            bits.append(f"safe_to_resume={str(drive.get('safe_to_resume')).lower()}")
+            bits.append(prompts.TEAM_DRIVE_PID.format(pid=drive.get("driver_pid", 0)))
+            bits.append(prompts.TEAM_DRIVE_ALIVE.format(value=alive_word))
+            bits.append(prompts.TEAM_DRIVE_SAFE_TO_RESUME.format(
+                value=str(drive.get("safe_to_resume")).lower()))
         lines.append(prompts.TEAM_STATUS_HOST_DRIVE.format(details=", ".join(bits)))
         if drive.get("pending_host"):
             lines.append(prompts.TEAM_STATUS_RESUME.format(command=drive["resume"]))
     rounds = rounds_of(d)
     if rounds:
         shown = rounds if full else rounds[-ROUNDS_SHOWN:]
-        shown_label = f", last {len(shown)}" if len(shown) < len(rounds) else ""
+        shown_label = prompts.TEAM_STATUS_LAST_ROUNDS.format(count=len(shown)) if len(shown) < len(rounds) else ""
         lines.append(prompts.TEAM_STATUS_CHANGED.format(total=len(rounds), shown=shown_label))
         for r in shown:
-            flags = f" [{', '.join(r.flags)}]" if r.flags else ""
-            flags += " [.mbox was edited]" if not r.intact else ""
-            summary = f": {mail._short(r.summary, 70)}" if r.summary else ""
+            flags = prompts.TEAM_STATUS_ROUND_FLAGS.format(flags=", ".join(r.flags)) if r.flags else ""
+            flags += prompts.TEAM_STATUS_ROUND_EDITED if not r.intact else ""
+            summary = prompts.TEAM_STATUS_ROUND_SUMMARY.format(
+                summary=mail._short(r.summary, 70)) if r.summary else ""
             lines.append(prompts.TEAM_STATUS_ROUND.format(
                 round=r.n, added=r.plus, removed=r.minus, files=mail._names(r.files, 4),
                 summary=summary, flags=flags,
@@ -425,7 +431,8 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         for r in reversed(shown):
             if not ok:
                 break
-            out.append(prompts.TEAM_DIFF_ROUND.format(round=r.n, summary=(f": {mail._short(r.summary, 70)}" if r.summary else "")))
+            out.append(prompts.TEAM_DIFF_ROUND.format(round=r.n, summary=(prompts.TEAM_STATUS_ROUND_SUMMARY.format(
+                    summary=mail._short(r.summary, 70)) if r.summary else "")))
             for rel, chunk in _chunks(r.diff):
                 if not ok:
                     break
@@ -438,7 +445,12 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     text = "\n".join(lines)
     limit = MAX_FULL if full else MAX_OUT
     if len(text) > limit:
-        text = text[:limit].rstrip() + f"\n[cut at {limit} characters" + ("" if full else f"; {cmd} --peek {sid} --full for all") + "]"
+        suffix = "" if full else prompts.TEAM_STATUS_TRUNCATED_SUFFIX.format(
+            command=cmd, session=sid,
+        )
+        text = text[:limit].rstrip() + prompts.TEAM_STATUS_TRUNCATED.format(
+            limit=limit, suffix=suffix,
+        )
     return text
 
 
@@ -617,8 +629,8 @@ def _bound_swarm_context(
 
 
 # --------------------------------------------------------------------------- the briefing of a helper
-def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = 16,
-                  task_limit: int = 16, queue_limit: int = 8) -> Optional[Dict[str, Any]]:
+def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = TEAM_SWARM_MEMBER_LIMIT,
+                  task_limit: int = TEAM_SWARM_TASK_LIMIT, queue_limit: int = TEAM_SWARM_QUEUE_LIMIT) -> Optional[Dict[str, Any]]:
     """Build a compact, live view of the shared room and its split queues.
 
     Every session keeps its own transcript and run state; this snapshot supplies the common
@@ -879,7 +891,12 @@ def _pid_alive(pid: int) -> Optional[bool]:
     return True
 
 
-def stalled_rows(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> List[Dict[str, Any]]:
+def stalled_rows(
+    office: mail.Office,
+    *,
+    now: Optional[float] = None,
+    min_age_s: float = TEAM_STALLED_MIN_AGE_S,
+) -> List[Dict[str, Any]]:
     """Host-pending rows plus no-double-drive safety; pure read, no closing/completion."""
     now = time.time() if now is None else now
     rows: List[Dict[str, Any]] = []
@@ -921,7 +938,7 @@ def stalled_rows(office: mail.Office, *, now: Optional[float] = None, min_age_s:
     return rows
 
 
-def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = 30.0) -> str:
+def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: float = TEAM_STALLED_MIN_AGE_S) -> str:
     rows = stalled_rows(office, now=now, min_age_s=min_age_s)
     if not rows:
         return prompts.TEAM_STALLED_EMPTY
@@ -940,29 +957,15 @@ def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: floa
 def add_peek_arguments(
     parser: argparse.ArgumentParser, *, include_advanced: bool = True, include_yaml: bool = True,
 ) -> None:
-    """Register the shared ``--peek`` option contract on a CLI parser.
-
-    The top-level dispatcher registers the options it historically routes; the
-    dedicated mode parser also registers advanced presentation options.
-    """
-    parser.add_argument("--peek", nargs="?", const="*", default=None, metavar="SESSION",
-                        help=prompts.CLI_TEXT['cli.look_at_other_sessions'])
-    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
-    parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_also_show'])
-    parser.add_argument("--full", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_no_line'])
-    if include_advanced:
-        parser.add_argument("--stalled", action="store_true")
-        parser.add_argument("--min-age", type=float, default=30.0)
-        parser.add_argument("--resume-cmds", action="store_true")
-    if include_yaml:
-        parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_peek_arguments as register
+    register(parser, include_advanced=include_advanced, include_yaml=include_yaml)
 
 
 def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --peek [id] [--diff] [--full]``: print and return an exit code. Changes nothing."""
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    add_peek_arguments(ap)
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_peek_args
+    args = parse_peek_args(argv)
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
     if not (ipc / "sessions").is_dir():

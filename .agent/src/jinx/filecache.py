@@ -24,7 +24,6 @@ import os
 import re
 import shlex
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +37,7 @@ from .config import (
     FILE_CACHE_MAX_TOTAL_BYTES as MAX_TOTAL_BYTES,
     FILE_CACHE_MAX_ENTRIES as MAX_ENTRIES,
     FILE_CACHE_LOCK_TIMEOUT_S as LOCK_TIMEOUT,
+    FILE_CACHE_MAP_DEFAULT_LINES,
 )
 from .locking import process_lock
 from .fileops import replace_file
@@ -483,7 +483,7 @@ def read_main(
     return 0 if result.get("status") == "hit" else 2
 
 
-def map_text(root: Optional[Path | str], query: str = "", limit: int = 80) -> str:
+def map_text(root: Optional[Path | str], query: str = "", limit: int = FILE_CACHE_MAP_DEFAULT_LINES) -> str:
     base = _root(root)
     entries = _load_index(base).get("entries") or {}
     term = str(query or "").casefold().strip()

@@ -64,8 +64,11 @@ from . import prompts
 from .config import (
     PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
     DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN, DEDUP_WINDOW_S,
-    DEDUP_CAP, BOARD_REFRESH_ROUNDS, MAX_BOARD, MAX_TOUCHED, DOING_CHARS,
+    BOARD_REFRESH_ROUNDS, MAX_BOARD, DOING_CHARS,
     MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
+    DEFAULT_FILE_LOCK_TIMEOUT_S, MAIL_NAMES_PREVIEW_LIMIT, MAIL_BLOB_MAX_BYTES,
+    MAIL_SWEEP_CURRENT_AGE_S, MAIL_SWEEP_ARCHIVE_AGE_S,
+    MAIL_DIGEST_LIMIT, MAIL_DIGEST_INLINE_CHARS,
 )
 from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
 from .locking import process_lock
@@ -87,10 +90,6 @@ class MailError(Exception):
 
 
 class UnknownSession(MailError):
-    pass
-
-
-class MailboxFull(MailError):
     pass
 
 
@@ -251,7 +250,7 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
 
 
 @contextmanager
-def _exclusive_file_lock(path: Path, timeout: float = 5.0):
+def _exclusive_file_lock(path: Path, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S):
     """A bounded cross-process lock for read/modify/write files such as session cards.
 
     ``atomic_write`` prevents torn files, but its threading lock is process-local: two
@@ -576,8 +575,8 @@ class Receipt:
 
 
 # The kinds that answer the ask they name in ``re``: a reply is a full answer, an ack or a nack a short
-# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. ``--wait``, the digest and
-# ``await_reply`` all read this one rule; three separate ones showed an answered ask as still pending.
+# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. The digest and ``--wait`` share this
+# rule; three separate rules once showed an answered ask as still pending.
 CLOSING_KINDS = frozenset({"reply", "ack", "nack"})
 
 
@@ -769,8 +768,14 @@ class Office:
         return f"{self.label}/{rel}" if self.label else rel
 
     # -- housekeeping -------------------------------------------------------------
-    def sweep(self, *, now: Optional[float] = None, tmp_age: float = TMP_MAX_AGE_S,
-              cur_age: float = 86400.0, archive_age: Optional[float] = 7 * 86400.0) -> Dict[str, int]:
+    def sweep(
+        self,
+        *,
+        now: Optional[float] = None,
+        tmp_age: float = TMP_MAX_AGE_S,
+        cur_age: float = MAIL_SWEEP_CURRENT_AGE_S,
+        archive_age: Optional[float] = MAIL_SWEEP_ARCHIVE_AGE_S,
+    ) -> Dict[str, int]:
         """Remove what crashes and time leave behind. Safe to run from any process at any time."""
         now = time.time() if now is None else now
         stats = {"tmp": 0, "expired": 0, "old": 0, "archived": 0}
@@ -870,7 +875,7 @@ def _short(text: Any, n: int) -> str:
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
-def _names(files: Iterable[str], cap: int = 3) -> str:
+def _names(files: Iterable[str], cap: int = MAIL_NAMES_PREVIEW_LIMIT) -> str:
     """'a.py, b.py +2': the first ``cap`` names, then how many more there are."""
     fs = list(files)
     return ", ".join(fs[:cap]) + (f" +{len(fs) - cap}" if len(fs) > cap else "")
@@ -1476,8 +1481,14 @@ class Session:
                 pass
         return awaiting
 
-    def digest(self, *, limit: int = 5, inline_chars: int = 300, round_start: bool = True,
-               working: Optional[Callable[[], Iterable[str]]] = None) -> Optional[Digest]:
+    def digest(
+        self,
+        *,
+        limit: int = MAIL_DIGEST_LIMIT,
+        inline_chars: int = MAIL_DIGEST_INLINE_CHARS,
+        round_start: bool = True,
+        working: Optional[Callable[[], Iterable[str]]] = None,
+    ) -> Optional[Digest]:
         """A compact YAML block for the next model request, or None when there is nothing to say.
 
         Nothing to say means zero tokens: a lone session pays no overhead for this feature. Mail is
@@ -1833,6 +1844,7 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
     return r
 
 
+
 def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[str] = (".agent/ipc",)) -> str:
     """The working tree as a git tree object, made through a private index file.
 
@@ -1852,15 +1864,6 @@ def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[s
         return _git(repo, "write-tree", env=env).stdout.decode().strip()
     finally:
         _unlink(tmp_index)
-
-
-def apply_check(repo: "str | Path", patch_file: "str | Path", *, reverse: bool = False,
-                three_way: bool = False) -> Tuple[bool, str]:
-    """Whether ``git apply`` would accept this round file (or any patch) on the working tree; changes nothing."""
-    args = ["apply", "--check"] + (["-R"] if reverse else []) + (["--3way"] if three_way else []) + [str(patch_file)]
-    r = _git(repo, *args, check=False)
-    return r.returncode == 0, r.stderr.decode(errors="replace").strip()
-
 
 # --------------------------------------------------------------------------- round files: .mbox + .yaml
 # A round that changed files leaves two files in the session's rounds/ folder, written together when the round
@@ -2067,7 +2070,7 @@ def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[
     return _file_mode(full), blob
 
 
-def blob_bytes(repo: "str | Path", blob_id: str, limit: int = 1_000_000) -> Optional[bytes]:
+def blob_bytes(repo: "str | Path", blob_id: str, limit: int = MAIL_BLOB_MAX_BYTES) -> Optional[bytes]:
     """The content of a stored blob; None when it is missing or larger than ``limit`` bytes."""
     size = _git(repo, "cat-file", "-s", blob_id, check=False)
     if size.returncode != 0 or not size.stdout.strip().isdigit() or int(size.stdout) > limit:

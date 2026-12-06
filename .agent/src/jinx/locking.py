@@ -2,7 +2,7 @@
 #
 # Use of this software is governed by the JINX Enterprise User License Agreement.
 # ==============================================================================
-"""Cross-process locks shared by synchronous and asynchronous JINX code."""
+"""Cross-process locks for synchronous JINX state transitions."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
@@ -11,7 +11,7 @@ from typing import AsyncIterator, Iterator, Optional, Union
 
 from filelock import AsyncFileLock, FileLock, Timeout
 
-from .config import LOCK_POLL_INTERVAL_S as POLL_INTERVAL
+from .config import DEFAULT_FILE_LOCK_TIMEOUT_S, LOCK_POLL_INTERVAL_S as POLL_INTERVAL
 
 PathLike = Union[str, Path]
 
@@ -22,7 +22,7 @@ def _timeout(value: Optional[float]) -> float:
 
 
 @contextmanager
-def process_lock(path: PathLike, timeout: Optional[float] = 5.0) -> Iterator[bool]:
+def process_lock(path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TIMEOUT_S) -> Iterator[bool]:
     """Acquire an OS-backed lock; yield False on contention or lock setup failure.
 
     Lock acquisition is deliberately fail-closed. A caller must never enter a
@@ -46,9 +46,9 @@ def process_lock(path: PathLike, timeout: Optional[float] = 5.0) -> Iterator[boo
 
 @asynccontextmanager
 async def async_process_lock(
-    path: PathLike, timeout: Optional[float] = 5.0,
+    path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TIMEOUT_S,
 ) -> AsyncIterator[bool]:
-    """Async counterpart for async integrations; waiting never blocks the event loop."""
+    """Acquire the cross-process lock without blocking the event loop."""
     try:
         lock_path = Path(path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)

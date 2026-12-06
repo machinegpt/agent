@@ -71,11 +71,6 @@ logger = logging.getLogger("jinx.scope")
 # Runtime session counts and nesting depth deliberately have no hard-coded,
 # environment, or protocol-declared ceiling. These compatibility fields remain
 # readable for old cards but cannot reject a child launch.
-DEFAULT_MAX_DEPTH = 0
-DEFAULT_MAX_CHILDREN = 0
-DEFAULT_MAX_SESSIONS = 0
-CEILING = {"children": math.inf, "depth": math.inf}
-EXIT_HOLDS = 1
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
 LOCK_NAME = ".step.lock"
@@ -128,6 +123,7 @@ def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) ->
 
 def sessions_allowed(parent: Optional[Dict[str, Any]]) -> float:
     return math.inf
+
 
 # --------------------------------------------------------------------------- reading the state
 def cards_of(office: mail.Office) -> Dict[str, Dict[str, Any]]:
@@ -193,7 +189,7 @@ def how_ended(card: Dict[str, Any]) -> str:
     by = str(card.get("closed_by") or "")
     if by in ("", "self"):
         return ended
-    return f"{ended} by {by.replace(':', ' ')}"
+    return prompts.SCOPE_ENDED_BY.format(state=ended, actor=by.replace(":", " "))
 
 
 def chain(cards: Dict[str, Dict[str, Any]], sid: str) -> List[str]:
@@ -596,14 +592,14 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
         with os.fdopen(descriptor, "rb") as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode):
-                return None, "state is not a regular file"
+                return None, prompts.SCOPE_STATE_NOT_REGULAR_FILE
             if before.st_size > REQUEST_READ_CAP:
-                return None, f"state exceeds the {REQUEST_READ_CAP}-byte safety limit"
+                return None, prompts.SCOPE_STATE_TOO_LARGE.format(limit=REQUEST_READ_CAP)
             raw_bytes = stream.read(REQUEST_READ_CAP + 1)
             after_fd = os.fstat(stream.fileno())
             after_path = path.stat()
         if len(raw_bytes) > REQUEST_READ_CAP:
-            return None, f"state exceeds the {REQUEST_READ_CAP}-byte safety limit"
+            return None, prompts.SCOPE_STATE_TOO_LARGE.format(limit=REQUEST_READ_CAP)
 
         def identity(st):
             return (
@@ -614,7 +610,7 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
         if (identity(before) != identity(after_fd)
                 or identity(after_fd) != identity(after_path)
                 or len(raw_bytes) != after_fd.st_size):
-            return None, "state changed while it was being read"
+            return None, prompts.SCOPE_STATE_CHANGED_DURING_READ
         raw = raw_bytes.decode("utf-8")
         data = load_yaml_document(raw, allow_flow=True)
     except FileNotFoundError:
@@ -675,11 +671,9 @@ def _sessions_off() -> bool:
 
 
 def add_close_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register the session-close options on a CLI parser."""
-    parser.add_argument("--close", nargs="*", default=None, metavar="SESSION",
-                        help=prompts.CLI_TEXT['cli.close_named_sessions_runs'])
-    parser.add_argument("--force", action="store_true",
-                        help=prompts.CLI_TEXT['cli.close_close_session_still'])
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_close_arguments as register
+    register(parser)
 
 
 def close_main(argv: Sequence[str], agent_dir: Path) -> int:
@@ -689,9 +683,8 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     with ``--force``: closing takes the run away from the editor that drives it. A session that is lost or already
     closed needs no force. With ``JINX_SESSIONS=0`` and no id, the one shared run is closed.
     """
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    add_close_arguments(ap)
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_close_args
+    args = parse_close_args(argv)
     ids = [s.strip() for s in (args.close or []) if s.strip()]
     agent_dir = Path(agent_dir)
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()

@@ -30,7 +30,7 @@ from .state import (
 )
 from .tools import tool_schema
 from .pathutil import relative_posix
-from . import evidence, knowledge, learning, memory, selfpatch, sessions
+from . import evidence, knowledge, memory, selfpatch, sessions
 from .config import (
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
     RUN_REPEAT_WRITE_COOLDOWN_S as REPEAT_WRITE_COOLDOWN_S,
@@ -43,7 +43,7 @@ from .config import (
     RUN_HISTORY_WINDOW as HISTORY_WINDOW, RUN_HISTORY_PERSIST_WINDOW as HISTORY_PERSIST_WINDOW,
     RUN_HISTORY_TOOL_INPUT_CHARS as HISTORY_TOOL_INPUT_CHARS,
     RUN_HISTORY_RESULT_CHARS as JINX_HISTORY_RESULT_CHARS,
-    RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
+    RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, RUN_FEEDBACK_DEDUP_MAX_CHARS, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
     APPROACH_GRAPH_SIMILARITY_THRESHOLD, APPROACH_TEXT_SIMILARITY_THRESHOLD,
     GATE_ACTIVE_TTL_S, DEFAULT_RAW_TAIL_LINES, EVIDENCE_CHARS, EVIDENCE_FAILED,
 )
@@ -660,11 +660,6 @@ def _deadlock_signature(scores: List[Any]) -> str:
     return _digest(yaml.safe_dump(sorted(signatures), allow_unicode=True, sort_keys=True, default_flow_style=False))
 
 
-def check_deadlock(scores: List[Any], min_rounds: int, rnd: int) -> bool:
-    """True when a failing requirement has at least three distinct strategy clusters."""
-    return rnd >= min_rounds and bool(_deadlock_signature(scores))
-
-
 def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
     """(has_scores, latest_all_pass)."""
     if not scores:
@@ -770,7 +765,7 @@ def _notice_files() -> List[Path]:
         return []
 
 
-def _dedup_feedback(text: str, limit: int = 4000) -> str:
+def _dedup_feedback(text: str, limit: int = RUN_FEEDBACK_DEDUP_MAX_CHARS) -> str:
     """Collapse identical feedback blocks to avoid context-window spam."""
     if not isinstance(text, str):
         return ""
@@ -2192,10 +2187,6 @@ def _round_evidence(scores: List[Any]) -> Dict[str, Any]:
     return out
 
 
-def _touch_run_state(run_state: Dict[str, Any]) -> Dict[str, Any]:
-    """Marks a run state as recently updated so stale waits can recover."""
-    run_state["updated_at"] = time.time()
-    return run_state
 
 
 def _is_run_state_stale(run_state: Dict[str, Any], timeout_seconds: int = BACKGROUND_WAIT_TIMEOUT) -> bool:
