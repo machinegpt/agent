@@ -43,6 +43,7 @@ from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
     SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP, SHELL_APPEND_CAP,
     SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
+    TEAM_SWARM_MEMBER_LIMIT,
 )
 
 logger = logging.getLogger("jinx.sessions")
@@ -644,6 +645,66 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
     return out
 
 
+def _split_work_exit_hold(ctx: Context) -> Optional[str]:
+    """Keep a coordinator alive until its durable split queue is terminal.
+
+    This is deliberately checked at the existing session exit barrier, rather
+    than in the runner loop. A plan is first persisted by ``round_closed``;
+    without this barrier the coordinator could set ``exit_ready`` in that same
+    round and terminate before the editor host ever receives the first worker
+    handoff. Split workers are owned by another coordinator and must not wait on
+    their own queue.
+    """
+    if getattr(ctx, "split_task", ""):
+        return None
+    try:
+        state = split.read_plan(ctx.office, ctx.sid)
+    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
+        # An unreadable durable queue cannot be assumed complete. Fail closed so
+        # the coordinator can repair/report the state instead of claiming exit.
+        return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
+
+    # A model-declared split plan is not executable until it has been durably
+    # published. This catches disabled multi-session mode and plan-validation or
+    # persistence failures; otherwise the coordinator could finish after merely
+    # receiving a warning, silently dropping the requested work.
+    manifest_path = getattr(ctx, "manifest", None)
+    if manifest_path is not None:
+        try:
+            manifest = load_yaml_document(Path(manifest_path).read_text(encoding="utf-8")) or {}
+            protocol = manifest.get("protocol") if isinstance(manifest, dict) else None
+            if isinstance(protocol, dict):
+                pending_cancellations = protocol.get("split_cancel")
+                if pending_cancellations not in (None, []):
+                    return prompts.SESSION_SPLIT_CANCEL_PENDING_EXIT_HOLD
+            declared_plan = protocol.get("split") if isinstance(protocol, dict) else None
+        except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
+            return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
+        if declared_plan is not None:
+            try:
+                expected_plan = split.validate_plan(declared_plan)
+            except split.SplitError as exc:
+                return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % exc
+            if not state:
+                return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % "no durable queue exists"
+            if state.get("plan") != expected_plan:
+                return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % "the durable queue does not match protocol.split"
+
+    if not state or state.get("status") != "active":
+        return None
+    tasks = state.get("tasks") if isinstance(state, dict) else {}
+    pending = [
+        "%s=%s" % (task_id, item.get("status", "unknown"))
+        for task_id, item in (tasks or {}).items()
+        if isinstance(task_id, str) and isinstance(item, dict)
+        and item.get("status") not in ("completed", "failed", "blocked", "cancelled")
+    ]
+    detail = ", ".join(pending[:8]) or "queue status is active"
+    return prompts.SPLIT_QUEUE_ACTIVE_EXIT_HOLD % detail
+
+
 def hold_exit(ctx: Context) -> Optional[str]:
     """The note that holds back the end while peer mail, swarm work, or runs it started are open.
 
@@ -659,6 +720,9 @@ def hold_exit(ctx: Context) -> Optional[str]:
     except (OSError, ValueError, TypeError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_reconcile_awaited_peer'], ctx.sid, e)
     try:
+        split_pending = _split_work_exit_hold(ctx)
+        if split_pending:
+            return split_pending
         swarm_pending = _swarm_peers_not_ready(ctx)
         if swarm_pending:
             return prompts.SWARM_HOLD % ", ".join(swarm_pending)
@@ -1299,20 +1363,84 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
 
 # ------------------------------------------------------------------------------ rounds and the end
 def _prepare_split_plan(ctx: Context) -> None:
-    """Validate and persist a model-declared split plan after its state block was merged."""
+    """Publish root work and apply coordinator cancellation requests after each round."""
     if ctx.split_task:
         return
-    try:
-        raw_state = load_yaml_document(ctx.manifest.read_text(encoding="utf-8")) or {}
-        protocol = raw_state.get("protocol") if isinstance(raw_state, dict) else None
-        raw_plan = protocol.get("split") if isinstance(protocol, dict) else None
-        if raw_plan is not None:
-            plan = split.validate_plan(raw_plan)
-            split.create_plan(ctx.office, ctx.session, plan)
-    except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as e:
-        note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % e
+
+    def add_note(note: str) -> None:
         if note not in ctx.pending_notes:
             ctx.pending_notes.append(note)
+
+    try:
+        raw_state = load_yaml_document(ctx.manifest.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw_state, dict):
+            raise ValueError(prompts.ERROR_MESSAGES["sessions.manifest_mapping_required"])
+        protocol = raw_state.get("protocol")
+        if protocol is None:
+            return
+        if not isinstance(protocol, dict):
+            raise ValueError(prompts.ERROR_MESSAGES["sessions.protocol_mapping_required"])
+
+        raw_plan = protocol.get("split")
+        session_state = raw_state.get("state")
+        existing_phases = session_state.get("phases") if isinstance(session_state, dict) else None
+        if raw_plan is not None:
+            if existing_phases:
+                add_note(prompts.SESSION_SPLIT_MODE_CONFLICT)
+            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 2:
+                add_note(prompts.SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION)
+            else:
+                try:
+                    plan = split.validate_plan(raw_plan)
+                    split.create_plan(ctx.office, ctx.session, plan)
+                except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
+                    note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
+                    add_note(note)
+                    logger.warning(note)
+
+        requests = protocol.get("split_cancel")
+        if requests is None:
+            return
+        if not isinstance(requests, list) or len(requests) > split.MAX_TASKS:
+            add_note(prompts.SESSION_SPLIT_CANCEL_INVALID)
+            return
+
+        remaining = []
+        applied = False
+        for request in requests:
+            if (
+                not isinstance(request, dict)
+                or set(request) != {"task_id", "reason"}
+                or not isinstance(request.get("task_id"), str)
+                or not isinstance(request.get("reason"), str)
+            ):
+                remaining.append(request)
+                add_note(prompts.SESSION_SPLIT_CANCEL_INVALID)
+                continue
+            try:
+                cancelled = split.cancel_task(
+                    ctx.office, ctx.sid, ctx.session,
+                    request["task_id"], request["reason"],
+                )
+            except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
+                remaining.append(request)
+                add_note(prompts.SESSION_SPLIT_CANCEL_NOT_APPLIED % exc)
+                continue
+            applied = True
+            add_note(prompts.SPLIT_CANCELLED_NOTICE % ", ".join(cancelled))
+
+        if applied:
+            # Clear only successfully applied requests. If this write fails, the
+            # durable queue operation is idempotent and can safely be replayed.
+            protocol["split_cancel"] = remaining or None
+            try:
+                mail.atomic_write(ctx.manifest, mail.dump_yaml(raw_state), ctx.office.fsync)
+            except (OSError, ValueError, mail.MailError) as exc:
+                add_note(prompts.SESSION_SPLIT_CANCEL_ACK_FAILED % exc)
+                logger.warning(prompts.SESSION_SPLIT_CANCEL_ACK_FAILED % exc)
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, mail.MailError, split.SplitError) as exc:
+        note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
+        add_note(note)
         logger.warning(note)
 
 

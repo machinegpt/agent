@@ -9,20 +9,22 @@
 
 import logging
 import os
+import re
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
 from .fileops import replace_file
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import prompts
 from .config import (
     AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS, SKILL_CHARS,
     STATE_REASON_MAX_FIELDS as REASON_MAX_FIELDS,
     STATE_REASON_INPUT_CHARS as REASON_INPUT_CHARS,
+    STATE_MAX_TASK_PHASES,
 )
 
 logger = logging.getLogger("jinx.state")
@@ -178,9 +180,66 @@ class ScoreEntry(BaseModel):
                 self.approach = _safe_approach_text(self.detail)
 
 
+class TaskPhase(BaseModel):
+    """One verifiable phase in a single-session task plan.
+
+    This is deliberately part of the existing run state, rather than a second
+    filesystem queue. The editor/runner still drives one session; the model
+    advances at most one phase at a time and records direct evidence on closure.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_-]*$")
+    title: str = Field(min_length=1, max_length=180)
+    acceptance: List[str] = Field(min_length=1, max_length=5)
+    depends_on: List[str] = Field(default_factory=list, max_length=STATE_MAX_TASK_PHASES - 1)
+    status: Literal["pending", "in_progress", "completed", "blocked", "cancelled"] = "pending"
+    evidence: str = Field(default="", max_length=1000)
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_title_blank"])
+        return value
+
+    @field_validator("acceptance")
+    @classmethod
+    def valid_acceptance(cls, value: List[str]) -> List[str]:
+        normalized = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip() or len(item) > 240:
+                raise ValueError(prompts.ERROR_MESSAGES["state.phase_acceptance_invalid"])
+            normalized.append(item.strip())
+        if len({item.casefold() for item in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_acceptance_duplicate"])
+        return normalized
+
+    @field_validator("depends_on")
+    @classmethod
+    def valid_dependencies(cls, value: List[str]) -> List[str]:
+        if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependencies_invalid"])
+        if len(set(value)) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependencies_duplicate"])
+        return value
+
+    @field_validator("evidence")
+    @classmethod
+    def normalize_evidence(cls, value: str) -> str:
+        return value.strip()
+
+
 class StateBlock(BaseModel):
     """The structured state data preserved across agent cognitive rounds."""
     task: Optional[str] = None
+    # Ordered, bounded work plan for a single agent. Swarm work uses the shared
+    # protocol.split DAG instead, so one task is never represented in two queues.
+    phases: List[TaskPhase] = Field(
+        default_factory=list, min_length=2, max_length=STATE_MAX_TASK_PHASES
+    )
     facts: List[str] = Field(default_factory=list)
     scores: List[ScoreEntry] = Field(default_factory=list)
     debt: List[str] = Field(default_factory=list)
@@ -190,6 +249,60 @@ class StateBlock(BaseModel):
     lessons: List[Any] = Field(default_factory=list)
     exit_ready: bool = False
     deadlock: bool = False
+
+    @model_validator(mode="after")
+    def validate_phase_graph(self) -> "StateBlock":
+        phases = self.phases
+        if not phases:
+            return self
+        by_id = {phase.id: phase for phase in phases}
+        if len(by_id) != len(phases):
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_ids_duplicate"])
+        dependents: Dict[str, List[str]] = {phase.id: [] for phase in phases}
+        indegree = {phase.id: len(phase.depends_on) for phase in phases}
+        for phase in phases:
+            for dependency in phase.depends_on:
+                if dependency not in by_id:
+                    raise ValueError(
+                        prompts.ERROR_MESSAGES["state.phase_dependency_missing"].format(
+                            phase_id=phase.id, dependency=dependency
+                        )
+                    )
+                if dependency == phase.id:
+                    raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependency_self"].format(phase_id=phase.id))
+                dependents[dependency].append(phase.id)
+        ready = [phase.id for phase in phases if indegree[phase.id] == 0]
+        visited = 0
+        while ready:
+            current = ready.pop()
+            visited += 1
+            for child in dependents[current]:
+                indegree[child] -= 1
+                if indegree[child] == 0:
+                    ready.append(child)
+        if visited != len(phases):
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependency_cycle"])
+
+        active = [phase for phase in phases if phase.status == "in_progress"]
+        if len(active) > 1:
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_concurrent_active"])
+        for phase in phases:
+            dependency_states = [by_id[dep].status for dep in phase.depends_on]
+            if phase.status in ("in_progress", "completed") and any(
+                status != "completed" for status in dependency_states
+            ):
+                raise ValueError(
+                    prompts.ERROR_MESSAGES["state.phase_dependency_incomplete"].format(
+                        phase_id=phase.id
+                    )
+                )
+            if phase.status in ("completed", "blocked", "cancelled") and not phase.evidence:
+                raise ValueError(
+                    prompts.ERROR_MESSAGES["state.phase_evidence_required"].format(
+                        status=phase.status, phase_id=phase.id
+                    )
+                )
+        return self
 
 
 class StateManager:
@@ -496,6 +609,63 @@ def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
                 loop["min"] = sent_min
 
 
+def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> None:
+    """Validate state transitions for the durable, append-only single-agent plan.
+
+    A phase is a small work contract, not free-form progress prose. Once a plan
+    exists every phase remains represented until the run ends; obsolete work is
+    explicitly cancelled with a reason instead of disappearing from history.
+    The acceptance contract becomes immutable when work starts.
+    """
+    if existing is None or existing == []:
+        return
+    if not isinstance(existing, list):
+        raise ValueError(prompts.ERROR_MESSAGES["state.phase_plan_malformed"])
+    try:
+        previous_block = StateBlock.model_validate({"phases": existing})
+    except Exception as exc:
+        raise ValueError(prompts.ERROR_MESSAGES["state.phase_plan_malformed"]) from exc
+    previous: Dict[str, Dict[str, Any]] = {
+        phase.id: phase.model_dump() for phase in previous_block.phases
+    }
+    current = {phase.id: phase for phase in proposed}
+    if set(previous) - set(current):
+        missing = sorted(set(previous) - set(current))
+        raise ValueError(
+            prompts.ERROR_MESSAGES["state.phase_plan_remove_forbidden"].format(
+                phase_ids=", ".join(missing)
+            )
+        )
+
+    terminal = {"completed", "cancelled"}
+    for phase_id, old in previous.items():
+        new = current[phase_id]
+        old_status = old.get("status", "pending")
+        old_contract = (old.get("title"), old.get("acceptance"), old.get("depends_on", []))
+        new_contract = (new.title, new.acceptance, new.depends_on)
+
+        if old_status in terminal:
+            if new.status != old_status or new_contract != old_contract or new.evidence != old.get("evidence", ""):
+                raise ValueError(prompts.ERROR_MESSAGES["state.phase_terminal_immutable"].format(phase_id=phase_id))
+            continue
+
+        if old_status == "in_progress" and new.status == "pending":
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_started_reset"].format(phase_id=phase_id))
+        if old_status == "pending" and new.status == "completed":
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_pending_complete"].format(phase_id=phase_id))
+        if old_status == "blocked" and new.status == "pending":
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_blocked_reset"].format(phase_id=phase_id))
+        if old_status == "blocked" and new.status == "completed":
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_blocked_complete"].format(phase_id=phase_id))
+
+        if old_status in ("in_progress", "blocked") and new_contract != old_contract:
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_contract_immutable"].format(phase_id=phase_id))
+
+    for phase in proposed:
+        if phase.id not in previous and phase.status != "pending":
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_new_not_pending"].format(phase_id=phase.id))
+
+
 def merge_state(
     jinx: Dict[str, Any], update: Dict[str, Any],
     diagnostics: Optional[List[str]] = None,
@@ -533,8 +703,26 @@ def merge_state(
     # Normalize before validation — handles verdict/detail -> all_pass/requirements
     update = _normalize_state_update(update)
 
+    if outcome is not None:
+        outcome.pop("phase_gate_blocked", None)
+        outcome.pop("phase_state_invalid", None)
+        outcome.pop("applied", None)
+        outcome.pop("error", None)
+
     try:
         validated_block = StateBlock.model_validate(update)
+        existing_state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+        stored_protocol = jinx.get("protocol") if isinstance(jinx.get("protocol"), dict) else {}
+        effective_split = (
+            protocol_update.get("split")
+            if isinstance(protocol_update, dict) and "split" in protocol_update
+            else stored_protocol.get("split")
+        )
+        effective_phases = update.get("phases", existing_state.get("phases"))
+        if effective_split is not None and effective_phases:
+            raise ValueError(prompts.ERROR_MESSAGES["state.phase_split_conflict"])
+        if "phases" in update:
+            _validate_phase_progression(existing_state.get("phases"), validated_block.phases)
         validated_dict = validated_block.model_dump(exclude_none=True)
     except Exception as e:
         logger.error(prompts.LOG_MESSAGES['state.state_validation_s_rejecting'], e)
@@ -582,6 +770,9 @@ def merge_state(
                     % (stored, "y" if stored == 1 else "ies", sent, stored - sent)
                 )
 
+    if "phases" in update and "phases" in validated_dict:
+        s["phases"] = validated_dict["phases"]
+
     # facts/debt/open are curated working memory: the model's list wins, but
     # duplicates collapse and facts are capped so the per-round cost stays flat.
     for key, cap in (("facts", FACTS_CAP), ("debt", 0), ("open", 0)):
@@ -599,4 +790,39 @@ def merge_state(
         s["exit_ready"] = validated_block.exit_ready
     if "deadlock" in update:
         s["deadlock"] = validated_block.deadlock
+
+    # An explicit phase plan is also an exit invariant. Enforce it after the
+    # model's flags are merged so no caller can accept exit_ready while required
+    # phases remain pending, active or blocked. Swarm runs use protocol.split
+    # and do not duplicate that queue in this state field.
+    if "phases" in s:
+        effective_phases = s.get("phases")
+        if not isinstance(effective_phases, list):
+            s["exit_ready"] = False
+            if diagnostics is not None:
+                diagnostics.append(prompts.PHASES_STATE_INVALID)
+            if outcome is not None:
+                outcome["phase_state_invalid"] = True
+        elif effective_phases:
+            try:
+                checked_phases = StateBlock.model_validate({"phases": effective_phases}).phases
+            except Exception:
+                s["exit_ready"] = False
+                if diagnostics is not None:
+                    diagnostics.append(prompts.PHASES_STATE_INVALID)
+                if outcome is not None:
+                    outcome["phase_state_invalid"] = True
+            else:
+                unfinished = [
+                    phase.id for phase in checked_phases
+                    if phase.status not in ("completed", "cancelled")
+                ]
+                if unfinished:
+                    s["exit_ready"] = False
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            prompts.PHASES_NOT_FINISHED % ", ".join(unfinished[:8])
+                        )
+                    if outcome is not None:
+                        outcome["phase_gate_blocked"] = True
     return jinx

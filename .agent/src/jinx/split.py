@@ -6,11 +6,14 @@ the next ready task, so idle workers naturally take work as they become free.
 """
 from __future__ import annotations
 
+import math
 import re
 import time
+import unicodedata
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
@@ -19,14 +22,21 @@ from .yamlutil import load_yaml_document
 from . import mail, prompts
 from .config import (
     SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
-    SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS, SPLIT_MAX_CRITERIA as MAX_CRITERIA,
-    SPLIT_MAX_TEXT_CHARS as MAX_TEXT, SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
+    SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS,
+    SPLIT_MAX_TASKS as MAX_TASKS,
+    SPLIT_MAX_FILES_PER_TASK as MAX_FILES_PER_TASK,
+    SPLIT_MAX_PLAN_BYTES as MAX_PLAN_BYTES,
+    SPLIT_MAX_QUEUE_BYTES as MAX_QUEUE_BYTES,
+    SPLIT_MAX_CRITERIA as MAX_CRITERIA,
+    SPLIT_MAX_TEXT_CHARS as MAX_TEXT,
+    TEAM_SWARM_MEMBER_LIMIT,
+    SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
 )
 
 
 PROTOCOL_VERSION = 1
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-_TERMINAL = frozenset(("completed", "failed", "blocked"))
+_TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
 
 
 class SplitError(ValueError):
@@ -35,6 +45,13 @@ class SplitError(ValueError):
 
 class SplitBusy(SplitError):
     """The shared plan lease is held by another live session."""
+
+
+def _session_id(value: Any) -> str:
+    """Validate an IPC session id before it is used in a filesystem path."""
+    if not isinstance(value, str) or not mail._SID_RE.fullmatch(value):
+        raise SplitError(prompts.SPLIT_PARENT_ID_INVALID)
+    return value
 
 
 def _text(value: Any, label: str, limit: int = MAX_TEXT) -> str:
@@ -51,7 +68,7 @@ def _path(value: Any) -> str:
         path = mail.check_relpath(value)
     except (TypeError, ValueError) as exc:
         raise SplitError(prompts.SPLIT_INVALID_OWNED_PATH.format(error=exc)) from None
-    folded = path.casefold()
+    folded = unicodedata.normalize("NFC", path).casefold()
     if folded == ".git" or folded.startswith(".git/"):
         raise SplitError(prompts.SPLIT_CANNOT_OWN_GIT)
     if folded == ".agent/ipc" or folded.startswith(".agent/ipc/"):
@@ -70,6 +87,31 @@ def _path(value: Any) -> str:
     return path
 
 
+def _path_key(path: str) -> str:
+    """Portable comparison key; actual spelling is retained for editor writes."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _paths_overlap(left: str, right: str) -> bool:
+    """Treat exact, case-folded and parent/child paths as one write lane."""
+    a, b = _path_key(left), _path_key(right)
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _path_sets_overlap(left: Sequence[str], right: Sequence[str]) -> bool:
+    return any(_paths_overlap(a, b) for a in left for b in right)
+
+
+def _valid_timestamp(value: Any) -> bool:
+    """Accept only finite, non-negative numeric timestamps without coercion leaks."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def validate_plan(raw: Any) -> Dict[str, Any]:
     """Validate and normalize a complete split plan before any task is created.
 
@@ -79,12 +121,19 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
     """
     if not isinstance(raw, Mapping):
         raise SplitError(prompts.SPLIT_PLAN_MAPPING)
+    unknown_plan_fields = set(raw) - {"version", "max_attempts", "tasks", "max_workers"}
+    if unknown_plan_fields:
+        raise SplitError(prompts.SPLIT_UNKNOWN_FIELDS.format(
+            scope="plan", fields=", ".join(sorted(str(key) for key in unknown_plan_fields)[:8])
+        ))
     version = raw.get("version", PROTOCOL_VERSION)
-    if version != PROTOCOL_VERSION or isinstance(version, bool):
+    if type(version) is not int or version != PROTOCOL_VERSION:
         raise SplitError(prompts.SPLIT_PLAN_VERSION.format(version=version))
     tasks_raw = raw.get("tasks")
     if not isinstance(tasks_raw, list) or len(tasks_raw) < 2:
         raise SplitError(prompts.SPLIT_TASK_COUNT)
+    if len(tasks_raw) > MAX_TASKS:
+        raise SplitError(prompts.SPLIT_TASK_LIMIT.format(maximum=MAX_TASKS))
 
     # Legacy max_workers fields are deliberately ignored. A fixed per-plan
     # throttle would reintroduce a ceiling on otherwise independent work.
@@ -99,6 +148,12 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
     for index, item in enumerate(tasks_raw):
         if not isinstance(item, Mapping):
             raise SplitError(prompts.SPLIT_TASK_MAPPING.format(number=index + 1))
+        unknown_task_fields = set(item) - {"id", "description", "acceptance", "depends_on", "files", "context"}
+        if unknown_task_fields:
+            raise SplitError(prompts.SPLIT_UNKNOWN_FIELDS.format(
+                scope="task %d" % (index + 1),
+                fields=", ".join(sorted(str(key) for key in unknown_task_fields)[:8]),
+            ))
         task_id = item.get("id")
         if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
             raise SplitError(prompts.SPLIT_TASK_ID.format(number=index + 1))
@@ -117,13 +172,18 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
                 or len(set(dependencies)) != len(dependencies)):
             raise SplitError(prompts.SPLIT_DEPENDENCY_LIST.format(task_id=task_id))
 
+        # New prompt contracts require an explicit files list. Legacy plans
+        # that omit it normalize to an empty (read-only) scope, never write access.
         owned = item.get("files", [])
         if not isinstance(owned, list):
             raise SplitError(prompts.SPLIT_FILES_LIST.format(task_id=task_id))
+        if len(owned) > MAX_FILES_PER_TASK:
+            raise SplitError(prompts.SPLIT_FILE_LIMIT.format(
+                task_id=task_id, maximum=MAX_FILES_PER_TASK
+            ))
         normalized_files = [_path(value) for value in owned]
-        if not normalized_files:
-            raise SplitError(prompts.SPLIT_FILES_REQUIRED.format(task_id=task_id))
-        if len(set(normalized_files)) != len(normalized_files):
+        keys = [_path_key(path) for path in normalized_files]
+        if len(set(keys)) != len(keys):
             raise SplitError(prompts.SPLIT_DUPLICATE_FILES.format(task_id=task_id))
 
         context = item.get("context", "")
@@ -152,10 +212,10 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
     for task_id, task in by_id.items():
         for dep in task["depends_on"]:
             dependents[dep].append(task_id)
-    ready = [task_id for task_id, degree in indegree.items() if degree == 0]
+    ready = deque(task_id for task_id, degree in indegree.items() if degree == 0)
     topological: List[str] = []
     while ready:
-        current = ready.pop()
+        current = ready.popleft()
         topological.append(current)
         for child in dependents[current]:
             indegree[child] -= 1
@@ -179,25 +239,63 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
         return False
 
     owners_by_path: Dict[str, List[str]] = {}
+    display_path: Dict[str, str] = {}
     for task_id, task in by_id.items():
         for owned_path in task["files"]:
-            owners_by_path.setdefault(owned_path, []).append(task_id)
-    for owned_path, owners in owners_by_path.items():
-        # In a valid ordering, owners of one path form a chain. Checking adjacent
-        # owners in topological order is sufficient (reachability is transitive)
-        # and avoids quadratic pair checks for long serial task plans.
+            key = _path_key(owned_path)
+            owners_by_path.setdefault(key, []).append(task_id)
+            display_path.setdefault(key, owned_path)
+
+    def require_order(left_id: str, right_id: str, owned_path: str) -> None:
+        if left_id == right_id:
+            return
+        if depends_on(left_id, right_id) or depends_on(right_id, left_id):
+            return
+        raise SplitError(prompts.SPLIT_OVERLAPPING_OWNERSHIP.format(
+            left_id=left_id, right_id=right_id, path=owned_path
+        ))
+
+    # Owners of the same path must form a dependency chain. Adjacent owners
+    # in topological order are enough because dependency reachability is
+    # transitive.
+    for key, owners in owners_by_path.items():
         ordered = sorted(owners, key=topological_rank.__getitem__)
         for left_id, right_id in zip(ordered, ordered[1:]):
             if not depends_on(right_id, left_id):
                 raise SplitError(prompts.SPLIT_OVERLAPPING_OWNERSHIP.format(
-                    left_id=left_id, right_id=right_id, path=owned_path
+                    left_id=left_id, right_id=right_id, path=display_path[key]
                 ))
 
-    return {
+    # Directory-like scopes overlap every descendant. This matters even when
+    # the planner names a not-yet-created file path: a later worker may create
+    # the descendant while the broad-scope worker edits its parent or layout.
+    # Only actual path ancestors (slash-delimited) are considered; README and
+    # README.old remain independent.
+    for key, descendants in owners_by_path.items():
+        segments = key.split("/")
+        for index in range(1, len(segments)):
+            ancestor = "/".join(segments[:index])
+            ancestors = owners_by_path.get(ancestor)
+            if not ancestors:
+                continue
+            for ancestor_id in ancestors:
+                for descendant_id in descendants:
+                    require_order(ancestor_id, descendant_id, display_path[ancestor])
+
+    plan = {
         "version": PROTOCOL_VERSION,
         "max_attempts": max_attempts,
         "tasks": tasks,
     }
+    try:
+        serialized_size = len(mail.dump_yaml(plan).encode("utf-8"))
+    except (TypeError, ValueError, yaml.YAMLError) as exc:
+        raise SplitError(prompts.SPLIT_PLAN_INVALID.format(error=exc)) from None
+    if serialized_size > MAX_PLAN_BYTES:
+        raise SplitError(prompts.SPLIT_PLAN_TOO_LARGE.format(
+            actual=serialized_size, maximum=MAX_PLAN_BYTES
+        ))
+    return plan
 
 
 def ready_tasks(plan: Mapping[str, Any], completed: Sequence[str]) -> List[Dict[str, Any]]:
@@ -223,10 +321,10 @@ def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]
     # recursive memoization would fail at Python's recursion limit even though
     # the plan itself is valid.
     indegree = {str(task["id"]): len(task.get("depends_on") or []) for task in tasks}
-    ready = [task_id for task_id, degree in indegree.items() if degree == 0]
+    ready = deque(task_id for task_id, degree in indegree.items() if degree == 0)
     topological: List[str] = []
     while ready:
-        current = ready.pop()
+        current = ready.popleft()
         topological.append(current)
         for child in dependents[current]:
             indegree[child] -= 1
@@ -288,6 +386,9 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
             continue
         old_sid = str(item.get("worker") or "")
         card = office.card(old_sid) if old_sid else {}
+        # A running assignment is leased to the session identity. It is reclaimed
+        # only when that session ends or its heartbeat lease expires; moving a
+        # still-live session between rooms does not revoke file locks atomically.
         if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
             reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
             _mark_failed(item, reason, max_attempts)
@@ -295,18 +396,187 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
     return changed
 
 
+def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
+    """Validate durable task state before it is allowed to grant or release work."""
+    if not state:
+        return
+    allowed_state_fields = {"version", "parent", "status", "created_at", "updated_at", "plan", "tasks"}
+    if set(state) - allowed_state_fields:
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+    if (
+        state.get("parent") != parent_sid
+        or state.get("status") not in ("active", "completed", "failed")
+        or type(state.get("version")) is not int
+        or state.get("version") != PROTOCOL_VERSION
+        or not _valid_timestamp(state.get("created_at"))
+        or not _valid_timestamp(state.get("updated_at"))
+        or state.get("updated_at") < state.get("created_at")
+    ):
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    plan_raw, tasks = state.get("plan"), state.get("tasks")
+    if not isinstance(plan_raw, dict) or not isinstance(tasks, dict):
+        raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
+    try:
+        plan = validate_plan(plan_raw)
+    except SplitError as exc:
+        raise SplitError(prompts.SPLIT_STATE_INVALID + ": " + str(exc)) from None
+
+    plan_by_id = {task["id"]: task for task in plan["tasks"]}
+    if set(tasks) != set(plan_by_id) or any(not isinstance(key, str) for key in tasks):
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    max_attempts = _attempt_budget(plan_raw)
+    running_paths: List[Tuple[str, List[str]]] = []
+    running_workers: set[str] = set()
+    statuses = {"pending", "running", "completed", "failed", "blocked", "cancelled"}
+
+    for task_id, task in plan_by_id.items():
+        item = tasks.get(task_id)
+        allowed_task_fields = {
+            "status", "worker", "attempts", "started_at", "finished_at",
+            "result", "last_error",
+        }
+        if (
+            not isinstance(item, dict)
+            or set(item) - allowed_task_fields
+            or item.get("status") not in statuses
+        ):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+        attempts = item.get("attempts", 0)
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= max_attempts:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        worker = item.get("worker", "")
+        if not isinstance(worker, str) or (worker and not mail._SID_RE.fullmatch(worker)):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        result = item.get("result", "")
+        last_error = item.get("last_error", "")
+        if not isinstance(result, str) or len(result) > MAX_TEXT:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if not isinstance(last_error, str) or len(last_error) > MAX_TEXT:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        started_at, finished_at = item.get("started_at"), item.get("finished_at")
+        if started_at is not None and not _valid_timestamp(started_at):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if finished_at is not None and not _valid_timestamp(finished_at):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if started_at is not None and finished_at is not None and finished_at < started_at:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+        status = item["status"]
+        if status == "running":
+            if (
+                not worker or worker in running_workers or attempts < 1
+                or not _valid_timestamp(started_at) or finished_at is not None or result
+            ):
+                raise SplitError(prompts.SPLIT_INVALID_RUNNING_TASK.format(task_id=task_id))
+            running_workers.add(worker)
+            running_paths.append((task_id, task["files"]))
+        elif status == "pending":
+            # A pending task may carry a prior failed attempt as retry context,
+            # but it must still have budget left and a concrete reason for retry.
+            if (
+                worker or started_at is not None or finished_at is not None or result
+                or attempts >= max_attempts
+                or (attempts == 0 and last_error)
+                or (attempts > 0 and not last_error)
+            ):
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+        elif status == "completed":
+            if not worker or attempts < 1 or not _valid_timestamp(started_at) or not _valid_timestamp(finished_at) or last_error:
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+        elif status == "failed":
+            if (
+                not worker or attempts != max_attempts
+                or not _valid_timestamp(started_at) or not _valid_timestamp(finished_at)
+                or not result or not last_error
+            ):
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+        elif status == "blocked":
+            if (
+                worker or started_at is not None or not _valid_timestamp(finished_at) or result
+            ):
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+        else:  # cancelled: an explicit coordinator decision, never an implicit worker failure.
+            if (
+                worker or not _valid_timestamp(finished_at) or not result or last_error
+            ):
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    # Running/completed/failed tasks require completed prerequisites. A pending
+    # task must not remain runnable after a prerequisite has failed; refresh_status
+    # propagates that condition to blocked before every published transition.
+    for task_id, task in plan_by_id.items():
+        item_status = tasks[task_id]["status"]
+        dependency_states = [tasks[dep]["status"] for dep in task["depends_on"]]
+        if item_status in ("running", "completed", "failed") and any(
+            status != "completed" for status in dependency_states
+        ):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if item_status == "pending" and any(
+            status in ("failed", "blocked", "cancelled") for status in dependency_states
+        ):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if item_status == "blocked" and not any(
+            status in ("failed", "blocked") for status in dependency_states
+        ):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        # A cancelled prerequisite invalidates its entire dependent branch. A
+        # partially cancelled branch must never leave runnable work behind.
+        if "cancelled" in dependency_states and item_status != "cancelled":
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    for index, (left_id, left_files) in enumerate(running_paths):
+        for right_id, right_files in running_paths[index + 1:]:
+            if _path_sets_overlap(left_files, right_files):
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    # Queue timestamps are the publication boundary for every task transition.
+    # Reject future/out-of-order task records instead of granting work from a
+    # state file assembled from stale or manually edited fragments.
+    for item in tasks.values():
+        for timestamp in (item.get("started_at"), item.get("finished_at")):
+            if timestamp is not None and timestamp > state["updated_at"]:
+                raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if item.get("started_at") is not None and item["started_at"] < state["created_at"]:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+    terminal = all(item["status"] in _TERMINAL for item in tasks.values())
+    expected_status = (
+        "failed" if any(item["status"] in ("failed", "blocked") for item in tasks.values())
+        else "completed"
+    ) if terminal else "active"
+    if state.get("status") != expected_status:
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+
+
 def _queue_path(office: mail.Office, parent_sid: str) -> Path:
-    return office.sessions_dir / parent_sid / "split.yaml"
+    sid = _session_id(parent_sid)
+    sessions_root = office.sessions_dir.resolve()
+    session_dir = office.sessions_dir / sid
+    # A session directory is created by Mail.Office; rejecting a symlink here
+    # prevents a crafted queue path from redirecting reads outside the IPC tree.
+    if session_dir.is_symlink():
+        raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+    try:
+        session_dir.resolve(strict=False).relative_to(sessions_root)
+    except (OSError, RuntimeError, ValueError):
+        raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE) from None
+    return session_dir / "split.yaml"
 
 
 def _lock_name(office: mail.Office, parent_sid: str) -> str:
-    return office.path("sessions", parent_sid, "split-plan")
+    return office.path("sessions", _session_id(parent_sid), "split-plan")
 
 
 @contextmanager
 def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
             timeout: float = SPLIT_LOCK_TIMEOUT_S) -> Iterator[Path]:
+    parent_sid = _session_id(parent_sid)
     lock_name = _lock_name(office, parent_sid)
+    if not _valid_timestamp(timeout):
+        raise SplitError(prompts.SPLIT_LOCK_TIMEOUT_INVALID)
     deadline = time.monotonic() + max(0.1, float(timeout))
     attempt = 0
     while True:
@@ -321,7 +591,7 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
         # retry makes every process hammer the same file lease in lockstep; a
         # bounded backoff gives the current writer room to publish the next
         # queue generation and still lets waiters react quickly under low load.
-        delay = min(SPLIT_LOCK_POLL_MAX_S, 0.02 * (1 + attempt // 4))
+        delay = min(SPLIT_LOCK_POLL_MAX_S, 0.02 * (2 ** min(attempt // 4, 5)))
         time.sleep(delay)
         attempt += 1
     try:
@@ -330,27 +600,55 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
         owner.release(lock_name)
 
 
-def _load(path: Path) -> Dict[str, Any]:
+def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
     try:
-        data = load_yaml_document(path.read_text("utf-8"))
+        if path.is_symlink():
+            raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_QUEUE_BYTES + 1)
+        if len(payload) > MAX_QUEUE_BYTES:
+            raise SplitError(prompts.SPLIT_STATE_TOO_LARGE.format(
+                actual=len(payload), maximum=MAX_QUEUE_BYTES
+            ))
+        data = load_yaml_document(payload.decode("utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+    except SplitError:
+        raise
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise SplitError(prompts.SPLIT_STATE_READ_FAILED.format(error=exc)) from None
-    if not isinstance(data, dict) or data.get("version") != PROTOCOL_VERSION:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("version")) is not int
+        or data.get("version") != PROTOCOL_VERSION
+    ):
         raise SplitError(prompts.SPLIT_STATE_INVALID)
+    _validate_queue_state(data, _session_id(parent_sid))
     return data
 
 
 def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
-    mail.atomic_write(path, mail.dump_yaml(state), office.fsync)
+    parent_sid = _session_id(state.get("parent") if isinstance(state, dict) else None)
+    canonical_path = _queue_path(office, parent_sid)
+    if path != canonical_path or path.is_symlink():
+        raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+    _validate_queue_state(state, parent_sid)
+    payload = mail.dump_yaml(state)
+    size = len(payload.encode("utf-8"))
+    if size > MAX_QUEUE_BYTES:
+        raise SplitError(prompts.SPLIT_STATE_TOO_LARGE.format(
+            actual=size, maximum=MAX_QUEUE_BYTES
+        ))
+    mail.atomic_write(path, payload, office.fsync)
 
 
 def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str, Any]:
     """Validate the entire plan, then atomically publish it; repeated identical setup is safe."""
     plan = validate_plan(raw)
     with _locked(office, parent.sid, parent) as path:
-        existing = _load(path) if path.exists() else {}
+        if path.is_symlink():
+            raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+        existing = _load(path, parent.sid) if path.exists() else {}
         if existing:
             previous = existing.get("plan")
             if previous == plan:
@@ -384,10 +682,9 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
 
 
 def read_plan(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
-    """Read the durable plan and execution state for a parent session."""
-    if not isinstance(parent_sid, str) or not parent_sid:
-        raise SplitError(prompts.SPLIT_PARENT_ID_REQUIRED)
-    return _load(_queue_path(office, parent_sid))
+    """Read a validated durable plan and execution state for a parent session."""
+    sid = _session_id(parent_sid)
+    return _load(_queue_path(office, sid), sid)
 
 
 def _refresh_status(state: Dict[str, Any]) -> None:
@@ -416,9 +713,10 @@ def _refresh_status(state: Dict[str, Any]) -> None:
                 seen.add(child_id)
                 pending.append(child_id)
     if all(item["status"] in _TERMINAL for item in tasks.values()):
-        state["status"] = "completed" if all(
-            item["status"] == "completed" for item in tasks.values()
-        ) else "failed"
+        state["status"] = (
+            "failed" if any(item["status"] in ("failed", "blocked") for item in tasks.values())
+            else "completed"
+        )
     else:
         state["status"] = "active"
     state["updated_at"] = time.time()
@@ -438,10 +736,42 @@ def _assignment(plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any]) 
     }
 
 
+def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
+    """Return a verified room roster; never treat an IPC error as free capacity."""
+    try:
+        peers = office.teammates(parent_sid)
+    except (OSError, ValueError, TypeError, mail.MailError) as exc:
+        raise SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(error=exc)) from None
+    if not isinstance(peers, list) or any(not isinstance(peer, dict) for peer in peers):
+        raise SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(error="invalid room roster"))
+    seen: set[str] = set()
+    for peer in peers:
+        sid = peer.get("id")
+        if not isinstance(sid, str) or not mail._SID_RE.fullmatch(sid) or sid in seen:
+            raise SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(error="invalid or duplicate session id"))
+        seen.add(sid)
+    return peers
+
+
+def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
+    """Return session IDs that still own durable running assignments."""
+    tasks = state.get("tasks")
+    if not isinstance(tasks, Mapping):
+        return set()
+    return {
+        item["worker"]
+        for item in tasks.values()
+        if isinstance(item, Mapping)
+        and item.get("status") == "running"
+        and isinstance(item.get("worker"), str)
+        and mail._SID_RE.fullmatch(item["worker"])
+    }
+
+
 def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Optional[Dict[str, Any]]:
     """Atomically claim any ready task; an idle worker may take work from the shared queue."""
     with _locked(office, parent_sid, worker) as path:
-        state = _load(path)
+        state = _load(path, parent_sid)
         tasks = state.get("tasks")
         plan = state.get("plan")
         if not isinstance(tasks, dict) or not isinstance(plan, dict):
@@ -450,6 +780,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             return None
 
         # Idempotent resume for a worker whose assignment was persisted before a restart.
+        # Ownership is tied to the durable session id until that session ends/expires.
         for task_id, item in tasks.items():
             if item.get("status") == "running" and item.get("worker") == worker.sid:
                 assignment = _assignment(plan, task_id, item)
@@ -458,11 +789,24 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                             split_files=list(assignment["files"]), split_assignment=assignment)
                 return assignment
 
-        # Reclaim work only after its session lease has expired or the session closed.
+        peers = _team_peers(office, parent_sid)
+        peer_ids = {peer["id"] for peer in peers}
+        if worker.sid not in peer_ids:
+            return None
+
+        # Reclaim dead assignments before calculating occupied capacity. A live
+        # worker that has moved to another room still owns its task and continues
+        # to consume a team slot until it closes or its heartbeat lease expires.
         _recover_lost_workers(office, state)
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        # Do not honor legacy max_workers from a persisted queue: old values
-        # such as 1 or 32 are not a swarm limit in the current runtime.
+        member_limit = max(1, TEAM_SWARM_MEMBER_LIMIT)
+        active_members = peer_ids | _running_worker_ids(state)
+        if len(active_members) > member_limit - 1:
+            _refresh_status(state)
+            _save(office, path, state)
+            return None
+        # Room membership is the concurrency authority; plan metadata cannot
+        # raise it. This count is only a defensive upper bound for malformed state.
         worker_capacity = len(plan.get("tasks") or [])
         if len(running) >= worker_capacity:
             _refresh_status(state)
@@ -481,8 +825,8 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 continue
             if any(tasks[dep].get("status") != "completed" for dep in task["depends_on"]):
                 continue
-            files = set(task["files"])
-            if any(files & set(by_id[other_id]["files"])
+            files = task["files"]
+            if any(_path_sets_overlap(files, by_id[other_id]["files"])
                    for other_id, other in tasks.items() if other.get("status") == "running"):
                 continue
             previous_attempts = _attempt_count(item)
@@ -512,8 +856,10 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
 def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, task_id: str,
                   result: str = "", *, failed: bool = False) -> str:
     """Record a task result once; a stale or different worker cannot complete another worker's task."""
+    if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
+        raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=str(task_id)[:80]))
     with _locked(office, parent_sid, worker) as path:
-        state = _load(path)
+        state = _load(path, parent_sid)
         tasks = state.get("tasks")
         if not isinstance(tasks, dict) or task_id not in tasks:
             raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=task_id))
@@ -527,8 +873,9 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
             max_attempts = _attempt_budget(plan)
             outcome = _mark_failed(item, str(result or ""), max_attempts)
         else:
+            verified_result = _text(result, "task result", MAX_TEXT)
             item.update(
-                status="completed", result=str(result or "")[:MAX_TEXT],
+                status="completed", result=verified_result,
                 last_error="", finished_at=time.time(),
             )
             outcome = "completed"
@@ -541,10 +888,83 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
         return outcome
 
 
+def cancel_task(
+    office: mail.Office,
+    parent_sid: str,
+    coordinator: mail.Session,
+    task_id: str,
+    reason: str,
+) -> List[str]:
+    """Cancel a pending task and its dependent subtree atomically.
+
+    Running work is never force-cancelled: its owner may still hold filesystem
+    leases. The coordinator must let that worker stop and release its leases
+    before retrying the cancellation. Completed work is immutable.
+    """
+    parent_sid = _session_id(parent_sid)
+    if not isinstance(coordinator, mail.Session) or coordinator.sid != parent_sid:
+        raise SplitError(prompts.SPLIT_CANCEL_COORDINATOR_REQUIRED)
+    if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
+        raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=str(task_id)[:80]))
+    reason = _text(reason, "cancellation reason", MAX_TEXT)
+
+    with _locked(office, parent_sid, coordinator) as path:
+        state = _load(path, parent_sid)
+        tasks = state.get("tasks")
+        plan = state.get("plan")
+        if not isinstance(tasks, dict) or not isinstance(plan, dict) or task_id not in tasks:
+            raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=task_id))
+
+        dependents: Dict[str, List[str]] = {item["id"]: [] for item in plan["tasks"]}
+        for item in plan["tasks"]:
+            for dependency in item["depends_on"]:
+                dependents[dependency].append(item["id"])
+
+        branch: List[str] = []
+        pending = [task_id]
+        visited = set()
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(dependents.get(current, ()))
+        # Return and mutate in the canonical plan order, not DFS stack order.
+        branch = [item["id"] for item in plan["tasks"] if item["id"] in visited]
+
+        statuses = {key: tasks[key]["status"] for key in branch}
+        if any(value == "running" for value in statuses.values()):
+            running_id = next(key for key, value in statuses.items() if value == "running")
+            raise SplitError(prompts.SPLIT_CANCEL_RUNNING_TASK.format(task_id=running_id))
+        if any(value == "completed" for value in statuses.values()):
+            completed_id = next(key for key, value in statuses.items() if value == "completed")
+            raise SplitError(prompts.SPLIT_CANCEL_COMPLETED_TASK.format(task_id=completed_id))
+
+        now = time.time()
+        for current in branch:
+            item = tasks[current]
+            if item["status"] == "cancelled":
+                continue
+            if item["status"] not in ("pending", "failed", "blocked"):
+                raise SplitError(prompts.SPLIT_CANCEL_DESCENDANT_ACTIVE.format(task_id=current))
+            item.update(
+                status="cancelled",
+                worker="",
+                finished_at=now,
+                result=(reason if current == task_id else
+                        prompts.SPLIT_CANCELLED_BY_ANCESTOR.format(task_id=task_id, reason=reason))[:MAX_TEXT],
+                last_error="",
+            )
+        _refresh_status(state)
+        _save(office, path, state)
+        return branch
+
+
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False) -> Optional[Dict[str, Any]]:
     """Build a host request from durable queue state; queue state remains authoritative."""
     import contextlib
+    parent_sid = _session_id(parent_sid)
     # Use the same queue lock as claim_next so closed worker recovery and handoff counts
     # are published from one atomic view of the durable state.
     with contextlib.ExitStack() as stack:
@@ -561,8 +981,9 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             ))
         stack.callback(owner.release, lock_name)
 
+        parent_sid = _session_id(parent_sid)
         path = _queue_path(office, parent_sid)
-        state = _load(path)
+        state = _load(path, parent_sid)
         if state.get("status") != "active":
             return None
         plan, tasks = state.get("plan"), state.get("tasks")
@@ -579,9 +1000,17 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         ready = [task for task in ready_tasks(plan, completed)
                  if tasks.get(task["id"], {}).get("status") == "pending"]
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        # One worker may own each task; no configured worker ceiling applies.
-        slots = max(0, len(plan.get("tasks") or []) - len(running))
-        workers = min(slots, len(ready))
+        # Bound *concurrent* child sessions by the existing team capacity.
+        # Pending tasks remain durable and are dispatched in later waves; no
+        # work is discarded merely because the provider/editor has fewer slots.
+        configured_limit = TEAM_SWARM_MEMBER_LIMIT
+        live_teammates = _team_peers(office, parent_sid)
+        # Count both current room members and live sessions that still own a
+        # running assignment from this room. Moving a session does not release
+        # its project file leases, so it must not free a concurrency slot.
+        occupied_members = {peer["id"] for peer in live_teammates} | _running_worker_ids(state)
+        available_members = max(0, configured_limit - 1 - len(occupied_members))
+        workers = min(len(ready), available_members)
         if not force and not workers and not running:
             return None
         return {
@@ -597,9 +1026,12 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
 
 
 def task_status(state: Mapping[str, Any]) -> Dict[str, str]:
-    """A compact status map suitable for a team digest."""
+    """A compact status map suitable for a team digest, tolerant of bad UI input."""
     tasks = state.get("tasks")
     if not isinstance(tasks, Mapping):
         return {}
-    return {str(task_id): str(item.get("status", "unknown"))
-            for task_id, item in tasks.items() if isinstance(item, Mapping)}
+    return {
+        str(task_id): str(item.get("status", "unknown"))
+        for task_id, item in tasks.items()
+        if isinstance(task_id, str) and isinstance(item, Mapping)
+    }

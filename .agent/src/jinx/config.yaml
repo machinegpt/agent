@@ -1005,6 +1005,14 @@ evidence:
     type: integer
     mutable: false
     description: State reason input chars.
+  state_max_task_phases:
+    export: STATE_MAX_TASK_PHASES
+    default: 32
+    type: integer
+    minimum: 2
+    maximum: 64
+    mutable: false
+    description: Maximum phases in a single-session task plan.
   evidence_max_groups:
     export: EVIDENCE_MAX_GROUPS
     default: 8
@@ -1050,6 +1058,38 @@ skills:
     mutable: false
     description: Skill registry default lease seconds.
 split:
+  split_max_tasks:
+    export: SPLIT_MAX_TASKS
+    default: 128
+    type: integer
+    minimum: 2
+    maximum: 128
+    mutable: false
+    description: Maximum tasks accepted in one split plan.
+  split_max_files_per_task:
+    export: SPLIT_MAX_FILES_PER_TASK
+    default: 128
+    type: integer
+    minimum: 1
+    maximum: 512
+    mutable: false
+    description: Maximum explicitly owned paths in one split task.
+  split_max_plan_bytes:
+    export: SPLIT_MAX_PLAN_BYTES
+    default: 524288
+    type: integer
+    minimum: 16384
+    maximum: 2097152
+    mutable: false
+    description: Maximum serialized size of a split plan in bytes.
+  split_max_queue_bytes:
+    export: SPLIT_MAX_QUEUE_BYTES
+    default: 4194304
+    type: integer
+    minimum: 32768
+    maximum: 8388608
+    mutable: false
+    description: Maximum serialized size of a durable split queue in bytes.
   split_default_max_attempts:
     export: SPLIT_DEFAULT_MAX_ATTEMPTS
     default: 2
