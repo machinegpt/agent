@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.0--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.1--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -792,7 +792,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 * **`context.py`**（请求上下文编译器）：
   将 JINX 指令路由器添加到每个模型请求，并在 `JINX_CONTEXT_BUDGET_CHARS` 预算内压缩完整消息包（近期历史以及最新的 swarm/mail/runtime 通知）。优先删除旧交互，对缩短的证据添加标记，保留当前轮次并固定最新 runtime 数据包；不会改写源文件、持久状态或重试缓存。
 
-**中央数据源。** `.agent/src/jinx/config.yaml` 保存运行时默认值、路径、限制和超时；`.agent/src/jinx/prompts.yaml` 保存模型指令、动态提示模板、CLI 文案、告警、错误和消息目录。`config.py` 与 `prompts.py` 只是兼容加载器/渲染器。安装时会打包两个 YAML 文件，并把其指纹与 `jinx-config` 技能写入项目缓存。代理只能修改受代码 allow-list 约束且标记为 `mutable: true` 的 `default` 值；模式、边界、环境变量绑定、安全/协议设置和 prompt 数据均受保护。配置按进程启动时加载，修改在下一次进程/轮次生效。操作员设置的 `JINX_*` 环境变量仍具有更高优先级。
+**中央数据源。** `.agent/src/jinx/config.yaml` 保存运行时默认值、路径、限制和超时；`.agent/src/jinx/prompts.yaml` 保存模型指令、动态提示模板、CLI 文案、告警、错误和消息目录。`config.py` 与 `prompts.py` 只是兼容加载器/渲染器。安装时会打包两个 YAML 文件，并把其指纹与 `jinx-config` 技能写入项目缓存。代理可以自主修改任何现有设置的 `default`，但 self-patch 源码/基线路径以及用于启用或绕过该保护的开关除外；旧的 `mutable` 标记不再决定编辑权限。模式、元数据、边界、环境变量绑定和所有 prompt 数据仍受保护。配置按进程启动时加载，修改在下一次进程/轮次生效。操作员设置的 `JINX_*` 环境变量仍具有更高优先级。
 
 ### 运行时环境变量
 

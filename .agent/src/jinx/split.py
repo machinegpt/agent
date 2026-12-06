@@ -73,6 +73,13 @@ def _path(value: Any) -> str:
         raise SplitError(prompts.SPLIT_CANNOT_OWN_GIT)
     if folded == ".agent/ipc" or folded.startswith(".agent/ipc/"):
         raise SplitError(prompts.SPLIT_CANNOT_OWN_IPC)
+    # The canonical config is independently validated and protected by its
+    # own per-file lease, so a swarm may assign it as one exclusive work lane.
+    if folded == ".agent/src/jinx/config.yaml":
+        # Preserve one canonical spelling even on case-sensitive filesystems.
+        # Otherwise a plan could reserve an uppercase alias while file_write
+        # targets a different path (or the same file on Windows).
+        return ".agent/src/jinx/config.yaml"
     protected = (
         ".agent/src/jinx",
         ".agent/jinx.py",
@@ -110,6 +117,23 @@ def _valid_timestamp(value: Any) -> bool:
         return math.isfinite(value) and value >= 0
     except (OverflowError, TypeError, ValueError):
         return False
+
+
+def _queue_time(state: Mapping[str, Any], candidate: Optional[float] = None) -> float:
+    """Return one finite, non-decreasing wall-clock value for a queue transition.
+
+    System time can move backwards (NTP, VM resume, manual correction). Queue
+    timestamps are ordered by the last durable ``updated_at`` instead, so a
+    clock adjustment cannot make a valid worker completion look older than its
+    start or the queue creation time.
+    """
+    previous = state.get("updated_at")
+    if not _valid_timestamp(previous):
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+    current = time.time() if candidate is None else candidate
+    if not _valid_timestamp(current):
+        raise SplitError(prompts.SPLIT_STATE_INVALID)
+    return max(float(previous), float(current))
 
 
 def validate_plan(raw: Any) -> Dict[str, Any]:
@@ -359,10 +383,9 @@ def _attempt_count(item: Mapping[str, Any]) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
-def _mark_failed(item: Dict[str, Any], result: str, max_attempts: int) -> str:
+def _mark_failed(item: Dict[str, Any], result: str, max_attempts: int, now: float) -> str:
     """Retry a failed attempt while budget remains; otherwise make it terminal."""
     message = str(result or prompts.SPLIT_WORKER_NO_RESULT)[:MAX_TEXT]
-    now = time.time()
     if _attempt_count(item) < max_attempts:
         item.update(
             status="pending", worker="", started_at=None, finished_at=None,
@@ -380,6 +403,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
     if not isinstance(tasks, dict) or not isinstance(plan, dict):
         raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
     max_attempts = _attempt_budget(plan)
+    now = _queue_time(state)
     changed = False
     for task_id, item in tasks.items():
         if not isinstance(item, dict) or item.get("status") != "running":
@@ -391,7 +415,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
         # still-live session between rooms does not revoke file locks atomically.
         if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
             reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
-            _mark_failed(item, reason, max_attempts)
+            _mark_failed(item, reason, max_attempts, now)
             changed = True
     return changed
 
@@ -421,6 +445,13 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
         plan = validate_plan(plan_raw)
     except SplitError as exc:
         raise SplitError(prompts.SPLIT_STATE_INVALID + ": " + str(exc)) from None
+    # Old v1 queues may omit optional task.context. Persist the normalized plan
+    # so claim_next can always build a complete assignment before consuming an
+    # attempt. Keep the legacy one-attempt policy: validate_plan's new default
+    # must not silently increase the retry budget of an existing queue.
+    if "max_attempts" not in plan_raw:
+        plan.pop("max_attempts", None)
+    state["plan"] = plan
 
     plan_by_id = {task["id"]: task for task in plan["tasks"]}
     if set(tasks) != set(plan_by_id) or any(not isinstance(key, str) for key in tasks):
@@ -632,6 +663,7 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
     canonical_path = _queue_path(office, parent_sid)
     if path != canonical_path or path.is_symlink():
         raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+    state["updated_at"] = _queue_time(state)
     _validate_queue_state(state, parent_sid)
     payload = mail.dump_yaml(state)
     size = len(payload.encode("utf-8"))
@@ -640,6 +672,30 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
             actual=size, maximum=MAX_QUEUE_BYTES
         ))
     mail.atomic_write(path, payload, office.fsync)
+
+
+def plans_equivalent(stored: Any, declared: Any) -> bool:
+    """Compare a durable plan with a declaration, including legacy v1 queues.
+
+    A v1 queue predating ``max_attempts`` is equivalent only when every other
+    normalized field matches. Its missing field retains the historical
+    one-attempt policy; it is never upgraded merely by being read or compared.
+    """
+    if not isinstance(stored, Mapping):
+        return False
+    try:
+        expected = validate_plan(declared)
+    except SplitError:
+        return False
+    if dict(stored) == expected:
+        return True
+    if "max_attempts" not in stored and "max_attempts" not in declared:
+        # Only an omitted field is a legacy-compatible declaration. An
+        # explicit retry budget is a real semantic change and must not be
+        # silently accepted for a one-shot v1 queue.
+        expected.pop("max_attempts", None)
+        return dict(stored) == expected
+    return False
 
 
 def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str, Any]:
@@ -651,15 +707,8 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
         existing = _load(path, parent.sid) if path.exists() else {}
         if existing:
             previous = existing.get("plan")
-            if previous == plan:
+            if plans_equivalent(previous, raw):
                 return existing
-            # Protocol v1 queues written before max_attempts was introduced
-            # remain resumable and keep their original one-shot failure policy.
-            if isinstance(previous, dict) and "max_attempts" not in previous:
-                comparable = dict(plan)
-                comparable.pop("max_attempts", None)
-                if previous == comparable:
-                    return existing
             raise SplitError(prompts.SPLIT_PARENT_PLAN_EXISTS)
         now = time.time()
         state = {
@@ -687,7 +736,9 @@ def read_plan(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
     return _load(_queue_path(office, sid), sid)
 
 
-def _refresh_status(state: Dict[str, Any]) -> None:
+def _refresh_status(state: Dict[str, Any], *, now: Optional[float] = None) -> float:
+    """Refresh dependency-derived task states using one queue-monotonic timestamp."""
+    now = _queue_time(state, now)
     tasks = state["tasks"]
     plan_tasks = state["plan"]["tasks"]
     dependents: Dict[str, List[str]] = {task["id"]: [] for task in plan_tasks}
@@ -700,7 +751,7 @@ def _refresh_status(state: Dict[str, Any]) -> None:
     pending = [task_id for task_id, item in tasks.items()
                if item.get("status") in ("failed", "blocked")]
     seen = set(pending)
-    failed_at = time.time()
+    failed_at = now
     while pending:
         failed_id = pending.pop()
         for child_id in dependents.get(failed_id, []):
@@ -719,7 +770,8 @@ def _refresh_status(state: Dict[str, Any]) -> None:
         )
     else:
         state["status"] = "active"
-    state["updated_at"] = time.time()
+    state["updated_at"] = now
+    return now
 
 
 def _assignment(plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any]) -> Dict[str, Any]:
@@ -727,7 +779,7 @@ def _assignment(plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any]) 
     return {
         "id": task_id,
         "description": task["description"],
-        "context": task["context"],
+        "context": task.get("context", ""),
         "acceptance": list(task["acceptance"]),
         "depends_on": list(task["depends_on"]),
         "files": list(task["files"]),
@@ -830,14 +882,17 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                    for other_id, other in tasks.items() if other.get("status") == "running"):
                 continue
             previous_attempts = _attempt_count(item)
+            transition_at = _queue_time(state)
             item.update(
                 status="running", worker=worker.sid, attempts=previous_attempts + 1,
-                started_at=time.time(),
+                started_at=transition_at,
             )
-            _refresh_status(state)
+            # Build the complete worker payload before committing the running
+            # transition. A malformed legacy item must not consume an attempt.
+            assignment = _assignment(plan, task["id"], item)
+            _refresh_status(state, now=transition_at)
             _save(office, path, state)
             try:
-                assignment = _assignment(plan, task["id"], item)
                 worker.beat(task=assignment["description"], doing=assignment["description"],
                             split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
                             split_assignment=assignment)
@@ -846,7 +901,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 _refresh_status(state)
                 _save(office, path, state)
                 raise SplitError(prompts.SPLIT_ASSIGNMENT_SAVE_FAILED.format(error=exc)) from None
-            return _assignment(plan, task["id"], item)
+            return assignment
 
         _refresh_status(state)
         _save(office, path, state)
@@ -868,18 +923,19 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
             return str(item["status"])
         if item.get("status") != "running" or item.get("worker") != worker.sid:
             raise SplitError(prompts.SPLIT_NOT_TASK_OWNER.format(session_id=worker.sid, task_id=task_id))
+        transition_at = _queue_time(state)
         if failed:
             plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
             max_attempts = _attempt_budget(plan)
-            outcome = _mark_failed(item, str(result or ""), max_attempts)
+            outcome = _mark_failed(item, str(result or ""), max_attempts, transition_at)
         else:
             verified_result = _text(result, "task result", MAX_TEXT)
             item.update(
                 status="completed", result=verified_result,
-                last_error="", finished_at=time.time(),
+                last_error="", finished_at=transition_at,
             )
             outcome = "completed"
-        _refresh_status(state)
+        _refresh_status(state, now=transition_at)
         _save(office, path, state)
         try:
             worker.beat(split_team=None, split_task=None, split_files=None, split_assignment=None)
@@ -915,6 +971,12 @@ def cancel_task(
         if not isinstance(tasks, dict) or not isinstance(plan, dict) or task_id not in tasks:
             raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=task_id))
 
+        # A worker may have exited after its last queue write. Reconcile its
+        # durable lease under this queue lock before deciding that cancellation
+        # is forbidden; a genuinely live worker remains running and protected.
+        recovered = _recover_lost_workers(office, state)
+        _refresh_status(state)
+
         dependents: Dict[str, List[str]] = {item["id"]: [] for item in plan["tasks"]}
         for item in plan["tasks"]:
             for dependency in item["depends_on"]:
@@ -934,13 +996,20 @@ def cancel_task(
 
         statuses = {key: tasks[key]["status"] for key in branch}
         if any(value == "running" for value in statuses.values()):
+            # Reconciliation is independent of the requested cancellation. If
+            # another branch still has a live owner, persist any abandoned
+            # workers recovered above before refusing this subtree operation.
+            if recovered:
+                _save(office, path, state)
             running_id = next(key for key, value in statuses.items() if value == "running")
             raise SplitError(prompts.SPLIT_CANCEL_RUNNING_TASK.format(task_id=running_id))
         if any(value == "completed" for value in statuses.values()):
+            if recovered:
+                _save(office, path, state)
             completed_id = next(key for key, value in statuses.items() if value == "completed")
             raise SplitError(prompts.SPLIT_CANCEL_COMPLETED_TASK.format(task_id=completed_id))
 
-        now = time.time()
+        now = _queue_time(state)
         for current in branch:
             item = tasks[current]
             if item["status"] == "cancelled":
@@ -955,7 +1024,7 @@ def cancel_task(
                         prompts.SPLIT_CANCELLED_BY_ANCESTOR.format(task_id=task_id, reason=reason))[:MAX_TEXT],
                 last_error="",
             )
-        _refresh_status(state)
+        _refresh_status(state, now=now)
         _save(office, path, state)
         return branch
 

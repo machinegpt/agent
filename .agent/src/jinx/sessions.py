@@ -684,12 +684,12 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
             return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
         if declared_plan is not None:
             try:
-                expected_plan = split.validate_plan(declared_plan)
+                split.validate_plan(declared_plan)
             except split.SplitError as exc:
                 return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % exc
             if not state:
                 return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % "no durable queue exists"
-            if state.get("plan") != expected_plan:
+            if not split.plans_equivalent(state.get("plan"), declared_plan):
                 return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % "the durable queue does not match protocol.split"
 
     if not state or state.get("status") != "active":
@@ -994,7 +994,10 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
             ctx.round.note_read(rel)
             return None
         if selfpatch.within_src_tree(raw):
-            busy = _framework_refusal(ctx)
+            if rel.casefold() == ".agent/src/jinx/config.yaml":
+                busy = _config_framework_refusal(ctx)
+            else:
+                busy = _framework_refusal(ctx)
             if busy:
                 return busy
         res = ctx.round.claim_for_write(rel)
@@ -1012,6 +1015,25 @@ def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
     return text
 
 
+def _config_framework_refusal(ctx: Context) -> Optional[str]:
+    """Allow a config-only worker without granting concurrent access to runtime code.
+
+    config.yaml is independently guarded by validate_agent_update and the normal
+    exact-path write lease. It may be changed while unrelated swarm workers run,
+    but never while another session holds the whole-framework edit claim: a
+    failed code self-patch would otherwise roll the config change back with it.
+    """
+    peers = ctx.office.peers(exclude=ctx.sid)
+    framework_owners = [
+        str(peer.get("id") or "unknown")
+        for peer in peers
+        if FRAMEWORK_CLAIM in (peer.get("holds") or {})
+    ]
+    if framework_owners:
+        return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(framework_owners)
+    return None if _ensure_baseline() else prompts.SELF_PATCH_BASELINE_UNAVAILABLE
+
+
 def _framework_refusal(ctx: Context) -> Optional[str]:
     """Editing JINX's own source requires exclusive ownership and a usable baseline."""
     if not ctx.session.holds_claim(FRAMEWORK_CLAIM):
@@ -1025,23 +1047,35 @@ def _framework_refusal(ctx: Context) -> Optional[str]:
 
 
 def _ensure_baseline() -> bool:
-    """Make sure a self-patch baseline exists before the edit that is about to be dispatched.
+    """Ensure the self-patch baseline is complete before dispatching an edit.
 
-    A session that started while others were running did not take one (see the runner), and the
-    previous owner may have dropped it when it finished. The gate verifies against it and
-    restores from it, so an edit made without one would go unchecked.
+    A session that starts while other sessions are running may not have captured a
+    baseline yet. A non-empty directory is not sufficient: if even one tracked file
+    is absent, later protection checks cannot verify edits to that file. Rebuild the
+    snapshot under the self-patch gate and verify its complete file set afterwards.
     """
     if not selfpatch.SELF_PATCH_ENABLED:
         return True
+
+    def baseline_is_complete() -> bool:
+        try:
+            expected = set(selfpatch._tracked_files())
+            actual = set(selfpatch._baseline_files())
+            return bool(expected) and actual == expected
+        except OSError:
+            return False
+
     try:
-        if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+        if baseline_is_complete():
             return True
         with selfpatch.gate_lock() as held:
             if not held:
                 return False
-            if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+            if baseline_is_complete():
                 return True
-            return bool(selfpatch.capture_baseline())
+            if not selfpatch.capture_baseline():
+                return False
+            return baseline_is_complete()
     except OSError as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_capture_self_patch'], e)
         return False
@@ -1362,6 +1396,46 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
 
 
 # ------------------------------------------------------------------------------ rounds and the end
+def _waiting_split_ancestor_count(ctx: Context) -> int:
+    """Count live ancestors that must remain in this room while a nested coordinator runs.
+
+    A nested coordinator and its parent share one room. The parent is therefore
+    a mandatory occupied member, not a worker slot. Count only live ancestors
+    waiting for their tool batch; unrelated workers in the room are deliberately
+    excluded because their temporary occupancy should defer dispatch, not reject
+    publication of an otherwise useful durable queue.
+    """
+    current_card = ctx.session.card()
+    parent_sid = str(current_card.get("parent") or ctx.parent or "")
+    if not parent_sid:
+        return 0
+
+    lineage = scope.ancestry_cards(ctx.office, ctx.sid)
+    if parent_sid not in lineage:
+        raise split.SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(
+            error="cannot verify the nested session's parent lineage"
+        ))
+
+    room = str(current_card.get("room") or ctx.sid)
+    waiting: set[str] = set()
+    for ancestor_sid, card in lineage.items():
+        if ancestor_sid == ctx.sid:
+            continue
+        if str(card.get("room") or ancestor_sid) != room:
+            continue
+        if card.get("state") == "done" or card.get("waiting") != "tool_calls":
+            continue
+        try:
+            alive = ctx.office.alive(ancestor_sid, card)
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
+            raise split.SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(
+                error=exc
+            )) from None
+        if alive:
+            waiting.add(ancestor_sid)
+    return len(waiting)
+
+
 def _prepare_split_plan(ctx: Context) -> None:
     """Publish root work and apply coordinator cancellation requests after each round."""
     if ctx.split_task:
@@ -1392,7 +1466,14 @@ def _prepare_split_plan(ctx: Context) -> None:
             else:
                 try:
                     plan = split.validate_plan(raw_plan)
-                    split.create_plan(ctx.office, ctx.session, plan)
+                    ancestors = _waiting_split_ancestor_count(ctx)
+                    free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
+                    if free_slots < 1:
+                        add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
+                            ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
+                        ))
+                    else:
+                        split.create_plan(ctx.office, ctx.session, plan)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)

@@ -1161,6 +1161,10 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
             ))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
+    # Phases belong to one task. A fresh task must not inherit the previous
+    # task's immutable phase history or hit the phase-count cap; resumed sessions
+    # do not enter this initializer and therefore retain their existing plan.
+    jinx["state"].pop("phases", None)
     jinx["state"].update({
         "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False

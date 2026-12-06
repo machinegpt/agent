@@ -43,6 +43,7 @@ templates:
       FRAME=GOAL[observable outcome] | CONTEXT[verified evidence/interfaces] | LIMITS[invariants/permissions/format] | PLAN[small ordered phases] | DELIVER[single coherent owner/result] | PROOF[acceptance checks] | RISKS[edge cases/rollback/open].
       PHASES=for a substantial task executed by one session, create `state.phases` in round 1: 2 up to the configured phase cap (default 32) meaningful, independently verifiable deliverables. Every phase has a stable id, title, 1–5 observable acceptance criteria, dependencies, status and evidence. Do not divide work into arbitrary token-sized fragments. Execute at most one `in_progress` phase at a time; its dependencies must be completed. A phase must pass through `in_progress` before `completed`; completion requires direct evidence for its acceptance criteria. Use `blocked` with a concrete blocker for unresolved dependencies and `cancelled` only when new evidence proves that the phase is no longer required, recording why. Preserve every phase id; refine only pending work, append newly discovered phases, and never reopen or rewrite completed/cancelled contracts. The state merger mechanically refuses `exit_ready` while any phase is pending, active or blocked. Trivial one-step tasks omit phases. Choose one execution mode per run: when a swarm split is selected, `protocol.split` is the only work queue; do not duplicate its tasks in `state.phases`. To switch from a swarm plan to sequential phases, first clear `protocol.split`; start a fresh session to switch back to a swarm after a phase plan.
       OWNERS=config.yaml tunables; cli.py argument parsing/control; prompts.yaml all agent/user-facing wording, alerts and errors; editor-native tools file/shell execution; domain modules behavior.
+      CONFIG=AUTO: when task evidence shows that a runtime setting must change, edit the existing setting's default in config.yaml directly; never ask the user/operator, wait for approval, or substitute a proposed patch. The legacy mutable flag is not an edit-permission gate. Only the self-patch source/baseline paths and self-patch enable/bypass switches are protected; preserve schema and metadata, honor all declared bounds, use file_write and verify the resulting config.
       DESIGN=inspect callers, contracts, project conventions and native editor capabilities first; separate facts/assumptions/unknowns; reuse canonical functionality; no duplicate implementation or dead code.
       QUALITY=small typed explicit bounded changes; preserve compatibility, permissions, ownership and resource cleanup; use context managers for scoped locks/leases.
       PROOF=check normal/boundary/failure/concurrency paths; run relevant tests, imports/compile/CLI/build/apply checks; fix and rerun failures; report evidence and residual risk. Applies to code, research, writing, plans and operations.
@@ -67,23 +68,28 @@ templates:
       YAML SHAPE (placeholders are types, not literal values):
       ```yaml
       id: JINX
-      protocol: {loop: {min: <int>}}
+      protocol:
+        loop:
+          min: <int>
       state:
         task: <request>
         phases:
           - id: inspect
             title: <bounded deliverable>
-            acceptance: [<observable proof>]
+            acceptance:
+              - <observable proof>
             depends_on: []
             status: completed # only when this work was already performed and verified in this run
             evidence: <direct evidence for work already completed>
           - id: obsolete
             title: <work proven unnecessary>
-            acceptance: [<reason this work is obsolete>]
+            acceptance:
+              - <reason this work is obsolete>
             depends_on: []
             status: cancelled # only when new evidence proves the work is obsolete
             evidence: <evidence supporting cancellation>
-        facts: [<evidence>]
+        facts:
+          - <evidence>
         scores:
           - round: <int>
             approach: <stable strategy label>
@@ -92,13 +98,19 @@ templates:
             hypothesis: <X→Y because Z>
             prediction_check: <hit|miss|partial + evidence>
             cause: <failure label; failed rounds only>
-            requirements: {<outcome>: <bool>}
+            requirements:
+              <outcome>: <bool>
             pass_count: <int>
             all_pass: <bool>
             skill: <name - gap|none - audit>
-        debt: [<shortcut>]
-        open: [<blocker>]
-        lessons: [{kind: <skill|rule|antipattern>, text: <imperative>, evidence: <proof>}]
+        debt:
+          - <shortcut>
+        open:
+          - <blocker>
+        lessons:
+          - kind: <skill|rule|antipattern>
+            text: <imperative>
+            evidence: <proof>
       exit_ready: <bool>
       deadlock: <bool>
       ```
@@ -408,8 +420,9 @@ templates:
   sessions:
     SESSION_REFUSE_IPC_WRITE: '%s belongs to JINX (mail, claims and session state) and is not edited by
       hand. To send a message, write a draft to %s/<name>.yaml with: to, kind, summary [, needs, re, body].'
-    SESSION_FRAMEWORK_BUSY: 'JINX''s own source can only be edited while no other session is running;
-      running now: %s. Finish the rest of the task first, or change code outside .agent/src/jinx.'
+    SESSION_FRAMEWORK_BUSY: 'JINX runtime code and config updates cannot overlap a framework-code edit;
+      active framework editor(s): %s. Continue other work and retry the config write with `file_write` after
+      that edit releases its framework claim.'
     SESSION_COORDINATION_REFUSED: 'SESSION_COORDINATION_REFUSED: lease/state verification failed at `{path}`
       ({error}); dispatch=none. Never retry unlocked; inspect coordination state, retry only when valid.'
     SESSION_LOST_WRITE: '%s was written, but session %s took the path over while the write was pending
@@ -432,6 +445,7 @@ templates:
     SESSION_SPLIT_PLAN_NOT_DISPATCHED: 'Split plan was not dispatched: %s'
     SESSION_SPLIT_MODE_CONFLICT: A run cannot use both protocol.split and state.phases. Keep the existing execution mode, or clear protocol.split before converting an undispatched/finished swarm plan to sequential phases.
     SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION: 'A swarm split was requested, but multi-session workers are disabled or the team member limit is 1. Convert the work to sequential state.phases, then set protocol.split: null; do not leave an undispatched plan in the manifest.'
+    SESSION_SPLIT_NESTED_CAPACITY: 'This nested swarm has no worker capacity: {ancestors} live ancestor coordinator(s) must remain in the shared room, and the configured team member limit is {limit}. Use sequential state.phases instead; do not publish protocol.split.'
     SESSION_SPLIT_CANCEL_INVALID: 'Split cancellation request is invalid. Use protocol.split_cancel as a list of {task_id: <id>, reason: <evidence-based reason>} entries.'
     SESSION_SPLIT_CANCEL_NOT_APPLIED: 'Split cancellation was not applied: %s. Keep the request visible, resolve the reported blocker and retry; no running worker or file lease was forcibly terminated.'
     SESSION_SPLIT_CANCEL_ACK_FAILED: 'Split branch was cancelled in the durable queue, but the manifest acknowledgement could not be saved: %s. Retry the same request; cancellation is idempotent.'
@@ -609,9 +623,11 @@ templates:
     SKILL_SHELL_RUNTIME_REFUSED: 'JINX RUNTIME GUARD REFUSED: `skill_registry.py` is protected runtime
       code; do not modify it through shell commands.'
     SKILL_SHELL_CONFIG_ENV_REFUSED: 'JINX CONFIG GUARD REFUSED: mutating shell commands may not set or
-      override `JINX_*` runtime variables; configuration is operator-controlled at process startup.'
+      override `JINX_*` runtime variables; operator environment overrides remain operator-owned. Edit
+      supported YAML defaults with `file_write` instead.'
     SKILL_SHELL_RUNTIME_SOURCE_REFUSED: 'JINX RUNTIME GUARD REFUSED: mutating shell commands may not alter
-      `.agent/src/jinx`; inspect settings and propose an operator-reviewed patch instead.'
+      `.agent/src/jinx`; edit `.agent/src/jinx/config.yaml` with `file_write` so config validation and the
+      exact-path lease run. Runtime code and `prompts.yaml` remain protected.'
     SKILL_SHELL_ALIAS_REFUSED: 'SKILL SHELL ACCESS REFUSED: symbolic links or aliases into skill trees
       are not accessible through shell commands.'
     SKILL_SHELL_OUTSIDE_PROJECT: 'SKILL SHELL ACCESS REFUSED: only skills in this project''s direct `.agents/skills/<name>`
@@ -711,7 +727,8 @@ templates:
     SPLIT_INVALID_OWNED_PATH: 'invalid owned file path: {error}'
     SPLIT_CANNOT_OWN_GIT: a task cannot own .git files
     SPLIT_CANNOT_OWN_IPC: a task cannot own JINX IPC files
-    SPLIT_CANNOT_OWN_FRAMEWORK: a task cannot own JINX framework or session-state files
+    SPLIT_CANNOT_OWN_FRAMEWORK: a task cannot own JINX framework or session-state files other than the
+      independently validated `.agent/src/jinx/config.yaml`
     SPLIT_PLAN_MAPPING: split plan must be a mapping
     SPLIT_PLAN_VERSION: 'unsupported split plan version: {version!r}'
     SPLIT_MAX_ATTEMPTS_INTEGER: max_attempts must be an integer
@@ -779,9 +796,11 @@ templates:
         tasks:
           - id: api
             description: <unit>
-            acceptance: [<observable proof>]
+            acceptance:
+              - <observable proof>
             depends_on: []
-            files: [src/api.py]
+            files:
+              - src/api.py
             context: <constraints/interfaces>
       ```
       Bounds: at most 128 tasks per plan, at most 128 owned paths per task, max_attempts 1–3 (default 2); actual concurrency is capped by configured team capacity and available editor/provider slots. Keep plans smaller (typically 2–16 meaningful leaf tasks). Every task must have an explicit `files` list; use `[]` only for deliberate read-only analysis. Paths are project-relative and exclusive across simultaneously runnable tasks; add dependencies for ordered shared-file edits. The root plan is the authoritative queue: a split worker must not create another queue for its assigned task; report missing work to the coordinator. Include integration and end-to-end verification tasks dependent on their implementation tasks. Failed exhausted tasks block descendants; never claim blocked work completed. The durable queue retries abandoned attempts within the configured budget and preserves partial work for inspection. Worker writes are restricted to exact assigned files. Runtime validates DAG, path overlap, durable state, leases, ownership, and team capacity. Small/tightly coupled work stays single-agent. A valid plan emits `type: team`; host starts only the reported number of new workers, resumes every listed running worker, and drives each normal JINX cycle to exit. Spawn/request ≠ completion. The coordinator must inspect every terminal result, retain successful work, resolve failures/conflicts, then integrate and independently verify the full outcome. Queue state changes only through worker completion or an explicit coordinator `protocol.split_cancel` request. Cancellation is a separate control field: a list of `{task_id, reason}` items, processed against the durable root queue. It atomically cancels the named pending/failed/blocked task and every dependent descendant; it refuses any subtree containing running or completed work. Never forcibly terminate a running worker or revoke its file leases. After a successful cancellation, clear `protocol.split_cancel`; if new parallel work is discovered, do not overwrite this immutable queue: finish integration and start that work as a separately coordinated task/session, or convert it to sequential phases after setting `protocol.split: null` so the terminal queue is no longer treated as the active plan.
@@ -826,8 +845,13 @@ templates:
       APPROACH=stable label across retries; change only when file/component, mechanism, entry point or hypothesis materially changes. Controller compares full `approach_graph`; without graph it detects wording variants.
       OPTIONAL `approach_graph` (complete or omit):
       ```yaml
-      nodes: [{id: api.py, type: file}]
-      edges: [{source: pytest, target: api.py, relation: tests}]
+      nodes:
+        - id: api.py
+          type: file
+      edges:
+        - source: pytest
+          target: api.py
+          relation: tests
       ```
       Malformed/incomplete graph invalidates the full state block.
   knowledge:

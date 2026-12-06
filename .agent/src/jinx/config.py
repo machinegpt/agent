@@ -3,8 +3,8 @@
 """Typed runtime configuration loaded from the editable, validated ``config.yaml``.
 
 The YAML file is the source of defaults and descriptions. This module owns only
-loading, type conversion, validation, compatibility exports and the narrow
-allow-list of values agents may tune. Existing imports such as
+loading, type conversion, validation, compatibility exports and the integrity
+settings agents may not change. Existing imports such as
 ``from jinx.config import CONTEXT_BUDGET_CHARS`` remain stable.
 
 Configuration is loaded once per JINX process. A change made by an agent takes
@@ -27,27 +27,14 @@ AGENT_DIR = Path(__file__).resolve().parent.parent.parent
 PACKAGE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = PACKAGE_DIR / "config.yaml"
 
-# This list is code-owned and protected by self-patch. YAML metadata cannot
-# grant an agent permission to change a setting by flipping ``mutable``.
-AGENT_MUTABLE_SETTINGS = frozenset({
-    "context.context_budget_chars",
-    "knowledge.knowledge_inject_limit",
-    "knowledge.knowledge_budget_chars",
-    "knowledge.knowledge_search_limit",
-    "knowledge.knowledge_graph_depth",
-    "lessons.lessons_inject_limit",
-    "lessons.lessons_budget_chars",
-    "runner.run_history_window",
-    "runner.run_history_persist_window",
-    "runner.run_history_tool_input_chars",
-    "runner.run_history_result_chars",
-    "runner.run_tool_result_cache_cap",
-    "wait.await_timeout_s",
-    "wait.await_poll_s",
-    "swarm.swarm_context_chars",
-    "team.team_swarm_member_limit",
-    "team.team_swarm_task_limit",
-    "team.team_swarm_queue_limit",
+# These settings define the self-patch trust boundary itself. Agents may tune
+# every other existing default, but must not disable the verifier or redirect
+# the source/baseline it protects. This list is code-owned and self-patch protected.
+AGENT_PROTECTED_SETTINGS = frozenset({
+    "paths.self_patch_src_dir",
+    "paths.self_patch_baseline_dir",
+    "self_patch.self_patch_enabled",
+    "self_patch.self_patch_allow_protected",
 })
 
 _ROOT_FIELDS = frozenset(("schema_version", "format", "description"))
@@ -73,6 +60,47 @@ def _is_finite_number(value: Any) -> bool:
         return math.isfinite(float(value))
     except (OverflowError, TypeError, ValueError):
         return False
+
+
+_MAPPING_NUMBER_SETTINGS = frozenset({
+    "knowledge.knowledge_predicate_weights",
+    "knowledge.knowledge_status_boosts",
+    "scoped_lessons.scoped_lesson_priority",
+})
+_TUPLE_WEIGHT_SETTINGS = frozenset({"knowledge.knowledge_field_weights"})
+
+
+def _validate_structured_default(path: str, kind: str, value: Any) -> None:
+    """Validate the inner shape consumed by runtime code for structured settings.
+
+    Mapping/tuple as an outer Python type is not enough: ranking code consumes
+    these values as string-to-number maps and (field, weight) pairs. Rejecting a
+    malformed inner shape here keeps an otherwise valid YAML edit from crashing
+    a later transition after the configuration has already been accepted.
+    """
+    if path in _MAPPING_NUMBER_SETTINGS:
+        if kind != "mapping" or not isinstance(value, dict):
+            raise PackageDataError("config setting %s must be a mapping" % path)
+        for key, weight in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise PackageDataError("config setting %s mapping keys must be non-empty strings" % path)
+            if not _is_finite_number(weight):
+                raise PackageDataError("config setting %s mapping values must be finite numbers" % path)
+    elif path in _TUPLE_WEIGHT_SETTINGS:
+        if kind != "tuple" or not isinstance(value, (list, tuple)):
+            raise PackageDataError("config setting %s must be a sequence of field weights" % path)
+        seen: set[str] = set()
+        for index, item in enumerate(value):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise PackageDataError("config setting %s item %d must be a (field, weight) pair" % (path, index))
+            field_name, weight = item
+            if not isinstance(field_name, str) or not field_name.strip():
+                raise PackageDataError("config setting %s field names must be non-empty strings" % path)
+            if field_name in seen:
+                raise PackageDataError("config setting %s has duplicate field name %s" % (path, field_name))
+            if not _is_finite_number(weight):
+                raise PackageDataError("config setting %s weights must be finite numbers" % path)
+            seen.add(field_name)
 
 
 def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
@@ -149,9 +177,11 @@ def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
                 raise PackageDataError("config setting %s uses numeric bounds on a non-numeric type" % path)
             if kind in ("mapping", "tuple") and "env" in spec:
                 raise PackageDataError("config setting %s cannot use environment overrides for this type" % path)
-            expected_mutable = path in AGENT_MUTABLE_SETTINGS
-            if spec.get("mutable") is not expected_mutable:
-                raise PackageDataError("config setting %s has an invalid mutability declaration" % path)
+            # ``mutable`` is retained as legacy descriptive metadata. It no
+            # longer grants or denies agent edits; every existing default is
+            # eligible for autonomous tuning unless its path is protected above.
+            if "mutable" in spec and type(spec["mutable"]) is not bool:
+                raise PackageDataError("config setting %s mutable must be a boolean" % path)
             if not isinstance(spec.get("description"), str) or not spec["description"].strip():
                 raise PackageDataError("config setting %s needs a short description" % path)
             for field in ("minimum", "maximum", "agent_minimum", "agent_maximum"):
@@ -168,8 +198,10 @@ def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
                 raise PackageDataError("config setting %s agent minimum is below its runtime minimum" % path)
             if high is not None and agent_high is not None and agent_high > high:
                 raise PackageDataError("config setting %s agent maximum exceeds its runtime maximum" % path)
-            if (agent_low is not None or agent_high is not None) and not expected_mutable:
-                raise PackageDataError("config setting %s has agent bounds but is not mutable" % path)
+            if (agent_low is not None or agent_high is not None) and spec.get("mutable") is not True:
+                raise PackageDataError("config setting %s has agent bounds without its legacy mutable marker" % path)
+            if "default" in spec and kind in ("mapping", "tuple"):
+                _validate_structured_default(path, kind, spec["default"])
             if not any(field in spec for field in ("default", "default_from", "derive_from")):
                 raise PackageDataError("config setting %s has no default" % path)
             if sum(field in spec for field in ("default", "default_from", "derive_from")) != 1:
@@ -403,11 +435,13 @@ def load_config(path: Path | str | None = None, environ: Optional[Mapping[str, s
 
 
 def validate_agent_update(old_text: str, new_text: str) -> list[str]:
-    """Allow an agent to change only approved ``default`` values in config.yaml.
+    """Allow autonomous edits to existing config defaults, with integrity checks.
 
-    The allow-list and metadata rules live in protected Python code, not in the
-    editable YAML document. Protocol, security, paths, schema, bounds and env
-    bindings are therefore not self-grantable by an agent.
+    Agents may change the default of any existing setting. The YAML schema,
+    setting identities, exports, types, bounds, environment bindings and other
+    metadata remain code-validated and immutable to agent writes. The small
+    self-patch integrity set is also immutable so config edits cannot disable
+    or redirect the verifier that protects framework source.
     """
     try:
         old_doc = load_yaml_text(old_text, source="existing config.yaml")
@@ -421,7 +455,9 @@ def validate_agent_update(old_text: str, new_text: str) -> list[str]:
         for field in _ROOT_FIELDS:
             if old_doc.get(field) != new_doc.get(field):
                 return ["config.yaml root metadata is operator-owned"]
+
         violations: list[str] = []
+        changed: list[tuple[str, str, dict]] = []
         for path in sorted(old_specs):
             old_export, old_spec = old_specs[path]
             new_export, new_spec = new_specs[path]
@@ -435,8 +471,8 @@ def validate_agent_update(old_text: str, new_text: str) -> list[str]:
                 continue
             if old_spec.get("default") == new_spec.get("default"):
                 continue
-            if path not in AGENT_MUTABLE_SETTINGS:
-                violations.append("%s is operator-only" % path)
+            if path in AGENT_PROTECTED_SETTINGS:
+                violations.append("%s is protected self-patch integrity configuration" % path)
                 continue
             try:
                 value = _expect_type(new_spec.get("default"), new_spec["type"], path)
@@ -447,12 +483,29 @@ def validate_agent_update(old_text: str, new_text: str) -> list[str]:
                         raise PackageDataError("value is below the agent minimum %s" % low)
                     if high is not None and value > high:
                         raise PackageDataError("value is above the agent maximum %s" % high)
-                    if new_spec.get("minimum") is not None and value < new_spec["minimum"]:
-                        raise PackageDataError("value is below the runtime minimum %s" % new_spec["minimum"])
-                    if new_spec.get("maximum") is not None and value > new_spec["maximum"]:
-                        raise PackageDataError("value is above the runtime maximum %s" % new_spec["maximum"])
             except (PackageDataError, TypeError, ValueError) as exc:
                 violations.append("%s has an invalid value: %s" % (path, exc))
+                continue
+            changed.append((path, new_export, new_spec))
+
+        if violations:
+            return violations
+        if not changed:
+            return []
+
+        # Run the complete runtime loader with operator environment overrides
+        # omitted. _check_bounds clamps values for normal startup; compare the
+        # requested defaults with the resolved values so an out-of-range edit is
+        # rejected rather than silently accepted with a different effective value.
+        resolved = _load_document(new_doc, {})
+        for path, export, spec in changed:
+            requested = _expect_type(spec["default"], spec["type"], path)
+            if spec["type"] == "path":
+                requested = _resolve_path(requested, spec, export)
+            elif spec["type"] == "string" and spec.get("strip"):
+                requested = requested.strip()
+            if requested != resolved[export]:
+                violations.append("%s default is outside its resolved runtime bounds" % path)
         return violations
     except (PackageDataError, TypeError, ValueError) as exc:
         return [str(exc)]

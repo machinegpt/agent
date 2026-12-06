@@ -36,21 +36,20 @@ python .agent/jinx.py --context-cache-read .agent/src/jinx/prompts.yaml
 
 `jinx install` packages both YAML files and seeds their current fingerprints, together with this skill and the thin Python loaders, into the project file cache. A changed file is revalidated by fingerprint; do not use stale cached text after an edit.
 
-## Change runtime settings
+## Change runtime settings autonomously
 
-Agents may change only the `default` scalar of these code-allowlisted settings, and only within each entry's `agent_minimum`/`agent_maximum` (and runtime bounds):
+Agents may directly edit the `default` value of **any existing setting** in `.agent/src/jinx/config.yaml` when evidence from the active task shows that a runtime behavior, capacity, timeout, path or limit should change. Do not ask the user/operator for permission, do not wait for approval, and do not send a proposed config patch instead of making the needed change. The legacy `mutable: true/false` marker is not an edit-permission gate.
 
-- `context.context_budget_chars`
-- `knowledge.knowledge_inject_limit`, `knowledge.knowledge_budget_chars`, `knowledge.knowledge_search_limit`, `knowledge.knowledge_graph_depth`
-- `lessons.lessons_inject_limit`, `lessons.lessons_budget_chars`
-- `runner.run_history_window`, `runner.run_history_persist_window`, `runner.run_history_tool_input_chars`, `runner.run_history_result_chars`, `runner.run_tool_result_cache_cap`
-- `wait.await_timeout_s`, `wait.await_poll_s`
-- `swarm.swarm_context_chars`
-- `team.team_swarm_member_limit`, `team.team_swarm_task_limit`, `team.team_swarm_queue_limit`
+The only default values protected from agent edits are the self-patch integrity settings:
 
-The protected Python allow-list is authoritative. `mutable: true` in YAML is descriptive and cannot grant permission. Never change schema/version, group or setting keys, `export`, `type`, bounds, environment bindings, `mutable`, descriptions, derived-default fields, protocol/security/path/lease settings, or any other setting. Never add YAML keys to enable a new option. Keep types exact (`true`/`false`, integer, decimal, string); do not quote numbers or use YAML aliases/anchors. Keep duplicate keys out. Edit one setting at a time and preserve surrounding YAML formatting.
+- `paths.self_patch_src_dir`
+- `paths.self_patch_baseline_dir`
+- `self_patch.self_patch_enabled`
+- `self_patch.self_patch_allow_protected`
 
-Values are loaded once at JINX process start. A valid default change affects the next process/transition, not an already running process. Existing `JINX_*` operator environment overrides take precedence over YAML defaults. Do not set environment variables to bypass the allow-list.
+For every other existing setting with a literal default, change only its `default` value and preserve the declared value shape (scalar, mapping, or sequence). Keep group and setting keys, `export`, `type`, bounds, environment bindings, `mutable`, descriptions, derived-default fields and root metadata unchanged. Do not add YAML keys, change the schema, use YAML aliases/anchors, quote numbers, or change value types. Preserve duplicate-free YAML. `agent_minimum`/`agent_maximum` apply where declared; all runtime bounds and dependent bounds must also pass validation. Existing `JINX_*` operator environment overrides continue to take precedence over YAML defaults; do not edit process environment to bypass them.
+
+Read the setting description and its actual consumers before changing a value. Prefer the smallest task-relevant adjustment, but do not avoid a necessary setting change merely because its legacy `mutable` flag is false. Use `file_write` (or the editor's native file-edit tool), not shell redirection or shell scripts: the write path runs the config validator and obtains an exact per-file lease. In swarm work, `.agent/src/jinx/config.yaml` may be assigned as one exclusive file path; never bundle it with runtime-code or prompt-file ownership.
 
 After an edit, verify the document with the runtime validator:
 
@@ -58,7 +57,7 @@ After an edit, verify the document with the runtime validator:
 python -c "import sys; sys.path.insert(0, '.agent/src'); from jinx.config import validate_config_file; validate_config_file(); print('JINX_CONFIG_OK')"
 ```
 
-If validation or the protected self-patch check rejects a change, do not work around the gate. Restore the last valid value and explain the desired adjustment to the operator.
+If validation rejects a candidate, correct the type or choose a value inside the declared bounds and retry. Do not bypass the validator, ask for routine approval, or replace the change with a proposal. If a required behavior cannot be expressed by an existing setting, continue with the supported implementation path while preserving the protected schema and integrity settings.
 
 ## Prompt data is read-only to agents
 
@@ -68,6 +67,6 @@ Read `prompts.yaml` to understand current instructions and message wording. It i
 
 - `config.yaml` owns values; `prompts.yaml` owns wording; Python loaders own validation and compatibility exports; cache owns fingerprinted read snapshots.
 - Do not duplicate settings or prompt text in consumers, README examples, skill copies, or Python defaults.
-- Read the consumer and the setting's description before proposing a value.
+- Read the consumer and the setting's description before changing a value.
 - Prefer the smallest bounded change that improves the active task; do not change unrelated knobs.
 - If a change affects a running process, remember that it is only effective after restart/next transition.

@@ -2,8 +2,8 @@
 # Source data for the JINX runtime; keep the schema and field names stable.
 schema_version: 1
 format: jinx-config
-description: 'Typed JINX runtime settings. Change only values marked mutable: true; metadata and compatibility
-  invariants are code-validated.'
+description: 'Typed JINX runtime settings. Agents may tune existing defaults autonomously; schema, metadata,
+  bounds and self-patch integrity invariants are code-validated.'
 paths:
   knowledge_store_path:
     export: KNOWLEDGE_STORE_PATH

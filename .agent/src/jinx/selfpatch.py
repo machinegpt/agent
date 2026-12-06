@@ -202,9 +202,15 @@ def _violations_against(
     if ALLOW_PROTECTED:
         return []
     found: List[str] = []
-    if name in PROTECTED_FILES:
-        found.append("%s (protected file)" % name)
-    elif Path(name).name == "config.yaml":
+    # Windows filesystems resolve path components case-insensitively. Apply the
+    # same rule in the pre-dispatch verifier on every platform so a caller cannot
+    # reach a protected file as CONFIG.YAML or SELFPATCH.PY and bypass its guard.
+    basename = Path(name).name
+    basename_key = basename.casefold()
+    protected_files = {filename.casefold() for filename in PROTECTED_FILES}
+    if basename_key in protected_files:
+        found.append("%s (protected file)" % basename)
+    elif basename_key == "config.yaml":
         if old_text is None:
             found.append("config.yaml (trusted baseline is missing)")
         else:
@@ -217,7 +223,7 @@ def _violations_against(
             0.5 * len(old_text.splitlines())
         )
     for filename, pattern in PROTECTED_SYMBOLS:
-        if name != filename:
+        if basename_key != filename.casefold():
             continue
         new_blocks = _protected_blocks(new_text, pattern)
         if old_text is None:
@@ -242,8 +248,12 @@ def _violations_against(
 
 
 def _violations(path: Path, new_text: str) -> List[str]:
-    """Pre-dispatch check for a candidate write."""
-    return _violations_against(path.name, new_text, _read_existing(path))
+    """Pre-dispatch check for a candidate write, following symlinks to its target."""
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        target = path
+    return _violations_against(target.name, new_text, _read_existing(target))
 
 
 def protection_violations() -> Dict[str, List[str]]:
