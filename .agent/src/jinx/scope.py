@@ -64,6 +64,7 @@ from .yamlutil import load_yaml_document
 from . import mail, prompts
 from .config import LEASE_S, SESSIONS_ENABLED, SCOPE_REAP_AFTER_S as REAP_AFTER_S, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP
 from .locking import process_lock
+from .pathutil import relative_posix
 
 logger = logging.getLogger("jinx.scope")
 
@@ -673,6 +674,14 @@ def _sessions_off() -> bool:
     return not SESSIONS_ENABLED
 
 
+def add_close_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the session-close options on a CLI parser."""
+    parser.add_argument("--close", nargs="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT['cli.close_named_sessions_runs'])
+    parser.add_argument("--force", action="store_true",
+                        help=prompts.CLI_TEXT['cli.close_close_session_still'])
+
+
 def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --close [id ...] [--force]``: close sessions, with the runs inside them. Prints and returns an exit code.
 
@@ -681,15 +690,14 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     closed needs no force. With ``JINX_SESSIONS=0`` and no id, the one shared run is closed.
     """
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--close", nargs="*", default=None)
-    ap.add_argument("--force", action="store_true")
+    add_close_arguments(ap)
     args, _ = ap.parse_known_args(list(argv))
     ids = [s.strip() for s in (args.close or []) if s.strip()]
     agent_dir = Path(agent_dir)
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
     try:
-        rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+        rel_agent = relative_posix(agent_dir, root)
     except ValueError:
         rel_agent = str(agent_dir)
     cmd = mail.jinx_command(rel_agent)
@@ -703,7 +711,7 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.NO_SESSIONS_YET)
         return 1
     try:
-        office = mail.Office(ipc, label=Path(os.path.relpath(ipc, root)).as_posix(), cmd=cmd)
+        office = mail.Office(ipc, label=relative_posix(ipc, root), cmd=cmd)
     except (OSError, ValueError, mail.MailError) as e:
         print(prompts.SCOPE_CANNOT_READ_IPC.format(ipc=ipc, error=e))
         return 1

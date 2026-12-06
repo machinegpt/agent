@@ -37,6 +37,7 @@ import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, split
+from .pathutil import relative_posix
 from .config import (
     SWARM_CONTEXT_CHARS, TEAM_MAX_OUT_CHARS as MAX_OUT,
     TEAM_MAX_FULL_CHARS as MAX_FULL, TEAM_DIFF_LINES as DIFF_LINES,
@@ -311,13 +312,6 @@ def _emit(lines: List[str], text_lines: List[str], budget: List[Optional[int]], 
     return True
 
 
-def _rel(root: Path, path: Path) -> str:
-    try:
-        return Path(os.path.relpath(path, root)).as_posix()
-    except ValueError:
-        return str(path)
-
-
 def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, root: Path) -> Dict[str, Any]:
     req = d / "jinx_request.yaml"
     resp = d / "jinx_response.yaml"
@@ -331,9 +325,9 @@ def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, 
         "waiting_for": waiting,
         "req_age_s": req_age,
         "resp_age_s": resp_age,
-        "request": _rel(root, req) if req.exists() else "",
-        "response": _rel(root, resp) if resp.exists() else "",
-        "gate": _rel(root, gate) if gate.exists() else "",
+        "request": relative_posix(req, root) if req.exists() else "",
+        "response": relative_posix(resp, root) if resp.exists() else "",
+        "gate": relative_posix(gate, root) if gate.exists() else "",
     }
     if pending:
         driver_pid = _driver_pid(d, card)
@@ -943,17 +937,31 @@ def stalled(office: mail.Office, *, now: Optional[float] = None, min_age_s: floa
     return "\n".join(lines)
 
 
+def add_peek_arguments(
+    parser: argparse.ArgumentParser, *, include_advanced: bool = True, include_yaml: bool = True,
+) -> None:
+    """Register the shared ``--peek`` option contract on a CLI parser.
+
+    The top-level dispatcher registers the options it historically routes; the
+    dedicated mode parser also registers advanced presentation options.
+    """
+    parser.add_argument("--peek", nargs="?", const="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT['cli.look_at_other_sessions'])
+    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
+    parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_also_show'])
+    parser.add_argument("--full", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_no_line'])
+    if include_advanced:
+        parser.add_argument("--stalled", action="store_true")
+        parser.add_argument("--min-age", type=float, default=30.0)
+        parser.add_argument("--resume-cmds", action="store_true")
+    if include_yaml:
+        parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
+
+
 def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --peek [id] [--diff] [--full]``: print and return an exit code. Changes nothing."""
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--peek", nargs="?", const="*", default=None)
-    ap.add_argument("--diff", action="store_true")
-    ap.add_argument("--full", action="store_true")
-    ap.add_argument("--stalled", action="store_true")
-    ap.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
-    ap.add_argument("--min-age", type=float, default=30.0)
-    ap.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
-    ap.add_argument("--resume-cmds", action="store_true")
+    add_peek_arguments(ap)
     args, _ = ap.parse_known_args(list(argv))
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
@@ -961,8 +969,8 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.TEAM_NO_SESSIONS_YET)
         return 0
     try:
-        label = Path(os.path.relpath(ipc, root)).as_posix()
-        rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+        label = relative_posix(ipc, root)
+        rel_agent = relative_posix(agent_dir, root)
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
         print(prompts.TEAM_CANNOT_READ_IPC.format(ipc=ipc, error=e))

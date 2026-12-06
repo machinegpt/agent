@@ -67,8 +67,10 @@ from .config import (
     DEDUP_CAP, BOARD_REFRESH_ROUNDS, MAX_BOARD, MAX_TOUCHED, DOING_CHARS,
     MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
 )
-from .yamlutil import load_yaml_document
+from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
 from .locking import process_lock
+from .fileops import replace_file
+from .timeutil import utc_timestamp_iso
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 logger = logging.getLogger("jinx.mail")
@@ -104,7 +106,7 @@ _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
 
 
 def utc_iso(t: Optional[float] = None) -> str:
-    return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_timestamp_iso(time.time() if t is None else t, timespec="seconds")
 
 
 def parse_iso(s: str) -> float:
@@ -234,13 +236,15 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
             tmp = path.with_name(_tmp_name())
             try:
                 _write_new(tmp, text if isinstance(text, bytes) else text.encode("utf-8"), fsync)
-                os.replace(tmp, path)
-                return
             except PermissionError:
                 _unlink(tmp)
                 if os.name != "nt" or attempt >= 24:
                     raise
                 time.sleep(0.01 * (attempt + 1))
+                continue
+            try:
+                replace_file(tmp, path)
+                return
             except BaseException:
                 _unlink(tmp)
                 raise
@@ -316,7 +320,7 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
     tmp = dst.with_name(_tmp_name())
     shutil.copyfile(src, tmp)
     try:
-        os.replace(tmp, dst)
+        replace_file(tmp, dst)
         return True
     finally:
         _unlink(tmp)
@@ -337,17 +341,7 @@ class _StrictLoader(_BaseLoader):
     """
 
     def construct_mapping(self, node, deep=False):
-        seen = set()
-        for key_node, _ in node.value:
-            try:
-                key = self.construct_object(key_node, deep=True)
-                hash(key)
-            except TypeError:
-                continue  # the parent class raises the proper error
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    None, None, prompts.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key), key_node.start_mark)
-            seen.add(key)
+        reject_duplicate_mapping_keys(self, node)
         return super().construct_mapping(node, deep=deep)
 
 
@@ -1212,7 +1206,7 @@ class Session:
                     pending.pop(key, None)
                     dup_dir = self.outbox / "duplicates"
                     dup_dir.mkdir(parents=True, exist_ok=True)
-                    os.replace(p, self.outbox / "duplicates" / p.name)
+                    replace_file(p, self.outbox / "duplicates" / p.name)
                     _annotate(self.outbox / "duplicates" / p.name, prompts.RUNTIME_NOTICES["mail.duplicate_annotation"])
                     results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.duplicate_delivery"].format(
                         signature=signature[:12])))
@@ -1229,7 +1223,7 @@ class Session:
                 continue
             except (InvalidMail, UnknownSession) as e:
                 pending.pop(key, None)
-                os.replace(p, self.outbox / "rejected" / p.name)
+                replace_file(p, self.outbox / "rejected" / p.name)
                 _annotate(self.outbox / "rejected" / p.name,
                           prompts.RUNTIME_NOTICES["mail.rejected_annotation"].format(error=e))
                 results.append((p.name, False, str(e)))
@@ -1240,7 +1234,7 @@ class Session:
                 continue
             pending.pop(key, None)
             dest = self._sent_dest(p.name)
-            os.replace(p, dest)
+            replace_file(p, dest)
             sent_paths[p.name] = dest
             results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.delivery_success"].format(
                 message_id=receipt.id, recipients=", ".join(receipt.delivered) or "nobody")))
@@ -1375,7 +1369,7 @@ class Session:
 
     def _quarantine(self, name: str, why: str) -> None:
         try:
-            os.replace(self.new / name, self.bad / name)
+            replace_file(self.new / name, self.bad / name)
             _annotate(self.bad / name, f"set aside: {why}")
         except FileNotFoundError:
             pass

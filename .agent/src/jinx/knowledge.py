@@ -50,6 +50,7 @@ from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import prompts, selfpatch
+from .timeutil import format_utc_iso, utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
 from .config import (
     KNOWLEDGE_STORE_PATH as STORE_PATH, KNOWLEDGE_ENABLED as ENABLED,
@@ -90,11 +91,6 @@ STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"
 # is retained; corpus statistics decide how informative it is.
 
 
-def _now() -> str:
-    """UTC timestamp in the same stable shape the rest of JINX writes."""
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _clip(value: Any, limit: int) -> str:
     text = " ".join(str(value or "").split())
     if limit > 0 and len(text) > limit:
@@ -132,14 +128,14 @@ def _content_tokens(text: Any) -> List[str]:
 def _iso_or_now(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
-        return _now()
+        return utc_now_iso("microseconds")
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return format_utc_iso(parsed, timespec="microseconds")
     except (TypeError, ValueError):
-        return _now()
+        return utc_now_iso("microseconds")
 
 
 def _age_days(value: Any) -> float:
@@ -212,8 +208,8 @@ class Provenance(BaseModel):
     session: str = ""
     source: str = ""
     evidence: str = ""
-    created_at: str = Field(default_factory=_now)
-    updated_at: str = Field(default_factory=_now)
+    created_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
+    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
 
     @field_validator("created_by", "session", "source", mode="before")
     @classmethod
@@ -462,7 +458,7 @@ class StoreData(BaseModel):
     schema_version: int = 1
     records: List[KnowledgeRecord] = Field(default_factory=list)
     history: List[Dict[str, Any]] = Field(default_factory=list)
-    updated_at: str = Field(default_factory=_now)
+    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
 
 
 def _clean_id(value: Any) -> str:
@@ -592,7 +588,7 @@ def _save(path: Path, data: StoreData) -> None:
         rest.sort(key=lambda r: _age_days(r.provenance.updated_at))
         data.records = (live + rest)[:MAX_RECORDS]
     data.history = data.history[-MAX_HISTORY:]
-    data.updated_at = _now()
+    data.updated_at = utc_now_iso("microseconds")
     atomic_write_yaml(path, data.model_dump(mode="python"))
 
 
@@ -1242,7 +1238,7 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
             if not dependent.state.stale:
                 dependent.state.stale = True
                 dependent.state.stale_reason = _clip(reason, 300)
-                dependent.provenance.updated_at = _now()
+                dependent.provenance.updated_at = utc_now_iso("microseconds")
                 stale.append(dependent.id)
             queue.append((dependent.id, depth + 1))
     return stale
@@ -1250,7 +1246,7 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
 
 def _history(data: StoreData, op: str, record_id: str, actor: str, session: str, **extra: Any) -> None:
     entry: Dict[str, Any] = {
-        "at": _now(), "op": op, "id": record_id, "by": actor, "session": session,
+        "at": utc_now_iso("microseconds"), "op": op, "id": record_id, "by": actor, "session": session,
     }
     entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
     data.history.append(entry)
@@ -1293,8 +1289,8 @@ class KnowledgeStore:
         provenance.setdefault("created_by", self.actor)
         if self.session:
             provenance.setdefault("session", self.session)
-        provenance.setdefault("created_at", _now())
-        provenance.setdefault("updated_at", _now())
+        provenance.setdefault("created_at", utc_now_iso("microseconds"))
+        provenance.setdefault("updated_at", utc_now_iso("microseconds"))
         value["provenance"] = provenance
         record = KnowledgeRecord.model_validate(value)
         if record.revision_of:
@@ -1384,7 +1380,7 @@ class KnowledgeStore:
                 for key in ("source", "evidence"):
                     if prov_in.get(key):
                         setattr(existing.provenance, key, _clip(prov_in[key], 600 if key == "evidence" else 160))
-            existing.provenance.updated_at = _now()
+            existing.provenance.updated_at = utc_now_iso("microseconds")
             _refresh_dependency_staleness(data, existing)
             conflicts = _conflicts(data, existing)
             for other in conflicts:
@@ -1423,7 +1419,7 @@ class KnowledgeStore:
         for key in ("source", "evidence"):
             if raw.get(key):
                 setattr(record.provenance, key, _clip(raw[key], 600 if key == "evidence" else 160))
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "confirm", record.id, self.actor, self.session, delta=delta)
         return {"id": record.id, "action": "confirmed"}
 
@@ -1443,8 +1439,8 @@ class KnowledgeStore:
             other = _find(data, target)
             if other is not None:
                 _add_relation(other, predicate, record.id, _clip(raw.get("note"), 240))
-                other.provenance.updated_at = _now()
-        record.provenance.updated_at = _now()
+                other.provenance.updated_at = utc_now_iso("microseconds")
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "link", record.id, self.actor, self.session, predicate=predicate, target=target)
         return {"id": record.id, "action": "linked", "target": target, "predicate": predicate}
 
@@ -1464,9 +1460,9 @@ class KnowledgeStore:
             raise ValueError(prompts.KNOWLEDGE_SUPERSEDE_SELF.format(id=old.id))
         old.state.status = "superseded"
         old.superseded_by = new.id
-        old.provenance.updated_at = _now()
+        old.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
-        new.provenance.updated_at = _now()
+        new.provenance.updated_at = utc_now_iso("microseconds")
         stale = _mark_stale(data, old.id, "superseded by %s" % new.id)
         _history(data, "supersede", old.id, self.actor, self.session, new_id=new.id, stale=stale)
         return {"id": old.id, "new_id": new.id, "action": "superseded", "stale": stale}
@@ -1495,7 +1491,7 @@ class KnowledgeStore:
         new = self._new_record(data, payload)
         old.state.status = "superseded"
         old.superseded_by = new.id
-        old.provenance.updated_at = _now()
+        old.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
         stale = _mark_stale(data, old.id, "revised as %s" % new.id)
         _history(data, "revise", old.id, self.actor, self.session, new_id=new.id, stale=stale)
@@ -1510,7 +1506,7 @@ class KnowledgeStore:
         record.provenance.evidence = _clip(
             (record.provenance.evidence + " | " if record.provenance.evidence else "") + reason, 600
         )
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         stale = _mark_stale(data, record.id, "dependency retracted: %s" % reason)
         _history(data, "retract", record.id, self.actor, self.session, reason=reason, stale=stale)
         return {"id": record.id, "action": "retracted", "stale": stale}
@@ -1531,10 +1527,10 @@ class KnowledgeStore:
         loser.provenance.evidence = _clip(
             (loser.provenance.evidence + " | " if loser.provenance.evidence else "") + reason, 600
         )
-        loser.provenance.updated_at = _now()
+        loser.provenance.updated_at = utc_now_iso("microseconds")
         keep.state.confidence = min(1.0, max(keep.state.confidence, 0.7) + 0.05)
         keep.state.confirmations += 1
-        keep.provenance.updated_at = _now()
+        keep.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(keep, "contradicts", loser.id, reason)
         _add_relation(loser, "contradicts", keep.id, reason)
         stale = _mark_stale(data, loser.id, "conflict resolved against %s" % loser.id)
@@ -1546,7 +1542,7 @@ class KnowledgeStore:
         if record is None:
             raise ValueError(prompts.KNOWLEDGE_ARCHIVE_UNKNOWN.format(id=raw.get("id")))
         record.state.status = "archived"
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "archive", record.id, self.actor, self.session)
         return {"id": record.id, "action": "archived"}
 

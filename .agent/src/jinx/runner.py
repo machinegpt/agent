@@ -29,6 +29,7 @@ from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, write_jinx,
 )
 from .tools import tool_schema
+from .pathutil import relative_posix
 from . import evidence, knowledge, learning, memory, selfpatch, sessions
 from .config import (
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
@@ -863,8 +864,8 @@ def _gate_paths(session_id: str) -> Tuple[str, str]:
         res = RESPONSE_PATH
     try:
         root = Path(os.environ.get("JINX_PROJECT_ROOT") or AGENT_DIR.parent).resolve()
-        req_s = Path(os.path.relpath(req, root)).as_posix()
-        res_s = Path(os.path.relpath(res, root)).as_posix()
+        req_s = relative_posix(req, root)
+        res_s = relative_posix(res, root)
     except Exception:
         req_s, res_s = str(req), str(res)
     return req_s, res_s
@@ -1076,18 +1077,25 @@ def _install_signal_handlers() -> None:
             continue
 
 
+def _clamp_min_rounds(value: Any, default: int = DEFAULT_MIN_ROUNDS) -> int:
+    """Keep every configured or persisted round floor inside the reachable range."""
+    if not is_count(value):
+        value = default
+    return max(2, min(int(value), HARD_CAP - 1))
+
+
 def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> int:
-    """Resolves the minimum rounds configuration from override or JINX.yaml."""
-    if is_count(min_override):
-        return min_override
+    """Resolve the minimum round count and clamp untrusted input to the reachable range."""
+    if min_override is not None:
+        return _clamp_min_rounds(min_override)
     protocol_config = jinx.get("protocol")
     if isinstance(protocol_config, dict):
         loop_config = protocol_config.get("loop")
         if isinstance(loop_config, dict):
             configured_min = loop_config.get("min")
             if is_count(configured_min):
-                return configured_min
-    return 10
+                return _clamp_min_rounds(configured_min)
+    return _clamp_min_rounds(DEFAULT_MIN_ROUNDS)
 
 
 def _loop_of(jinx: Dict[str, Any]) -> Dict[str, Any]:
@@ -1251,7 +1259,8 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
                         entry = [parts[0], int(parts[1]), int(parts[2])]
                 if (
                     isinstance(key, str) and isinstance(entry, list) and len(entry) == 3
-                    and isinstance(entry[0], str) and is_count(entry[1]) and is_count(entry[2])
+                    and isinstance(entry[0], str) and is_count(entry[1]) and entry[1] >= 0
+                    and is_count(entry[2]) and entry[2] >= 0
                 ):
                     ledger["calls"][key] = [entry[0], entry[1], entry[2]]
     hard_cap = raw.get("hard_cap") if isinstance(raw, dict) else None
@@ -1607,15 +1616,17 @@ def _declared_base(
     and a count the loop can never reach would just burn rounds to the hard cap.
     """
     if min_override is not None:
-        return min_override
+        # The override can be restored from an old or edited run-state file; apply
+        # the same bounds as at initial CLI resolution rather than trusting it here.
+        return _clamp_min_rounds(min_override)
     loop = _loop_of(jinx)
     if loop.get(AGENT_SET_KEY):
         configured, sent = loop.get(CONFIG_MIN_KEY), loop.get("min")
     else:
         configured, sent = loop.get("min"), None
-    if not is_count(configured):
-        configured = DEFAULT_MIN_ROUNDS
+    configured = _clamp_min_rounds(configured)
     declared = ledger.get("declared")
+    declared = _clamp_min_rounds(declared) if is_count(declared) else None
     if is_count(sent):
         sent = max(2, min(sent, HARD_CAP - 1))
         if declared is None:

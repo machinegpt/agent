@@ -67,12 +67,8 @@ VALID_KINDS = ("rule", "skill", "antipattern")
 # Header of the injected block comes from prompts.py (see the import above).
 
 
-def _normalize(text: str) -> str:
-    """Case/punctuation/whitespace-insensitive key for near-duplicate detection.
-
-    Reuses the same shape as ``state._normalize_fact`` so "Don't re-send scores."
-    and "dont resend scores" collapse to a single lesson.
-    """
+def lesson_key(text: Any) -> str:
+    """Case/punctuation/whitespace-insensitive key for matching lesson text."""
     lowered = str(text).lower()
     stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
     return " ".join(stripped.split())
@@ -110,13 +106,8 @@ def _coerce_kind(value: Any) -> str:
     return "rule"
 
 
-def _score(lesson: Dict[str, Any]) -> float:
-    """Rank a lesson by observed usefulness.
-
-    ``confirmed - failed`` is the signal; the small ``uses`` term breaks ties in
-    favour of rules that have actually been exercised, and a mild prior keeps a
-    brand-new rule ahead of one with a bad record.
-    """
+def lesson_score(lesson: Dict[str, Any]) -> float:
+    """Rank a lesson by observed usefulness across all lesson stores."""
     try:
         confirmed = int(lesson.get("confirmed", 0) or 0)
         failed = int(lesson.get("failed", 0) or 0)
@@ -148,7 +139,7 @@ def add_lessons(
             continue
         entry = dict(raw)
         entry["text"] = text
-        key = _normalize(text)
+        key = lesson_key(text)
         if key in index:
             index[key]["seen"] = int(index[key].get("seen", 1) or 1) + 1
             continue
@@ -165,7 +156,7 @@ def add_lessons(
         text = normalize_lesson_text(payload.get("text"))
         if not text:
             continue
-        key = _normalize(text)
+        key = lesson_key(text)
         if key in index:
             target = index[key]
             target["seen"] = int(target.get("seen", 1) or 1) + 1
@@ -194,7 +185,7 @@ def add_lessons(
         # silently discard proven rules the moment a run proposes several new
         # ones. Ranking is by score with the original order as the tiebreak, so
         # equally-rated entries keep the order the ledger recorded them in.
-        ranked = sorted(range(len(out)), key=lambda i: (-_score(out[i]), i))
+        ranked = sorted(range(len(out)), key=lambda i: (-lesson_score(out[i]), i))
         keep = set(ranked[:cap])
         logger.debug(prompts.LOG_MESSAGES['learning.lesson_cap_d_dropped'], cap, len(out) - cap)
         out = [entry for i, entry in enumerate(out) if i in keep]
@@ -218,7 +209,7 @@ def record_outcome(
     for lesson in lessons or []:
         if not isinstance(lesson, dict):
             continue
-        if _normalize(lesson.get("text", "")) not in keys:
+        if lesson_key(lesson.get("text", "")) not in keys:
             continue
         lesson["uses"] = int(lesson.get("uses", 0) or 0) + 1
         if passed:
@@ -246,11 +237,11 @@ def render_lessons(
     recover once it is confirmed again.
     """
     candidates = [l for l in (lessons or []) if isinstance(l, dict) and l.get("text")]
-    candidates = [l for l in candidates if _score(l) >= 0]
+    candidates = [l for l in candidates if lesson_score(l) >= 0]
     if not candidates:
         return {"text": "", "applied": []}
 
-    ranked = sorted(candidates, key=_score, reverse=True)
+    ranked = sorted(candidates, key=lesson_score, reverse=True)
     lines: List[str] = []
     applied: List[str] = []
     # The header is text the model reads, so it is charged against the same
@@ -273,7 +264,7 @@ def render_lessons(
         if projected > budget:
             continue
         lines.append(entry)
-        applied.append(_normalize(lesson["text"]))
+        applied.append(lesson_key(lesson["text"]))
         body_len += len(entry)
 
     if not lines:
@@ -380,7 +371,7 @@ def _merge_lesson(merged: Dict[str, Dict[str, Any]], item: Dict[str, Any], force
     text = normalize_lesson_text(item.get("text"))
     if not text:
         return
-    key = _normalize(text)
+    key = lesson_key(text)
     cur = merged.get(key)
     if cur is None:
         cur = dict(item)

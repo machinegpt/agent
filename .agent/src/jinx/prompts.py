@@ -5,43 +5,44 @@
 # a project where JINX is installed. It is free for personal, educational and non-commercial use,
 # including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
 # ==============================================================================
-"""Prompt definitions and constructor constants for the JINX Sovereign Agent Framework.
+"""Prompt text and runtime notices for the JINX Sovereign Agent Framework.
 
-This module is the single home for every piece of text JINX sends to the model:
-the system prompt, the per-round user prompt, the tool declarations offered in
-each request, and every notice, warning, diagnostic and refusal injected
-mid-run. No other module hard-codes model-facing prose; they import it from
-here instead, so a wording change is a one-file change and the whole prompt
-contract can be reviewed in one place.
+This module is the single source for the system prompt, per-round user prompt,
+model-facing notes, skill templates, warnings, diagnostics and refusal text.
+The editor tool contract lives separately in :mod:`jinx.tools`; tunable runtime
+values live in :mod:`jinx.config`. Keeping these concerns apart makes each
+contract reviewable without mixing model instructions, host APIs and defaults.
 
 All literal instructions, warnings, refusals, recovery messages and model-facing
-message templates belong in this module. Runtime modules may supply values and
-structured evidence, but must not invent their own instruction wording. Keep
-format placeholders stable because these templates are consumed across the
-runner, state, install, evidence, mail, sessions, split, team, wait and scope modules.
+message templates belong here. Runtime modules may supply values and structured
+evidence, but must not invent their own instruction wording. Keep format
+placeholders stable because these templates are consumed across the runner,
+state, install, evidence, mail, sessions, split, team, wait and scope modules.
 
 JINX runs as a child process of an editor CLI (Claude Code, OpenCode, ...), and
 the text below is written for that host:
 
 * What the editor already provides — how its own tools behave, permission
-  prompts, read-before-edit, output formatting — is not restated. The prompts
-  carry only what is specific to the loop: the state block, its merge and exit
-  rules, and how the three declared tools map onto the editor's own.
-* The system prompt travels in every ``llm_generate`` request and the host
-  reads it each time, so its length is paid per request, not per run. Guidance
-  that only matters after a failed round (``REASONING_PROTOCOL``) or only when
-  a condition fires (the reasoning notes) is delivered at that point instead of
-  up front.
+  prompts, read-before-edit and output formatting — is not restated. The prompts
+  carry only what is specific to the loop: state, merge and exit rules, and how
+  the declared host tools participate in the round trip.
+* The system prompt travels in every ``llm_generate`` request and the host reads
+  it each time, so its length is paid per request, not per run. Guidance that
+  only matters after a failed round (``REASONING_PROTOCOL``) or only when a
+  condition fires (reasoning notes) is delivered at that point instead of up
+  front.
 * Each rule is stated once, and every claim about runner behaviour has to match
   ``runner.py`` and ``state.py``. Re-check the prose here when either changes.
-* Skills are prepared before use: ``SYSTEM_PROMPT`` and ``FIRST_ROUND_BRIEF`` point
-  to the shared YAML readiness registry and the trusted ``skill-preparer`` bootstrap;
-  substantive tasks use a ready domain skill when a reusable procedure materially helps,
-  while simple one-off tasks may close with an evidence-backed no-skill audit.
+* Skills are prepared before use: ``SYSTEM_PROMPT`` and ``FIRST_ROUND_BRIEF``
+  point to the shared YAML readiness registry and trusted ``skill-preparer``
+  bootstrap; substantive tasks use a ready domain skill when a reusable
+  procedure materially helps, while simple one-off tasks may close with an
+  evidence-backed no-skill audit.
 * The text is written for the model, not for a reader: terse and dense, no
-  tutorial for what the models already know. A failure that traces to wording is
-  fixed here, in this one file, by the model itself (the ``prompt_wording`` cause
-  of ``REASONING_PROTOCOL``) or by the editor; the gate may refuse ``SYSTEM_PROMPT``.
+  tutorial for what the models already know. A failure that traces to wording
+  is fixed here, in this one file, by the model itself (the ``prompt_wording``
+  cause of ``REASONING_PROTOCOL``) or by the editor; the gate may refuse
+  ``SYSTEM_PROMPT``.
 
 Constants marked "Pinned by tests" carry wording that a test suite once asserted
 verbatim. That suite is no longer in the repository, so nothing enforces the
@@ -986,88 +987,6 @@ nodes: [{id: api.py, type: file}]
 edges: [{source: pytest, target: api.py, relation: tests}]
 ```
 Malformed/incomplete graph invalidates the full state block."""
-
-# ==============================================================================
-# Tool Declarations (the `tools` field of every llm_generate request)
-# ==============================================================================
-# The schema is prose aimed at the model, so it lives here with the rest of the
-# prompt contract. `jinx.tools.tool_schema` hands out a deep copy of it, so a
-# caller mutating the result cannot corrupt the shared template.
-#
-# Names and parameter names are part of the host protocol (README section 1) and
-# of the runner (`file_write` is guarded by its `path` and `content`); only the
-# descriptions are free. They say what the editor's own tools do not: that the
-# result is plain text, that `file_write` replaces the whole file, and that line
-# numbers some editors prefix to a read are not part of the file.
-
-TOOL_SCHEMA: List[Dict[str, Any]] = [
-    {
-        "name": "file_read",
-        "description": (
-            "Read a project text file; fallback when cache is missing/stale/excluded. A successful read "
-            "seeds fingerprint-verified reuse. Use line bounds for large files; editor-added line numbers "
-            "are not file content."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Project-relative or absolute path"
-                },
-                "start_line": {
-                    "type": "integer",
-                    "description": "First line, 1-indexed, inclusive (optional)"
-                },
-                "end_line": {
-                    "type": "integer",
-                    "description": "Last line, 1-indexed, inclusive (optional)"
-                }
-            },
-            "required": ["path"]
-        }
-    },
-    {
-        "name": "bash_exec",
-        "description": (
-            "Run a bounded project shell command. Before inspection, only exact JINX `--context-cache-read` "
-            "with a valid fingerprint is allowed; otherwise blocked until successful `file_read`. Show concise output."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "script": {
-                    "type": "string",
-                    "description": "Command to run (a fresh shell per call: no variables carry over)"
-                }
-            },
-            "required": ["script"]
-        }
-    },
-    {
-        "name": "file_write",
-        "description": (
-            "Create or fully replace a file: `content` is the complete file, never fragments, "
-            "placeholders or line-number prefixes. Blocked until successful `file_read` or fingerprint-valid "
-            "cache inspection this round. For small edits in large files, use `bash_exec` and inspect the diff."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Project-relative or absolute path"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "The complete new content of the file"
-                }
-            },
-            "required": ["path", "content"]
-        }
-    }
-]
-
 
 # ==============================================================================
 # Reasoning-note text

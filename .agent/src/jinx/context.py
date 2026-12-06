@@ -363,6 +363,7 @@ def _shrink_payloads(
     # them before evidence output, preserving the block id/name/input shape so
     # the conversation remains protocol-valid.
     while _window_size(messages) > budget:
+        before_size = _window_size(messages)
         inputs = _payload_blocks(messages, protected, "tool_use", "input")
         largest = max((_json_size(item[2]) for item in inputs), default=0)
         if largest <= input_floor:
@@ -373,6 +374,10 @@ def _shrink_payloads(
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool input")
                 _replace_payload(messages, msg_index, block_index, "input", compacted)
                 shortened += count
+        # Character slicing can stop reducing JSON size when escaping overhead
+        # dominates. Never spin at the minimum floor without making progress.
+        if _window_size(messages) >= before_size:
+            break
 
     # Keep a share of the request budget for every result instead of imposing a
     # fixed 500-character floor that alone can exceed the budget for large tool
@@ -390,6 +395,7 @@ def _shrink_payloads(
             shortened += count
 
     while _window_size(messages) > budget:
+        before_size = _window_size(messages)
         results = _payload_blocks(messages, protected, "tool_result", "content")
         largest = max((_json_size(item[2]) for item in results), default=0)
         if largest <= result_floor:
@@ -400,6 +406,10 @@ def _shrink_payloads(
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool result")
                 _replace_payload(messages, msg_index, block_index, "content", compacted)
                 shortened += count
+        # A payload containing many JSON escapes may not shrink below its
+        # serialized-size floor even though its Python string was shortened.
+        if _window_size(messages) >= before_size:
+            break
 
     # Old narrative is lower priority than calls, results and the canonical
     # round prompt. Its floor is also shared across blocks, not paid per block.
@@ -427,6 +437,7 @@ def _shrink_payloads(
                 current.append((msg_index, block_index, value))
         if not current:
             break
+        before_size = _window_size(messages)
         longest = max(len(item[2]) for item in current)
         next_cap = max(text_floor, int(longest * 0.65))
         for msg_index, block_index, value in current:
@@ -438,6 +449,8 @@ def _shrink_payloads(
             else:
                 messages[msg_index]["content"][block_index]["text"] = compacted
             shortened += 1
+        if _window_size(messages) >= before_size:
+            break
 
     return shortened
 

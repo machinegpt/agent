@@ -11,11 +11,11 @@ import logging
 import os
 from pathlib import Path
 import sys
-import time
 from typing import Any, Dict, List, Optional, Union
 import yaml
 
 from .yamlutil import load_yaml_document
+from .fileops import replace_file
 from pydantic import BaseModel, Field, field_validator
 
 from . import prompts
@@ -79,33 +79,15 @@ def _resolve_jinx_path() -> Path:
 JINX_PATH: Path = _resolve_jinx_path()
 
 
-def replace_file(src: Path, dst: Path) -> None:
-    """``os.replace`` that waits where Windows says no for a moment.
-
-    A virus scanner, an indexer or an editor that has ``dst`` open for a few milliseconds makes Windows refuse the
-    replacement with PermissionError (WinError 5 or 32); a second try a moment later goes through. On other systems a
-    PermissionError is a real one and is raised at once. (``mail.atomic_write`` does the same for its files.)
-    """
-    for attempt in range(25):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt >= 24:
-                raise
-            time.sleep(0.01 * (attempt + 1))
-
-
 def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
     """Atomically writes data to a YAML file via a temporary staging file.
 
-    This is the single source of truth for atomic YAML writes. Both
-    ``StateManager.persist_state`` and runner's ``Yaml.safe_atomic_write``
-    delegate here to avoid duplicating the temp-file-replace pattern.
+    Used for state, knowledge, lessons, skill-registry and file-cache documents.
+    The runner keeps its specialized Dumper for model-facing IPC formatting, but
+    shares the same low-level Windows-safe replace operation through ``fileops``.
 
-    The write goes to ``<path>.tmp`` and is then moved into place with
-    ``Path.replace``, so a reader never observes a half-written file and a crash
-    mid-write cannot corrupt the previous contents.
+    The write goes to ``<path>.tmp`` and is then atomically replaced into place,
+    so a reader never observes a half-written document.
     """
     temp_path = path.with_suffix(path.suffix + ".tmp")
     try:

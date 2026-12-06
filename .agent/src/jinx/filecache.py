@@ -26,13 +26,13 @@ import shlex
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
 from . import prompts
+from .timeutil import utc_now_iso
 from .config import (
     FILE_CACHE_MAX_FILE_BYTES as MAX_FILE_BYTES,
     FILE_CACHE_MAX_TOTAL_BYTES as MAX_TOTAL_BYTES,
@@ -40,7 +40,9 @@ from .config import (
     FILE_CACHE_LOCK_TIMEOUT_S as LOCK_TIMEOUT,
 )
 from .locking import process_lock
+from .fileops import replace_file
 from .state import atomic_write_yaml
+from .yamlutil import load_yaml_document
 
 
 SCHEMA = 1
@@ -69,10 +71,6 @@ _SECRET_CONTENT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE | re.MULTILIN
     r"^\s*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token)\s*[:=]\s*(['\"]?)(?!your[_ -]|example|changeme|placeholder|replace[_ -]|xxx)([A-Za-z0-9_./+=-]{20,})\1\s*;?\s*$",
 ))
 _MARKER = "JINX_CACHE_HIT"
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _root(path: Optional[Path | str]) -> Path:
@@ -163,7 +161,7 @@ def _load_index(root: Path) -> Dict[str, Any]:
     if not _storage_is_safe(root):
         return {"schema": SCHEMA, "entries": {}}
     try:
-        doc = yaml.safe_load(_index_path(root).read_text(encoding="utf-8")) or {}
+        doc = load_yaml_document(_index_path(root).read_text(encoding="utf-8")) or {}
     except (OSError, UnicodeError, yaml.YAMLError):
         doc = {}
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("entries"), dict):
@@ -180,7 +178,7 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, path)
+        replace_file(temp, path)
     finally:
         try:
             temp.unlink(missing_ok=True)
@@ -271,7 +269,7 @@ def capture_path(
                 "blob": blob.name,
                 "size": len(raw),
                 "lines": len(text.splitlines()),
-                "cached_at": _now(),
+                "cached_at": utc_now_iso(),
                 "mtime_ns": int(after.st_mtime_ns),
             }
             entries = _prune(base, entries)

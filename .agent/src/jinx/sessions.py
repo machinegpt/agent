@@ -37,6 +37,7 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import export, identity, mail, prompts, scope, selfpatch, split, team
+from .pathutil import relative_posix
 from .state import AGENT_DIR
 from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
@@ -141,10 +142,7 @@ class Context:
 
     def rel(self, path: Path) -> str:
         """``path`` as the editor should write it: relative to the project when it lies inside it."""
-        try:
-            return Path(os.path.relpath(path, self.root)).as_posix()
-        except ValueError:
-            return str(path)
+        return relative_posix(path, self.root)
 
     @property
     def outbox_rel(self) -> str:
@@ -156,8 +154,8 @@ def _office() -> mail.Office:
     """The post office of this project: its folder, its label for the model, and the command that calls JINX again."""
     root = ipc_dir()
     try:
-        label = Path(os.path.relpath(root, project_root())).as_posix()
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        label = relative_posix(root, project_root())
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         label, agent = str(root), str(AGENT_DIR)
     # `cmd` is how the model is told to call JINX again: `/jinx` when the editor's own command started it (--via), else
@@ -532,7 +530,7 @@ def describe_shared() -> str:
     mode from a missing line: a call without the line has failed, and the reason is on stderr.
     """
     try:
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         agent = str(AGENT_DIR)
     return prompts.SESSION_LINE_SHARED.format(
@@ -688,7 +686,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
 def shared_refusal(run_state: Path, task: str, force: bool) -> Optional[str]:
     """With ``JINX_SESSIONS=0``: why this task must not replace the run in the shared files, or None (scope.py)."""
     try:
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         agent = str(AGENT_DIR)
     return scope.shared_refusal(run_state, task, _lease(), force, mail.jinx_command(agent))

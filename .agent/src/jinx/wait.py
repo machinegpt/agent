@@ -10,6 +10,7 @@ import yaml
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import mail, prompts
+from .pathutil import relative_posix
 from .config import (
     MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, AWAIT_TIMEOUT_S, AWAIT_POLL_S,
     AWAIT_NUDGE_EVERY_S,
@@ -22,8 +23,8 @@ def _office(agent_dir: Path) -> mail.Office:
     agent_dir = Path(agent_dir)
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
-    label = Path(os.path.relpath(ipc, root)).as_posix()
-    rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+    label = relative_posix(ipc, root)
+    rel_agent = relative_posix(agent_dir, root)
     return mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
 
 
@@ -254,24 +255,44 @@ def _text(result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def add_wait_arguments(
+    parser: argparse.ArgumentParser, *, include_session: bool = True, include_yaml: bool = True,
+    timeout_default: Optional[float] = None, poll_default: Optional[float] = None,
+) -> None:
+    """Register the wait-mode options; the top-level CLI reuses this contract."""
+    parser.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true",
+                        help=prompts.CLI_TEXT['cli.wait_mail_reply_without'])
+    if include_session:
+        parser.add_argument("--session", default=None)
+    parser.add_argument("--for", dest="for_id", default=None, metavar="MSGID",
+                        help=prompts.CLI_TEXT['cli.wait_message_id_wait'])
+    parser.add_argument("--from", dest="sender", default=None, metavar="SID",
+                        help=prompts.CLI_TEXT['cli.wait_only_match_mail'])
+    parser.add_argument("--kind", choices=KINDS, default="any",
+                        help=prompts.CLI_TEXT['cli.wait_only_match_mail_2'])
+    parser.add_argument("--timeout", type=float, default=timeout_default,
+                        help=prompts.CLI_TEXT['cli.wait_seconds_wait_0'])
+    parser.add_argument("--poll", "--interval", dest="interval", type=float, default=poll_default,
+                        help=prompts.CLI_TEXT['cli.wait_seconds_between_mailbox'])
+    parser.add_argument("--ack", action="store_true",
+                        help=prompts.CLI_TEXT['cli.wait_consume_matched_mail'])
+    parser.add_argument("--no-ack", dest="ack", action="store_false",
+                        help=prompts.CLI_TEXT['cli.keep_matched_mail_unread'])
+    parser.add_argument("--remind", action="store_true",
+                        help=prompts.CLI_TEXT['cli.wait_send_bounded_reminders'])
+    parser.add_argument("--close-finished", dest="close_finished", action="store_true",
+                        help=prompts.CLI_TEXT['cli.wait_timeout_close_awaits'])
+    if include_yaml:
+        parser.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
+    parser.set_defaults(ack=False)
+
+
 def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     if any(str(arg) == "--json" or str(arg).startswith("--json=") for arg in argv):
         print(prompts.WAIT_JSON_REFUSAL, file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true")
-    ap.add_argument("--session", default=None)
-    ap.add_argument("--for", dest="for_id", default=None, metavar="MSGID")
-    ap.add_argument("--from", dest="sender", default=None, metavar="SID")
-    ap.add_argument("--kind", choices=KINDS, default="any")
-    ap.add_argument("--timeout", type=float, default=None)
-    ap.add_argument("--poll", "--interval", dest="interval", type=float, default=None)
-    ap.add_argument("--ack", action="store_true")
-    ap.add_argument("--no-ack", dest="ack", action="store_false")
-    ap.add_argument("--remind", action="store_true")
-    ap.add_argument("--close-finished", dest="close_finished", action="store_true")
-    ap.add_argument("--yaml", action="store_true", help=prompts.CLI_TEXT['team.print_structured_yaml_output'])
-    ap.set_defaults(ack=False)
+    add_wait_arguments(ap)
     args, _ = ap.parse_known_args(list(argv))
     if not args.wait_mode:
         print(prompts.WAIT_USAGE_REFUSAL)

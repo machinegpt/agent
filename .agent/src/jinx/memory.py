@@ -15,10 +15,11 @@ Injected text omits timestamps/metadata; only actionable rule/skill/antipattern 
 import copy
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import learning, prompts
+from .timeutil import utc_timestamp_iso
 
 from .config import (
     SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
@@ -31,12 +32,6 @@ except Exception:
 
 VALID_STATES = ("core", "signal", "candidate", "archived")
 
-def _normalize(text: Any) -> str:
-    lowered = str(text).lower()
-    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
-    return " ".join(stripped.split())
-
-
 def _timestamp(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -51,7 +46,7 @@ def _timestamp(value: Any) -> Optional[float]:
 def _iso(ts: Optional[float]) -> Optional[str]:
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+    return utc_timestamp_iso(ts)
 
 
 def _as_list(value: Any) -> List[str]:
@@ -65,16 +60,6 @@ def _as_list(value: Any) -> List[str]:
 def _state(value: Any) -> str:
     name = str(value or "candidate").strip().lower()
     return name if name in VALID_STATES else "candidate"
-
-
-def _score(entry: Dict[str, Any]) -> float:
-    try:
-        confirmed = int(entry.get("confirmed", 0) or 0)
-        failed = int(entry.get("failed", 0) or 0)
-        uses = int(entry.get("uses", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    return confirmed - failed + min(uses, 3) * 0.25
 
 
 def _with_lifecycle(raw: Dict[str, Any], now: float) -> Dict[str, Any]:
@@ -119,7 +104,7 @@ def _compact_full(
     index: Dict[str, Dict[str, Any]] = {}
     unique: List[Dict[str, Any]] = []
     for entry in entries:
-        key = _normalize(entry["text"])
+        key = learning.lesson_key(entry["text"])
         if key in index:
             _merge(index[key], entry)
             continue
@@ -146,7 +131,7 @@ def _compact_full(
                 uses = int(entry.get("uses", 0) or 0)
             except (TypeError, ValueError):
                 uses = 0
-            if uses >= 5 and _score(entry) >= 3:
+            if uses >= 5 and learning.lesson_score(entry) >= 3:
                 entry["state"] = "core"
                 delta.append(prompts.RUNTIME_NOTICES["memory.seeded"].format(label=label))
                 continue
@@ -157,14 +142,14 @@ def _compact_full(
                 delta.append(prompts.RUNTIME_NOTICES["memory.demoted"].format(label=label))
         if state != "archived" and entry.get("supersedes"):
             for old in _as_list(entry.get("supersedes")):
-                target = index.get(_normalize(old))
+                target = index.get(learning.lesson_key(old))
                 if target and target is not entry and _state(target.get("state")) != "archived":
                     target["state"] = "archived"
                     delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
 
     live = [x for x in unique if _state(x.get("state")) != "archived"]
     archived = [x for x in unique if _state(x.get("state")) == "archived"]
-    ranked = sorted(live, key=lambda x: (_state(x.get("state")) == "core", _score(x)), reverse=True)
+    ranked = sorted(live, key=lambda x: (_state(x.get("state")) == "core", learning.lesson_score(x)), reverse=True)
     cap = learning.LESSONS_CAP
     if cap and len(ranked) > cap:
         dropped = ranked[cap:]

@@ -43,6 +43,7 @@ import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .fileops import replace_file
 from .yamlutil import load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
@@ -256,7 +257,7 @@ def _write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".jinx-tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def runtime_files(kit: Kit) -> Dict[str, bytes]:

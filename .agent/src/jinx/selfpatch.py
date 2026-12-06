@@ -62,10 +62,16 @@ logger = logging.getLogger("jinx.selfpatch")
 # lineage/admission, ``skill_registry.py`` because it owns skill readiness,
 # ``context.py`` because it is the shared instruction/compaction boundary,
 # ``filecache.py`` because it validates project fingerprints before cache reuse,
-# and ``config.py`` because its limits and switches are operator-owned.
+# ``config.py`` because its limits and switches are operator-owned, ``yamlutil.py``
+# because it validates persisted protocol documents, ``fileops.py`` because its
+# atomic replacement primitive underpins durable state, ``tools.py`` because it
+# declares the host execution contract and its parameter names, ``timeutil.py``
+# because persisted UTC formatting must stay stable, and ``pathutil.py`` because
+# it is the shared boundary for displayed project paths.
 PROTECTED_FILES = (
     "selfpatch.py", "learning.py", "scope.py", "skill_registry.py",
-    "context.py", "filecache.py", "config.py",
+    "context.py", "filecache.py", "config.py", "yamlutil.py",
+    "fileops.py", "tools.py", "timeutil.py", "pathutil.py",
 )
 
 # Brake logic, protected at symbol granularity so the rest of the same file can

@@ -28,7 +28,6 @@ import shlex
 import stat
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote
@@ -36,6 +35,7 @@ from urllib.parse import unquote
 import yaml
 
 from . import prompts, selfpatch
+from .timeutil import utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
 from .config import (
     SKILL_REGISTRY_MAX_FILES as MAX_FILES, SKILL_REGISTRY_MAX_BYTES as MAX_BYTES,
@@ -76,10 +76,6 @@ REQUIRED_CHECKS: Tuple[str, ...] = (
 
 class SkillRegistryError(RuntimeError):
     """Invalid registry state, ownership or preparation evidence."""
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _epoch() -> float:
@@ -326,7 +322,7 @@ def discover_skills(root: Optional[Path] = None) -> Dict[str, List[str]]:
 
 def _load_doc(path: Path) -> Dict[str, Any]:
     if not path.exists():
-        return {"schema": SCHEMA_VERSION, "updated_at": _now(), "skills": {}}
+        return {"schema": SCHEMA_VERSION, "updated_at": utc_now_iso(), "skills": {}}
     try:
         value = load_yaml_document(path.read_text("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
@@ -337,7 +333,7 @@ def _load_doc(path: Path) -> Dict[str, Any]:
 
 
 def _write_doc(path: Path, doc: Dict[str, Any]) -> None:
-    doc["updated_at"] = _now()
+    doc["updated_at"] = utc_now_iso()
     atomic_write_yaml(path, doc)
 
 
@@ -610,7 +606,7 @@ def claim(
             "fingerprint": claimed_fingerprint,
             "claim_fingerprint": claimed_fingerprint,
             "owner": owner,
-            "claimed_at": _now(),
+            "claimed_at": utc_now_iso(),
             "lease_until": _epoch() + lease,
             "reason": "preparation_in_progress",
         })
@@ -824,7 +820,7 @@ def complete(
             "paths": paths,
             "fingerprint": fingerprint,
             "ready_fingerprint": fingerprint,
-            "prepared_at": _now(),
+            "prepared_at": utc_now_iso(),
             "prepared_by": owner,
             "preparation_summary": summary,
             "preparation_findings": [item[:160] for item in finding_texts[:5]],
@@ -856,7 +852,7 @@ def abandon(name: str, agent: str, reason: str, *, root: Optional[Path] = None) 
         entry = dict(doc.setdefault("skills", {}).get(skill_name) or {})
         if entry.get("status") != "preparing" or str(entry.get("owner") or "") != owner:
             raise SkillRegistryError(prompts.SKILL_ABANDON_OWNER_REQUIRED)
-        entry.update({"status": "needs_preparation", "reason": note, "last_attempt_at": _now()})
+        entry.update({"status": "needs_preparation", "reason": note, "last_attempt_at": utc_now_iso()})
         for key in ("owner", "lease_until", "claim_fingerprint"):
             entry.pop(key, None)
         doc["skills"][skill_name] = entry

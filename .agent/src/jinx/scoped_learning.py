@@ -94,12 +94,6 @@ def _write_index(path: Path, entries: Dict[str, Any]) -> None:
     atomic_write_yaml(path, {"schema": 1, "entries": dict(ranked)})
 
 
-def _key(text: str) -> str:
-    lowered = str(text).lower()
-    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
-    return " ".join(stripped.split())
-
-
 def _kind(raw: Any) -> str:
     value = str(raw.get("kind") or "rule").strip().lower() if isinstance(raw, dict) else "rule"
     if value in learning.VALID_KINDS:
@@ -109,16 +103,6 @@ def _kind(raw: Any) -> str:
     if any(token in value for token in ("skill", "how", "technique")):
         return "skill"
     return "rule"
-
-
-def _score(entry: Dict[str, Any]) -> float:
-    try:
-        confirmed = int(entry.get("confirmed", 0) or 0)
-        failed = int(entry.get("failed", 0) or 0)
-        uses = int(entry.get("uses", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    return confirmed - failed + min(uses, 3) * 0.25
 
 
 def _entry(raw: Any, scope: str) -> Optional[Dict[str, Any]]:
@@ -148,7 +132,7 @@ def _merge(existing: Iterable[Dict[str, Any]], incoming: Iterable[Dict[str, Any]
     for raw in list(existing) + list(incoming):
         if not isinstance(raw, dict):
             continue
-        key = _key(str(raw.get("text") or ""))
+        key = learning.lesson_key(str(raw.get("text") or ""))
         if not key:
             continue
         current = index.get(key)
@@ -170,7 +154,7 @@ def _merge(existing: Iterable[Dict[str, Any]], incoming: Iterable[Dict[str, Any]
         if not current.get("evidence") and raw.get("evidence"):
             current["evidence"] = raw["evidence"]
     if cap and len(out) > cap:
-        ranked = sorted(range(len(out)), key=lambda i: (-_score(out[i]), i))
+        ranked = sorted(range(len(out)), key=lambda i: (-learning.lesson_score(out[i]), i))
         keep = set(ranked[:cap])
         out = [entry for i, entry in enumerate(out) if i in keep]
     return out
@@ -182,7 +166,7 @@ def _tokens(text: str) -> set:
 
 def _relevance(entry: Dict[str, Any], task_tokens: set) -> float:
     overlap = len(_tokens(str(entry.get("text") or "")) & task_tokens)
-    return _score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
+    return learning.lesson_score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
 
 
 def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
@@ -245,7 +229,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
                 combined.append(entry)
     deduped: Dict[str, Dict[str, Any]] = {}
     for entry in combined:
-        key = _key(entry["text"])
+        key = learning.lesson_key(entry["text"])
         current = deduped.get(key)
         if current is None:
             deduped[key] = entry
@@ -257,7 +241,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
     applied: List[str] = []
     body_len = 0
     for entry in ranked:
-        if _score(entry) < 0 or len(lines) >= INJECT_LIMIT:
+        if learning.lesson_score(entry) < 0 or len(lines) >= INJECT_LIMIT:
             continue
         marker = {"rule": "-", "skill": "*", "antipattern": "!"}.get(str(entry.get("kind") or "rule"), "-")
         line = "%s %s" % (marker, entry["text"])
@@ -265,7 +249,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
         if projected > BUDGET_CHARS:
             continue
         lines.append(line)
-        applied.append(_key(entry["text"]))
+        applied.append(learning.lesson_key(entry["text"]))
         body_len += len(line)
     if not lines:
         return {"text": "", "applied": [], "omitted": len(deduped)}
@@ -319,7 +303,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
             if held:
                 _write(session_path, _merge(_read(session_path), entries, SESSION_CAP))
         for entry in entries:
-            key = _key(entry["text"])
+            key = learning.lesson_key(entry["text"])
             path = _index_path(key)
             with _lock(path) as held:
                 if not held:
@@ -356,7 +340,7 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 rows = _read(path)
                 changed = False
                 for entry in rows:
-                    if _key(str(entry.get("text") or "")) not in keys:
+                    if learning.lesson_key(str(entry.get("text") or "")) not in keys:
                         continue
                     entry["uses"] = int(entry.get("uses", 0) or 0) + 1
                     if passed:

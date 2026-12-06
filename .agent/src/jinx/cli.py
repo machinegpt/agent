@@ -67,64 +67,18 @@ def main() -> None:
         help=prompts.CLI_TEXT['cli.start_new_session_as']
     )
     parser.add_argument(
-        "--peek",
-        nargs="?",
-        const="*",
-        default=None,
-        metavar="SESSION",
-        help=prompts.CLI_TEXT['cli.look_at_other_sessions']
-    )
-    parser.add_argument(
-        "--parent",
-        default=None,
-        metavar="SESSION",
-        help=prompts.CLI_TEXT['cli.start_new_session_as_2']
+        "--parent", default=None, metavar="SESSION",
+        help=prompts.CLI_TEXT['cli.start_new_session_as_2'],
     )
     parser.add_argument("--split-worker", action="store_true",
                         help=prompts.CLI_TEXT['cli.claim_next_ready_task'])
-    parser.add_argument(
-        "--close",
-        nargs="*",
-        default=None,
-        metavar="SESSION",
-        help=prompts.CLI_TEXT['cli.close_named_sessions_runs']
+    team.add_peek_arguments(parser, include_advanced=False, include_yaml=False)
+    scope.add_close_arguments(parser)
+    export.add_export_arguments(parser)
+    wait.add_wait_arguments(
+        parser, include_session=False, include_yaml=False,
+        timeout_default=AWAIT_TIMEOUT_S, poll_default=AWAIT_POLL_S,
     )
-    parser.add_argument("--force", action="store_true",
-                        help=prompts.CLI_TEXT['cli.close_close_session_still'])
-    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
-    parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT['cli.peek_id_also_show'])
-    parser.add_argument("--full", action="store_true",
-                        help=prompts.CLI_TEXT['cli.peek_id_no_line'])
-    parser.add_argument(
-        "--export",
-        nargs="*",
-        default=None,
-        metavar="SESSION",
-        help=prompts.CLI_TEXT['cli.collect_rounds_named_sessions']
-    )
-    parser.add_argument("--out", default=None, help=prompts.CLI_TEXT['cli.export_folder_write_default'])
-    parser.add_argument("--wait", "--await-reply", dest="await_reply", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_mail_reply_without'])
-    parser.add_argument("--for", dest="await_for", default=None, metavar="MSGID",
-                        help=prompts.CLI_TEXT['cli.wait_message_id_wait'])
-    parser.add_argument("--timeout", type=float, default=AWAIT_TIMEOUT_S,
-                        help=prompts.CLI_TEXT['cli.wait_seconds_wait_0'])
-    parser.add_argument("--poll", type=float, default=AWAIT_POLL_S,
-                        help=prompts.CLI_TEXT['cli.wait_seconds_between_mailbox'])
-    parser.add_argument("--from", dest="await_from", default=None, metavar="SID",
-                        help=prompts.CLI_TEXT['cli.wait_only_match_mail'])
-    parser.add_argument("--kind", choices=("any", "tell", "ask", "reply"), default="any",
-                        help=prompts.CLI_TEXT['cli.wait_only_match_mail_2'])
-    parser.add_argument("--interval", type=float, default=None,
-                        help=prompts.CLI_TEXT['cli.alias_poll'])
-    parser.add_argument("--ack", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_consume_matched_mail'])
-    parser.add_argument("--no-ack", dest="ack", action="store_false",
-                        help=prompts.CLI_TEXT['cli.keep_matched_mail_unread'])
-    parser.add_argument("--remind", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_send_bounded_reminders'])
-    parser.add_argument("--close-finished", action="store_true",
-                        help=prompts.CLI_TEXT['cli.wait_timeout_close_awaits'])
 
     args = parser.parse_args()
 
@@ -137,7 +91,7 @@ def main() -> None:
         other_modes = any((
             args.task, args.session, args.join, args.parent, args.peek is not None,
             args.split_worker, args.close is not None, args.export is not None,
-            args.await_reply,
+            args.wait_mode,
         ))
         if other_modes:
             parser.error(prompts.FILE_CACHE_STANDALONE_REQUIRED)
@@ -164,7 +118,7 @@ def main() -> None:
         sys.exit(export.export_main(sys.argv[1:], AGENT_DIR))
     if args.close is not None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
-    if args.await_reply:
+    if args.wait_mode:
         if not sessions.enabled():
             logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)

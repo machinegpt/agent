@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, team
+from .pathutil import relative_posix
 from .config import (
     EXPORT_MAX_DETAIL_CHARS as MAX_DETAIL,
     EXPORT_MAX_LABEL_SESSIONS as MAX_LABEL_SESSIONS,
@@ -317,14 +318,6 @@ def _together(office: mail.Office, root: Path, found: Sequence[Found], sids: Seq
                         f"only together with theirs: {res.all_cmd}")
 
 
-def _rel(path: Path, root: Path) -> str:
-    """``path`` relative to ``root``, with forward slashes; as it is where there is no relative path (another drive)."""
-    try:
-        return Path(os.path.relpath(path, root)).as_posix()
-    except ValueError:
-        return str(path)
-
-
 def _command_path(path: Path, root: Path) -> str:
     """The .mbox as the apply command names it: an absolute path, so that the command works in the checkout the
     series is for (another clone, a ``git worktree``), not only in the tree the session ran in.
@@ -335,11 +328,11 @@ def _command_path(path: Path, root: Path) -> str:
     try:
         full = path.resolve().as_posix()
     except (OSError, RuntimeError):
-        return _rel(path, root)
+        return relative_posix(path, root)
     if _PLAIN_WORD.fullmatch(full):
         return full
     if any(c in full for c in "\"'\\`") or any(ord(c) < 32 for c in full):
-        return _rel(path, root)
+        return relative_posix(path, root)
     return f"'{full}'"                       # a space or another character a shell would split or expand
 
 
@@ -358,7 +351,7 @@ def line(res: Result, root: Path) -> str:
     """The one ``[JINX_EXPORT]`` line for the editor to pass on to the person."""
     if not res.mbox or not res.yaml:
         return ""
-    out = (f"[JINX_EXPORT] rounds={len(res.rounds)} mbox={_rel(res.mbox, root)} yaml={_rel(res.yaml, root)} "
+    out = (f"[JINX_EXPORT] rounds={len(res.rounds)} mbox={relative_posix(res.mbox, root)} yaml={relative_posix(res.yaml, root)} "
            f'apply="{apply_command(res, root)}"')
     if res.head:
         out += f" head={res.head[:10]}"
@@ -398,11 +391,17 @@ def uncommitted(root: Path, rounds: Sequence[Found], cap: int = 400) -> List[str
 
 
 # --------------------------------------------------------------------------- command line
+def add_export_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the export-mode options on a CLI parser."""
+    parser.add_argument("--export", nargs="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT['cli.collect_rounds_named_sessions'])
+    parser.add_argument("--out", default=None, help=prompts.CLI_TEXT['cli.export_folder_write_default'])
+
+
 def export_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --export [SESSION ...] [--out DIR]``: collect, print what was made, return an exit code."""
     ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--export", nargs="*", default=None)
-    ap.add_argument("--out", default=None)
+    add_export_arguments(ap)
     args, _ = ap.parse_known_args(list(argv))
     agent_dir = Path(agent_dir)
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
@@ -411,8 +410,8 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.EXPORT_NO_SESSIONS)
         return 0
     try:
-        label = Path(os.path.relpath(ipc, root)).as_posix()
-        rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+        label = relative_posix(ipc, root)
+        rel_agent = relative_posix(agent_dir, root)
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
         print(prompts.EXPORT_CANNOT_READ.format(ipc=ipc, error=e))
