@@ -21,11 +21,33 @@
 ## 两条命令完成安装
 
 ```bash
-pip install git+https://github.com/machinegpt/agent     # 1. 获得 `jinx` 命令
-jinx install                                             # 2. 在你的项目文件夹中运行
+python -m pip install git+https://github.com/machinegpt/agent  # 1. 安装到当前 Python 环境
+jinx install                                                   # 2. 在项目文件夹中运行
 ```
 
-需要 Python 3.11+、git 和一个编辑器：[Claude Code](https://claude.com/product/claude-code)、Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI。然后用该编辑器打开文件夹，像往常一样写下你的请求。你无需自己输入 `/jinx`：`jinx install` 写入编辑器指令文件的规则会让编辑器对每条消息都调用它自己的命令 `/jinx`（§8），它也确实这样做。
+需要 Python 3.11+、git 和一个编辑器：[Claude Code](https://claude.com/product/claude-code)、Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI。两条命令必须在同一个已激活的 Python 环境中执行。JINX 会把运行 `jinx install` 的确切解释器写入生成的 `/jinx` 技能，因此编辑器会使用安装依赖的同一环境。请保留该环境；移动或重建后请重新运行 `jinx install`。然后用编辑器打开文件夹，像往常一样写下请求。你无需自己输入 `/jinx`：`jinx install` 写入编辑器指令文件的规则会让编辑器对每条消息都调用它自己的命令 `/jinx`（§8），它也确实这样做。
+
+**推荐的隔离安装。** 项目虚拟环境可避免系统 Python 的受管环境限制，并隔离 JINX 依赖。macOS/Linux：
+
+```bash
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/machinegpt/agent
+jinx install
+```
+
+Windows PowerShell：
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/machinegpt/agent
+jinx install
+```
+
+请从已激活的环境启动编辑器。如果 Windows 上 AGENTS.md 编辑器组（Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI）使用 Git Bash，请运行 `jinx install --agents-shell bash`；Claude Code 的 shell 则单独通过 `--claude-shell` 选择。
 
 `jinx install` 会设置以下内容，然后运行 `jinx doctor`：
 
@@ -39,17 +61,18 @@ jinx install                                             # 2. 在你的项目文
 **`/jinx` 是什么。** 它是编辑器自己的命令，由编辑器调用，而不是由你调用。它按原样接收你的消息，并返回 JINX 打印的内容。在 Claude Code 中，技能自己运行运行时：模型不写任何 shell 命令，你的消息也无需转义（引号、`$`、反引号和任何语言都会原样送达）。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 无法为技能运行命令，因此它们的技能副本会告诉模型该运行哪条命令（以及如何为 bash 或 PowerShell 给你的消息加引号）。
 
 `jinx doctor` 可随时运行：它会检查 Python、`pyyaml`、`pydantic` 和 `filelock`，确认运行时可加载且 `/jinx` 可正常调用，检查每个编辑器的规则与 `/jinx` 命令是否为当前版本，并将两个编辑器目录中的内置支持技能快照与 `prompts.yaml` 中的规范提示词进行比对。缺失或过期的快照会显示准确的修复路径；`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`。此外还会检查 git 和 `PATH` 中的编辑器，并指出需要修复的内容。`jinx install` 结尾会给出同样的报告（`JINX is ready`）。
+同一项目中的并发 `jinx install` 和 `jinx doctor` 会通过 `.agent/.install.lock` 串行执行，避免 runtime、manifest 和技能文件更新互相覆盖。默认等待 180 秒，可通过 `JINX_INSTALL_LOCK_TIMEOUT_S` 调整；超时后命令会安全退出并提示重试。
 
-**更新。** `pip install -U git+https://github.com/machinegpt/agent`，然后再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
+**更新。** `python -m pip install --upgrade git+https://github.com/machinegpt/agent`，然后再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
 
-**Windows。** 在 Windows 上，`jinx install` 会为 PowerShell 写入 Claude Code 的技能；如果你的 Claude Code 在 Git Bash 中运行命令，请使用 `jinx install --claude-shell bash`。
+**Windows。** 默认情况下，`jinx install` 会为两个编辑器技能组生成 PowerShell 命令。若 Claude Code 使用 Git Bash，请使用 `jinx install --claude-shell bash`；若 AGENTS.md 编辑器组使用 Git Bash，请使用 `jinx install --agents-shell bash`。
 
 **如果行不通**
-- *找不到命令、出现 `externally-managed-environment`（Debian、Ubuntu、Homebrew），或没有 `python`（macOS）：* 使用虚拟环境。在项目文件夹中运行 `python3 -m venv .venv`，激活它（`source .venv/bin/activate`；Windows：`.venv\Scripts\activate`），执行这两条命令，并在同一个 shell 中启动编辑器。在虚拟环境里 `python` 和 `pip` 始终存在，而且正是所需的那一个。
+- *找不到命令、出现 `externally-managed-environment`（Debian、Ubuntu、Homebrew），或没有 `python`（macOS）：* 使用上面的虚拟环境安装步骤。如果你的 Python 发行版没有包含 `venv` 或 `pip`，请先安装系统包 `python3-venv` 和 `python3-pip`。确保从同一个激活环境启动编辑器。
 - *`jinx` 已安装但不在 `PATH` 中（Windows 上常见）：* `python -m jinx.install install`（或 `py -m jinx.install install`）。
-- *没有 pip，或从克隆安装：* `git clone https://github.com/machinegpt/agent`，然后 `PYTHONPATH=agent/.agent/src python3 -m jinx.install install /你的/项目路径`（PowerShell：`$env:PYTHONPATH="agent\.agent\src"; py -m jinx.install install C:\你的\项目路径`）。
+- *从源码克隆安装：* `git clone https://github.com/machinegpt/agent`，然后使用同一个 Python 执行 `python -m pip install -e ./agent` 和 `jinx install /你的/项目路径`。仅设置 `PYTHONPATH` 不会安装 JINX 所需的 PyYAML、Pydantic 和 filelock。
 
-**或者让编辑器来做。** 告诉它：*“在这个项目里安装 JINX：运行 `pip install git+https://github.com/machinegpt/agent`，然后运行 `jinx install`，并修复 `jinx doctor` 报告的所有问题。”* 它会按你的操作系统调整这些命令。
+**或者让编辑器来做。** 告诉它：*“在这个项目里安装 JINX：运行 `python -m pip install git+https://github.com/machinegpt/agent`，然后运行 `jinx install`，并修复 `jinx doctor` 报告的所有问题。”* 它会按你的操作系统调整这些命令。
 
 ---
 

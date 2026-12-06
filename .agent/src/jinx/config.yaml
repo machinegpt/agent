@@ -1364,3 +1364,12 @@ install:
     maximum: 900
     mutable: false
     description: Install command timeout s.
+  install_lock_timeout_s:
+    export: INSTALL_LOCK_TIMEOUT_S
+    default: 180
+    type: integer
+    env: JINX_INSTALL_LOCK_TIMEOUT_S
+    minimum: 1
+    maximum: 900
+    mutable: false
+    description: Install lock wait timeout s.

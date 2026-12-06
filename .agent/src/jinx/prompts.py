@@ -8,35 +8,95 @@ module preserves the existing import API while keeping executable rendering
 logic separate from editable text data.
 """
 
+from copy import deepcopy
 from pathlib import Path
+from string import Formatter
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import REPEAT_CALL_HARD
-from .package_data import PackageDataError, load_package_yaml
+from .package_data import PackageDataError, _reject_recursive_aliases, load_package_yaml
 
 PROMPTS_PATH = Path(__file__).with_name("prompts.yaml")
 _PROMPT_DOCUMENT = load_package_yaml(PROMPTS_PATH, expected_format="jinx-prompts")
-if set(_PROMPT_DOCUMENT) != {"schema_version", "format", "description", "templates", "catalogs"}:
-    raise PackageDataError("prompts.yaml has an invalid root schema")
-if not isinstance(_PROMPT_DOCUMENT.get("description"), str) or not _PROMPT_DOCUMENT["description"].strip():
-    raise PackageDataError("prompts.yaml needs a description")
+
+
+def validate_prompt_document(document: Dict[str, Any]) -> None:
+    """Validate prompt catalog structure before exposing any runtime exports."""
+    _reject_recursive_aliases(document, source="prompts.yaml")
+    expected_root = {"schema_version", "format", "description", "templates", "catalogs"}
+    if not isinstance(document, dict) or set(document) != expected_root:
+        raise PackageDataError("prompts.yaml has an invalid root schema")
+    if document.get("format") != "jinx-prompts" or type(document.get("schema_version")) is not int or document["schema_version"] != 1:
+        raise PackageDataError("prompts.yaml has an unsupported format or schema")
+    description = document.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise PackageDataError("prompts.yaml needs a description")
+
+    exported: set[str] = set()
+
+    def validate_template(value: Any, path: str, format_depth: int = 0) -> None:
+        if format_depth > 8:
+            raise PackageDataError("prompt template %s exceeds nested format-spec depth" % path)
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise PackageDataError("prompt template %s contains a NUL character" % path)
+            try:
+                for _literal, _field, format_spec, conversion in Formatter().parse(value):
+                    if conversion not in (None, "s", "r", "a"):
+                        raise PackageDataError("prompt template %s uses an invalid format conversion" % path)
+                    if format_spec:
+                        validate_template(format_spec, path + ".format_spec", format_depth + 1)
+            except PackageDataError:
+                raise
+            except ValueError as exc:
+                raise PackageDataError("prompt template %s has invalid format syntax: %s" % (path, exc)) from exc
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if not isinstance(key, (str, int)) or isinstance(key, bool):
+                    raise PackageDataError("prompt template %s has an invalid mapping key" % path)
+                validate_template(child, "%s.%s" % (path, key), format_depth)
+            return
+        raise PackageDataError("prompt template %s must contain text or a text mapping" % path)
+
+    for section in ("templates", "catalogs"):
+        groups = document.get(section)
+        if not isinstance(groups, dict) or not groups:
+            raise PackageDataError("prompts.yaml section %s must be a non-empty mapping" % section)
+        for group_name, entries in groups.items():
+            if not isinstance(group_name, str) or not group_name.isidentifier() or group_name.lower() != group_name:
+                raise PackageDataError("invalid prompt group name in %s" % section)
+            if not isinstance(entries, dict) or not entries:
+                raise PackageDataError("prompts.yaml %s group %s must be a non-empty mapping" % (section, group_name))
+            for name, value in entries.items():
+                if not isinstance(name, str) or not name.isidentifier() or not name.isupper():
+                    raise PackageDataError("invalid prompt export name in %s.%s" % (section, group_name))
+                if name in exported:
+                    raise PackageDataError("duplicate prompt export %s" % name)
+                exported.add(name)
+                if section == "templates":
+                    validate_template(value, "%s.%s.%s" % (section, group_name, name))
+                else:
+                    if not isinstance(value, dict) or not value:
+                        raise PackageDataError("prompt catalog %s must be a non-empty string mapping" % name)
+                    if not all(
+                        isinstance(key, str) and isinstance(item, str)
+                        and "\x00" not in key and "\x00" not in item
+                        for key, item in value.items()
+                    ):
+                        raise PackageDataError("prompt catalog %s must map NUL-free string keys to NUL-free string values" % name)
+
+
+validate_prompt_document(_PROMPT_DOCUMENT)
 
 
 def _publish_prompt_groups(section: str) -> None:
-    groups = _PROMPT_DOCUMENT.get(section)
-    if not isinstance(groups, dict):
-        raise PackageDataError("prompts.yaml section %s must be a mapping" % section)
-    for group_name, entries in groups.items():
-        if not isinstance(group_name, str) or not isinstance(entries, dict):
-            raise PackageDataError("prompts.yaml %s groups must contain mappings" % section)
+    groups = _PROMPT_DOCUMENT[section]
+    for entries in groups.values():
         for name, value in entries.items():
-            if not isinstance(name, str) or not name.isidentifier() or not name.isupper():
-                raise PackageDataError("invalid prompt export name in %s.%s" % (section, group_name))
             if name in globals():
                 raise PackageDataError("duplicate prompt export %s" % name)
-            if not isinstance(value, (str, dict, list, tuple, int, float, bool, type(None))):
-                raise PackageDataError("unsupported prompt value for %s" % name)
-            globals()[name] = value
+            globals()[name] = deepcopy(value)
 
 
 _publish_prompt_groups("templates")
@@ -63,11 +123,12 @@ def claude_skill(python: str = "python", shell: str = "bash") -> str:
         + HOST_SWARM_GUIDANCE
     )
 
-def agents_skill(python: str = "python") -> str:
+def agents_skill(python: str = "python", shell: str = "bash") -> str:
     """Render the shell-driven /jinx skill from canonical YAML fragments."""
+    command_template = RENDER_AGENTS_COMMAND_POWERSHELL if shell == "powershell" else RENDER_AGENTS_COMMAND_BASH
     return (
         RENDER_AGENTS_HEADER % JINX_SKILL_DESCRIPTION
-        + RENDER_AGENTS_COMMAND % python
+        + command_template % python
         + RENDER_AGENTS_ARGS
         + RENDER_AGENTS_LOOP
         + HOST_SWARM_GUIDANCE

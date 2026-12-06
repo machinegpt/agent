@@ -282,6 +282,8 @@ def parse_install_args(
                                 help=prompts.CLI_TEXT["install.replace_runtime_files_even"])
     install_parser.add_argument("--claude-shell", choices=("bash", "powershell"), default=None,
                                 help=prompts.CLI_TEXT["install.shell_claude_code_runs"])
+    install_parser.add_argument("--agents-shell", choices=("bash", "powershell"), default=None,
+                                help=prompts.CLI_TEXT["install.shell_agent_cli_runs"])
     doctor_parser = sub.add_parser("doctor", help=prompts.CLI_TEXT["install.check_project_can_run"])
     doctor_parser.add_argument("dir", nargs="?", default=".")
     args = parser.parse_args(list(argv))

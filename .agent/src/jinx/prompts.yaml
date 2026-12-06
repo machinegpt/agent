@@ -880,7 +880,7 @@ templates:
     YAML_INPUT_TYPE_REQUIRED: YAML input must be text, bytes, or a readable stream
   install:
     INSTALL_KIT_INCOMPLETE: 'this copy of JINX has no {missing} to install from: install the whole repository
-      (pip install git+https://github.com/machinegpt/agent)'
+      (python -m pip install git+https://github.com/machinegpt/agent)'
     INSTALL_TEXT_NOT_UTF8: '{name} is not UTF-8 text ({reason}): add the JINX {what} to it by hand'
     INSTALL_SOURCE_READ_FAILED: cannot read the JINX {what} ({error})
     INSTALL_SOURCE_MARKERS_MISSING: '{source} has no JINX {what} block between its markers'
@@ -894,11 +894,11 @@ templates:
       argument-hint: '<request> | --session <id>'
     RENDER_CLAUDE_POWERSHELL_FRONTMATTER: |
       shell: powershell
-      allowed-tools: PowerShell(%s .agent/jinx.py *)
+      allowed-tools: PowerShell(& %s .agent/jinx.py *)
       ---
     RENDER_CLAUDE_POWERSHELL_BODY: |
       ```!
-      %s .agent/jinx.py --via /jinx --args @'
+      & %s .agent/jinx.py --via /jinx --args @'
       $ARGUMENTS
       '@
       ```
@@ -916,10 +916,14 @@ templates:
       name: jinx
       description: %s
       ---
-    RENDER_AGENTS_COMMAND: |
+    RENDER_AGENTS_COMMAND_BASH: |
       RUN=project-root
       COMMAND:
       %s .agent/jinx.py <arguments>
+    RENDER_AGENTS_COMMAND_POWERSHELL: |
+      RUN=project-root
+      COMMAND (PowerShell):
+      & %s .agent/jinx.py <arguments>
     RENDER_AGENTS_ARGS: |
       ARGS: pass JINX options unchanged (`--session`, `--peek`, `--join`, `--export`, `--wait`); otherwise pass the exact user request as one quoted shell argument. Prefix `--` when it starts with `-`.
     RENDER_AGENTS_LOOP: |
@@ -1215,14 +1219,15 @@ catalogs:
         records terminal no-reply, not approval.'
       install.install_jinx_into_project: Install JINX into a project, and check that it can run there.
       install.two_commands_install_it: |-
-        two commands install it:
-          pip install git+https://github.com/machinegpt/agent
+        two commands install it in the active Python environment:
+          python -m pip install git+https://github.com/machinegpt/agent
           jinx install                 (in the project folder)
       install.put_jinx_into_project: put JINX into a project (the current folder unless DIR is given);
         run it again to update
       install.replace_runtime_files_even: replace runtime files even where they changed since the install
       install.shell_claude_code_runs: 'the shell Claude Code runs /jinx in (default: the one the project''s
         skill is written for, else powershell on Windows and bash elsewhere)'
+      install.shell_agent_cli_runs: 'the shell used by AGENTS.md editor skills (default: powershell on Windows and bash elsewhere)'
       install.check_project_can_run: check that a project can run JINX
       skill_registry.shared_yaml_registry_preparation: Shared YAML registry and preparation gate for project
         skills.
@@ -1266,6 +1271,8 @@ catalogs:
         editor session below it through JINX; run in the project folder or pass DIR (--force overrides)'
       install.active_run: 'jinx: a JINX run is in progress here ({sessions}); let it finish, then retry
         (or pass --force to update the runtime)'
+      install.lock_busy: 'jinx: could not acquire the project installation lock ({lock}); another install or doctor
+        may be running. Wait for it to finish, then retry.'
       install.error_prefix: 'jinx: {error}'
       install.problems: '{count} problem(s) above. Fix them and run `jinx doctor` again.'
       skill.unknown_command: unknown command

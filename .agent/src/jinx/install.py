@@ -7,7 +7,7 @@
 # ==============================================================================
 """Installs JINX into a project: ``jinx install`` and ``jinx doctor``.
 
-    pip install git+https://github.com/machinegpt/agent      # 1. the `jinx` command
+    python -m pip install git+https://github.com/machinegpt/agent  # 1. the `jinx` command
     jinx install                                              # 2. in the project folder: set JINX up there
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
@@ -20,7 +20,8 @@ keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
-project's own text around it is kept as it is, line endings included. Nothing here needs more than the standard library.
+project's own text around it is kept as it is, line endings included. Installation uses the declared runtime dependencies
+(PyYAML, Pydantic and filelock); build-time YAML parsing is declared separately in pyproject.toml.
 
 ``/jinx`` is a skill: the model of the editor calls it by name and gets back what JINX printed. In Claude Code the skill
 runs the runtime itself (the shell command is in the skill, not in the rules, and not in what the model reads); the other
@@ -34,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -42,8 +44,9 @@ import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
-from .config import INSTALL_COMMAND_TIMEOUT_S
+from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
 from .fileops import replace_file
+from .locking import process_lock
 from .yamlutil import load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
@@ -143,14 +146,27 @@ def claude_skill(python: str = "python", shell: str = "bash") -> str:
     return prompts.claude_skill(python, shell)
 
 
-def agents_skill(python: str = "python") -> str:
+def agents_skill(python: str = "python", shell: str = "bash") -> str:
     """Backward-compatible installer wrapper; prompt text lives in prompts.yaml."""
-    return prompts.agents_skill(python)
+    return prompts.agents_skill(python, shell)
+
+
+def _python_command(executable: str, shell: str) -> str:
+    """Quote an interpreter path for the exact shell that executes an editor skill."""
+    executable = os.path.abspath(executable)
+    if shell == "powershell":
+        return "'" + executable.replace("'", "''") + "'"
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(executable)
+        if drive:
+            executable = "/%s%s" % (drive[0].lower(), tail.replace("\\", "/"))
+    return shlex.quote(executable)
 
 
 def skill_text(name: str, python: str, shell: str) -> str:
     """The text this release writes to the skill file ``name``."""
-    return claude_skill(python, shell) if name == CLAUDE_SKILL else agents_skill(python)
+    command = _python_command(python, shell)
+    return claude_skill(command, shell) if name == CLAUDE_SKILL else agents_skill(command, shell)
 
 
 def default_shell() -> str:
@@ -158,9 +174,69 @@ def default_shell() -> str:
     return "powershell" if os.name == "nt" else "bash"
 
 
+_SKILL_COMMAND = re.compile(r"^\s*(?P<command>.+?)\s+\.agent/jinx\.py(?:\s|$)")
+
+
+def _skill_command(text: str) -> Optional[Tuple[str, str]]:
+    """Return (interpreter, shell) from the executable command in a generated skill."""
+    for line in text.splitlines():
+        if "allowed-tools:" in line:
+            continue
+        match = _SKILL_COMMAND.search(line)
+        if not match:
+            continue
+        command = match.group("command").strip()
+        if command.startswith("&"):
+            # PowerShell single-quoted strings escape an apostrophe by doubling it (''),
+            # unlike POSIX shlex. Parse this generated form explicitly so a Windows
+            # user profile such as O'Neil is preserved by `jinx doctor`.
+            executable_text = command[1:].strip()
+            if executable_text.startswith("'"):
+                chars: List[str] = []
+                index = 1
+                while index < len(executable_text):
+                    char = executable_text[index]
+                    if char == "'":
+                        if index + 1 < len(executable_text) and executable_text[index + 1] == "'":
+                            chars.append("'")
+                            index += 2
+                            continue
+                        if executable_text[index + 1:].strip():
+                            return None
+                        return "".join(chars), "powershell"
+                    chars.append(char)
+                    index += 1
+                return None
+            try:
+                words = shlex.split(executable_text, posix=False)
+            except ValueError:
+                return None
+            return (words[0], "powershell") if len(words) == 1 else None
+        try:
+            words = shlex.split(command, posix=True)
+        except ValueError:
+            return None
+        if words:
+            executable = words[0]
+            if os.name == "nt":
+                match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
+                if match:
+                    executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
+            return executable, "bash"
+    return None
+
+
+def _skill_python(text: str) -> Optional[str]:
+    parsed = _skill_command(text)
+    return parsed[0] if parsed else None
+
+
 def _skill_shell(text: str) -> str:
-    """The shell a skill of Claude Code is written for: the one its ``shell:`` line names, else bash."""
-    return "powershell" if re.search(r"^shell:\s*powershell\s*$", text, re.M) else "bash"
+    """The shell encoded by the command body or Claude frontmatter."""
+    if re.search(r"^shell:\s*powershell\s*$", text, re.M):
+        return "powershell"
+    parsed = _skill_command(text)
+    return parsed[1] if parsed else default_shell()
 
 
 def _chosen_shell(root: Path) -> str:
@@ -526,12 +602,13 @@ def _new_name(name: str) -> str:
 
 
 # --------------------------------------------------------------------------- install
-def install(root: Path, force: bool = False, shell: Optional[str] = None, out=print) -> int:
+def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = None, out=print,
+                      agents_shell: Optional[str] = None) -> int:
     """Installs JINX into the project at ``root`` (``jinx install``), then runs ``check``. Returns the exit code: 0 when the
     project is ready for JINX.
 
-    ``force`` replaces what was changed since the last install; ``shell`` is the shell Claude Code runs the skill in (by
-    default the one the skill of the project is written for); ``out`` prints the report.
+    ``force`` replaces changed files; ``shell`` selects Claude Code's command shell; ``agents_shell`` selects the shell
+    used by the AGENTS.md editor group; ``out`` prints the report. Both shells default to the platform default.
     """
     root = root.resolve()
     if not root.is_dir():
@@ -617,12 +694,16 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
                 (agent / new_name).unlink()
         if "AGENTS.md" in created and _has_own_text(root / "CLAUDE.md"):
             out(prompts.INSTALL_TEXT["editor_rules_note"])
-        python = (_interpreters(root) or ["python"])[0]
+        # Use the interpreter that ran `jinx install`, not the first `python` on PATH. This keeps the skill
+        # bound to the exact environment where pip installed JINX and its dependencies (including pipx/venv).
+        python = os.path.abspath(sys.executable)
         shell = shell or _chosen_shell(root)
+        agents_shell = agents_shell or default_shell()
         for name, editors in SKILLS:
             new_name = _new_name(name)
             target, note = _write_target(root, name)
-            text = skill_text(name, python, shell)
+            skill_shell = shell if name == CLAUDE_SKILL else agents_shell
+            text = skill_text(name, python, skill_shell)
             if target is None:
                 _write(agent / new_name, text.encode("utf-8"))
                 out(prompts.INSTALL_TEXT["shared_skill"].format(
@@ -681,6 +762,27 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
     return 0 if report(check(root, kit), out) else 1
 
 
+def install(root: Path, force: bool = False, shell: Optional[str] = None, out=print,
+            agents_shell: Optional[str] = None) -> int:
+    """Install JINX under one project-wide process lock.
+
+    Serializing the complete update prevents concurrent installers from racing
+    over shared temporary filenames, manifests, instruction blocks and skills.
+    """
+    root = Path(root).resolve()
+    # Let the implementation report the canonical validation error without
+    # creating an .agent directory for a path that cannot be installed.
+    if not root.is_dir() or (not force and root in (Path.home().resolve(), Path(root.anchor))):
+        return _install_unlocked(root, force, shell, out, agents_shell)
+
+    lock_path = root / AGENT_DIR / ".install.lock"
+    with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
+        if not acquired:
+            out(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+            return 1
+        return _install_unlocked(root, force, shell, out, agents_shell)
+
+
 # --------------------------------------------------------------------------- doctor
 Check = Tuple[str, str, str]            # (ok | warn | FAIL, what, hint)
 
@@ -701,18 +803,20 @@ def _run(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S
 
 
 def _interpreters(cwd: Path) -> List[str]:
-    """The commands that start Python 3.11 or newer on this machine, in the order the skills prefer them."""
+    """Supported interpreters, preferring the exact interpreter running this installer."""
     probe = "import sys; sys.exit(0 if sys.version_info >= %r else 1)" % (_PYTHON_MIN,)
-    return [n for n in ("python", "python3", "py") if shutil.which(n) and _run([n, "-c", probe], cwd, 30)[0] == 0]
-
-
-_SKILL_COMMAND = re.compile(r"^\s*(\S+) \.agent/jinx\.py ", re.M)
-
-
-def _skill_python(text: str) -> Optional[str]:
-    """The command that starts Python in the JINX line of a skill (``python``, ``python3``, ``py``); None where there is none."""
-    m = _SKILL_COMMAND.search(text)
-    return m.group(1) if m else None
+    candidates = [os.path.abspath(sys.executable)]
+    candidates.extend(path for name in ("python", "python3", "py") if (path := shutil.which(name)))
+    found: List[str] = []
+    seen = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        if _run([candidate, "-c", probe], cwd, 30)[0] == 0:
+            found.append(candidate)
+    return found
 
 
 def _doctor(key: str, **values: object) -> str:
@@ -913,14 +1017,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args is None:
         return 2
     if args.cmd == "install":
-        return install(Path(args.dir), force=args.force, shell=args.claude_shell)
+        return install(Path(args.dir), force=args.force, shell=args.claude_shell, agents_shell=args.agents_shell)
     if args.cmd == "doctor":
         root = Path(args.dir).resolve()
         try:
             kit: Optional[Kit] = find_kit()
         except InstallError:
             kit = None
-        return 0 if report(check(root, kit)) else 1
+        if not root.is_dir():
+            return 0 if report(check(root, kit)) else 1
+
+        agent = root / AGENT_DIR
+        if not agent.exists():
+            # Keep doctor read-only for a project that has never been installed.
+            # If an installer creates .agent while this snapshot is checked,
+            # repeat under the same lock used by install().
+            initial = check(root, kit)
+            if not agent.exists():
+                return 0 if report(initial) else 1
+
+        lock_path = agent / ".install.lock"
+        with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
+            if not acquired:
+                print(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+                return 1
+            return 0 if report(check(root, kit)) else 1
     return 2
 
 

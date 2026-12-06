@@ -21,11 +21,33 @@
 ## Install in two commands
 
 ```bash
-pip install git+https://github.com/machinegpt/agent     # 1. get the `jinx` command
-jinx install                                             # 2. run it in your project's folder
+python -m pip install git+https://github.com/machinegpt/agent  # 1. install into this Python
+jinx install                                                   # 2. run it in your project's folder
 ```
 
-You need Python 3.11+, git and an editor: [Claude Code](https://claude.com/product/claude-code), Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI. Then open the folder with the editor and write your request as you always do. You never type `/jinx`: the rules that `jinx install` put into the editor's instruction file tell the editor to call its command `/jinx` for every message (§8), and it does.
+You need Python 3.11+, git and an editor: [Claude Code](https://claude.com/product/claude-code), Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI. Run both commands from the same active Python environment. JINX records the exact interpreter that ran `jinx install` in its generated `/jinx` skills, so the editor uses the environment that received the dependencies. Keep that environment in place; after recreating or moving it, run `jinx install` again. Then open the folder with the editor and write your request as you always do. You never type `/jinx`: the rules that `jinx install` put into the editor's instruction file tell the editor to call its command `/jinx` for every message (§8), and it does.
+
+**Recommended isolated installation.** A project virtual environment avoids externally managed system Python installations and keeps JINX's dependencies separate. On macOS/Linux:
+
+```bash
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/machinegpt/agent
+jinx install
+```
+
+On Windows PowerShell:
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/machinegpt/agent
+jinx install
+```
+
+Start the editor from the activated environment. If the editor's shell for Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI is Git Bash on Windows, use `jinx install --agents-shell bash`; Claude Code's shell is selected separately with `--claude-shell`.
 
 `jinx install` sets up these things, then runs `jinx doctor`:
 
@@ -39,17 +61,18 @@ You need Python 3.11+, git and an editor: [Claude Code](https://claude.com/produ
 **What `/jinx` is.** It is the editor's own command, and the editor calls it, not you. It takes your message as it was written and gives back what JINX printed. In Claude Code the skill runs the runtime itself: the model writes no shell command, and your message needs no quoting (quotes, `$`, backticks and any language arrive as they are). Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI cannot run a command for a skill, so their copy of it tells the model which command to run (and how to quote your message for bash or PowerShell).
 
 `jinx doctor` can be run at any time: it checks Python, `pyyaml`, `pydantic` and `filelock`, that the runtime loads and `/jinx` reaches it, that each editor has current rules and a current `/jinx` command, and that every bundled support-skill snapshot matches its canonical prompt in `prompts.yaml`. Missing or stale snapshots are reported with the exact repair path; `jinx install` updates managed copies and preserves hand-edited files beside the runtime as `.new`. It also checks git and editors on `PATH`, then says what to fix. `jinx install` ends with the same report (`JINX is ready`).
+Concurrent `jinx install` and `jinx doctor` calls for the same project are serialized by `.agent/.install.lock`; this prevents partially overlapping runtime, manifest and skill updates. The default lock wait is 180 seconds (`JINX_INSTALL_LOCK_TIMEOUT_S`); if it expires, the command fails closed with a retry message.
 
-**Update.** `pip install -U git+https://github.com/machinegpt/agent`, then `jinx install` again. A file that was changed since the install (by you, or by JINX improving its own source) is not overwritten: the new version is written beside it as `<name>.new`, and `jinx install --force` replaces it. A rules block or a skill you edited is kept the same way (the new one is left in `.agent/`, for example `.agent/CLAUDE.md.new`). While a JINX run is in progress, `jinx install` refuses to update the runtime (`--force` overrides the refusal).
+**Update.** `python -m pip install --upgrade git+https://github.com/machinegpt/agent`, then `jinx install` again. A file that was changed since the install (by you, or by JINX improving its own source) is not overwritten: the new version is written beside it as `<name>.new`, and `jinx install --force` replaces it. A rules block or a skill you edited is kept the same way (the new one is left in `.agent/`, for example `.agent/CLAUDE.md.new`). While a JINX run is in progress, `jinx install` refuses to update the runtime (`--force` overrides the refusal).
 
-**Windows.** There `jinx install` writes the skill of Claude Code for PowerShell; if your Claude Code runs commands in Git Bash, use `jinx install --claude-shell bash`.
+**Windows.** By default, `jinx install` writes PowerShell commands into both editor skill groups. If Claude Code runs commands in Git Bash, use `jinx install --claude-shell bash`; if the AGENTS.md editor group uses Git Bash, use `jinx install --agents-shell bash`.
 
 **If it does not work**
-- *Command not found, `externally-managed-environment` (Debian, Ubuntu, Homebrew), or no `python` (macOS):* work in a virtual environment. In the project folder run `python3 -m venv .venv`, activate it (`source .venv/bin/activate`; Windows: `.venv\Scripts\activate`), run the two commands, and start the editor from the same shell. Inside it `python` and `pip` always exist and are the right ones.
-- *`jinx` is installed but not on `PATH` (common on Windows):* `python -m jinx.install install` (or `py -m jinx.install install`).
-- *No pip, or installing from a clone:* `git clone https://github.com/machinegpt/agent`, then `PYTHONPATH=agent/.agent/src python3 -m jinx.install install /path/to/your/project` (PowerShell: `$env:PYTHONPATH="agent\.agent\src"; py -m jinx.install install C:\path\to\project`).
+- *Command not found or `externally-managed-environment` (Debian, Ubuntu, Homebrew):* use the isolated installation above. If your Python distribution does not include `venv`/`pip`, install its `python3-venv` and `python3-pip` OS packages first. JINX needs pip to install its declared dependencies.
+- *`jinx` is installed but not on `PATH` (common on Windows):* use the same interpreter environment: `python -m jinx.install install` (or `py -3.11 -m jinx.install install`).
+- *Installing from a source clone:* `git clone https://github.com/machinegpt/agent`, then `python -m pip install -e ./agent` and `jinx install /path/to/your/project`. This installs the same dependencies as the published package; setting `PYTHONPATH` alone does not install them.
 
-**Or ask the editor.** Tell it: *“Install JINX in this project: run `pip install git+https://github.com/machinegpt/agent`, then `jinx install`, and fix whatever `jinx doctor` reports.”* It adapts the commands to your operating system.
+**Or ask the editor.** Tell it: *“Install JINX in this project: run `python -m pip install git+https://github.com/machinegpt/agent`, then `jinx install`, and fix whatever `jinx doctor` reports.”* It adapts the commands to your operating system.
 
 ---
 

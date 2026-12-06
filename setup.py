@@ -1,21 +1,35 @@
 """Build hook: puts the files a project is given (``jinx install``) next to the package inside the wheel.
 
 Everything else comes from ``pyproject.toml``. ``.agent/jinx.py`` is the entry point; ``.gitignore`` supplies runtime-state
-rules; and ``jinx.prompts`` is the canonical source for all prompt, rule, skill, alert and error text. Editor-facing Markdown
+rules; and ``prompts.yaml`` is the canonical source for all prompt, rule, skill, alert and error text. Editor-facing Markdown
 files are generated snapshots, not sources. The license files are copied into ``jinx/_kit/`` so ``pip install`` carries them.
-Additional non-built-in skills, when present, are copied as release assets; the bundled ``find-skills``, ``skill-creator`` and
-``skill-preparer`` prompts are loaded directly from ``jinx.prompts``. In a checkout ``jinx install`` reads the same sources.
+Additional non-built-in skills, when present, are copied as release assets. Build-time discovery reads only the names of the
+built-in skills from YAML and never imports the executable runtime package.
 """
 import shutil
-import sys
 from pathlib import Path
 
+import yaml
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / ".agent" / "src"))
-from jinx.prompts import BUILTIN_SKILLS  # noqa: E402
+
+
+def _builtin_skills():
+    """Read bundled skill names without importing runtime modules during isolated builds."""
+    source = ROOT / ".agent" / "src" / "jinx" / "prompts.yaml"
+    try:
+        document = yaml.safe_load(source.read_text(encoding="utf-8"))
+        skills = document["catalogs"]["skills"]["BUILTIN_SKILLS"]
+    except (OSError, UnicodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise RuntimeError("cannot read bundled skill names from %s: %s" % (source, exc)) from exc
+    if not isinstance(skills, dict) or not all(isinstance(name, str) and name for name in skills):
+        raise RuntimeError("invalid BUILTIN_SKILLS catalog in %s" % source)
+    return frozenset(skills)
+
+
+BUILTIN_SKILLS = _builtin_skills()
 
 KIT = {                                                    # source -> name in jinx/_kit/
     ".agent/jinx.py": "jinx.py", ".gitignore": "gitignore",
