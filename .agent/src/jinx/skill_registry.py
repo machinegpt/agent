@@ -47,7 +47,7 @@ SCHEMA_VERSION = 1
 BOOTSTRAP_SKILL = "skill-preparer"
 # Pinned fingerprint for the trusted bootstrap skill shipped with this runtime. A
 # user-provided directory with the same name must not inherit the bootstrap bypass.
-TRUSTED_BOOTSTRAP_FINGERPRINT = "fc717a37f276ae5718fc0167a838f86500ea5f67321d0967239094a43d006c7c"
+TRUSTED_BOOTSTRAP_FINGERPRINT = "b7b18f15bf71410414bb86c5c3f16b526e0bb9dbac43610818f91272808c415c"
 # These are the project-level skill locations JINX/editor integrations use.
 # User-installed and downloaded skills in either tree are discovered equally.
 SKILL_ROOTS: Tuple[str, ...] = (".agents/skills", ".claude/skills")

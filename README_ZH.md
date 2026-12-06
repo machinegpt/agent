@@ -266,9 +266,9 @@ history:                       # 最近消息的有界窗口
 
 #### 技能准备与就绪状态
 
-除受信任的引导技能 `skill-preparer` 外，每个项目任务技能在使用前都必须完成共享准备流程。编辑器命令 `/jinx` 是启动入口，不属于任务技能，也不纳入此注册表。运行时会扫描 `.agents/skills/` 与 `.claude/skills/` 下的项目技能，将其生命周期保存在 `.agent/skills.yaml`，并让所有会话看到同一份注册表。只安装在用户全局编辑器目录中的技能必须先复制到上述某个项目目录，JINX 才能管理它们。注册表状态包括 `needs_preparation`、`preparing`、`ready`、`blocked` 和 `missing`：新建、用户提供、下载或修改过的技能进入 `needs_preparation`；取得有效 Claim 后进入 `preparing`；只有已验证的 fingerprint 匹配时才为 `ready`；机械校验失败时为 `blocked`；技能目录不存在时为 `missing`。仅仅存在 `SKILL.md` 并不代表该技能已获准使用。读取或编辑技能内容之前，Agent 必须先取得 Claim。JINX 不仅控制 `file_read` 和 `file_write`，还会检查显式 shell 读取与下载命令是否触及技能路径。
+当可复用流程能实质改善结果，或用户明确要求使用某个技能/流程时，任务才使用领域技能；只有在用户未要求技能且不存在可复用流程时，问候、简单问答、单步转换和一次性任务才无需技能。不要仅为了通过门控而搜索、下载或创建技能。实际使用技能时，除受信任的引导技能 `skill-preparer` 外，项目技能必须先完成共享准备流程。编辑器命令 `/jinx` 是启动入口，不属于任务技能，也不纳入此注册表。运行时会扫描 `.agents/skills/` 与 `.claude/skills/` 下的项目技能，将其生命周期保存在 `.agent/skills.yaml`，并让所有会话看到同一份注册表。只安装在用户全局编辑器目录中的技能必须先复制到上述某个项目目录，JINX 才能管理它们。注册表状态包括 `needs_preparation`、`preparing`、`ready`、`blocked` 和 `missing`：新建、用户提供、下载或修改过的技能进入 `needs_preparation`；取得有效 Claim 后进入 `preparing`；只有已验证的 fingerprint 匹配时才为 `ready`；机械校验失败时为 `blocked`；技能目录不存在时为 `missing`。仅仅存在 `SKILL.md` 并不代表该技能已获准使用。读取或编辑技能内容之前，Agent 必须先取得 Claim。JINX 不仅控制 `file_read` 和 `file_write`，还会检查显式 shell 读取与下载命令是否触及技能路径。
 
-使用技能前，Agent 运行 `python .agent/jinx.py --skills status`。准备流程要求通过 `python .agent/jinx.py --skills claim <name> --agent <session-id>` 取得独占租约，使用 `skill-preparer` 对技能进行完整审计并适配 JINX，然后通过 `--skills complete` 提交 YAML 证据报告。报告必须列出检查过的每个文件；运行时会将该清单与实际目录树对比，并独立检查 frontmatter、本地链接、Python/YAML 文件以及目录树限制。随后，注册表会根据相对路径和规范化文件内容记录 SHA-256 指纹。任何后续内容变更都会自动撤销就绪状态；文件权限位和检出时的换行格式不影响指纹。注册表由运行时维护；直接修改 `.agent/skills.yaml`，或在没有有效租约时修改技能文件，都会被拒绝。其他 Agent 可以看到尚未完成的准备由谁持有，因此不得使用或编辑该技能。
+使用技能前，Agent 运行 `python .agent/jinx.py --skills status`。准备流程要求通过 `python .agent/jinx.py --skills claim <name> --agent <session-id>` 取得独占租约，使用 `skill-preparer` 对技能进行完整审计并适配 JINX，然后通过 `--skills complete` 提交 YAML 证据报告。报告必须列出检查过的每个文件；运行时会将该清单与实际目录树对比，并独立检查 frontmatter、本地链接、Python/YAML 文件以及目录树限制。随后，注册表会根据相对路径和规范化文件内容记录 SHA-256 指纹。任何后续内容变更都会自动撤销就绪状态；文件权限位和检出时的换行格式不影响指纹。注册表由运行时维护；直接修改 `.agent/skills.yaml`，或在没有有效租约时修改技能文件，都会被拒绝。其他 Agent 可以看到尚未完成的准备由谁持有，因此不得使用或编辑该技能。Runtime 只有在成功完整读取当前 `SKILL.md` 后才记录领域技能已使用；部分读取、空结果或与文件内容不匹配的结果均不计入（仅当移除编辑器行号前缀后能还原文件原文时，才忽略这些前缀）。对于没有可复用流程的任务，只有在第 1 轮完成 task-audit 且所有要求均通过后，才可使用精确评分 `none - no reusable procedure applies; scope=<audited task phrases>; proof=<independent verification>` 结束；该评分必须保持单行且少于 200 个字符，被截断的内容不计入。
 
 `skill-preparer` 是唯一受信任的引导例外；它的存在是为了让其他技能能够在激活前完成准备。
 
@@ -769,7 +769,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 
 ### 运行时环境变量
 
-**技能阶梯、检查门与令牌节省。** 每项任务都会以 `task-audit` 阶梯开始，并必须搜索项目技能注册表和技能生态，选择并应用一个相关的 READY 域技能。优先使用已就绪的项目技能；已有但未就绪的技能先领取准备租约并完成验证；生态匹配项先领取再下载和准备；没有匹配项或搜索不可用时，通过 `skill-creator` 创建可复用的域技能。只有在注册表确认当前指纹为 READY、读取并应用技能后，才能记录该技能。只要请求中的任何实质部分尚未解决，或交付物尚未经过独立的端到端验证，阶梯就保持打开；`none` 只能在域技能已应用且所有要求通过独立端到端验证后关闭阶梯。`JINX_LADDER_CAP`（默认 `12`）仍是安全上限。每个工作轮次都必须先完成项目检查，之后才能执行 shell 或写入：可以使用编辑器 `file_read`，也可以使用 JINX 精确的独立缓存读取命令，但只有返回 `JINX_CACHE_HIT` 才算通过。缓存缺失或过期时必须回退到 `file_read`；同一工具批次中的读取和写入不会打开检查门。提示中只有最新评分保留完整需求映射；完整历史仍保存在磁盘，并继续用于有界推理提示。Agent 摘要本身已有界：只提供小型 Agent 面板和简短未读消息预览，而不是在每次请求中复制其他 Agent 的完整提示和状态。
+**技能阶梯、检查门与令牌节省。** 每项任务都会以 `task-audit` 阶梯开始。当可复用流程能实质改善结果或用户明确要求使用某个技能时才使用领域技能；若用户未提出此要求且不存在可复用流程，问候、简单问答、单步转换和一次性任务无需技能，不得为了满足门控而创建技能。无技能任务只有在第 1 轮审计后、所有要求均通过时，才能使用精确评分 `none - no reusable procedure applies; scope=<audited task phrases>; proof=<independent verification>` 关闭；评分须保持单行且少于 200 个字符，被截断的内容不计入。需要领域流程或用户明确指定技能时，优先使用 READY 项目技能或生态匹配；只有不存在合适技能时才创建可复用技能。Runtime 仅在技能 READY、fingerprint 最新且完整读取当前 `SKILL.md` 后记录该技能；部分、空或内容不匹配的读取不计入。只要请求中的任何实质部分尚未解决，或交付物尚未经过独立的端到端验证，阶梯就保持打开；`JINX_LADDER_CAP`（默认 `12`）仍是安全上限。每个工作轮次都必须先完成项目检查，之后才能执行 shell 或写入：可以使用编辑器 `file_read`，也可以使用 JINX 精确的独立缓存读取命令，但只有返回 `JINX_CACHE_HIT` 才算通过。缓存缺失或过期时必须回退到 `file_read`；同一工具批次中的读取和写入不会打开检查门。提示中只有最新评分保留完整需求映射；完整历史仍保存在磁盘，并继续用于有界推理提示。Agent 摘要本身已有界：只提供小型 Agent 面板和简短未读消息预览，而不是在每次请求中复制其他 Agent 的完整提示和状态。
 
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |

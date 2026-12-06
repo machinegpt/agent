@@ -335,30 +335,138 @@ def check_exit(
 def _task_skill_gate_passed(
     scores: List[Any], run_state: Optional[Dict[str, Any]],
 ) -> bool:
-    """Require a scored domain skill that was read after it became registry-ready."""
-    if not isinstance(run_state, dict):
+    """Require a used READY domain skill, or an evidence-backed no-skill audit."""
+    if not isinstance(run_state, dict) or not isinstance(scores, (list, tuple)) or not scores:
         return False
-    used = {
-        str(name).strip().lower() for name in (run_state.get("skills_used") or [])
-        if isinstance(name, str) and name.strip()
-    }
-    if not used:
+    raw_used = run_state.get("skills_used", [])
+    if raw_used is None:
+        raw_used = []
+    if not isinstance(raw_used, (list, tuple, set)) or any(not isinstance(name, str) for name in raw_used):
         return False
+    used = {name.strip().lower() for name in raw_used if name.strip()}
+    support = {"task-audit", "skill-preparer", "find-skills", "skill-creator"}
+    domain_used = used - support
     from . import skill_registry
     root = SESSION.root if SESSION is not None else AGENT_DIR.parent
-    for score in scores or []:
+    for score in scores:
         value = _get_val(score, "skill", None)
         if not isinstance(value, str) or not value.strip():
             continue
         declared = value.strip().split(" - ", 1)[0].strip()
-        if declared.casefold().startswith("none") or declared.casefold() in {
-            "task-audit", "skill-preparer", "find-skills", "skill-creator",
-        }:
+        if declared.casefold().startswith("none") or declared.casefold() in support:
             continue
         name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
-        if name in used and skill_registry.is_ready(name, root=root):
+        if name in domain_used and skill_registry.is_ready(name, root=root):
             return True
-    return False
+
+    # No-skill closure is an explicit, evidence-bearing alternative for tasks
+    # that have no reusable procedure. The model cannot close it in round 1,
+    # on an unfinished score, or merely by writing the word "none".
+    if domain_used:
+        return False
+    # State merge may retain legacy unnumbered entries before numbered rounds.
+    # Find the actual round-1 audit rather than assuming scores[0] is round 1.
+    has_round_one_audit = any(
+        isinstance(_get_val(entry, "round", None), int)
+        and not isinstance(_get_val(entry, "round", None), bool)
+        and _get_val(entry, "round", None) == 1
+        and isinstance(_get_val(entry, "skill", None), str)
+        and _get_val(entry, "skill", "").strip().casefold().startswith("task-audit")
+        for entry in scores
+    )
+    if not has_round_one_audit:
+        return False
+    latest = scores[-1]
+    latest_round = _get_val(latest, "round", 0)
+    if not isinstance(latest_round, int) or isinstance(latest_round, bool) or latest_round < 2:
+        return False
+    if _get_val(latest, "all_pass", False) is not True:
+        return False
+    requirements = _get_val(latest, "requirements", None)
+    if not isinstance(requirements, dict) or not requirements or any(value is not True for value in requirements.values()):
+        return False
+    pass_count = _get_val(latest, "pass_count", None)
+    if not isinstance(pass_count, int) or isinstance(pass_count, bool) or pass_count != len(requirements):
+        return False
+    skill_value = _get_val(latest, "skill", None)
+    if not isinstance(skill_value, str):
+        return False
+    audit = skill_value.strip()
+    # ScoreEntry.skill is intentionally bounded to a single 200-char line;
+    # reject the model's truncated marker rather than treating an incomplete
+    # scope/proof pair as a valid no-skill audit.
+    if audit.endswith("…"):
+        return False
+    match = re.fullmatch(
+        r"none\s*-\s*no reusable procedure applies;\s*scope=(.+?);\s*proof=(.+)",
+        audit,
+        flags=re.IGNORECASE,
+    )
+    return bool(match and match.group(1).strip() and match.group(2).strip())
+
+
+def _complete_skill_entrypoint_read(
+    path_value: Any, params: Any, result: Any, root: Path,
+) -> Optional[str]:
+    """Return a skill name only for a successful read covering its full SKILL.md."""
+    if not isinstance(params, dict):
+        return None
+    from . import filecache, skill_registry
+    skill_name = skill_registry.skill_name_for_path(path_value, root=root)
+    if not skill_name:
+        return None
+    observed = filecache.read_payload_text(result)
+    if not isinstance(observed, str) or not observed.strip():
+        return None
+    target = Path(str(path_value or ""))
+    if not target.is_absolute():
+        target = root / target
+    try:
+        source = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    total_lines = len(source.splitlines())
+    if total_lines < 1:
+        return None
+    start = params.get("start_line")
+    end = params.get("end_line")
+    if start is not None and (not isinstance(start, int) or isinstance(start, bool) or start < 1):
+        return None
+    if end is not None and (not isinstance(end, int) or isinstance(end, bool) or end < 1):
+        return None
+    first_line = 1 if start is None else start
+    last_line = total_lines if end is None else end
+    if first_line > 1 or last_line < total_lines:
+        return None
+    source_text = source.replace("\r\n", "\n").replace("\r", "\n")
+    observed_text = observed.replace("\r\n", "\n").replace("\r", "\n")
+    if observed_text == source_text:
+        return skill_name
+    source_lines = source_text.splitlines()
+    observed_lines = observed_text.splitlines()
+    if len(observed_lines) != len(source_lines):
+        return None
+    # Some editor adapters prefix each line with its 1-based line number.
+    # Strip only a prefix matching that exact line number; arbitrary output
+    # with the same line count must never satisfy the skill-use gate.
+    numbered_lines = []
+    for number, line in enumerate(observed_lines, 1):
+        patterns = (
+            rf"^\s*{number}:\s?(.*)$",
+            rf"^\s*{number}\t(.*)$",
+            rf"^\s*{number}\s*\|\s?(.*)$",
+            rf"^\s*{number}\s{{2,}}(.*)$",
+        )
+        stripped = None
+        for pattern in patterns:
+            match = re.match(pattern, line)
+            if match:
+                stripped = match.group(1)
+                break
+        numbered_lines.append(line if stripped is None else stripped)
+    if numbered_lines != source_lines:
+        return None
+    return skill_name
 
 
 def _ladder_open(scores: List[Any]) -> bool:
@@ -3494,7 +3602,11 @@ def _handle_tool_response(
         and r["tool_use_id"] in all_calls_by_id
     }
     from . import skill_registry
-    skills_used = set(run_state.get("skills_used") or [])
+    raw_skills_used = run_state.get("skills_used", [])
+    skills_used = (
+        {name.strip().lower() for name in raw_skills_used if isinstance(name, str) and name.strip()}
+        if isinstance(raw_skills_used, (list, tuple, set)) else set()
+    )
     skill_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
     for result in results:
         tool_id = result.get("tool_use_id")
@@ -3510,7 +3622,9 @@ def _handle_tool_response(
         if isinstance(call, dict) and call.get("name") == "file_read" and not failed:
             skill_name = skill_registry.skill_name_for_path(raw_path, root=skill_root)
             if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
-                skills_used.add(skill_name)
+                full_read_skill = _complete_skill_entrypoint_read(raw_path, params, result, skill_root)
+                if full_read_skill == skill_name:
+                    skills_used.add(skill_name)
             # Cache only successful reads whose exact text payload matches disk;
             # filecache also enforces path, size, encoding, symlink and secret exclusions.
             from . import filecache
