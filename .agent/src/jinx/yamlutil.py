@@ -14,22 +14,32 @@ from . import prompts
 import yaml
 
 
+def reject_duplicate_mapping_keys(loader: yaml.Loader, node: yaml.MappingNode) -> None:
+    """Reject duplicate hashable keys before a PyYAML mapping silently overwrites one.
+
+    Kept separate from the loader class so the same validation also protects the
+    optional LibYAML-backed mail loader without giving up its faster parser.
+    """
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            duplicate = key in seen
+        except TypeError:
+            continue  # The parent loader will raise its usual unhashable-key error.
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                None, None, prompts.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key),
+                key_node.start_mark,
+            )
+        seen.add(key)
+
+
 class StrictSafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys instead of losing data."""
 
     def construct_mapping(self, node, deep=False):
-        seen = set()
-        for key_node, _ in node.value:
-            key = self.construct_object(key_node, deep=True)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                continue  # SafeLoader will raise its normal unhashable-key error.
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark,
-                )
-            seen.add(key)
+        reject_duplicate_mapping_keys(self, node)
         return super().construct_mapping(node, deep=deep)
 
 

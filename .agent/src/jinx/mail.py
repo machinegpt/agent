@@ -36,7 +36,7 @@ Layout under the office root (JINX uses .agent/ipc/):
     sessions/<sid>/rounds/NNNN.yaml   its record: tree ids, checksum, files, flags, what the model said
     claims/<key>/<generation>.yaml    exclusive write leases on paths, with fencing
 
-Dependencies: the standard library, pyyaml and pydantic (JINX already needs both).
+Dependencies: the standard library, pyyaml, pydantic and filelock (JINX already needs them).
 """
 from __future__ import annotations
 
@@ -61,27 +61,25 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 
 import yaml
 from . import prompts
-from .yamlutil import load_yaml_document
+from .config import (
+    PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
+    DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN, DEDUP_WINDOW_S,
+    BOARD_REFRESH_ROUNDS, MAX_BOARD, DOING_CHARS,
+    MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
+    DEFAULT_FILE_LOCK_TIMEOUT_S, MAIL_NAMES_PREVIEW_LIMIT, MAIL_BLOB_MAX_BYTES,
+    MAIL_SWEEP_CURRENT_AGE_S, MAIL_SWEEP_ARCHIVE_AGE_S,
+    MAIL_DIGEST_LIMIT, MAIL_DIGEST_INLINE_CHARS,
+)
+from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
+from .locking import process_lock
+from .fileops import replace_file
+from .timeutil import utc_timestamp_iso
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 logger = logging.getLogger("jinx.mail")
 
-PROTOCOL = 1
-MAX_YAML_BYTES = 64 * 1024      # one message; anything larger travels as a .mbox/file reference
-MAX_SUMMARY = 160               # the one line other agents see in their digest
-MAX_UNREAD = None               # unlimited by default; an explicit Office(max_unread=...) may opt into backpressure
-TMP_MAX_AGE_S = 600             # leaked temporary files older than this are swept
-DEFAULT_LEASE_S = 900           # a session counts as alive this long after its last heartbeat
-DEFAULT_TTL_S = 3600            # an unread message older than this is discarded
-SEQ_BLOCK = 1                   # message numbers are reserved one at a time: each JINX transition is a new process
-MAX_SHOWN = 3                   # a message that wants a reply is shown this many times, then counts as read
-DEDUP_WINDOW_S = 24 * 3600      # content sent/received twice in this window is treated as a duplicate
-DEDUP_CAP = 2000                # bounded signature ledger: drop the oldest when it grows past this
-BOARD_REFRESH_ROUNDS = 3        # the list of the other sessions is repeated at a round start at least this often
-MAX_BOARD = 6                   # peers named in one digest; the rest are counted
-MAX_TOUCHED = 8                 # files a card remembers from the last rounds of its session
-DOING_CHARS = 56                # what a session says it is doing, as far as the board repeats it
-# Model-facing mail wording is defined centrally in prompts.py.
+# Mail defaults are loaded from config.yaml through config.py.
+# Model-facing mail wording is loaded from prompts.yaml through prompts.py.
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
 
@@ -92,10 +90,6 @@ class MailError(Exception):
 
 
 class UnknownSession(MailError):
-    pass
-
-
-class MailboxFull(MailError):
     pass
 
 
@@ -111,7 +105,7 @@ _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
 
 
 def utc_iso(t: Optional[float] = None) -> str:
-    return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_timestamp_iso(time.time() if t is None else t, timespec="seconds")
 
 
 def parse_iso(s: str) -> float:
@@ -241,20 +235,22 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
             tmp = path.with_name(_tmp_name())
             try:
                 _write_new(tmp, text if isinstance(text, bytes) else text.encode("utf-8"), fsync)
-                os.replace(tmp, path)
-                return
             except PermissionError:
                 _unlink(tmp)
                 if os.name != "nt" or attempt >= 24:
                     raise
                 time.sleep(0.01 * (attempt + 1))
+                continue
+            try:
+                replace_file(tmp, path)
+                return
             except BaseException:
                 _unlink(tmp)
                 raise
 
 
 @contextmanager
-def _exclusive_file_lock(path: Path, timeout: float = 5.0):
+def _exclusive_file_lock(path: Path, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S):
     """A bounded cross-process lock for read/modify/write files such as session cards.
 
     ``atomic_write`` prevents torn files, but its threading lock is process-local: two
@@ -264,42 +260,10 @@ def _exclusive_file_lock(path: Path, timeout: float = 5.0):
     than hanging a session forever; a lock that cannot be provided fails closed, because
     proceeding unlocked would silently lose another session's card fields.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+b")
-    held = False
-    deadline = time.monotonic() + max(0.0, timeout)
-    try:
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as exc:
-                busy = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
-                if not busy:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(prompts.MAIL_SESSION_CARD_LOCK_TIMEOUT.format(path=path)) from exc
-                time.sleep(0.02)
+    with process_lock(path, timeout) as held:
+        if not held:
+            raise TimeoutError(prompts.MAIL_SESSION_CARD_LOCK_TIMEOUT.format(path=path))
         yield
-    finally:
-        try:
-            if held:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
 
 
 def _annotate(path: Path, note: str) -> None:
@@ -355,7 +319,7 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
     tmp = dst.with_name(_tmp_name())
     shutil.copyfile(src, tmp)
     try:
-        os.replace(tmp, dst)
+        replace_file(tmp, dst)
         return True
     finally:
         _unlink(tmp)
@@ -364,7 +328,7 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
 # --------------------------------------------------------------------------- YAML in and out
 # libyaml (the C parser) is about ten times faster than the pure-Python one, and it ships in the
 # standard PyYAML wheels. Without it everything still works, just slower.
-_LIBYAML = bool(getattr(yaml, "__with_libyaml__", False)) and not os.environ.get("JINX_MAIL_PURE_YAML")
+_LIBYAML = bool(getattr(yaml, "__with_libyaml__", False)) and not MAIL_FORCE_PURE_YAML
 _BaseLoader = yaml.CSafeLoader if _LIBYAML else yaml.SafeLoader
 _BaseDumper = yaml.CSafeDumper if _LIBYAML else yaml.SafeDumper
 
@@ -376,17 +340,7 @@ class _StrictLoader(_BaseLoader):
     """
 
     def construct_mapping(self, node, deep=False):
-        seen = set()
-        for key_node, _ in node.value:
-            try:
-                key = self.construct_object(key_node, deep=True)
-                hash(key)
-            except TypeError:
-                continue  # the parent class raises the proper error
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark)
-            seen.add(key)
+        reject_duplicate_mapping_keys(self, node)
         return super().construct_mapping(node, deep=deep)
 
 
@@ -621,8 +575,8 @@ class Receipt:
 
 
 # The kinds that answer the ask they name in ``re``: a reply is a full answer, an ack or a nack a short
-# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. ``--wait``, the digest and
-# ``await_reply`` all read this one rule; three separate ones showed an answered ask as still pending.
+# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. The digest and ``--wait`` share this
+# rule; three separate rules once showed an answered ask as still pending.
 CLOSING_KINDS = frozenset({"reply", "ack", "nack"})
 
 
@@ -814,8 +768,14 @@ class Office:
         return f"{self.label}/{rel}" if self.label else rel
 
     # -- housekeeping -------------------------------------------------------------
-    def sweep(self, *, now: Optional[float] = None, tmp_age: float = TMP_MAX_AGE_S,
-              cur_age: float = 86400.0, archive_age: Optional[float] = 7 * 86400.0) -> Dict[str, int]:
+    def sweep(
+        self,
+        *,
+        now: Optional[float] = None,
+        tmp_age: float = TMP_MAX_AGE_S,
+        cur_age: float = MAIL_SWEEP_CURRENT_AGE_S,
+        archive_age: Optional[float] = MAIL_SWEEP_ARCHIVE_AGE_S,
+    ) -> Dict[str, int]:
         """Remove what crashes and time leave behind. Safe to run from any process at any time."""
         now = time.time() if now is None else now
         stats = {"tmp": 0, "expired": 0, "old": 0, "archived": 0}
@@ -915,7 +875,7 @@ def _short(text: Any, n: int) -> str:
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
-def _names(files: Iterable[str], cap: int = 3) -> str:
+def _names(files: Iterable[str], cap: int = MAIL_NAMES_PREVIEW_LIMIT) -> str:
     """'a.py, b.py +2': the first ``cap`` names, then how many more there are."""
     fs = list(files)
     return ", ".join(fs[:cap]) + (f" +{len(fs) - cap}" if len(fs) > cap else "")
@@ -1251,9 +1211,10 @@ class Session:
                     pending.pop(key, None)
                     dup_dir = self.outbox / "duplicates"
                     dup_dir.mkdir(parents=True, exist_ok=True)
-                    os.replace(p, self.outbox / "duplicates" / p.name)
-                    _annotate(self.outbox / "duplicates" / p.name, "duplicate draft: content already sent")
-                    results.append((p.name, True, f"duplicate of an earlier message, not sent (sig {signature[:12]})"))
+                    replace_file(p, self.outbox / "duplicates" / p.name)
+                    _annotate(self.outbox / "duplicates" / p.name, prompts.RUNTIME_NOTICES["mail.duplicate_annotation"])
+                    results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.duplicate_delivery"].format(
+                        signature=signature[:12])))
                     continue
                 sent_signatures.add(signature)
                 again = key in pending
@@ -1262,22 +1223,26 @@ class Session:
                     self._save_pending(pending)
                 receipt = self.deliver(draft, id=pending[key], retry=again)
             except OSError as e:                  # disk full, permissions: keep the draft and try again later
-                results.append((p.name, False, f"could not deliver now ({e.strerror or e}); draft kept"))
+                results.append((p.name, False, prompts.RUNTIME_NOTICES["mail.delivery_failed"].format(
+                    error=e.strerror or e)))
                 continue
             except (InvalidMail, UnknownSession) as e:
                 pending.pop(key, None)
-                os.replace(p, self.outbox / "rejected" / p.name)
-                _annotate(self.outbox / "rejected" / p.name, f"rejected: {e}")
+                replace_file(p, self.outbox / "rejected" / p.name)
+                _annotate(self.outbox / "rejected" / p.name,
+                          prompts.RUNTIME_NOTICES["mail.rejected_annotation"].format(error=e))
                 results.append((p.name, False, str(e)))
                 continue
             if receipt.full:
-                results.append((p.name, False, f"inbox full for {', '.join(receipt.full)}; draft kept, retry later"))
+                results.append((p.name, False, prompts.RUNTIME_NOTICES["mail.inbox_full"].format(
+                    targets=", ".join(receipt.full))))
                 continue
             pending.pop(key, None)
             dest = self._sent_dest(p.name)
-            os.replace(p, dest)
+            replace_file(p, dest)
             sent_paths[p.name] = dest
-            results.append((p.name, True, f"{receipt.id} -> {', '.join(receipt.delivered) or 'nobody'}"))
+            results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.delivery_success"].format(
+                message_id=receipt.id, recipients=", ".join(receipt.delivered) or "nobody")))
             summary = " ".join(str(getattr(draft, "summary", "") or "").split())
             if draft_re and (draft.kind in ("reply", "ack", "nack") or summary.upper().startswith("RESOLVED:")):
                 self._ack_by_id(draft_re)            # answering/resolving closes the thread for this session
@@ -1318,7 +1283,7 @@ class Session:
                     state.pop("awaiting", None)
                 atomic_write(self.dir / "mail.yaml", dump_yaml(state))
         except Exception as e:
-            logger.warning("Could not update awaiting mail state: %s", e)
+            logger.warning(prompts.LOG_MESSAGES['mail.not_update_awaiting_mail'], e)
         return results
 
     def _sent_dest(self, name: str) -> Path:
@@ -1409,7 +1374,7 @@ class Session:
 
     def _quarantine(self, name: str, why: str) -> None:
         try:
-            os.replace(self.new / name, self.bad / name)
+            replace_file(self.new / name, self.bad / name)
             _annotate(self.bad / name, f"set aside: {why}")
         except FileNotFoundError:
             pass
@@ -1516,8 +1481,14 @@ class Session:
                 pass
         return awaiting
 
-    def digest(self, *, limit: int = 5, inline_chars: int = 300, round_start: bool = True,
-               working: Optional[Callable[[], Iterable[str]]] = None) -> Optional[Digest]:
+    def digest(
+        self,
+        *,
+        limit: int = MAIL_DIGEST_LIMIT,
+        inline_chars: int = MAIL_DIGEST_INLINE_CHARS,
+        round_start: bool = True,
+        working: Optional[Callable[[], Iterable[str]]] = None,
+    ) -> Optional[Digest]:
         """A compact YAML block for the next model request, or None when there is nothing to say.
 
         Nothing to say means zero tokens: a lone session pays no overhead for this feature. Mail is
@@ -1873,6 +1844,7 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
     return r
 
 
+
 def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[str] = (".agent/ipc",)) -> str:
     """The working tree as a git tree object, made through a private index file.
 
@@ -1893,15 +1865,6 @@ def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[s
     finally:
         _unlink(tmp_index)
 
-
-def apply_check(repo: "str | Path", patch_file: "str | Path", *, reverse: bool = False,
-                three_way: bool = False) -> Tuple[bool, str]:
-    """Whether ``git apply`` would accept this round file (or any patch) on the working tree; changes nothing."""
-    args = ["apply", "--check"] + (["-R"] if reverse else []) + (["--3way"] if three_way else []) + [str(patch_file)]
-    r = _git(repo, *args, check=False)
-    return r.returncode == 0, r.stderr.decode(errors="replace").strip()
-
-
 # --------------------------------------------------------------------------- round files: .mbox + .yaml
 # A round that changed files leaves two files in the session's rounds/ folder, written together when the round
 # closes. NNNN.mbox is the change, as one mail message in the layout `git format-patch` makes: `git am` applies it
@@ -1912,7 +1875,6 @@ def apply_check(repo: "str | Path", patch_file: "str | Path", *, reverse: bool =
 # ``failed`` and no .mbox (``write_failed_round``), so that the export can name it.
 # Several of them concatenated are one mbox, which is what `jinx.py --export` makes (export.py).
 FLAGS = ("lost_claims", "shell_unattributed", "includes_unrecorded", "shell_unrecorded")   # see Round
-MAX_RECORDED_TOUCHES = 200      # paths a record names (a Ref takes no more)
 _AUTHOR = "JINX"
 # `git am` takes off a leading "Re:" and any leading [bracket] of a subject, and a leading colon or space:
 _SUBJECT_UNSAFE = re.compile(r"^(?:\s|:|\[|re:)", re.I)
@@ -2108,7 +2070,7 @@ def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[
     return _file_mode(full), blob
 
 
-def blob_bytes(repo: "str | Path", blob_id: str, limit: int = 1_000_000) -> Optional[bytes]:
+def blob_bytes(repo: "str | Path", blob_id: str, limit: int = MAIL_BLOB_MAX_BYTES) -> Optional[bytes]:
     """The content of a stored blob; None when it is missing or larger than ``limit`` bytes."""
     size = _git(repo, "cat-file", "-s", blob_id, check=False)
     if size.returncode != 0 or not size.stdout.strip().isdigit() or int(size.stdout) > limit:
@@ -2190,7 +2152,7 @@ class Round:
     at the same moment. A full-tree snapshot diff could not tell them apart.
     """
 
-    SEEN_CAP = 300                   # paths remembered across rounds; the oldest are forgotten first
+    SEEN_CAP = MAIL_SEEN_CAP       # paths remembered across rounds; oldest are forgotten first
 
     def __init__(self, session: Session, repo: "str | Path", tmp_dir: "str | Path"):
         self.s, self.repo, self.tmp = session, Path(repo), Path(tmp_dir)

@@ -12,12 +12,285 @@ import contextlib
 import logging
 import os
 import sys
+from typing import Callable, Optional, Sequence
 
 from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
+from .config import (
+    AWAIT_TIMEOUT_S, AWAIT_POLL_S,
+    KNOWLEDGE_SEARCH_LIMIT, KNOWLEDGE_BUDGET_CHARS, KNOWLEDGE_INJECT_LIMIT,
+    TEAM_STALLED_MIN_AGE_S,
+)
 
 # Setup a dedicated stderr logger for internal CLI logs
 logger = logging.getLogger("jinx.cli")
+
+
+def add_peek_arguments(
+    parser: argparse.ArgumentParser, *, include_advanced: bool = True, include_yaml: bool = True,
+) -> None:
+    """Define the single CLI contract for listing peer sessions."""
+    parser.add_argument("--peek", nargs="?", const="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT["cli.look_at_other_sessions"])
+    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
+    parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT["cli.peek_id_also_show"])
+    parser.add_argument("--full", action="store_true", help=prompts.CLI_TEXT["cli.peek_id_no_line"])
+    if include_advanced:
+        parser.add_argument("--stalled", action="store_true", help=prompts.CLI_TEXT["cli.peek_stalled_sessions"])
+        parser.add_argument("--min-age", type=float, default=TEAM_STALLED_MIN_AGE_S,
+                            help=prompts.CLI_TEXT["cli.peek_minimum_stalled_age"])
+        parser.add_argument("--resume-cmds", action="store_true",
+                            help=prompts.CLI_TEXT["cli.peek_print_resume_commands"])
+    if include_yaml:
+        parser.add_argument("--yaml", action="store_true",
+                            help=prompts.CLI_TEXT["team.print_structured_yaml_output"])
+
+
+def add_close_arguments(parser: argparse.ArgumentParser) -> None:
+    """Define the single CLI contract for closing sessions."""
+    parser.add_argument("--close", nargs="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT["cli.close_named_sessions_runs"])
+    parser.add_argument("--force", action="store_true",
+                        help=prompts.CLI_TEXT["cli.close_close_session_still"])
+
+
+def add_export_arguments(parser: argparse.ArgumentParser) -> None:
+    """Define the single CLI contract for exporting session rounds."""
+    parser.add_argument("--export", nargs="*", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT["cli.collect_rounds_named_sessions"])
+    parser.add_argument("--out", default=None,
+                        help=prompts.CLI_TEXT["cli.export_folder_write_default"])
+
+
+def add_wait_arguments(
+    parser: argparse.ArgumentParser, *, include_session: bool = True, include_yaml: bool = True,
+    timeout_default: Optional[float] = None, poll_default: Optional[float] = None,
+) -> None:
+    """Define the single CLI contract for waiting on peer mail."""
+    parser.add_argument("--wait", "--await-reply", dest="wait_mode", action="store_true",
+                        help=prompts.CLI_TEXT["cli.wait_mail_reply_without"])
+    if include_session:
+        parser.add_argument("--session", default=None,
+                            help=prompts.CLI_TEXT["cli.session_resume_several_jinx"])
+    parser.add_argument("--for", dest="for_id", default=None, metavar="MSGID",
+                        help=prompts.CLI_TEXT["cli.wait_message_id_wait"])
+    parser.add_argument("--from", dest="sender", default=None, metavar="SID",
+                        help=prompts.CLI_TEXT["cli.wait_only_match_mail"])
+    parser.add_argument("--kind", choices=mail.KINDS, default="any",
+                        help=prompts.CLI_TEXT["cli.wait_only_match_mail_2"])
+    parser.add_argument("--timeout", type=float, default=timeout_default,
+                        help=prompts.CLI_TEXT["cli.wait_seconds_wait_0"])
+    parser.add_argument("--poll", "--interval", dest="interval", type=float, default=poll_default,
+                        help=prompts.CLI_TEXT["cli.wait_seconds_between_mailbox"])
+    parser.add_argument("--ack", action="store_true",
+                        help=prompts.CLI_TEXT["cli.wait_consume_matched_mail"])
+    parser.add_argument("--no-ack", dest="ack", action="store_false",
+                        help=prompts.CLI_TEXT["cli.keep_matched_mail_unread"])
+    parser.add_argument("--remind", action="store_true",
+                        help=prompts.CLI_TEXT["cli.wait_send_bounded_reminders"])
+    parser.add_argument("--close-finished", dest="close_finished", action="store_true",
+                        help=prompts.CLI_TEXT["cli.wait_timeout_close_awaits"])
+    if include_yaml:
+        parser.add_argument("--yaml", action="store_true",
+                            help=prompts.CLI_TEXT["team.print_structured_yaml_output"])
+    parser.set_defaults(ack=False)
+
+
+def build_runtime_parser() -> argparse.ArgumentParser:
+    """Build the main runtime parser; all JINX CLI options are declared here."""
+    parser = argparse.ArgumentParser(
+        description=prompts.CLI_TEXT["cli.jinx_sovereign_agent_cli"],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("task", nargs="*",
+                        help=prompts.CLI_TEXT["cli.specific_task_description_or"])
+    parser.add_argument("--context-cache-read", default=None, metavar="PATH",
+                        help=prompts.FILE_CACHE_CLI_READ_HELP)
+    parser.add_argument("--context-cache-map", nargs="?", const="", default=None, metavar="SUBSTRING",
+                        help=prompts.FILE_CACHE_CLI_MAP_HELP)
+    parser.add_argument("--context-cache-status", action="store_true",
+                        help=prompts.FILE_CACHE_CLI_STATUS_HELP)
+    parser.add_argument("--context-cache-start-line", type=int, default=None,
+                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
+    parser.add_argument("--context-cache-end-line", type=int, default=None,
+                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
+    parser.add_argument("--min", type=int, default=None,
+                        help=prompts.CLI_TEXT["cli.override_minimum_loop_iteration"])
+    parser.add_argument("--session", default=None,
+                        help=prompts.CLI_TEXT["cli.session_resume_several_jinx"])
+    parser.add_argument("--join", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT["cli.start_new_session_as"])
+    parser.add_argument("--parent", default=None, metavar="SESSION",
+                        help=prompts.CLI_TEXT["cli.start_new_session_as_2"])
+    parser.add_argument("--split-worker", action="store_true",
+                        help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
+    add_peek_arguments(parser, include_advanced=False, include_yaml=False)
+    add_close_arguments(parser)
+    add_export_arguments(parser)
+    add_wait_arguments(
+        parser, include_session=False, include_yaml=False,
+        timeout_default=AWAIT_TIMEOUT_S, poll_default=AWAIT_POLL_S,
+    )
+    return parser
+
+
+def _parse_runtime_mode(
+    argv: Sequence[str], configure: Callable[[argparse.ArgumentParser], None],
+) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog=prompts.CLI_PROGRAMS["runtime"], add_help=False)
+    configure(parser)
+    args, _unknown = parser.parse_known_args(list(argv))
+    return args
+
+
+def parse_peek_args(argv: Sequence[str]) -> argparse.Namespace:
+    return _parse_runtime_mode(argv, add_peek_arguments)
+
+
+def parse_close_args(argv: Sequence[str]) -> argparse.Namespace:
+    return _parse_runtime_mode(argv, add_close_arguments)
+
+
+def parse_export_args(argv: Sequence[str]) -> argparse.Namespace:
+    return _parse_runtime_mode(argv, add_export_arguments)
+
+
+def parse_wait_args(argv: Sequence[str]) -> argparse.Namespace:
+    return _parse_runtime_mode(argv, add_wait_arguments)
+
+
+def _build_knowledge_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prompts.CLI_PROGRAMS["knowledge"],
+        description=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    apply_parser = sub.add_parser("apply", help=prompts.CLI_TEXT["knowledge.validate_apply_yaml_list"])
+    apply_parser.add_argument("--file", default="-",
+                              help=prompts.CLI_TEXT["knowledge.yaml_file_knowledge_ops"])
+    apply_parser.add_argument("--yaml", action="store_true",
+                              help=prompts.CLI_TEXT["knowledge.print_full_result_as"])
+    search_parser = sub.add_parser("search", help=prompts.CLI_TEXT["knowledge.rank_knowledge_records"])
+    search_parser.add_argument("query", nargs="*",
+                               help=prompts.CLI_TEXT["knowledge.task_or_question_search"])
+    search_parser.add_argument("--limit", type=int, default=KNOWLEDGE_SEARCH_LIMIT,
+                               help=prompts.CLI_TEXT["knowledge.result_limit"])
+    search_parser.add_argument("--project", default="",
+                               help=prompts.CLI_TEXT["knowledge.project_filter"])
+    search_parser.add_argument("--component", default="",
+                               help=prompts.CLI_TEXT["knowledge.component_filter"])
+    search_parser.add_argument("--type", dest="types", action="append", default=[],
+                               help=prompts.CLI_TEXT["knowledge.type_filter"])
+    search_parser.add_argument("--status", dest="statuses", action="append", default=[],
+                               help=prompts.CLI_TEXT["knowledge.status_filter"])
+    search_parser.add_argument("--tag", dest="tags", action="append", default=[],
+                               help=prompts.CLI_TEXT["knowledge.tag_filter"])
+    search_parser.add_argument("--yaml", action="store_true",
+                               help=prompts.CLI_TEXT["knowledge.print_structured_yaml_results"])
+    get_parser = sub.add_parser("get", help=prompts.CLI_TEXT["knowledge.print_one_record_as"])
+    get_parser.add_argument("id", help=prompts.CLI_TEXT["knowledge.record_id"])
+    render_parser = sub.add_parser("render", help=prompts.CLI_TEXT["knowledge.show_block_would_be"])
+    render_parser.add_argument("query", nargs="*",
+                               help=prompts.CLI_TEXT["knowledge.task_or_question_search"])
+    render_parser.add_argument("--budget", type=int, default=KNOWLEDGE_BUDGET_CHARS,
+                               help=prompts.CLI_TEXT["knowledge.injection_budget"])
+    render_parser.add_argument("--limit", type=int, default=KNOWLEDGE_INJECT_LIMIT,
+                               help=prompts.CLI_TEXT["knowledge.injection_limit"])
+    sub.add_parser("stats", help=prompts.CLI_TEXT["knowledge.counts_type_status"])
+    sub.add_parser("path", help=prompts.CLI_TEXT["knowledge.print_store_path"])
+    return parser
+
+
+def parse_knowledge_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    return _build_knowledge_parser().parse_args(list(argv) if argv is not None else None)
+
+
+def _build_skill_registry_parser() -> argparse.ArgumentParser:
+    from .config import SKILL_REGISTRY_DEFAULT_LEASE_SECONDS
+    from .skill_registry import SKILL_SOURCES
+
+    parser = argparse.ArgumentParser(
+        prog=prompts.CLI_PROGRAMS["skills"],
+        description=prompts.CLI_TEXT["skill_registry.shared_yaml_registry_preparation"],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
+    status_parser.add_argument("name", nargs="?", help=prompts.SKILL_STATUS_NAME_HELP)
+    inspect_parser = sub.add_parser("inspect", help=prompts.SKILL_INSPECT_HELP)
+    inspect_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
+    claim_parser = sub.add_parser("claim", help=prompts.SKILL_HELP_CLAIM)
+    claim_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
+    claim_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
+    claim_parser.add_argument("--source", default="existing",
+                               choices=SKILL_SOURCES,
+                               help=prompts.SKILL_HELP_SOURCE)
+    claim_parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
+    claim_parser.add_argument("--lease", type=int, default=SKILL_REGISTRY_DEFAULT_LEASE_SECONDS,
+                               help=prompts.SKILL_HELP_LEASE)
+    complete_parser = sub.add_parser("complete", help=prompts.SKILL_HELP_COMPLETE)
+    complete_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
+    complete_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
+    complete_parser.add_argument("--evidence", required=True, help=prompts.SKILL_HELP_EVIDENCE)
+    abandon_parser = sub.add_parser("abandon", help=prompts.SKILL_HELP_ABANDON)
+    abandon_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
+    abandon_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
+    abandon_parser.add_argument("--reason", required=True, help=prompts.SKILL_HELP_REASON)
+    sub.add_parser("path", help=prompts.SKILL_HELP_PATH)
+    return parser
+
+
+def parse_skill_registry_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    return _build_skill_registry_parser().parse_args(list(argv) if argv is not None else None)
+
+
+def parse_skill_claim_args(argv: Sequence[str]) -> argparse.Namespace:
+    """Parse the exact claim grammar without allowing argparse to exit the runtime."""
+    from .config import SKILL_REGISTRY_DEFAULT_LEASE_SECONDS
+    from .skill_registry import SKILL_SOURCES
+
+    class StrictArgumentParser(argparse.ArgumentParser):
+        def error(self, message: str) -> None:
+            raise ValueError(message)
+
+    parser = StrictArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("name")
+    parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
+    parser.add_argument("--source", default="existing",
+                        choices=SKILL_SOURCES,
+                        help=prompts.SKILL_HELP_SOURCE)
+    parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
+    parser.add_argument("--lease", type=int, default=SKILL_REGISTRY_DEFAULT_LEASE_SECONDS,
+                        help=prompts.SKILL_HELP_LEASE)
+    return parser.parse_args(list(argv))
+
+
+def parse_install_args(
+    argv: Sequence[str], kit_version: str,
+) -> Optional[argparse.Namespace]:
+    """Parse installer commands. Return None after printing help when no command is supplied."""
+    parser = argparse.ArgumentParser(
+        prog=prompts.CLI_PROGRAMS["installer"],
+        description=prompts.CLI_TEXT["install.install_jinx_into_project"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=prompts.CLI_TEXT["install.two_commands_install_it"],
+    )
+    parser.add_argument("--version", action="version", version=prompts.CLI_VERSION_FORMAT.format(version=kit_version))
+    sub = parser.add_subparsers(dest="cmd")
+    install_parser = sub.add_parser("install", help=prompts.CLI_TEXT["install.put_jinx_into_project"])
+    install_parser.add_argument("dir", nargs="?", default=".")
+    install_parser.add_argument("--force", action="store_true",
+                                help=prompts.CLI_TEXT["install.replace_runtime_files_even"])
+    install_parser.add_argument("--claude-shell", choices=("bash", "powershell"), default=None,
+                                help=prompts.CLI_TEXT["install.shell_claude_code_runs"])
+    install_parser.add_argument("--agents-shell", choices=("bash", "powershell"), default=None,
+                                help=prompts.CLI_TEXT["install.shell_agent_cli_runs"])
+    doctor_parser = sub.add_parser("doctor", help=prompts.CLI_TEXT["install.check_project_can_run"])
+    doctor_parser.add_argument("dir", nargs="?", default=".")
+    args = parser.parse_args(list(argv))
+    if args.cmd is None:
+        parser.print_help()
+        return None
+    return args
 
 
 def main() -> None:
@@ -25,107 +298,42 @@ def main() -> None:
     # Keep system logs on stderr so stdout remains available for progress markers.
     logging.basicConfig(
         level=logging.INFO,
-        format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
+        format=prompts.CLI_LOG_FORMAT,
         stream=sys.stderr
     )
 
-    parser = argparse.ArgumentParser(
-        description="JINX Sovereign Agent CLI (Firmware Mode)",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter
-    )
-    parser.add_argument(
-        "task",
-        nargs="*",
-        help="The specific task description or objective for the agent to resolve."
-    )
-    parser.add_argument(
-        "--min",
-        type=int,
-        default=None,
-        help="Override the minimum loop iteration rounds (loop.min) specified in JINX.yaml."
-    )
-    parser.add_argument(
-        "--session",
-        default=None,
-        help="Session to resume (several JINX sessions can run in one project at the same time). "
-             "Every call prints its id on the [JINX_SESSION] line; JINX_SESSION in the environment "
-             "does the same. With a task, names the new session. Not needed while JINX recognises "
-             "the calling editor (the [JINX_SESSION] line says when)."
-    )
-    parser.add_argument(
-        "--join",
-        default=None,
-        metavar="SESSION",
-        help="Start a new session as a helper of another one: it joins that session's team (mail to 'room' "
-             "reaches both) and is briefed once about what the other has done. The task is optional."
-    )
-    parser.add_argument(
-        "--peek",
-        nargs="?",
-        const="*",
-        default=None,
-        metavar="SESSION",
-        help="Look at the other sessions without joining: with no id, a compact roster; add --all for every "
-             "working, silent and finished session; with an id, see its task and changes. Changes nothing."
-    )
-    parser.add_argument(
-        "--parent",
-        default=None,
-        metavar="SESSION",
-        help="Start a new session as a run inside another one: this call is made from a tool call of SESSION. JINX "
-             "finds that out by itself when it can (JINX_PARENT in the environment does the same); this says it "
-             "when it cannot. Nesting and child count have no runtime ceiling by default; a child is closed with its parent."
-    )
-    parser.add_argument("--split-worker", action="store_true",
-                        help="Claim the next ready task from the --parent session's validated split plan.")
-    parser.add_argument(
-        "--close",
-        nargs="*",
-        default=None,
-        metavar="SESSION",
-        help="Close the named sessions, and the runs inside them, without running anything (with JINX_SESSIONS=0 "
-             "and no id: the one shared run). A session that is still alive needs --force."
-    )
-    parser.add_argument("--force", action="store_true",
-                        help="With --close: close a session that is still alive. With JINX_SESSIONS=0 and a task: "
-                             "replace the run that is waiting for its tool batch.")
-    parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
-    parser.add_argument("--diff", action="store_true", help="With --peek <id>: also show the changes themselves.")
-    parser.add_argument("--full", action="store_true",
-                        help="With --peek <id>: no line limits (the output is still cut at 400,000 characters).")
-    parser.add_argument(
-        "--export",
-        nargs="*",
-        default=None,
-        metavar="SESSION",
-        help="Collect the rounds of the named sessions (all of them with none named) into one .mbox that "
-             "`git am` applies, one commit per round, and a .yaml that records them. Changes nothing in the project."
-    )
-    parser.add_argument("--out", default=None, help="With --export: the folder to write to (default: .agent/export).")
-    parser.add_argument("--wait", "--await-reply", dest="await_reply", action="store_true",
-                        help="Wait for mail/reply without hand-written polling scripts. Flushes outbox; default timeout 0 = wait forever.")
-    parser.add_argument("--for", dest="await_for", default=None, metavar="MSGID",
-                        help="With --wait: message id to wait for; otherwise any matching awaited mail.")
-    parser.add_argument("--timeout", type=float, default=float(os.getenv("JINX_AWAIT_TIMEOUT_S", "0")),
-                        help="With --wait: seconds to wait; 0 means forever (default: JINX_AWAIT_TIMEOUT_S or 0).")
-    parser.add_argument("--poll", type=float, default=float(os.getenv("JINX_AWAIT_POLL_S", "2")),
-                        help="With --wait: seconds between mailbox checks (clamped to 0.2..30).")
-    parser.add_argument("--from", dest="await_from", default=None, metavar="SID",
-                        help="With --wait: only match mail from this session.")
-    parser.add_argument("--kind", choices=("any", "tell", "ask", "reply"), default="any",
-                        help="With --wait: only match this mail kind.")
-    parser.add_argument("--interval", type=float, default=None,
-                        help="Alias of --poll.")
-    parser.add_argument("--ack", action="store_true",
-                        help="With --wait: consume the matched mail and clear the await entry.")
-    parser.add_argument("--no-ack", dest="ack", action="store_false",
-                        help="Keep matched mail unread (the default).")
-    parser.add_argument("--remind", action="store_true",
-                        help="With --wait: send bounded reminders to live targets (TTL/max env-controlled).")
-    parser.add_argument("--close-finished", action="store_true",
-                        help="With --wait: on timeout, close awaits whose targets are finished; records terminal no-reply, not approval.")
-
+    parser = build_runtime_parser()
     args = parser.parse_args()
+
+    cache_requested = (
+        args.context_cache_read is not None or args.context_cache_map is not None
+        or args.context_cache_status or args.context_cache_start_line is not None
+        or args.context_cache_end_line is not None
+    )
+    if cache_requested:
+        other_modes = any((
+            args.task, args.session, args.join, args.parent, args.peek is not None,
+            args.split_worker, args.close is not None, args.export is not None,
+            args.wait_mode,
+        ))
+        if other_modes:
+            parser.error(prompts.FILE_CACHE_STANDALONE_REQUIRED)
+        from . import filecache
+        root = sessions.project_root()
+        selected = sum((args.context_cache_read is not None, args.context_cache_map is not None,
+                        args.context_cache_status))
+        if selected != 1:
+            parser.error(prompts.FILE_CACHE_ONE_MODE_REQUIRED)
+        if args.context_cache_read is not None:
+            sys.exit(filecache.read_main(
+                args.context_cache_read, root=root,
+                start_line=args.context_cache_start_line, end_line=args.context_cache_end_line,
+            ))
+        if args.context_cache_start_line is not None or args.context_cache_end_line is not None:
+            parser.error(prompts.FILE_CACHE_LINE_READ_ONLY)
+        if args.context_cache_map is not None:
+            sys.exit(filecache.map_main(root, args.context_cache_map))
+        sys.exit(filecache.status_main(root))
 
     if args.peek is not None:
         sys.exit(team.peek_main(sys.argv[1:], AGENT_DIR))
@@ -133,7 +341,7 @@ def main() -> None:
         sys.exit(export.export_main(sys.argv[1:], AGENT_DIR))
     if args.close is not None:
         sys.exit(scope.close_main(sys.argv[1:], AGENT_DIR))
-    if args.await_reply:
+    if args.wait_mode:
         if not sessions.enabled():
             logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)
@@ -171,7 +379,7 @@ def main() -> None:
                 print(prompts.CLI_CLOSED_PREFIX + str(e), flush=True)
                 sys.exit(1)
             except sessions.SessionError as e:
-                logger.error("%s", e)
+                logger.error(prompts.LOG_MESSAGES['cli.s'], e)
                 sys.exit(1)
             runner.bind_session(ctx)
             print(sessions.describe(ctx), flush=True)
@@ -207,10 +415,10 @@ def main() -> None:
         try:
             runner.run(task_str if task_str else None, args.min)
         except KeyboardInterrupt:
-            logger.warning("\n[JINX] Session execution interrupted by user.")
+            logger.warning(prompts.LOG_MESSAGES['cli.jinx_session_execution_interrupted'])
             sys.exit(1)
         except Exception as e:
-            logger.critical("Unexpected runtime exception encountered: %s", e, exc_info=True)
+            logger.critical(prompts.LOG_MESSAGES['cli.unexpected_runtime_exception_encountered'], e, exc_info=True)
             sys.exit(1)
 
 

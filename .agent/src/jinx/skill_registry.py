@@ -18,7 +18,6 @@ content or injecting those contents into every agent prompt.
 
 from __future__ import annotations
 
-import argparse
 import ast
 import hashlib
 import logging
@@ -26,9 +25,7 @@ import os
 import re
 import shlex
 import stat
-import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote
@@ -36,27 +33,30 @@ from urllib.parse import unquote
 import yaml
 
 from . import prompts, selfpatch
+from .timeutil import utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
+from .config import (
+    SKILL_REGISTRY_MAX_FILES as MAX_FILES, SKILL_REGISTRY_MAX_BYTES as MAX_BYTES,
+    SKILL_REGISTRY_MAX_LEASE_SECONDS as MAX_LEASE_SECONDS,
+    SKILL_REGISTRY_DEFAULT_LEASE_SECONDS as DEFAULT_LEASE_SECONDS,
+)
 from .yamlutil import load_yaml_document
 
 logger = logging.getLogger("jinx.skill_registry")
 
+SKILL_SOURCES: Tuple[str, ...] = ("existing", "user", "downloaded", "created", "bundled", "unknown")
+
 REGISTRY_PATH = AGENT_DIR / "skills.yaml"
-REGISTRY_LOCK = REGISTRY_PATH.with_suffix(".lock")
 SCHEMA_VERSION = 1
 BOOTSTRAP_SKILL = "skill-preparer"
 # Pinned fingerprint for the trusted bootstrap skill shipped with this runtime. A
 # user-provided directory with the same name must not inherit the bootstrap bypass.
-TRUSTED_BOOTSTRAP_FINGERPRINT = "fc717a37f276ae5718fc0167a838f86500ea5f67321d0967239094a43d006c7c"
+TRUSTED_BOOTSTRAP_FINGERPRINT = "b7b18f15bf71410414bb86c5c3f16b526e0bb9dbac43610818f91272808c415c"
 # These are the project-level skill locations JINX/editor integrations use.
 # User-installed and downloaded skills in either tree are discovered equally.
 SKILL_ROOTS: Tuple[str, ...] = (".agents/skills", ".claude/skills")
 IGNORED_PARTS = frozenset((".git", "__pycache__", ".venv", "node_modules"))
 IGNORED_NAMES = frozenset((".DS_Store",))
-MAX_FILES = 400
-MAX_BYTES = 12 * 1024 * 1024
-MAX_LEASE_SECONDS = 3600
-DEFAULT_LEASE_SECONDS = 1800
 
 # Semantic checks are supplied in a short YAML evidence document by the
 # preparing agent. Mechanical checks below are independently computed here.
@@ -75,10 +75,6 @@ REQUIRED_CHECKS: Tuple[str, ...] = (
 
 class SkillRegistryError(RuntimeError):
     """Invalid registry state, ownership or preparation evidence."""
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _epoch() -> float:
@@ -188,6 +184,20 @@ def _skill_name_from_path(root: Path, path: Path) -> Optional[str]:
             except SkillRegistryError:
                 return None
     return None
+
+
+def skill_name_for_path(path_value: Any, *, root: Optional[Path] = None) -> Optional[str]:
+    """Return the project skill name only for a canonical ``SKILL.md`` file."""
+    base = project_root(root)
+    text = str(path_value or "").strip().replace("\\", "/")
+    if not text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    if candidate.name.casefold() != "skill.md":
+        return None
+    return _skill_name_from_path(base, candidate)
 
 
 def _tree_files(skill_dir: Path) -> List[Path]:
@@ -311,7 +321,7 @@ def discover_skills(root: Optional[Path] = None) -> Dict[str, List[str]]:
 
 def _load_doc(path: Path) -> Dict[str, Any]:
     if not path.exists():
-        return {"schema": SCHEMA_VERSION, "updated_at": _now(), "skills": {}}
+        return {"schema": SCHEMA_VERSION, "updated_at": utc_now_iso(), "skills": {}}
     try:
         value = load_yaml_document(path.read_text("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
@@ -322,7 +332,7 @@ def _load_doc(path: Path) -> Dict[str, Any]:
 
 
 def _write_doc(path: Path, doc: Dict[str, Any]) -> None:
-    doc["updated_at"] = _now()
+    doc["updated_at"] = utc_now_iso()
     atomic_write_yaml(path, doc)
 
 
@@ -504,6 +514,24 @@ def status(root: Optional[Path] = None, name: Optional[str] = None) -> Dict[str,
     return _locked_update(base, operation, refresh_names=([target] if target else None))
 
 
+def is_ready(name: str, *, root: Optional[Path] = None) -> bool:
+    """True only when the registry and current on-disk fingerprint both say ready."""
+    try:
+        payload = status(root=root, name=name)
+    except (OSError, SkillRegistryError):
+        return False
+    rows = payload.get("skills") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    fingerprint = row.get("fingerprint")
+    return bool(
+        row.get("status") == "ready"
+        and isinstance(fingerprint, str) and fingerprint
+        and row.get("ready_fingerprint") == fingerprint
+    )
+
+
 def claim(
     name: str,
     agent: str,
@@ -577,7 +605,7 @@ def claim(
             "fingerprint": claimed_fingerprint,
             "claim_fingerprint": claimed_fingerprint,
             "owner": owner,
-            "claimed_at": _now(),
+            "claimed_at": utc_now_iso(),
             "lease_until": _epoch() + lease,
             "reason": "preparation_in_progress",
         })
@@ -791,7 +819,7 @@ def complete(
             "paths": paths,
             "fingerprint": fingerprint,
             "ready_fingerprint": fingerprint,
-            "prepared_at": _now(),
+            "prepared_at": utc_now_iso(),
             "prepared_by": owner,
             "preparation_summary": summary,
             "preparation_findings": [item[:160] for item in finding_texts[:5]],
@@ -823,7 +851,7 @@ def abandon(name: str, agent: str, reason: str, *, root: Optional[Path] = None) 
         entry = dict(doc.setdefault("skills", {}).get(skill_name) or {})
         if entry.get("status") != "preparing" or str(entry.get("owner") or "") != owner:
             raise SkillRegistryError(prompts.SKILL_ABANDON_OWNER_REQUIRED)
-        entry.update({"status": "needs_preparation", "reason": note, "last_attempt_at": _now()})
+        entry.update({"status": "needs_preparation", "reason": note, "last_attempt_at": utc_now_iso()})
         for key in ("owner", "lease_until", "claim_fingerprint"):
             entry.pop(key, None)
         doc["skills"][skill_name] = entry
@@ -936,6 +964,23 @@ _SHELL_REGISTRY_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])\.agent/skills\.(?:yam
 _SHELL_RUNTIME_GUARD_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])\.agent[\\/]src[\\/]jinx[\\/]skill_registry\.py(?![A-Za-z0-9_.-])"
 )
+# Agent shell commands may inspect configuration, but changing runtime code or
+# injecting process-level JINX overrides would bypass the operator-controlled
+# config boundary. The explicit context-cache read and skill-claim commands are
+# handled above, before this generic mutating-command gate.
+_SHELL_JINX_ENV_WRITE_RE = re.compile(
+    r"(?i)(?:\bJINX_[A-Z0-9_]+\s*=|"
+    r"\bos\s*\.\s*environ\s*\[\s*['\"]JINX_[A-Z0-9_]+['\"]\s*\]\s*=|"
+    r"\bdel\s+os\s*\.\s*environ\s*\[\s*['\"]JINX_[A-Z0-9_]+['\"]\s*\]|"
+    r"\bos\s*\.\s*environ\s*\.\s*(?:pop|update|setdefault)\s*\([^)]*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bos\s*\.\s*putenv\s*\(\s*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bos\s*\.\s*unsetenv\s*\(\s*['\"]JINX_[A-Z0-9_]+['\"]|"
+    r"\bJINX_[A-Z0-9_]+['\"]\s*:)"
+)
+_SHELL_RUNTIME_SOURCE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])\.agent[\s,'\"+/\\()]*src[\s,'\"+/\\()]*jinx"
+    r"(?=$|[\s,'\"/\\;])"
+)
 _SHELL_SKILL_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?P<root>\.agents[\\/]skills|\.claude[\\/]skills)(?:[\\/](?P<name>[A-Za-z0-9][A-Za-z0-9._-]*))?"
 )
@@ -1019,21 +1064,9 @@ def _skill_claim_command_status(
     if not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)", executable):
         return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
 
-    class _ClaimParser(argparse.ArgumentParser):
-        def error(self, message):
-            raise ValueError(message)
-
-    parser = _ClaimParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("name")
-    parser.add_argument("--agent", required=True)
-    parser.add_argument(
-        "--source", default="existing",
-        choices=("existing", "user", "downloaded", "created", "bundled", "unknown"),
-    )
-    parser.add_argument("--path", default=None)
-    parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
     try:
-        args = parser.parse_args(argv[4:])
+        from .cli import parse_skill_claim_args
+        args = parse_skill_claim_args(argv[4:])
         _norm_name(args.name)
     except (SystemExit, ValueError, SkillRegistryError):
         return True, False, prompts.SKILL_CLAIM_COMMAND_REFUSED
@@ -1048,6 +1081,55 @@ def is_skill_claim_command(script: str, agent: str, *, root: Optional[Path] = No
     return recognized and permitted
 
 
+def _skill_install_target(script: str) -> Tuple[bool, Optional[str]]:
+    """Recognize only a standalone, project-local Skills CLI install command."""
+    if not _SHELL_SKILL_INSTALL_RE.search(str(script or "")):
+        return False, None
+    text = str(script or "").strip()
+    if any(token in text for token in ("\n", "\r", ";", "&&", "||", "|", ">", "<", "`", "$(", "${")):
+        return True, None
+    try:
+        argv = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        return True, None
+    # Keep installs inside the project, require an exact skill slug and skip all
+    # optional flags except the non-interactive confirmation flag. In particular,
+    # global installs are not permitted by the runtime.
+    executable = Path(argv[0]).name.casefold() if argv else ""
+    if executable.endswith((".cmd", ".exe", ".bat")):
+        executable = executable.rsplit(".", 1)[0]
+    if (len(argv) != 5 or executable != "npx"
+            or argv[1:3] != ["skills", "add"] or argv[4] not in ("-y", "--yes")):
+        return True, None
+    package = re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@([A-Za-z0-9._-]+)", argv[3])
+    if not package:
+        return True, None
+    try:
+        return True, _norm_name(package.group(1))
+    except SkillRegistryError:
+        return True, None
+
+
+def _skill_install_permitted(name: str, agent: str, *, root: Path) -> bool:
+    """A downloaded skill can be installed only under its live preparation lease."""
+    try:
+        payload = status(root=root, name=name)
+    except (OSError, SkillRegistryError):
+        return False
+    rows = payload.get("skills") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return False
+    entry = rows[0]
+    paths = entry.get("paths") if isinstance(entry.get("paths"), list) else []
+    return bool(
+        entry.get("status") == "preparing"
+        and entry.get("source") == "downloaded"
+        and str(entry.get("owner") or "") == str(agent or "")
+        and paths == [".agents/skills/%s" % name]
+        and _parse_expiry(entry.get("lease_until")) > _epoch()
+    )
+
+
 def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None) -> Optional[str]:
     """Screen explicit shell access to a skill tree before the shell is dispatched."""
     command = str(script or "")
@@ -1055,6 +1137,20 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     recognized_claim, permitted_claim, claim_refusal = _skill_claim_command_status(command, agent, root=base)
     if recognized_claim:
         return None if permitted_claim else claim_refusal
+    from . import filecache
+    if filecache.looks_like_cache_read_command(command):
+        target = filecache.cache_read_command_target(command, root=base)
+        if not target:
+            return prompts.FILE_CACHE_COMMAND_REFUSED
+        # A cached copy is still the same skill content: fingerprint validity
+        # does not grant trust. Preserve the normal readiness lease before
+        # allowing the fast path to expose a skill file.
+        return guard_file_read(target, agent, root=base)
+    install_command, install_name = _skill_install_target(command)
+    if install_command:
+        if install_name and _skill_install_permitted(install_name, agent, root=base):
+            return None
+        return prompts.SKILL_DOWNLOAD_REFUSED
     # Unknown shell tools fail closed: only a single allowlisted read command
     # is treated as read-only. A command that could mutate a ready skill must
     # hold the exclusive preparation lease, which ready entries do not grant.
@@ -1072,6 +1168,10 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
     )
     if _SHELL_REGISTRY_PATH_RE.search(command):
         return prompts.SKILL_SHELL_REGISTRY_REFUSED
+    if mutating and _SHELL_JINX_ENV_WRITE_RE.search(command):
+        return prompts.SKILL_SHELL_CONFIG_ENV_REFUSED
+    if mutating and _SHELL_RUNTIME_SOURCE_RE.search(command):
+        return prompts.SKILL_SHELL_RUNTIME_SOURCE_REFUSED
     if mutating and _SHELL_RUNTIME_GUARD_RE.search(command):
         return prompts.SKILL_SHELL_RUNTIME_REFUSED
     # Resolve explicit path-like arguments as well: otherwise `cat docs/alias/SKILL.md`
@@ -1139,8 +1239,6 @@ def guard_shell_command(script: str, agent: str, *, root: Optional[Path] = None)
                 return reason
 
     matches = list(_SHELL_SKILL_PATH_RE.finditer(command))
-    if _SHELL_SKILL_INSTALL_RE.search(command) and not matches:
-        return prompts.SKILL_DOWNLOAD_REFUSED
     if not matches:
         return None
     checked = set()
@@ -1171,34 +1269,8 @@ def _print_yaml(value: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="jinx --skills", description="Shared YAML registry and preparation gate for project skills.")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
-    status_parser.add_argument("name", nargs="?", help=prompts.SKILL_STATUS_NAME_HELP)
-    inspect_parser = sub.add_parser("inspect", help=prompts.SKILL_INSPECT_HELP)
-    inspect_parser.add_argument("name")
-
-    claim_parser = sub.add_parser("claim", help=prompts.SKILL_HELP_CLAIM)
-    claim_parser.add_argument("name")
-    claim_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    claim_parser.add_argument("--source", default="existing", choices=("existing", "user", "downloaded", "created", "bundled", "unknown"))
-    claim_parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
-    claim_parser.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS)
-
-    complete_parser = sub.add_parser("complete", help=prompts.SKILL_HELP_COMPLETE)
-    complete_parser.add_argument("name")
-    complete_parser.add_argument("--agent", required=True)
-    complete_parser.add_argument("--evidence", required=True, help=prompts.SKILL_EVIDENCE_HELP)
-
-    abandon_parser = sub.add_parser("abandon", help=prompts.SKILL_HELP_ABANDON)
-    abandon_parser.add_argument("name")
-    abandon_parser.add_argument("--agent", required=True)
-    abandon_parser.add_argument("--reason", required=True)
-
-    path_parser = sub.add_parser("path", help=prompts.SKILL_HELP_PATH)
-
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    from .cli import parse_skill_registry_args
+    args = parse_skill_registry_args(argv)
     try:
         if args.command in ("status", "inspect"):
             result = status(name=args.name if args.command == "status" else args.name)
@@ -1212,8 +1284,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(prompts.SKILL_REGISTRY_PATH)
             return 0
         else:
-            parser.error("unknown command")
-            return 2
+            raise SkillRegistryError(prompts.ERROR_MESSAGES['skill.unknown_command'])
         _print_yaml(result)
         return 0 if result.get("status") not in ("busy", "rejected") else 2
     except (SkillRegistryError, OSError, ValueError) as exc:
@@ -1222,7 +1293,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 __all__ = [
-    "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SkillRegistryError",
+    "BOOTSTRAP_SKILL", "REQUIRED_CHECKS", "REGISTRY_PATH", "SKILL_SOURCES", "SkillRegistryError",
     "TRUSTED_BOOTSTRAP_FINGERPRINT",
     "abandon", "claim", "complete", "discover_skills", "guard_file_read",
     "guard_file_write", "guard_shell_command", "is_skill_claim_command", "main", "status",

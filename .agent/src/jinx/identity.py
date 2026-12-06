@@ -32,6 +32,7 @@ import subprocess
 import sys
 
 from . import prompts
+from .config import IDENTITY_ENV_VALUE_CAP as ENV_VALUE_CAP
 import zlib
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -43,7 +44,6 @@ HINT_ENV = (
     "ITERM_SESSION_ID", "TERM_SESSION_ID", "WT_SESSION", "SSH_TTY",
     "VSCODE_IPC_HOOK_CLI", "CURSOR_TRACE_ID",
 )
-ENV_VALUE_CAP = 60
 
 
 def _read_proc(pid: int) -> Optional[Tuple[int, int]]:

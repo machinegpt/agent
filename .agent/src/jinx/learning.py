@@ -35,63 +35,39 @@ things keep it flat:
    being injected, so the store self-prunes instead of growing.
 """
 
-import contextlib
 import logging
-import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ContextManager, Dict, List, Optional
 
 import yaml
 
 from .yamlutil import load_yaml_document
 from . import prompts
 
-from .state import AGENT_DIR, atomic_write_yaml
+from .state import atomic_write_yaml
+from .config import (
+    LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
+    LESSONS_BUDGET_CHARS, DEFAULT_FILE_LOCK_TIMEOUT_S,
+)
 from . import selfpatch
 
-# LEARNED_RULES_HEADER lives in prompts.py with every other model-facing phrase.
+# LEARNED_RULES_HEADER is loaded from prompts.yaml with every other model-facing phrase.
 # Re-exported here because its length is charged against LESSONS_BUDGET_CHARS, so
 # the budget boundary has to be computable where the budget is enforced.
 from .prompts import LEARNED_RULES_HEADER
 
 logger = logging.getLogger("jinx.learning")
 
-# The ledger deliberately lives outside JINX.yaml: that file is reset when a new
-# task starts, and the whole point here is to survive that.
-LESSONS_PATH: Path = Path(
-    os.environ.get("JINX_LESSONS_PATH", str(AGENT_DIR / "lessons.yaml"))
-)
-LESSONS_ARCHIVE_PATH: Path = Path(
-    os.environ.get("JINX_LESSONS_ARCHIVE_PATH", str(LESSONS_PATH.with_name(LESSONS_PATH.stem + ".archive.yaml")))
-)
-
-# Ceiling on stored lessons. Oldest are evicted first, but only after the
-# credit ranking below has had a chance to drop them.
-LESSONS_CAP: int = int(os.environ.get("JINX_LESSONS_CAP", "40"))
-
-# How many lessons are injected into a round prompt at most.
-LESSONS_INJECT_LIMIT: int = int(os.environ.get("JINX_LESSONS_INJECT_LIMIT", "12"))
-
-# Character budget for the injected block. A count limit alone is not a real
-# bound: five 500-character rules cost more than forty 40-character ones.
-LESSONS_BUDGET_CHARS: int = int(os.environ.get("JINX_LESSONS_BUDGET_CHARS", "1200"))
-
-# Scalability: rebuild/inject lessons at most every N seconds unless dirty.
-LESSONS_REBUILD_INTERVAL_S: int = int(os.environ.get("JINX_LESSONS_REBUILD_INTERVAL_S", "30"))
-# Relevance filter: inject core + lessons overlapping task tokens/topics.
-LESSONS_RELEVANT_LIMIT: int = int(os.environ.get("JINX_LESSONS_RELEVANT_LIMIT", "20"))
+# Paths and tuning limits are defined in ``config.yaml``. These imported names
+# preserve the public ``jinx.learning`` API used by other modules.
 
 VALID_KINDS = ("rule", "skill", "antipattern")
 
-# Header of the injected block comes from prompts.py (see the import above).
+# Header of the injected block comes from prompts.yaml (see the import above).
 
 
-def _normalize(text: str) -> str:
-    """Case/punctuation/whitespace-insensitive key for near-duplicate detection.
-
-    Reuses the same shape as ``state._normalize_fact`` so "Don't re-send scores."
-    and "dont resend scores" collapse to a single lesson.
-    """
+def lesson_key(text: Any) -> str:
+    """Case/punctuation/whitespace-insensitive key for matching lesson text."""
     lowered = str(text).lower()
     stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
     return " ".join(stripped.split())
@@ -129,13 +105,8 @@ def _coerce_kind(value: Any) -> str:
     return "rule"
 
 
-def _score(lesson: Dict[str, Any]) -> float:
-    """Rank a lesson by observed usefulness.
-
-    ``confirmed - failed`` is the signal; the small ``uses`` term breaks ties in
-    favour of rules that have actually been exercised, and a mild prior keeps a
-    brand-new rule ahead of one with a bad record.
-    """
+def lesson_score(lesson: Dict[str, Any]) -> float:
+    """Rank a lesson by observed usefulness across all lesson stores."""
     try:
         confirmed = int(lesson.get("confirmed", 0) or 0)
         failed = int(lesson.get("failed", 0) or 0)
@@ -167,7 +138,7 @@ def add_lessons(
             continue
         entry = dict(raw)
         entry["text"] = text
-        key = _normalize(text)
+        key = lesson_key(text)
         if key in index:
             index[key]["seen"] = int(index[key].get("seen", 1) or 1) + 1
             continue
@@ -184,7 +155,7 @@ def add_lessons(
         text = normalize_lesson_text(payload.get("text"))
         if not text:
             continue
-        key = _normalize(text)
+        key = lesson_key(text)
         if key in index:
             target = index[key]
             target["seen"] = int(target.get("seen", 1) or 1) + 1
@@ -213,9 +184,9 @@ def add_lessons(
         # silently discard proven rules the moment a run proposes several new
         # ones. Ranking is by score with the original order as the tiebreak, so
         # equally-rated entries keep the order the ledger recorded them in.
-        ranked = sorted(range(len(out)), key=lambda i: (-_score(out[i]), i))
+        ranked = sorted(range(len(out)), key=lambda i: (-lesson_score(out[i]), i))
         keep = set(ranked[:cap])
-        logger.debug("lesson cap %d dropped %d lowest-scored entries", cap, len(out) - cap)
+        logger.debug(prompts.LOG_MESSAGES['learning.lesson_cap_d_dropped'], cap, len(out) - cap)
         out = [entry for i, entry in enumerate(out) if i in keep]
     return out
 
@@ -237,7 +208,7 @@ def record_outcome(
     for lesson in lessons or []:
         if not isinstance(lesson, dict):
             continue
-        if _normalize(lesson.get("text", "")) not in keys:
+        if lesson_key(lesson.get("text", "")) not in keys:
             continue
         lesson["uses"] = int(lesson.get("uses", 0) or 0) + 1
         if passed:
@@ -265,11 +236,11 @@ def render_lessons(
     recover once it is confirmed again.
     """
     candidates = [l for l in (lessons or []) if isinstance(l, dict) and l.get("text")]
-    candidates = [l for l in candidates if _score(l) >= 0]
+    candidates = [l for l in candidates if lesson_score(l) >= 0]
     if not candidates:
         return {"text": "", "applied": []}
 
-    ranked = sorted(candidates, key=_score, reverse=True)
+    ranked = sorted(candidates, key=lesson_score, reverse=True)
     lines: List[str] = []
     applied: List[str] = []
     # The header is text the model reads, so it is charged against the same
@@ -292,7 +263,7 @@ def render_lessons(
         if projected > budget:
             continue
         lines.append(entry)
-        applied.append(_normalize(lesson["text"]))
+        applied.append(lesson_key(lesson["text"]))
         body_len += len(entry)
 
     if not lines:
@@ -303,7 +274,7 @@ def render_lessons(
     return {"text": "%s\n%s" % (LEARNED_RULES_HEADER, "\n".join(lines)), "applied": applied}
 
 
-def ledger_lock(timeout: float = 5.0) -> "contextlib.AbstractContextManager[bool]":
+def ledger_lock(timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S) -> ContextManager[bool]:
     """Lock for one load-modify-save cycle of the ledger.
 
     The ledger is shared by every JINX session in the project, and each of them rewrites the
@@ -326,7 +297,7 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
     """
     with ledger_lock() as held:
         if not held:
-            logger.warning("The lesson ledger is locked by another session; this update is skipped")
+            logger.warning(prompts.LOG_MESSAGES['learning.lesson_ledger_locked_another'])
             return False
         ledger = load_ledger(strict_archive=True)
         ledger["lessons"] = change(ledger.get("lessons"))
@@ -344,7 +315,7 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
             return []
         raise
     except (yaml.YAMLError, OSError, ValueError) as e:
-        logger.error("Failed to read lessons YAML at %s: %s", path, e)
+        logger.error(prompts.LOG_MESSAGES['learning.read_lessons_yaml_at'], path, e)
         if raise_on_error:
             raise
         return []
@@ -399,7 +370,7 @@ def _merge_lesson(merged: Dict[str, Dict[str, Any]], item: Dict[str, Any], force
     text = normalize_lesson_text(item.get("text"))
     if not text:
         return
-    key = _normalize(text)
+    key = lesson_key(text)
     cur = merged.get(key)
     if cur is None:
         cur = dict(item)
@@ -461,4 +432,4 @@ def save_ledger(data: Dict[str, Any]) -> None:
             except OSError:
                 pass
     except OSError as e:
-        logger.error("Failed to persist lessons ledger: %s", e)
+        logger.error(prompts.LOG_MESSAGES['learning.persist_lessons_ledger_s'], e)

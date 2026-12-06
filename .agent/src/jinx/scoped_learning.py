@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -9,22 +8,19 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from jinx.state import AGENT_DIR, atomic_write_yaml
+from jinx.state import atomic_write_yaml
 from jinx import learning, prompts, selfpatch
+from .config import (
+    SCOPED_LESSONS_DIR as ROOT, SCOPED_SESSION_CAP as SESSION_CAP,
+    SCOPED_PROJECT_CAP as PROJECT_CAP, SCOPED_CORE_CAP as CORE_CAP,
+    SCOPED_INDEX_SHARDS as INDEX_SHARDS, SCOPED_INDEX_ENTRY_CAP as INDEX_ENTRY_CAP,
+    SCOPED_PROJECT_AFTER as PROJECT_AFTER, SCOPED_CORE_AFTER as CORE_AFTER,
+    SCOPED_INJECT_LIMIT as INJECT_LIMIT, SCOPED_BUDGET_CHARS as BUDGET_CHARS,
+    SCOPED_LESSON_PRIORITY as SCOPE_PRIORITY,
+)
 
 logger = logging.getLogger("jinx.scoped_learning")
 
-ROOT: Path = Path(os.environ.get("JINX_SCOPED_LESSONS_DIR", str(AGENT_DIR / "lessons")))
-SESSION_CAP: int = int(os.environ.get("JINX_SCOPED_SESSION_CAP", "60"))
-PROJECT_CAP: int = int(os.environ.get("JINX_SCOPED_PROJECT_CAP", "80"))
-CORE_CAP: int = int(os.environ.get("JINX_SCOPED_CORE_CAP", "80"))
-INDEX_SHARDS: int = max(1, int(os.environ.get("JINX_SCOPED_INDEX_SHARDS", "256")))
-INDEX_ENTRY_CAP: int = max(1, int(os.environ.get("JINX_SCOPED_INDEX_ENTRY_CAP", "128")))
-PROJECT_AFTER: int = max(1, int(os.environ.get("JINX_SCOPED_PROJECT_AFTER", "3")))
-CORE_AFTER: int = max(PROJECT_AFTER, int(os.environ.get("JINX_SCOPED_CORE_AFTER", "10")))
-INJECT_LIMIT: int = max(1, int(os.environ.get("JINX_SCOPED_INJECT_LIMIT", str(learning.LESSONS_INJECT_LIMIT))))
-BUDGET_CHARS: int = max(1, int(os.environ.get("JINX_SCOPED_BUDGET_CHARS", str(learning.LESSONS_BUDGET_CHARS))))
-SCOPE_PRIORITY: Dict[str, float] = {"core": 1.0, "project": 2.0, "session": 3.0}
 
 
 class ScopedLearningError(RuntimeError):
@@ -98,12 +94,6 @@ def _write_index(path: Path, entries: Dict[str, Any]) -> None:
     atomic_write_yaml(path, {"schema": 1, "entries": dict(ranked)})
 
 
-def _key(text: str) -> str:
-    lowered = str(text).lower()
-    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
-    return " ".join(stripped.split())
-
-
 def _kind(raw: Any) -> str:
     value = str(raw.get("kind") or "rule").strip().lower() if isinstance(raw, dict) else "rule"
     if value in learning.VALID_KINDS:
@@ -113,16 +103,6 @@ def _kind(raw: Any) -> str:
     if any(token in value for token in ("skill", "how", "technique")):
         return "skill"
     return "rule"
-
-
-def _score(entry: Dict[str, Any]) -> float:
-    try:
-        confirmed = int(entry.get("confirmed", 0) or 0)
-        failed = int(entry.get("failed", 0) or 0)
-        uses = int(entry.get("uses", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    return confirmed - failed + min(uses, 3) * 0.25
 
 
 def _entry(raw: Any, scope: str) -> Optional[Dict[str, Any]]:
@@ -152,7 +132,7 @@ def _merge(existing: Iterable[Dict[str, Any]], incoming: Iterable[Dict[str, Any]
     for raw in list(existing) + list(incoming):
         if not isinstance(raw, dict):
             continue
-        key = _key(str(raw.get("text") or ""))
+        key = learning.lesson_key(str(raw.get("text") or ""))
         if not key:
             continue
         current = index.get(key)
@@ -174,7 +154,7 @@ def _merge(existing: Iterable[Dict[str, Any]], incoming: Iterable[Dict[str, Any]
         if not current.get("evidence") and raw.get("evidence"):
             current["evidence"] = raw["evidence"]
     if cap and len(out) > cap:
-        ranked = sorted(range(len(out)), key=lambda i: (-_score(out[i]), i))
+        ranked = sorted(range(len(out)), key=lambda i: (-learning.lesson_score(out[i]), i))
         keep = set(ranked[:cap])
         out = [entry for i, entry in enumerate(out) if i in keep]
     return out
@@ -186,7 +166,8 @@ def _tokens(text: str) -> set:
 
 def _relevance(entry: Dict[str, Any], task_tokens: set) -> float:
     overlap = len(_tokens(str(entry.get("text") or "")) & task_tokens)
-    return _score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
+    return learning.lesson_score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
+
 
 
 def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
@@ -200,7 +181,7 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     except FileNotFoundError:
         rows = []
     except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
-        logger.error("Scoped-learning migration skipped; legacy lessons could not be read safely: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped'], exc)
         return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     migrated = 0
     project_rows: List[Dict[str, Any]] = []
@@ -224,9 +205,10 @@ def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
     except (ScopedLearningError, OSError) as exc:
         # A pre-existing unreadable destination is not an empty store. Skip the
         # migration rather than replacing that file or aborting the current run.
-        logger.error("Scoped-learning migration skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped_2'], exc)
         return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
     return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows), "skipped": 0}
+
 
 
 def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], task: str = "") -> Dict[str, Any]:
@@ -236,12 +218,12 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
         try:
             sources += ((_read(path), scope),)
         except ScopedLearningError as exc:
-            logger.error("Omitting unavailable scoped-learning source: %s", exc)
+            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_scoped_learning'], exc)
     if sid:
         try:
             sources += ((_read(_session_path(sid)), "session"),)
         except ScopedLearningError as exc:
-            logger.error("Omitting unavailable session lessons: %s", exc)
+            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_session_lessons'], exc)
     for source, scope in sources:
         for raw in source:
             entry = _entry(raw, scope)
@@ -249,7 +231,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
                 combined.append(entry)
     deduped: Dict[str, Dict[str, Any]] = {}
     for entry in combined:
-        key = _key(entry["text"])
+        key = learning.lesson_key(entry["text"])
         current = deduped.get(key)
         if current is None:
             deduped[key] = entry
@@ -261,7 +243,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
     applied: List[str] = []
     body_len = 0
     for entry in ranked:
-        if _score(entry) < 0 or len(lines) >= INJECT_LIMIT:
+        if learning.lesson_score(entry) < 0 or len(lines) >= INJECT_LIMIT:
             continue
         marker = {"rule": "-", "skill": "*", "antipattern": "!"}.get(str(entry.get("kind") or "rule"), "-")
         line = "%s %s" % (marker, entry["text"])
@@ -269,7 +251,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
         if projected > BUDGET_CHARS:
             continue
         lines.append(line)
-        applied.append(_key(entry["text"]))
+        applied.append(learning.lesson_key(entry["text"]))
         body_len += len(line)
     if not lines:
         return {"text": "", "applied": [], "omitted": len(deduped)}
@@ -323,7 +305,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
             if held:
                 _write(session_path, _merge(_read(session_path), entries, SESSION_CAP))
         for entry in entries:
-            key = _key(entry["text"])
+            key = learning.lesson_key(entry["text"])
             path = _index_path(key)
             with _lock(path) as held:
                 if not held:
@@ -344,7 +326,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
                 _write_index(path, entries_doc)
         return True
     except (ScopedLearningError, OSError) as exc:
-        logger.error("Scoped-learning update skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_update_skipped'], exc)
         return False
 
 
@@ -360,7 +342,7 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 rows = _read(path)
                 changed = False
                 for entry in rows:
-                    if _key(str(entry.get("text") or "")) not in keys:
+                    if learning.lesson_key(str(entry.get("text") or "")) not in keys:
                         continue
                     entry["uses"] = int(entry.get("uses", 0) or 0) + 1
                     if passed:
@@ -371,7 +353,7 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 if changed:
                     _write(path, rows)
     except (ScopedLearningError, OSError) as exc:
-        logger.error("Scoped-learning outcome update skipped to preserve existing data: %s", exc)
+        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_outcome_update'], exc)
         return False
     learning.update_ledger(lambda lessons: learning.record_outcome(lessons, list(keys), bool(passed)))
     return True

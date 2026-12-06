@@ -15,7 +15,6 @@ from . import identity, prompts, sessions
 logger = logging.getLogger("jinx.barrier")
 
 HELP_KEY = "auto_helper"
-TEAM_LINE = prompts.BARRIER_TEAM_LINE        # host-parseable: the editor must drive the helper, not just see its card
 
 
 def _card(office: Any, sid: str) -> Dict[str, Any]:

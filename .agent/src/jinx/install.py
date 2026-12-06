@@ -7,7 +7,7 @@
 # ==============================================================================
 """Installs JINX into a project: ``jinx install`` and ``jinx doctor``.
 
-    pip install git+https://github.com/machinegpt/agent      # 1. the `jinx` command
+    python -m pip install git+https://github.com/machinegpt/agent  # 1. the `jinx` command
     jinx install                                              # 2. in the project folder: set JINX up there
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
@@ -20,7 +20,8 @@ keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
-project's own text around it is kept as it is, line endings included. Nothing here needs more than the standard library.
+project's own text around it is kept as it is, line endings included. Installation uses the declared runtime dependencies
+(PyYAML, Pydantic and filelock); build-time YAML parsing is declared separately in pyproject.toml.
 
 ``/jinx`` is a skill: the model of the editor calls it by name and gets back what JINX printed. In Claude Code the skill
 runs the runtime itself (the shell command is in the skill, not in the rules, and not in what the model reads); the other
@@ -28,13 +29,13 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 """
 from __future__ import annotations
 
-import argparse
 import fnmatch
 import hashlib
 import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +44,9 @@ import yaml
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
+from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
+from .fileops import replace_file
+from .locking import process_lock
 from .yamlutil import load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
@@ -54,7 +58,7 @@ _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
 _LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
 _VERSION = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
-_PYTHON_MIN = (3, 10)
+_PYTHON_MIN = (3, 11)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
 # AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md; Grok Build reads both files; Kimi Code CLI reads
@@ -84,15 +88,16 @@ class InstallError(Exception):
 
 
 class Kit:
-    """What one JINX release hands a project: the runtime, the text of the license, the rules for the instruction files,
-    the skills for the editor skill folders and the lines for .gitignore."""
+    """Release payload: runtime entry, .gitignore template, license files and shipped skills.
 
-    def __init__(self, entry: Path, rules: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None,
+    All instruction, skill, alert and error text is generated from prompts.yaml.
+    """
+
+    def __init__(self, entry: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None,
                  skill_folders: Optional[Sequence[Path]] = None):
-        """``entry``: jinx.py. ``rules``: the file the rules are taken from. ``ignore``: the same for the .gitignore lines.
-        ``package``: the folder of the jinx package. ``licenses``: the license files by name. ``skill_folders``: where the
-        release keeps the skills that are not /jinx, one folder for each of ``SKILL_FOLDERS``."""
-        self.entry, self.rules, self.ignore, self.package = entry, rules, ignore, package
+        """``entry``: jinx.py. ``ignore``: the source of the .gitignore lines. Prompt/rule text is generated from prompts.yaml.
+        ``package``: the folder of the jinx package. ``licenses``: license files by name. ``skill_folders``: shipped skills."""
+        self.entry, self.ignore, self.package = entry, ignore, package
         self.licenses: Dict[str, Path] = licenses or {}
         self.skill_folders: Sequence[Path] = tuple(skill_folders or ())
 
@@ -111,14 +116,14 @@ def find_kit() -> Kit:
     """The kit of this copy of JINX: packed next to the package by the build (``pip install``), or the checkout itself."""
     packed = PKG / "_kit"
     if (packed / "jinx.py").is_file():
-        kit = Kit(packed / "jinx.py", packed / "CLAUDE.md", packed / "gitignore", PKG, _licenses(packed),
+        kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed),
                   tuple(packed / "skills" / folder for folder in SKILL_FOLDERS))
     else:
         agent = PKG.parent.parent                   # a checkout: .agent/src/jinx
         root = agent.parent
-        kit = Kit(agent / "jinx.py", root / "CLAUDE.md", root / ".gitignore", PKG, _licenses(root),
+        kit = Kit(agent / "jinx.py", root / ".gitignore", PKG, _licenses(root),
                   tuple(root / folder for folder in SKILL_FOLDERS))
-    missing = [p.name for p in (kit.entry, kit.rules, kit.ignore) if not p.is_file()]
+    missing = [p.name for p in (kit.entry, kit.ignore) if not p.is_file()]
     if LICENSE_FILES[0] not in kit.licenses:
         missing.append(LICENSE_FILES[0])
     if missing:
@@ -137,18 +142,31 @@ def read_version(init: Path) -> Optional[str]:
 
 # --------------------------------------------------------------------------- the /jinx skill
 def claude_skill(python: str = "python", shell: str = "bash") -> str:
-    """Backward-compatible installer wrapper; prompt text lives in prompts.py."""
+    """Backward-compatible installer wrapper; prompt text lives in prompts.yaml."""
     return prompts.claude_skill(python, shell)
 
 
-def agents_skill(python: str = "python") -> str:
-    """Backward-compatible installer wrapper; prompt text lives in prompts.py."""
-    return prompts.agents_skill(python)
+def agents_skill(python: str = "python", shell: str = "bash") -> str:
+    """Backward-compatible installer wrapper; prompt text lives in prompts.yaml."""
+    return prompts.agents_skill(python, shell)
+
+
+def _python_command(executable: str, shell: str) -> str:
+    """Quote an interpreter path for the exact shell that executes an editor skill."""
+    executable = os.path.abspath(executable)
+    if shell == "powershell":
+        return "'" + executable.replace("'", "''") + "'"
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(executable)
+        if drive:
+            executable = "/%s%s" % (drive[0].lower(), tail.replace("\\", "/"))
+    return shlex.quote(executable)
 
 
 def skill_text(name: str, python: str, shell: str) -> str:
     """The text this release writes to the skill file ``name``."""
-    return claude_skill(python, shell) if name == CLAUDE_SKILL else agents_skill(python)
+    command = _python_command(python, shell)
+    return claude_skill(command, shell) if name == CLAUDE_SKILL else agents_skill(command, shell)
 
 
 def default_shell() -> str:
@@ -156,9 +174,69 @@ def default_shell() -> str:
     return "powershell" if os.name == "nt" else "bash"
 
 
+_SKILL_COMMAND = re.compile(r"^\s*(?P<command>.+?)\s+\.agent/jinx\.py(?:\s|$)")
+
+
+def _skill_command(text: str) -> Optional[Tuple[str, str]]:
+    """Return (interpreter, shell) from the executable command in a generated skill."""
+    for line in text.splitlines():
+        if "allowed-tools:" in line:
+            continue
+        match = _SKILL_COMMAND.search(line)
+        if not match:
+            continue
+        command = match.group("command").strip()
+        if command.startswith("&"):
+            # PowerShell single-quoted strings escape an apostrophe by doubling it (''),
+            # unlike POSIX shlex. Parse this generated form explicitly so a Windows
+            # user profile such as O'Neil is preserved by `jinx doctor`.
+            executable_text = command[1:].strip()
+            if executable_text.startswith("'"):
+                chars: List[str] = []
+                index = 1
+                while index < len(executable_text):
+                    char = executable_text[index]
+                    if char == "'":
+                        if index + 1 < len(executable_text) and executable_text[index + 1] == "'":
+                            chars.append("'")
+                            index += 2
+                            continue
+                        if executable_text[index + 1:].strip():
+                            return None
+                        return "".join(chars), "powershell"
+                    chars.append(char)
+                    index += 1
+                return None
+            try:
+                words = shlex.split(executable_text, posix=False)
+            except ValueError:
+                return None
+            return (words[0], "powershell") if len(words) == 1 else None
+        try:
+            words = shlex.split(command, posix=True)
+        except ValueError:
+            return None
+        if words:
+            executable = words[0]
+            if os.name == "nt":
+                match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
+                if match:
+                    executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
+            return executable, "bash"
+    return None
+
+
+def _skill_python(text: str) -> Optional[str]:
+    parsed = _skill_command(text)
+    return parsed[0] if parsed else None
+
+
 def _skill_shell(text: str) -> str:
-    """The shell a skill of Claude Code is written for: the one its ``shell:`` line names, else bash."""
-    return "powershell" if re.search(r"^shell:\s*powershell\s*$", text, re.M) else "bash"
+    """The shell encoded by the command body or Claude frontmatter."""
+    if re.search(r"^shell:\s*powershell\s*$", text, re.M):
+        return "powershell"
+    parsed = _skill_command(text)
+    return parsed[1] if parsed else default_shell()
 
 
 def _chosen_shell(root: Path) -> str:
@@ -180,16 +258,19 @@ def _skill_tree(source: Path) -> Dict[str, bytes]:
 
 
 def release_skills(kit: Kit) -> Dict[str, bytes]:
-    """{path under the project: content} of the skills of this release other than /jinx, for both editor folders.
-    A skill that exists in only one of the release's folders is copied into both, so every editor gets the same set."""
+    """Build both editor skill trees; bundled model prompts are sourced only from prompts.yaml."""
     sources: Dict[str, Path] = {}
     for folder in kit.skill_folders:
         if not folder.is_dir():
             continue
         for skill in sorted(folder.iterdir()):
-            if skill.is_dir() and skill.name != "jinx":
+            if skill.is_dir() and skill.name not in ("jinx", *prompts.BUILTIN_SKILLS):
                 sources.setdefault(skill.name, skill)
     files: Dict[str, bytes] = {}
+    for name, text in prompts.BUILTIN_SKILLS.items():
+        data = text.encode("utf-8")
+        for folder in SKILL_FOLDERS:
+            files[f"{folder}/{name}/SKILL.md"] = data
     for name, source in sorted(sources.items()):
         for rel, data in _skill_tree(source).items():
             for folder in SKILL_FOLDERS:
@@ -252,14 +333,15 @@ def _write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".jinx-tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def runtime_files(kit: Kit) -> Dict[str, bytes]:
     """{path under .agent/: content} of the runtime of this release, and of the text of the license that goes with it."""
     files = {"jinx.py": kit.entry.read_bytes()}
-    for p in sorted(kit.package.glob("*.py")):
-        files[f"src/jinx/{p.name}"] = p.read_bytes()
+    for pattern in ("*.py", "*.yaml"):
+        for p in sorted(kit.package.glob(pattern)):
+            files[f"src/jinx/{p.name}"] = p.read_bytes()
     for name, path in sorted(kit.licenses.items()):
         files[name] = path.read_bytes()
     return files
@@ -276,7 +358,7 @@ def _reject_duplicate_json_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"duplicate JSON manifest key: {key!r}")
+            raise ValueError(prompts.ERROR_MESSAGES['install.duplicate_manifest_key'].format(key=key))
         result[key] = value
     return result
 
@@ -498,8 +580,9 @@ def _write_target(root: Path, name: str) -> Tuple[Optional[Path], str]:
     if real == path:
         return path, ""
     if real != root and root not in real.parents:
-        return None, f"a link to {real}, outside this project"
-    return real, f"a link to {real.relative_to(root).as_posix()}"
+        return None, prompts.INSTALL_LINK_OUTSIDE_PROJECT.format(target=real)
+    return real, prompts.INSTALL_LINK_INSIDE_PROJECT.format(
+        target=real.relative_to(root).as_posix())
 
 
 def _block(source: Path, pattern: "re.Pattern[str]", what: str) -> str:
@@ -519,31 +602,30 @@ def _new_name(name: str) -> str:
 
 
 # --------------------------------------------------------------------------- install
-def install(root: Path, force: bool = False, shell: Optional[str] = None, out=print) -> int:
+def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = None, out=print,
+                      agents_shell: Optional[str] = None) -> int:
     """Installs JINX into the project at ``root`` (``jinx install``), then runs ``check``. Returns the exit code: 0 when the
     project is ready for JINX.
 
-    ``force`` replaces what was changed since the last install; ``shell`` is the shell Claude Code runs the skill in (by
-    default the one the skill of the project is written for); ``out`` prints the report.
+    ``force`` replaces changed files; ``shell`` selects Claude Code's command shell; ``agents_shell`` selects the shell
+    used by the AGENTS.md editor group; ``out`` prints the report. Both shells default to the platform default.
     """
     root = root.resolve()
     if not root.is_dir():
-        out(f"jinx: {root} is not a folder")
+        out(prompts.ERROR_MESSAGES["install.root_not_folder"].format(root=root))
         return 1
     if not force and root in (Path.home().resolve(), Path(root.anchor)):
-        out(f"jinx: {root} is not a project folder: the instruction files there (CLAUDE.md, AGENTS.md, GEMINI.md) would send "
-            "every editor session below it through JINX. Run this in the project's folder, or give it as DIR "
-            "(--force installs here anyway)")
+        out(prompts.ERROR_MESSAGES["install.root_unsafe"].format(root=root))
         return 1
     try:
         kit = find_kit()
-        rules = _block(kit.rules, _RULES, "rules")
+        rules = prompts.project_instruction_block()
         ignore = _block(kit.ignore, _IGNORE, ".gitignore lines")
     except InstallError as e:
-        out(f"jinx: {e}")
+        out(prompts.ERROR_MESSAGES["install.error_prefix"].format(error=e))
         return 1
     agent = root / AGENT_DIR
-    out(f"JINX {kit.version} -> {root}")
+    out(prompts.INSTALL_TEXT["header"].format(version=kit.version, root=root))
     files: Dict[str, str] = {}
     blocks: Dict[str, str] = {}
     progress: Dict[str, str] = {}
@@ -554,12 +636,11 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
         files, blocks = dict(known["files"]), dict(known["blocks"])
         own_tree = (agent / "src" / "jinx").resolve() == kit.package.resolve()
         if own_tree:
-            out("  .agent/        this is JINX's own source tree: the runtime is here already")
+            out(prompts.INSTALL_TEXT["own_tree"])
         else:
             busy = _active_runs(agent)
             if busy and (agent / "jinx.py").exists() and not force:
-                out("jinx: a JINX run is in progress here (" + ", ".join(busy[:4]) + "): let it finish, then run this again "
-                    "(or add --force to update the runtime under it)")
+                out(prompts.ERROR_MESSAGES["install.active_run"].format(sessions=", ".join(busy[:4])))
                 return 1
             written = True
             try:
@@ -570,14 +651,16 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
             _save_manifest(agent, kit.version, files, blocks)       # at once: a failure below must not leave the runtime unrecorded
             if (agent / BASELINE).exists():             # --force: the baseline is the old release, it would undo this one
                 shutil.rmtree(agent / BASELINE, ignore_errors=True)
-                out(f"  .agent/        dropped {BASELINE}, the old runtime's reference for self-patches")
+                out(prompts.INSTALL_TEXT["baseline_dropped"].format(baseline=BASELINE))
             tally: Dict[str, int] = {}
             for status, _rel in done:
                 tally[status] = tally.get(status, 0) + 1
-            out("  .agent/        " + ", ".join(f"{n} {s}" for s, n in sorted(tally.items())))
+            out(prompts.INSTALL_TEXT["runtime_tally"].format(
+                tally=", ".join(f"{n} {s}" for s, n in sorted(tally.items()))))
             for _status, rel in (d for d in done if d[0] == "kept"):
-                out(f"                 kept {AGENT_DIR}/{rel}: it is not what `jinx install` wrote; this release's is {AGENT_DIR}/{rel}.new"
-                    + ("" if force else " (`jinx install --force` replaces it)"))
+                out(prompts.INSTALL_TEXT["kept_runtime"].format(
+                    agent=AGENT_DIR, rel=rel, new_name=rel + ".new",
+                    force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
         wanted = [(name, rules, _RULES, "rules") for name, _editor in INSTRUCTION_FILES]
         wanted.append((".gitignore", ignore, _IGNORE, ".gitignore lines"))
         created: List[str] = []
@@ -587,51 +670,71 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
             target, note = _write_target(root, name)
             if target is None:
                 _write(agent / new_name, (block + "\n").encode("utf-8"))
-                out(f"  {name:<14} is {note}: left as it is. Put the JINX {what} ({AGENT_DIR}/{new_name} has them) into "
-                    "that file by hand, or replace the link by a file")
+                out(prompts.INSTALL_TEXT["shared_file"].format(
+                    name=name, note=note, what=what, agent=AGENT_DIR, new_name=new_name))
                 continue
             if name != ".gitignore" and _has_legacy_rules(target):
                 _write(agent / new_name, (block + "\n").encode("utf-8"))
-                out(f"  {name:<14} {label} found without the markers (a copy made by hand): left as they are; "
-                    f"to let `jinx install` keep them up to date, replace them with {AGENT_DIR}/{new_name}")
+                out(prompts.INSTALL_TEXT["legacy_rules"].format(
+                    name=name, label=label, agent=AGENT_DIR, new_name=new_name))
                 continue
             status, blocks_digest = merge_block(target, block, pattern, what, blocks.get(name), force)
             if blocks_digest:
                 blocks[name] = blocks_digest
-            out(f"  {name:<14} {label} {status}" + (f" ({note})" if note else ""))
+            out(prompts.INSTALL_TEXT["file_status"].format(
+                name=name, label=label, status=status, note=f" ({note})" if note else ""))
             if status == "created":
                 created.append(name)
             if status == "kept":
                 _write(agent / new_name, (block + "\n").encode("utf-8"))
-                out(f"                 the block in {name} is not what `jinx install` wrote, so it stays; this release's is "
-                    f"{AGENT_DIR}/{new_name}" + ("" if force else " (`jinx install --force` replaces it)"))
+                out(prompts.INSTALL_TEXT["kept_block"].format(
+                    name=name, agent=AGENT_DIR, new_name=new_name,
+                    force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
         if "AGENTS.md" in created and _has_own_text(root / "CLAUDE.md"):
-            out("                 OpenCode reads AGENTS.md instead of CLAUDE.md where there is one, and Kimi Code CLI reads AGENTS.md "
-                "only: they see the project's own rules in CLAUDE.md only if they are in AGENTS.md too (or one of the two "
-                "files is a link to the other)")
-        python = (_interpreters(root) or ["python"])[0]
+            out(prompts.INSTALL_TEXT["editor_rules_note"])
+        # Use the interpreter that ran `jinx install`, not the first `python` on PATH. This keeps the skill
+        # bound to the exact environment where pip installed JINX and its dependencies (including pipx/venv).
+        python = os.path.abspath(sys.executable)
         shell = shell or _chosen_shell(root)
+        agents_shell = agents_shell or default_shell()
         for name, editors in SKILLS:
             new_name = _new_name(name)
             target, note = _write_target(root, name)
-            text = skill_text(name, python, shell)
+            skill_shell = shell if name == CLAUDE_SKILL else agents_shell
+            text = skill_text(name, python, skill_shell)
             if target is None:
                 _write(agent / new_name, text.encode("utf-8"))
-                out(f"  {name:<14} is {note}: left as it is ({AGENT_DIR}/{new_name} has the skill)")
+                out(prompts.INSTALL_TEXT["shared_skill"].format(
+                    name=name, note=note, agent=AGENT_DIR, new_name=new_name))
                 continue
             status, skill_digest = put_file(target, text, blocks.get(name), force)
             if skill_digest:
                 blocks[name] = skill_digest
-            out(f"  {'/jinx':<14} {status} in {name} ({editors})" + (f" ({note})" if note else ""))
+            out(prompts.INSTALL_TEXT["jinx_skill_status"].format(
+                command="/jinx", status=status, name=name, editors=editors,
+                note=f" ({note})" if note else ""))
             if status == "kept":
                 _write(agent / new_name, text.encode("utf-8"))
-                out(f"                 {name} is not what `jinx install` wrote, so it stays; this release's is "
-                    f"{AGENT_DIR}/{new_name}" + ("" if force else " (`jinx install --force` replaces it)"))
+                out(prompts.INSTALL_TEXT["kept_skill"].format(
+                    name=name, agent=AGENT_DIR, new_name=new_name,
+                    force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
         done_skills, skill_progress = install_skills(root, release_skills(kit), blocks, force, skill_progress)
+        # Keep the short settings skill and its canonical source immediately
+        # available through the fingerprint-verified project file cache.
+        from . import filecache
+        for rel in (
+            ".agents/skills/jinx-config/SKILL.md",
+            ".claude/skills/jinx-config/SKILL.md",
+            ".agent/src/jinx/config.py",
+            ".agent/src/jinx/config.yaml",
+            ".agent/src/jinx/prompts.py",
+            ".agent/src/jinx/prompts.yaml",
+        ):
+            filecache.seed_path(root, rel)
         for rel in [rel for rel in blocks if _is_support_skill(rel)]:
             del blocks[rel]
         blocks.update(skill_progress)
@@ -639,10 +742,12 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
         for status, _rel in done_skills:
             skill_tally[status] = skill_tally.get(status, 0) + 1
         if skill_tally:
-            out("  skills/        " + ", ".join(f"{n} {s}" for s, n in sorted(skill_tally.items())))
+            out(prompts.INSTALL_TEXT["support_skill_tally"].format(
+                tally=", ".join(f"{n} {s}" for s, n in sorted(skill_tally.items()))))
         for status, rel in (d for d in done_skills if d[0] == "kept"):
-            out(f"                 kept {rel}: it is not what `jinx install` wrote; this release's is "
-                f"{AGENT_DIR}/{_new_name(rel)}" + ("" if force else " (`jinx install --force` replaces it)"))
+            out(prompts.INSTALL_TEXT["kept_support_skill"].format(
+                rel=rel, agent=AGENT_DIR, new_name=_new_name(rel),
+                force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
         if not own_tree:
             _save_manifest(agent, kit.version, files, blocks)
     except (OSError, InstallError) as e:
@@ -652,16 +757,37 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
                 _save_manifest(agent, kit.version, files, blocks)
             except OSError:
                 pass
-        out(f"jinx: {e}")
+        out(prompts.ERROR_MESSAGES["install.error_prefix"].format(error=e))
         return 1
     return 0 if report(check(root, kit), out) else 1
+
+
+def install(root: Path, force: bool = False, shell: Optional[str] = None, out=print,
+            agents_shell: Optional[str] = None) -> int:
+    """Install JINX under one project-wide process lock.
+
+    Serializing the complete update prevents concurrent installers from racing
+    over shared temporary filenames, manifests, instruction blocks and skills.
+    """
+    root = Path(root).resolve()
+    # Let the implementation report the canonical validation error without
+    # creating an .agent directory for a path that cannot be installed.
+    if not root.is_dir() or (not force and root in (Path.home().resolve(), Path(root.anchor))):
+        return _install_unlocked(root, force, shell, out, agents_shell)
+
+    lock_path = root / AGENT_DIR / ".install.lock"
+    with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
+        if not acquired:
+            out(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+            return 1
+        return _install_unlocked(root, force, shell, out, agents_shell)
 
 
 # --------------------------------------------------------------------------- doctor
 Check = Tuple[str, str, str]            # (ok | warn | FAIL, what, hint)
 
 
-def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str, str]:
+def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S) -> Tuple[int, str, str]:
     """Runs a command in ``cwd``: (its exit code, what it printed, what it printed as an error). 127 where it does not start."""
     try:
         r = subprocess.run(list(cmd), cwd=str(cwd), capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -670,25 +796,32 @@ def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, s
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
-def _run(cmd: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str]:
+def _run(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S) -> Tuple[int, str]:
     """Runs a command in ``cwd``: (its exit code, what it said: the error text if there is one, else the output)."""
     code, stdout, stderr = _run_full(cmd, cwd, timeout)
     return code, (stderr or stdout)
 
 
 def _interpreters(cwd: Path) -> List[str]:
-    """The commands that start Python 3.10 or newer on this machine, in the order the skills prefer them."""
+    """Supported interpreters, preferring the exact interpreter running this installer."""
     probe = "import sys; sys.exit(0 if sys.version_info >= %r else 1)" % (_PYTHON_MIN,)
-    return [n for n in ("python", "python3", "py") if shutil.which(n) and _run([n, "-c", probe], cwd, 30)[0] == 0]
+    candidates = [os.path.abspath(sys.executable)]
+    candidates.extend(path for name in ("python", "python3", "py") if (path := shutil.which(name)))
+    found: List[str] = []
+    seen = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        if _run([candidate, "-c", probe], cwd, 30)[0] == 0:
+            found.append(candidate)
+    return found
 
 
-_SKILL_COMMAND = re.compile(r"^\s*(\S+) \.agent/jinx\.py ", re.M)
-
-
-def _skill_python(text: str) -> Optional[str]:
-    """The command that starts Python in the JINX line of a skill (``python``, ``python3``, ``py``); None where there is none."""
-    m = _SKILL_COMMAND.search(text)
-    return m.group(1) if m else None
+def _doctor(key: str, **values: object) -> str:
+    """Render a doctor diagnostic from the canonical prompt catalog."""
+    return prompts.DOCTOR_TEXT[key].format(**values)
 
 
 def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
@@ -696,17 +829,17 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     out: List[Check] = []
     agent = root / AGENT_DIR
     runtime = (agent / "jinx.py").is_file() and (agent / "src" / "jinx" / "cli.py").is_file()
-    out.append(("ok" if runtime else "FAIL", ".agent/ runtime",
-                "" if runtime else "run `jinx install` in this folder"))
+    out.append(("ok" if runtime else "FAIL", _doctor("runtime.label"),
+                "" if runtime else _doctor("runtime.missing")))
     if runtime:
         have = read_version(agent / "src" / "jinx" / "__init__.py") or "unknown"
         latest = kit.version if kit else have
-        out.append(("ok" if have == latest else "warn", f"runtime version {have}",
-                    "" if have == latest else f"this `jinx` is {latest}: `jinx install` updates it"))
-        own = (agent / "src" / "jinx").resolve() == PKG.resolve()          # JINX's own tree has its license at the top
+        out.append(("ok" if have == latest else "warn", _doctor("runtime.version", version=have),
+                    "" if have == latest else _doctor("runtime.update", latest=latest)))
+        own = (agent / "src" / "jinx").resolve() == PKG.resolve()
         licensed = (agent / LICENSE_FILES[0]).is_file() or (own and (root / LICENSE_FILES[0]).is_file())
-        out.append(("ok" if licensed else "warn", "the text of the JINX license is next to the runtime",
-                    "" if licensed else f"`jinx install` puts {LICENSE_FILES[0]} into {AGENT_DIR}/"))
+        out.append(("ok" if licensed else "warn", _doctor("license.label"),
+                    "" if licensed else _doctor("license.missing", license=LICENSE_FILES[0], agent=AGENT_DIR)))
     works = _interpreters(root)
     usable = works[0] if works else None
     out.extend(_check_editors(root, kit, usable))
@@ -716,80 +849,71 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         ignore_ok = bool(_IGNORE.search((root / ".gitignore").read_text(encoding="utf-8")))
     except (OSError, UnicodeDecodeError):
         pass
-    out.append(("ok" if ignore_ok else "warn", ".gitignore keeps the runtime state out of git",
-                "" if ignore_ok else "`jinx install` adds the lines"))
+    out.append(("ok" if ignore_ok else "warn", _doctor("gitignore.label"),
+                "" if ignore_ok else _doctor("gitignore.missing")))
     if usable is None:
-        out.append(("FAIL", "Python %d.%d or newer" % _PYTHON_MIN, "install it, and make `python` start it"))
+        out.append(("FAIL", _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]),
+                    _doctor("python.install")))
     else:
-        out.append(("ok", f"`{usable}` runs Python {_PYTHON_MIN[0]}.{_PYTHON_MIN[1]}+", ""))
-        code, why = _run([usable, "-c", "import yaml, pydantic; assert int(pydantic.VERSION.split('.')[0]) >= 2"], root, 60)
-        out.append(("ok" if code == 0 else "FAIL", "pyyaml and pydantic 2 are importable",
-                    "" if code == 0 else f"{usable} -m pip install \"pyyaml>=6.0\" \"pydantic>=2.0.0\"  (the first JINX run "
-                                         "tries this itself; where Python is externally managed, use a virtual environment)"))
+        out.append(("ok", _doctor("python.available", python=usable, major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]), ""))
+        probe = (
+            "from importlib.metadata import version; import re; "
+            "v=lambda name: tuple(int(n) for n in re.findall(r'\\d+', version(name))[:3]); "
+            "assert v('pyyaml') >= (6, 0, 4) and v('pydantic') >= (2, 14, 4) and v('filelock') >= (4, 3, 3)"
+        )
+        code, why = _run([usable, "-c", probe], root, 60)
+        out.append(("ok" if code == 0 else "FAIL", _doctor("dependencies.label"),
+                    "" if code == 0 else _doctor("dependencies.repair", python=usable)))
         if runtime and code == 0:
             code, why = _run([usable, "-c", "import sys; sys.path.insert(0, '.agent/src'); "
                                             "import jinx.cli, jinx.runner, jinx.sessions"], root, 60)
-            out.append(("ok" if code == 0 else "FAIL", "the runtime loads",
-                        "" if code == 0 else (why.splitlines() or ["see the error above"])[-1][:200]))
-            # The call the /jinx skill of Claude Code makes (its words are --peek: it looks at the sessions and changes nothing).
-            # Made through --via it ends with 0 even when it failed (the code is printed as `[JINX_EXIT] <code>`): look for that too.
+            out.append(("ok" if code == 0 else "FAIL", _doctor("runtime.loads"),
+                        "" if code == 0 else (why.splitlines() or [_doctor("runtime.no_output")])[-1][:200]))
             code, stdout, stderr = _run_full([usable, f"{AGENT_DIR}/jinx.py", "--via", "/jinx", "--args", "--peek"], root, 60)
             reached = code == 0 and not re.search(r"^\[JINX_EXIT\]", stdout, re.M)
             said = [line for line in (stderr or stdout).splitlines() if line.strip()]
-            out.append(("ok" if reached else "FAIL", "/jinx reaches the runtime",
-                        "" if reached else (said or ["it printed nothing"])[-1][:200]))
+            out.append(("ok" if reached else "FAIL", _doctor("runtime.reaches"),
+                        "" if reached else (said or [_doctor("runtime.no_output")])[-1][:200]))
     code, top = _run(["git", "rev-parse", "--show-toplevel"], root, 30)
     if code != 0:
-        out.append(("warn", "git repository", "not one (or no git): JINX works, but writes no round files (.mbox/.yaml) "
-                                              "and has nothing to export"))
+        out.append(("warn", _doctor("git.label"), _doctor("git.unavailable")))
     elif Path(top).resolve() != root.resolve():
-        out.append(("warn", "git repository", f"this folder is inside the repository at {top}: round files need the top of "
-                                              "the repository as the project root"))
+        out.append(("warn", _doctor("git.label"), _doctor("git.nested", top=top)))
     else:
-        out.append(("ok", "git repository", ""))
+        out.append(("ok", _doctor("git.label"), ""))
     editors = [e for e in _EDITORS if shutil.which(e)]
-    out.append(("ok" if editors else "warn", "an editor is on PATH",
-                ", ".join(editors) if editors else "JINX needs an editor to drive it: Claude Code (`claude`), Codex CLI "
-                                                   "(`codex`), OpenCode (`opencode`), Gemini CLI (`gemini`), Grok Build "
-                                                   "(`grok`) or Kimi Code CLI (`kimi`)"))
+    out.append(("ok" if editors else "warn", _doctor("editor.label"),
+                ", ".join(editors) if editors else _doctor("editor.required")))
     return out
 
 
 def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> List[Check]:
-    """Per editor: its instruction file has to hold the JINX rules, and the skill that is `/jinx` has to be there, or the
-    editor does not use JINX (rules without the skill are worse than neither: the editor is sent to a command that is not there)."""
-    current: Optional[str] = None
-    if kit:
-        try:
-            current = _block(kit.rules, _RULES, "rules")
-        except InstallError:
-            pass
+    """Check editor instruction blocks and the matching /jinx skill."""
+    current: Optional[str] = prompts.project_instruction_block() if kit else None
     states = [(name, editor, _rules_state(root / name)) for name, editor in INSTRUCTION_FILES]
-    told = any(state != "none" for _name, _editor, state in states)      # at least one editor is told to use JINX
+    told = any(state != "none" for _name, _editor, state in states)
     out: List[Check] = []
     for name, editor, state in states:
         target, note = _write_target(root, name)
-        shared = target is None                     # a link out of the project: `jinx install` does not write there
+        shared = target is None
         if state == "ok":
             block = _RULES.search((root / name).read_text(encoding="utf-8").replace("\r\n", "\n"))
             if current is not None and block is not None and block.group(0) != current:
-                fix = (f"{name} is {note}, which `jinx install` leaves alone: copy this release's block from "
-                       f"{AGENT_DIR}/{_new_name(name)} into that file" if shared else
-                       f"`jinx install` updates them (a block that was changed by hand is kept, and this release's is "
-                       f"written to {AGENT_DIR}/{_new_name(name)})")
-                out.append(("warn", f"{name} has JINX rules that are not this release's", f"{editor}: {fix}"))
+                path = f"{AGENT_DIR}/{_new_name(name)}"
+                fix = (_doctor("rules.outdated.shared", name=name, note=note, path=path) if shared
+                       else _doctor("rules.outdated.local", path=path))
+                out.append(("warn", _doctor("rules.outdated.label", name=name), f"{editor}: {fix}"))
             else:
-                out.append(("ok", f"{name} has the JINX rules", editor))
+                out.append(("ok", _doctor("rules.current", name=name), editor))
         elif state == "legacy":
-            out.append(("warn", f"{name} has the JINX rules, without the markers",
-                        "they work, but `jinx install` cannot keep them up to date: replace them with the block in "
-                        f"{AGENT_DIR}/{_new_name(name)} (written by `jinx install`)"))
+            out.append(("warn", _doctor("rules.legacy.label", name=name),
+                        _doctor("rules.legacy.hint", path=f"{AGENT_DIR}/{_new_name(name)}")))
         else:
-            fix = (f"{name} is {note}, which `jinx install` leaves alone: put the JINX rules into that file by hand "
-                   f"(`jinx install` leaves them in {AGENT_DIR}/{_new_name(name)}), or replace the link by a file" if shared else
-                   "`jinx install` adds them")
-            out.append(("warn" if told else "FAIL", f"{name} has the JINX rules",
-                        f"without them tasks are not routed through JINX in {editor}: {fix}"))
+            path = f"{AGENT_DIR}/{_new_name(name)}"
+            fix = (_doctor("rules.missing.shared", name=name, note=note, path=path) if shared
+                   else _doctor("rules.missing.local"))
+            out.append(("warn" if told else "FAIL", _doctor("rules.missing.label", name=name),
+                        _doctor("rules.missing.hint", editor=editor, fix=fix)))
     wants_claude = states[0][2] != "none"
     wants_agents = any(state != "none" for _name, _editor, state in states[1:])
     for name, editors in SKILLS:
@@ -799,53 +923,80 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
             text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
         except (OSError, UnicodeDecodeError):
             target, note = _write_target(root, name)
-            fix = (f"{name} is {note}, which `jinx install` leaves alone" if target is None else "`jinx install` writes it")
-            out.append(("FAIL" if needed else "warn", f"/jinx is in {name}",
-                        f"{editors} have no such command without it, and their rules send them to it: {fix}"
-                        if needed else f"{editors} have no /jinx without it: {fix}"))
+            fix = (_doctor("skill.missing.shared", name=name, note=note) if target is None
+                   else _doctor("skill.missing.local"))
+            hint_key = "skill.missing.needed" if needed else "skill.missing.optional"
+            out.append(("FAIL" if needed else "warn", _doctor("skill.missing.label", name=name),
+                        _doctor(hint_key, editors=editors, fix=fix)))
             continue
         python = _skill_python(text)
         shell = _skill_shell(text)
+        release_path = f"{AGENT_DIR}/{_new_name(name)}"
         if python is None:
-            out.append(("warn", f"/jinx in {name} runs no JINX command",
-                        f"it was changed by hand: `jinx install` keeps it, and writes this release's to {AGENT_DIR}/{_new_name(name)}"))
+            out.append(("warn", _doctor("skill.no_command.label", name=name),
+                        _doctor("skill.no_command.hint", path=release_path)))
         elif text != skill_text(name, python, shell):
-            out.append(("warn", f"/jinx in {name} is not this release's",
-                        f"{editors}: `jinx install` updates it (a file that was changed by hand is kept, and this release's is "
-                        f"written to {AGENT_DIR}/{_new_name(name)})"))
+            out.append(("warn", _doctor("skill.outdated.label", name=name),
+                        _doctor("skill.outdated.hint", editors=editors, path=release_path)))
         elif shutil.which(python) is None:
-            out.append(("FAIL", f"/jinx in {name} runs `{python}`, which this machine does not have",
-                        f"`jinx install` writes the command that works here ({usable or 'no Python 3.10+ found'})"))
+            out.append(("FAIL", _doctor("skill.python_missing.label", name=name, python=python),
+                        _doctor("skill.python_missing.hint", usable=usable or "no Python 3.11+ found")))
         else:
-            out.append(("ok", f"/jinx is in {name}", editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell"
-                                                                 else "")))
+            label = _doctor("skill.ready.label", name=name)
+            out.append(("ok", label, editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell" else "")))
     return out
 
 
 def _check_skills(root: Path, kit: Optional[Kit]) -> List[Check]:
-    """The skills of the release other than /jinx, in the folder of each editor group."""
-    names = {path.name for folder in (kit.skill_folders if kit else ()) if folder.is_dir()
-             for path in folder.iterdir() if path.is_dir() and path.name != "jinx"}
+    """Check bundled skill snapshots against their canonical release text.
+
+    Presence alone is not enough: a stale copy would keep feeding an old prompt to
+    the editor even after prompts.yaml changed. Built-in prompt skills are compared
+    byte-for-byte after newline normalization. Locally edited copies are reported
+    but never overwritten by doctor; install writes the new release beside them.
+    """
+    names = set(prompts.BUILTIN_SKILLS)
+    names.update(path.name for folder in (kit.skill_folders if kit else ()) if folder.is_dir()
+                 for path in folder.iterdir() if path.is_dir() and path.name not in ("jinx", *prompts.BUILTIN_SKILLS))
     if not names:
         return []
     out: List[Check] = []
     for folder in SKILL_FOLDERS:
-        missing = [name for name in sorted(names) if not (root / folder / name / "SKILL.md").is_file()]
-        out.append(("ok" if not missing else "warn", f"skills in {folder}",
-                    "" if not missing else "missing " + ", ".join(missing) + ": `jinx install` adds them"))
+        for name in sorted(names):
+            target = root / folder / name / "SKILL.md"
+            if not target.is_file():
+                out.append(("warn", _doctor("support_skills.missing.label", folder=folder, name=name),
+                            _doctor("support_skills.missing", names=name)))
+                continue
+            canonical = prompts.BUILTIN_SKILLS.get(name)
+            if canonical is not None:
+                try:
+                    actual = target.read_bytes()
+                except OSError as e:
+                    out.append(("warn", _doctor("support_skills.unreadable.label", folder=folder, name=name),
+                                _doctor("support_skills.unreadable", error=e)))
+                    continue
+                if digest(actual) != digest(canonical.encode("utf-8")):
+                    rel = f"{folder}/{name}/SKILL.md"
+                    release_copy = f"{AGENT_DIR}/{_new_name(rel)}"
+                    out.append(("warn", _doctor("support_skills.outdated.label", folder=folder, name=name),
+                                _doctor("support_skills.outdated", path=release_copy)))
+                    continue
+            ready_key = "support_skills.ready" if canonical is not None else "support_skills.present"
+            out.append(("ok", _doctor(ready_key, folder=folder, name=name), ""))
     return out
 
 
 def report(checks: Sequence[Check], out=print) -> bool:
     """Prints the checks, then one line for the person. True when nothing failed."""
     for level, what, hint in checks:
-        out(f"  {level:<5} {what}" + (f": {hint}" if hint else ""))
+        out(prompts.INSTALL_TEXT["doctor_line"].format(
+            level=level, what=what, hint=f": {hint}" if hint else ""))
     failed = [c for c in checks if c[0] == "FAIL"]
     if failed:
-        out(f"{len(failed)} problem(s) above. Fix them and run `jinx doctor` again.")
+        out(prompts.ERROR_MESSAGES["install.problems"].format(count=len(failed)))
         return False
-    out("JINX is ready. Open this folder in your editor (Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code "
-        "CLI) and give it a task: every message goes through JINX.")
+    out(prompts.DOCTOR_TEXT["report.ready"])
     return True
 
 
@@ -861,33 +1012,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args_in and args_in[0].lower() in ("install", "init", "doctor"):       # `jinx Install` is `jinx install`; `init` is its old name
         args_in[0] = {"init": "install"}.get(args_in[0].lower(), args_in[0].lower())
     kit_version = read_version(PKG / "__init__.py") or "unknown"
-    ap = argparse.ArgumentParser(
-        prog="jinx", description="Install JINX into a project, and check that it can run there.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="two commands install it:\n"
-               "  pip install git+https://github.com/machinegpt/agent\n"
-               "  jinx install                 (in the project folder)")
-    ap.add_argument("--version", action="version", version=f"jinx {kit_version}")
-    sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("install", help="put JINX into a project (the current folder unless DIR is given); run it again to update")
-    p.add_argument("dir", nargs="?", default=".")
-    p.add_argument("--force", action="store_true", help="replace runtime files even where they changed since the install")
-    p.add_argument("--claude-shell", choices=("bash", "powershell"), default=None,
-                   help="the shell Claude Code runs /jinx in (default: the one the project's skill is written for, else "
-                        "powershell on Windows and bash elsewhere)")
-    p = sub.add_parser("doctor", help="check that a project can run JINX")
-    p.add_argument("dir", nargs="?", default=".")
-    args = ap.parse_args(args_in)
+    from .cli import parse_install_args
+    args = parse_install_args(args_in, kit_version)
+    if args is None:
+        return 2
     if args.cmd == "install":
-        return install(Path(args.dir), force=args.force, shell=args.claude_shell)
+        return install(Path(args.dir), force=args.force, shell=args.claude_shell, agents_shell=args.agents_shell)
     if args.cmd == "doctor":
         root = Path(args.dir).resolve()
         try:
             kit: Optional[Kit] = find_kit()
         except InstallError:
             kit = None
-        return 0 if report(check(root, kit)) else 1
-    ap.print_help()
+        if not root.is_dir():
+            return 0 if report(check(root, kit)) else 1
+
+        agent = root / AGENT_DIR
+        if not agent.exists():
+            # Keep doctor read-only for a project that has never been installed.
+            # If an installer creates .agent while this snapshot is checked,
+            # repeat under the same lock used by install().
+            initial = check(root, kit)
+            if not agent.exists():
+                return 0 if report(initial) else 1
+
+        lock_path = agent / ".install.lock"
+        with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
+            if not acquired:
+                print(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+                return 1
+            return 0 if report(check(root, kit)) else 1
     return 2
 
 

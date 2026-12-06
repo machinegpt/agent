@@ -43,7 +43,7 @@ This module computes all eleven from the state the model itself wrote and render
 them as a bounded block for the round prompt. It adds no state, decides nothing,
 and imports nothing from the rest of the package: ``runner`` imports the prompt
 module, so importing the runner from here would be circular.
-``check_exit`` and ``check_deadlock`` remain the only things that end a run.
+``check_exit`` validates readiness; ``runner._round_verdict`` owns the final exit/deadlock decision.
 
 The note renderers are pure functions over score dictionaries, in the same spirit
 as ``evidence.py``, with two exceptions, both of them deliberate and both bounded.
@@ -59,6 +59,7 @@ written so that any failure means no note rather than no notes.
 
 from __future__ import annotations
 
+import copy
 import difflib
 import re
 import tempfile
@@ -68,14 +69,28 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .yamlutil import load_yaml_document
+from .config import (
+    RUN_LADDER_CAP as DEFAULT_LADDER_CAP,
+    REASONING_LADDER_CLIMBED_SHOWN as LADDER_CLIMBED_SHOWN,
+    REASONING_LADDER_NAME_CHARS as LADDER_NAME_CHARS,
+    REASONING_FACTS_BUDGET_ITEMS as FACTS_BUDGET_ITEMS,
+    REASONING_FACTS_BUDGET_CHARS as FACTS_BUDGET_CHARS,
+    REASONING_COMPACT_KEEP_SCORES as COMPACT_KEEP_SCORES,
+    REASONING_DEADLOCK_ABORT_CLUSTERS as DEADLOCK_ABORT_CLUSTERS,
+    APPROACH_GRAPH_SIMILARITY_THRESHOLD as SIMILARITY_THRESHOLD,
+    APPROACH_TEXT_SIMILARITY_THRESHOLD as TEXT_SIMILARITY_THRESHOLD,
+    REASONING_MIN_CHECKS_FOR_RECORD as MIN_CHECKS_FOR_RECORD,
+    REASONING_MAX_NAMES_IN_NOTE as MAX_NAMES_IN_NOTE,
+    REASONING_HISTORY_REQUIREMENTS as HISTORY_REQUIREMENTS,
+    REASONING_HISTORY_ENTRIES_PER_REQUIREMENT as HISTORY_ENTRIES_PER_REQUIREMENT,
+    REASONING_PLAN_MAX_PATHS as PLAN_MAX_PATHS,
+    REASONING_CITATION_MAX_FILES as CITATION_MAX_FILES,
+    REASONING_CITATION_MAX_CITATIONS as CITATION_MAX_CITATIONS,
+    REASONING_MAX_NOTE_CHARS as MAX_NOTE_CHARS,
+    REASONING_SCORE_CONTRADICTION_WINDOW as SCORE_CONTRADICTION_WINDOW,
+)
 
 SCHEMA: str = "jinx.reasoning/1"
-DEFAULT_LADDER_CAP = 12
-LADDER_CLIMBED_SHOWN = 6
-LADDER_NAME_CHARS = 40
-FACTS_BUDGET_ITEMS = 24
-FACTS_BUDGET_CHARS = 2400
-COMPACT_KEEP_SCORES = 1
 _CLOSING_RUNG = re.compile(r"none(?=$|[\s:;,.])", re.IGNORECASE)
 _RUNG_NAME_END = re.compile(r"\s+[-–—]\s+|:\s|;")
 
@@ -106,41 +121,14 @@ CAUSE_LABELS: Tuple[str, ...] = (
     "unknown",
 )
 
-# check_deadlock aborts a run on the third structurally distinct failing cluster
-# for a requirement. The cluster just below that is the last point at which
-# changing course is still free, which is where the warning belongs.
-DEADLOCK_ABORT_CLUSTERS = 3
-
-# Same threshold and same weighting as runner._are_approaches_similar, kept in
-# step deliberately: a cluster counted here has to be the cluster the abort check
-# will count, or the warning fires one round away from the real thing.
-SIMILARITY_THRESHOLD = 0.7
-TEXT_SIMILARITY_THRESHOLD = 0.88
+# Deadlock and similarity thresholds are shared with runner.py and live in
+# config.yaml so both implementations always use the same values.
 _APPROACH_RESULT_NOISE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b|0x[0-9a-fA-F]+"
     r"|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?"
 )
 
-# One checked prediction says nothing about calibration; two can still be a
-# coincidence, so a record is only worth the tokens once two exist.
-MIN_CHECKS_FOR_RECORD = 2
-
-# Requirement names quoted in one note, so a round that renamed ten of them does
-# not crowd out the other notes.
-MAX_NAMES_IN_NOTE = 4
-
-# How much of the live score history the mirror probe compares: the widest few
-# requirements, and only the most recent entries of each, because that is the
-# region the deadlock check is counting clusters in. Both bounds exist so the
-# probe cannot grow with the length of a run.
-HISTORY_REQUIREMENTS = 4
-HISTORY_ENTRIES_PER_REQUIREMENT = 6
-
-# The plan probe is the only part of this module that touches the filesystem, so
-# it is the part with the hardest bounds: how many paths one plan may contribute,
-# what counts as a path, and which plans are excused because a missing file is
-# exactly what they said they were going to produce.
-PLAN_MAX_PATHS = 3
+# Bounded diagnostic and history budgets are loaded from config.yaml via config.py.
 PLAN_PATH_SUFFIXES = (
     ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
     ".txt", ".sh", ".cmd", ".ps1", ".json",
@@ -160,20 +148,8 @@ PLAN_NEW_FILE_PHRASES = (
 
 CITATION_PATTERN = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+)")
 
-# The facts are read in every round and are written from memory, so a citation is
-# the only falsifiable claim the state makes about the code. Both sides of the
-# walk are bounded: how many files may be opened, and how many problems one round
-# is told about.
-CITATION_MAX_FILES = 3
-CITATION_MAX_CITATIONS = 3
-
-# How many recent entries the self-contradiction check reads. Three, because that
-# is the window check_exit takes its plateau rule from, so a contradiction outside
-# it changes no brake decision. The comment is not evidence: the cases below are
-# run against the protected check_exit every round and _observed_plateau_window
-# derives the window it actually uses, so a change there is drift rather than a
-# stale constant nobody notices.
-SCORE_CONTRADICTION_WINDOW = 3
+# The fallback window is centrally configured; the runtime probe derives the
+# active plateau window from protected check_exit logic whenever possible.
 
 # Score histories whose verdict depends on the plateau window, used to derive that
 # window from the protected code. Each row is (pass counts, round numbers, min
@@ -187,11 +163,6 @@ PLATEAU_WINDOW_CASES: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], int], ...] =
     ((0, 0, 1, 0, 0), (1, 2, 3, 4, 5), 0),
     ((0, 0, 0, 1, 0, 0), (1, 2, 3, 4, 5, 6), 0),
 )
-
-# Character budget for the whole note block. Counted rather than sliced, so a
-# note is never handed over cut off mid-sentence, and spent in priority order:
-# what stops the run, then what was lost, then this round's advice, then the rest.
-MAX_NOTE_CHARS = 1800
 
 
 def _val(entry: Any, key: str, default: Any = None) -> Any:
@@ -373,10 +344,6 @@ def _requirement_history(scores: List[Any]) -> Dict[str, List[Tuple[Any, bool]]]
     return hist
 
 
-def failing_entries(scores: List[Any], req: str) -> List[Any]:
-    """Every entry in which ``req`` was recorded as failing."""
-    return [entry for entry in scores or [] if _requirements(entry).get(req) is False]
-
 
 def render_calibration_note(scores: List[Any]) -> str:
     """Tells the model how well its own predictions about this code have held.
@@ -399,7 +366,7 @@ def render_calibration_note(scores: List[Any]) -> str:
 
 
 def render_deadlock_risk_note(scores: List[Any]) -> str:
-    """Warns one cluster before check_deadlock aborts the run.
+    """Warns one cluster before _round_verdict aborts the run.
 
     The abort needs three structurally distinct approaches to have failed on the
     same requirement, and says nothing at two. This is the warning for the round
@@ -467,7 +434,7 @@ def render_regression_note(scores: List[Any]) -> str:
     """Names work that an earlier round had already achieved and this one lost.
 
     Two signals, because the loop checks neither. ``check_exit`` reads
-    ``all_pass`` of the latest entry and ``check_deadlock`` counts failing
+    ``all_pass`` of the latest entry and ``_round_verdict`` counts failing
     clusters, so a requirement that went from true to false moves no number the
     model can see; and a lower ``pass_count`` is only a regression when the round
     measured the same requirement set as the round it is being compared against.
@@ -531,7 +498,7 @@ def render_attribution_note(scores: List[Any]) -> str:
     """Catches the model's two descriptions of its own approach disagreeing.
 
     The approach graph and the approach sentence are written in the same response
-    and are meant to describe the same attempt. ``check_deadlock`` clusters on the
+    and are meant to describe the same attempt. ``_round_verdict`` clusters on the
     graph alone, so when the graph claims more variety than the sentences do, the
     abort is counting attempts the model itself cannot tell apart, and three
     rewrites of one idea will abort the run as a deadlock; when the graph claims
@@ -571,7 +538,7 @@ def _approach_text(entry: Any) -> str:
 def _same_attempt(one: Any, other: Any) -> bool:
     """Whether two entries describe the same attempt, for repetition purposes.
 
-    Wider than the deadlock check's notion in one deliberate way. ``check_deadlock``
+    Wider than the deadlock check's notion in one deliberate way. ``_round_verdict``
     counts *structurally different* approaches, so a model that retries one idea
     forever is a single cluster and never trips it; this is the question that does
     catch it. Two graphs are compared by the shared similarity rule; without graphs
@@ -618,7 +585,7 @@ def repeat_streak(scores: List[Any]) -> List[Any]:
 def render_repeat_note(scores: List[Any]) -> str:
     """Tells the model it is retrying the same attempt, and that this cannot work.
 
-    Neither brake sees this. ``check_deadlock`` aborts on three structurally
+    Neither brake sees this. ``_round_verdict`` aborts on three structurally
     *different* failed approaches, so one approach repeated for thirty rounds is a
     single cluster and burns the whole round budget without a word being said; the
     repeated-cause note needs the model to have labelled each failure the same way.
@@ -661,7 +628,7 @@ def render_confirm_note(scores: List[Any]) -> str:
 def render_requirement_note(scores: List[Any]) -> str:
     """Reports requirement keys that were being measured and then were not.
 
-    Scoring compares literal keys and check_deadlock clusters failures by literal
+    Scoring compares literal keys and _round_verdict clusters failures by literal
     key, so a key that disappears silently leaves both: its earlier passes stop
     counting toward exit and its earlier failures stop feeding the abort check.
 
@@ -741,7 +708,9 @@ def open_rung(scores: List[Any]) -> str:
 def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     keep = max(0, keep)
     if isinstance(state_dump, dict):
-        data = state_dump
+        # Never compact the caller's live state in place: the same object may be
+        # used by the exit/ladder probes later in this request.
+        data = copy.deepcopy(state_dump)
     else:
         try:
             data = load_yaml_document(state_dump)
@@ -752,32 +721,70 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     wrapper = isinstance(data.get("state"), dict)
     state = data["state"] if wrapper else data
     scores = state.get("scores")
+    omitted = 0
+    history_note = ""
     if isinstance(scores, list) and len(scores) > keep:
-        abridged = []
-        split_at = len(scores) - keep
-        for index, entry in enumerate(scores[:split_at]):
-            if isinstance(entry, dict):
-                item = {
-                    "round": entry.get("round"),
-                    "approach": str(entry.get("approach", "unspecified"))[:80],
-                    "pass_count": entry.get("pass_count", 0),
-                    "all_pass": entry.get("all_pass", False),
-                    "abridged": True,
-                }
-                # Requirement maps are the repeated payload. Keep recent rung labels
-                # separately so compaction does not erase the ladder's unresolved gap.
-                skill = entry.get("skill")
-                if (split_at - index) <= LADDER_CLIMBED_SHOWN and isinstance(skill, str) and skill.strip():
-                    item["skill"] = skill[:200]
-                abridged.append(item)
-        state["scores"] = abridged + scores[split_at:]
+        omitted = len(scores) - keep
+        # The runner merges score entries by round and preserves omitted rounds.
+        # The protocol asks the model to send only this round's entry, so copying
+        # one abridged dictionary per historical round adds tokens without adding
+        # writable state or useful reasoning (the bounded reasoning notes below
+        # already summarize the full durable score history).
+        # Keep any `abridged: true` marker on a retained row: merge_scores uses
+        # it to prevent a historical summary from being promoted into real state.
+        state["scores"] = copy.deepcopy(scores[-keep:]) if keep else []
+        # Preserve a compact overview of the recent historical attempts as a
+        # YAML comment. Comments are not parsed back into state, so this cannot
+        # overwrite durable score rows when the model echoes the current entry.
+        summary_rows = []
+        for entry in scores[:omitted][-8:]:
+            if not isinstance(entry, dict):
+                continue
+            number = entry.get("round")
+            approach = " ".join(str(entry.get("approach") or "unspecified").split())[:36]
+            passed = entry.get("pass_count", 0)
+            requirements = entry.get("requirements")
+            total = len(requirements) if isinstance(requirements, dict) else None
+            score = "%s/%s" % (passed, total) if total is not None else "%sp" % passed
+            verdict = (
+                "+" if entry.get("all_pass") is True
+                else "!" if entry.get("all_pass") is False else "?"
+            )
+            summary_rows.append((number, approach, score, verdict))
+
+        # Consecutive rounds that repeat the same approach and score can share a
+        # single range label (e.g. r6-7 stable-no-edit 5/5+).
+        grouped = []
+        for number, approach, score, verdict in summary_rows:
+            signature = (approach, score, verdict)
+            if (
+                grouped and isinstance(number, int) and not isinstance(number, bool)
+                and isinstance(grouped[-1]["end"], int)
+                and number == grouped[-1]["end"] + 1
+                and grouped[-1]["signature"] == signature
+            ):
+                grouped[-1]["end"] = number
+            else:
+                grouped.append({
+                    "start": number, "end": number, "signature": signature,
+                })
+        summaries = []
+        for item in grouped:
+            start, end = item["start"], item["end"]
+            round_label = "r%s" % start if start == end else "r%s-%s" % (start, end)
+            approach, score, verdict = item["signature"]
+            summaries.append("%s %s %s%s" % (round_label, approach, score, verdict))
+        older_hidden = max(0, omitted - min(8, omitted))
+        prefix = ("%d earlier round(s) hidden; " % older_hidden) if older_hidden else ""
+        history_note = prefix + "; ".join(summaries)
     compact = yaml.dump(
         data, allow_unicode=True, sort_keys=False, width=1000, default_flow_style=False
     ).strip()
-    if isinstance(scores, list) and len(scores) > keep:
+    if omitted:
         text = _prompts()
         if text is not None:
-            compact = "# " + (text.SCORES_ABRIDGED_MARK % keep) + "\n" + compact
+            detail = history_note or ("%d earlier entries retained" % omitted)
+            compact = text.SCORES_HISTORY_MARK % detail + "\n" + compact
     return compact
 
 
@@ -1182,7 +1189,7 @@ def _contradictions(entry: Any) -> List[str]:
     ``all_pass`` - and the two protected brakes read them separately:
     ``check_exit`` takes ``all_pass`` on its own to decide whether the run looks
     finished and ``pass_count`` on its own to compute its plateau rule, while
-    ``check_deadlock`` reads the map. Nothing in the package cross-checks them,
+    ``_round_verdict`` reads the map. Nothing in the package cross-checks them,
     and no validator can: each field is individually well typed, so a pydantic
     model accepts an entry whose three claims cannot all be true.
 

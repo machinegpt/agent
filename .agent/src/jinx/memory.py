@@ -15,29 +15,24 @@ Injected text omits timestamps/metadata; only actionable rule/skill/antipattern 
 import copy
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import learning
+from . import learning, prompts
+from .timeutil import utc_timestamp_iso
+
+from .config import (
+    SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
+    CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,
+    LESSONS_REBUILD_INTERVAL_S,
+)
 try:
     from . import scoped_learning as _scoped
 except Exception:
     _scoped = None
-
-SCOPED_ENABLED = os.environ.get("JINX_SCOPED_LESSONS", "1").strip().lower() not in ("0", "false", "no", "off")
 
 VALID_STATES = ("core", "signal", "candidate", "archived")
-SIGNAL_TTL_S = int(os.environ.get("JINX_SIGNAL_TTL_S", str(7 * 24 * 3600)))
-PROMOTION_SOURCES = int(os.environ.get("JINX_CORE_PROMOTION_SOURCES", "2"))
-ARCHIVE_AFTER_S = int(os.environ.get("JINX_LESSON_ARCHIVE_S", str(30 * 24 * 3600)))
-
-
-def _normalize(text: Any) -> str:
-    lowered = str(text).lower()
-    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
-    return " ".join(stripped.split())
-
-
+
 def _timestamp(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -52,7 +47,7 @@ def _timestamp(value: Any) -> Optional[float]:
 def _iso(ts: Optional[float]) -> Optional[str]:
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+    return utc_timestamp_iso(ts)
 
 
 def _as_list(value: Any) -> List[str]:
@@ -66,16 +61,6 @@ def _as_list(value: Any) -> List[str]:
 def _state(value: Any) -> str:
     name = str(value or "candidate").strip().lower()
     return name if name in VALID_STATES else "candidate"
-
-
-def _score(entry: Dict[str, Any]) -> float:
-    try:
-        confirmed = int(entry.get("confirmed", 0) or 0)
-        failed = int(entry.get("failed", 0) or 0)
-        uses = int(entry.get("uses", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    return confirmed - failed + min(uses, 3) * 0.25
 
 
 def _with_lifecycle(raw: Dict[str, Any], now: float) -> Dict[str, Any]:
@@ -120,7 +105,7 @@ def _compact_full(
     index: Dict[str, Dict[str, Any]] = {}
     unique: List[Dict[str, Any]] = []
     for entry in entries:
-        key = _normalize(entry["text"])
+        key = learning.lesson_key(entry["text"])
         if key in index:
             _merge(index[key], entry)
             continue
@@ -133,46 +118,46 @@ def _compact_full(
         label = str(entry.get("topic") or entry["text"])[:48]
         if state == "signal" and (_timestamp(entry.get("expires_at")) or 0) <= stamp:
             entry["state"] = "archived"
-            delta.append("expired %s" % label)
+            delta.append(prompts.RUNTIME_NOTICES["memory.expired"].format(label=label))
             continue
         if state == "candidate" and (
             len(set(_as_list(entry.get("sources")))) >= PROMOTION_SOURCES
             or len(set(_as_list(entry.get("confirmed_by")))) >= PROMOTION_SOURCES
         ):
             entry["state"] = "core"
-            delta.append("promoted %s" % label)
+            delta.append(prompts.RUNTIME_NOTICES["memory.promoted"].format(label=label))
             continue
         if state == "candidate" and not _as_list(entry.get("sources")) and not _as_list(entry.get("confirmed_by")):
             try:
                 uses = int(entry.get("uses", 0) or 0)
             except (TypeError, ValueError):
                 uses = 0
-            if uses >= 5 and _score(entry) >= 3:
+            if uses >= 5 and learning.lesson_score(entry) >= 3:
                 entry["state"] = "core"
-                delta.append("seeded %s" % label)
+                delta.append(prompts.RUNTIME_NOTICES["memory.seeded"].format(label=label))
                 continue
         if state in ("core", "candidate") and int(entry.get("failed", 0) or 0) > int(entry.get("confirmed", 0) or 0):
             last = _timestamp(entry.get("last_seen")) or stamp
             if stamp - last >= ARCHIVE_AFTER_S:
                 entry["state"] = "archived"
-                delta.append("demoted %s" % label)
+                delta.append(prompts.RUNTIME_NOTICES["memory.demoted"].format(label=label))
         if state != "archived" and entry.get("supersedes"):
             for old in _as_list(entry.get("supersedes")):
-                target = index.get(_normalize(old))
+                target = index.get(learning.lesson_key(old))
                 if target and target is not entry and _state(target.get("state")) != "archived":
                     target["state"] = "archived"
-                    delta.append("superseded %s" % str(old)[:48])
+                    delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
 
     live = [x for x in unique if _state(x.get("state")) != "archived"]
     archived = [x for x in unique if _state(x.get("state")) == "archived"]
-    ranked = sorted(live, key=lambda x: (_state(x.get("state")) == "core", _score(x)), reverse=True)
+    ranked = sorted(live, key=lambda x: (_state(x.get("state")) == "core", learning.lesson_score(x)), reverse=True)
     cap = learning.LESSONS_CAP
     if cap and len(ranked) > cap:
         dropped = ranked[cap:]
         for entry in dropped:
             entry["state"] = "archived"
         ranked = ranked[:cap]
-        delta.append("archived %d low-ranked" % len(dropped))
+        delta.append(prompts.RUNTIME_NOTICES["memory.archived"].format(count=len(dropped)))
     full = ranked + archived
     for entry in full:
         text = learning.normalize_lesson_text(entry.get("evidence"))
@@ -216,7 +201,7 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
     """Rebuild/compact ledger, but skip heavy work when unchanged and within interval."""
     stamp = time.time() if now is None else now
     mtime, amtime = _ledger_mtimes()
-    interval = max(0, int(getattr(learning, 'LESSONS_REBUILD_INTERVAL_S', 30)))
+    interval = LESSONS_REBUILD_INTERVAL_S
     cache = _REBUILD_CACHE
     if not force and cache.get("mtime") == mtime and cache.get("archive_mtime") == amtime and (stamp - float(cache.get("ts") or 0)) < interval:
         return list(cache.get("active") or []), list(cache.get("delta") or [])

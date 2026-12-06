@@ -17,9 +17,10 @@ wipe each other's work. Here each session gets a directory of its own,
 and the sessions talk to each other through ``mail.py``: they see who else is running, take
 exclusive write leases on files, and exchange short YAML messages.
 
-The runner is the only caller. Every function here either returns text for the model or does
-bookkeeping; none of them raises for an I/O problem, because coordination must never be what
-stops a run that would otherwise succeed (a failure is logged and the work goes on, unprotected).
+The runner is the only caller. Most functions return model-facing diagnostics or do bookkeeping.
+Critical file and session transitions fail closed: if the runtime cannot verify a path lease or
+session lock, the operation is refused instead of being dispatched without coordination. Non-critical
+observability failures are logged and may omit a digest or diagnostic, but never grant write access.
 """
 
 import contextlib
@@ -36,7 +37,13 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import export, identity, mail, prompts, scope, selfpatch, split, team
+from .pathutil import relative_posix
 from .state import AGENT_DIR
+from .config import (
+    LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
+    SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP, SHELL_APPEND_CAP,
+    SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
+)
 
 logger = logging.getLogger("jinx.sessions")
 
@@ -54,14 +61,7 @@ FRAMEWORK_CLAIM = ".agent/src/jinx"
 # compared before and after (git status), and what changed is attributed to the round. The other sessions
 # learn from the card whether such a batch is out (``shell``: when it began) and when the last one ended
 # (``shell_ended``), which is how they tell whether they overlapped it.
-SHELL_STALE_S = 3600                   # a batch that has been "out" this long is not running: its session lost its record
-SHELL_UNATTRIBUTED_CAP = 20            # paths named in a round's record as "changed, but not attributable"
-SHELL_ADOPT_CAP = 100              # a command that changes more files than this is not an edit (npm install...)
-SHELL_APPEND_CAP = 1_000_000       # bytes: larger files are not compared to see whether a change only appended
-SHELL_WATCH_BUDGET_S = 2.5         # a tree that takes longer than this to inspect is left alone from then on
-SHELL_SCRIPT_KEEP = 8000           # characters of the script kept to see which files it names
 
-MAIL_EXIT_HOLDS = 2  # kept for compatibility; peer mail no longer releases swarm exit after N rounds
 
 # What `git` commands throw away other sessions' uncommitted work. Best effort: it is a pattern, not a sandbox.
 _DESTRUCTIVE_GIT = re.compile(
@@ -84,7 +84,7 @@ class SessionError(Exception):
 
 def enabled() -> bool:
     """Multi-session mode is the default; JINX_SESSIONS=0 restores the single shared set of files."""
-    return os.environ.get("JINX_SESSIONS", "1").strip().lower() not in ("0", "false", "no", "off")
+    return SESSIONS_ENABLED
 
 
 def ipc_dir() -> Path:
@@ -141,10 +141,7 @@ class Context:
 
     def rel(self, path: Path) -> str:
         """``path`` as the editor should write it: relative to the project when it lies inside it."""
-        try:
-            return Path(os.path.relpath(path, self.root)).as_posix()
-        except ValueError:
-            return str(path)
+        return relative_posix(path, self.root)
 
     @property
     def outbox_rel(self) -> str:
@@ -156,8 +153,8 @@ def _office() -> mail.Office:
     """The post office of this project: its folder, its label for the model, and the command that calls JINX again."""
     root = ipc_dir()
     try:
-        label = Path(os.path.relpath(root, project_root())).as_posix()
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        label = relative_posix(root, project_root())
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         label, agent = str(root), str(AGENT_DIR)
     # `cmd` is how the model is told to call JINX again: `/jinx` when the editor's own command started it (--via), else
@@ -167,10 +164,7 @@ def _office() -> mail.Office:
 
 def _lease() -> int:
     """The seconds a heartbeat of a session holds: ``JINX_LEASE_S`` (at least 30), else the default."""
-    try:
-        return max(30, int(float(os.environ.get("JINX_LEASE_S", mail.DEFAULT_LEASE_S))))
-    except (ValueError, OverflowError):
-        return mail.DEFAULT_LEASE_S
+    return LEASE_S
 
 
 def _active(office: mail.Office) -> List[str]:
@@ -189,12 +183,12 @@ def _seed(ctx: Context, office: mail.Office) -> None:
         try:
             shutil.copyfile(base, ctx.manifest)
         except OSError as e:
-            logger.warning("Could not seed %s from %s: %s", ctx.manifest, base, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_seed_s_s'], ctx.manifest, base, e)
     try:
         for sid in scope.reap(office):             # runs started inside others that nobody drives any more
-            logger.info("Session %s was closed as lost: nobody has driven it for a long time", sid)
+            logger.info(prompts.LOG_MESSAGES['sessions.session_s_closed_as'], sid)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not look for abandoned runs: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_look_abandoned_runs'], e)
     office.sweep()
 
 
@@ -268,7 +262,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
         raise SessionError(prompts.SESSION_JOIN_CLOSED.format(session=host, command=office.cmd))
     if session_id and (office.sessions_dir / session_id).exists():
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
-    text = " ".join((task or "").split()) or f"Help session {host}: {hcard.get('task') or ''}".strip()
+    text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
     with scope.admission(office):
         scope.admit(office, {}, text, None)  # a joined helper has no lineage; session ceilings are disabled
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
@@ -278,12 +272,26 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     try:
         ctx.briefing = team.briefing(office, project_root(), host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not prepare the briefing about %s: %s", host, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
     try:
         sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not tell %s that %s joined: %s", host, sess.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
     return ctx
+
+
+def _lineage_room(office: mail.Office, lineage: Dict[str, Any]) -> Optional[str]:
+    """Return the parent's shared room for a nested run; independent runs keep their own room.
+
+    ``root`` describes ancestry, while ``room`` describes the actual collaboration group. They
+    are not always the same: a helper can join an existing room without becoming its root. The
+    direct parent's room is therefore the source of truth for every nested launch.
+    """
+    parent = str(lineage.get("parent") or "")
+    if not parent:
+        return None
+    card = office.card(parent)
+    return str(card.get("room") or lineage.get("root") or parent)
 
 
 def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str, Any]:
@@ -372,12 +380,15 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
             if session_id and (office.sessions_dir / session_id).exists():
                 if not ambient:
                     raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
-                logger.info("JINX_SESSION=%s names a session that exists; the task starts a new one", session_id)
+                logger.info(prompts.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
                 session_id = None
             with scope.admission(office):        # serialize card publication; admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent)
+                # A child keeps its private session directory but joins the parent's room. This
+                # makes nested workers visible to the same board and reachable via to: room.
+                room = _lineage_room(office, extra)
                 sess = office.new_session(task, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
-                                          lease_s=_lease(), who=who, extra=extra)
+                                          lease_s=_lease(), room=room, who=who, extra=extra)
             ctx = Context(office, sess)
             _hold(ctx, hold)
             _seed(ctx, office)
@@ -476,7 +487,7 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
         ctx.resume_cmd = _resume_command(ctx)
         ctx.others = len(ctx.office.peers(exclude=ctx.sid))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not note which editor session %s belongs to: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_note_which_editor'], ctx.sid, e)
     return ctx
 
 
@@ -518,7 +529,7 @@ def describe_shared() -> str:
     mode from a missing line: a call without the line has failed, and the reason is on stderr.
     """
     try:
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         agent = str(AGENT_DIR)
     return prompts.SESSION_LINE_SHARED.format(
@@ -532,7 +543,7 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         try:
             ctx.round.set_round(rnd)
         except (AttributeError, TypeError, ValueError):
-            logger.warning("Could not bind the session inspection gate to round %r", rnd)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_bind_session_inspection'], rnd)
     try:
         fields: Dict[str, Any] = {"state": "working"}
         if rnd is not None:
@@ -542,7 +553,7 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         # A malformed or legacy card must not be overwritten by a heartbeat, but
         # it must not crash the active run either. The next coordinator can
         # surface the preserved card as an unreadable peer record.
-        logger.warning("Could not refresh the session heartbeat: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_refresh_session_heartbeat'], e)
 
 
 def mark_waiting(ctx: Context, kind: str) -> None:
@@ -554,14 +565,14 @@ def mark_waiting(ctx: Context, kind: str) -> None:
     try:
         ctx.session.beat(waiting=kind)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not record what session %s waits for: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_what_session'], ctx.sid, e)
 
 
 def declare_scope(ctx: Context, protocol: Any) -> None:
     """Puts what the model asked for in ``protocol.scope`` on the card, where the launches of the runs inside this one read it.
 
-    The model sizes its rounds in its state block, and nobody has to set the room it needs for runs inside it either
-    (``scope.sized``). A run that never asks has no ``scope`` in its manifest and costs nothing here; a failure to write
+    The model sizes its rounds in its state block; legacy numeric scope limits are ignored. A run that never asks has no
+    ``scope`` in its manifest and costs nothing here; a failure to write
     is only logged, and the defaults go on applying.
     """
     try:
@@ -572,7 +583,7 @@ def declare_scope(ctx: Context, protocol: Any) -> None:
         if (ctx.session.card().get("limits") or {}) != {}:
             ctx.session.beat(limits={})
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not record the room session %s asked for: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_room_session'], ctx.sid, e)
 
 
 def _pending_peer_mail(ctx: Context) -> Tuple[List[str], List[str]]:
@@ -637,7 +648,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
     """The note that holds back the end while peer mail, swarm work, or runs it started are open.
 
     Unread mail and unanswered asks are held first; swarm mode does not release peer-mail holds after N rounds.
-    Open child runs are not released after ``scope.EXIT_HOLDS`` while swarm work remains. Counters live on the card.
+    Open child runs are awaited by inspecting their live state; no per-round release counter is used.
     The session's own outbox is flushed first, and answered asks are reconciled, so a model does not need
     to ask the user to relay agent-to-agent mail. Swarm work is checked before any bounded mail release:
     no final message while an active teammate is working or not ready.
@@ -646,7 +657,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
     try:
         ctx.session._reconcile_awaiting()
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not reconcile awaited peer replies for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_reconcile_awaited_peer'], ctx.sid, e)
     try:
         swarm_pending = _swarm_peers_not_ready(ctx)
         if swarm_pending:
@@ -667,25 +678,25 @@ def hold_exit(ctx: Context) -> Optional[str]:
         ctx.session.beat(exit_held=held + 1)
         return scope.hold_note(ctx.office, kids)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not check the exit hold for session %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_check_exit_hold'], ctx.sid, e)
         return None
 
 
 def shared_refusal(run_state: Path, task: str, force: bool) -> Optional[str]:
     """With ``JINX_SESSIONS=0``: why this task must not replace the run in the shared files, or None (scope.py)."""
     try:
-        agent = Path(os.path.relpath(AGENT_DIR, project_root())).as_posix()
+        agent = relative_posix(AGENT_DIR, project_root())
     except ValueError:
         agent = str(AGENT_DIR)
     return scope.shared_refusal(run_state, task, _lease(), force, mail.jinx_command(agent))
 
 
 def alone(ctx: Context) -> bool:
-    """Whether no other session is running (True where that cannot be found out)."""
+    """Whether no other session is running; unknown state is never treated as alone."""
     try:
         return ctx.session.alone()
     except OSError:
-        return True
+        return False
 
 
 def self_patch_allowed(ctx: Context) -> bool:
@@ -693,11 +704,11 @@ def self_patch_allowed(ctx: Context) -> bool:
     try:
         return ctx.session.alone() or ctx.session.holds_claim(FRAMEWORK_CLAIM)
     except OSError:
-        return True
+        return False
 
 
 # ------------------------------------------------------------------------------ mail in the request
-RECENT_READS = 12          # of the files the model has read, this many (the latest) count as the ones it works with
+# RECENT_READS is configured centrally in config.yaml.
 
 
 def working_set(ctx: Context) -> List[str]:
@@ -727,13 +738,21 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
             _note_outbox(ctx, *item)
         d = ctx.session.digest(round_start=round_start, working=lambda: working_set(ctx))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not build the mail digest: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_build_mail_digest'], e)
         d = None
     extra = ctx.pending_notes
-    if d is None and not extra and not ctx.briefing:
+    swarm = None
+    if round_start:
+        try:
+            swarm = team.swarm_context(ctx.office, ctx.sid)
+        except (OSError, ValueError, TypeError, mail.MailError) as e:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_build_shared_swarm'], e)
+    if d is None and not extra and not ctx.briefing and not swarm:
         return None
     ctx.pending_digest = d
     parts: List[str] = []
+    if swarm:
+        parts.append(mail.dump_yaml({"swarm": swarm}))
     if ctx.briefing:
         parts.append(mail.dump_yaml({"join": ctx.briefing}))
         ctx.briefing_pending = True
@@ -756,7 +775,7 @@ def commit_digest(ctx: Context) -> None:
     try:
         ctx.session.commit_digest(d)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not mark the mail as shown: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_mark_mail_as'], e)
     flush_outbox(ctx)
 
 
@@ -774,8 +793,8 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
         if not awaiting:
             return
         now = time.time()
-        ttl = float(os.getenv("JINX_MAIL_NUDGE_TTL_SEC", "300"))
-        max_nudges = int(os.getenv("JINX_MAIL_NUDGE_MAX", "1"))
+        ttl = MAIL_NUDGE_TTL_S
+        max_nudges = MAIL_NUDGE_MAX
         changed = False
         for mid, info in list(awaiting.items()):
             if not isinstance(info, dict):
@@ -800,12 +819,12 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=mid)
             body = {
                 "STATUS": "waiting",
-                "DONE": f"Asked {mid}: {str(info.get('summary',''))[:120]}",
+                "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(info.get("summary", ""))[:120]),
                 "NOW": prompts.MAIL_REMINDER_NOW,
                 "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
                 "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
                 "FILES": "none",
-                "EVIDENCE": f"awaiting since {sent}, reminders={reminders}",
+                "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=sent, reminders=reminders),
             }
             try:
                 receipt = ctx.session.send(live, "tell", summary, body=body, re=mid)
@@ -826,7 +845,7 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
                 st.pop("awaiting", None)
             mail.atomic_write(ctx.session.dir / "mail.yaml", mail.dump_yaml(st))
     except Exception as e:
-        logger.warning("Auto-nudge failed: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
 
 
 def flush_outbox(ctx: Context) -> None:
@@ -836,88 +855,8 @@ def flush_outbox(ctx: Context) -> None:
         for item in ctx.session.flush_outbox():
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not deliver the outbox: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_outbox_s'], e)
     _auto_nudge_awaiting(ctx)
-
-
-def _is_reply_to(env: Any, target: str) -> bool:
-    """A message that answers the ask it names, by the one rule ``--wait`` and the digest also close on."""
-    return bool(target) and str(getattr(env, "re", "") or "") == str(target) and mail.closes_ask(env)
-
-
-def _find_replies(session: mail.Session, target: str) -> List[Tuple[Path, Any]]:
-    """Look in both unread and already-shown mail: a reply may have arrived before the wait began."""
-    found: List[Tuple[Path, Any]] = []
-    for folder in (session.new, session.cur):
-        try:
-            names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-        except OSError:
-            continue
-        for name in names:
-            path = folder / name
-            try:
-                env = mail.parse_envelope(path.read_bytes())
-            except Exception:
-                continue
-            if _is_reply_to(env, target):
-                found.append((path, env))
-    return found
-
-
-def await_reply(ctx: Context, target: Optional[str] = None, timeout: float = 600, poll: float = 1.0) -> int:
-    """Wait for a reply to an ask without writing a waiting script. 0 = reply, 1 = bad input, 2 = timeout.
-
-    The session's outbox is flushed first, so an ask written as a draft is delivered before the wait starts.
-    Mail is not consumed here: the next JINX round must still see the answer.
-    """
-    try:
-        timeout_s = max(0.0, float(timeout))
-        poll_s = min(30.0, max(0.2, float(poll)))
-    except (TypeError, ValueError):
-        print(prompts.WAIT_TIMEOUT_POLL_NUMBERS, flush=True)
-        return 1
-    flush_outbox(ctx)
-    state = ctx.session._mail_state()
-    awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
-    if not target:
-        if not awaiting:
-            print(prompts.WAIT_NO_UNANSWERED_ASK, flush=True)
-            return 1
-        entries = []
-        for mid, info in awaiting.items():
-            if not isinstance(info, dict):
-                continue
-            try:
-                sent = mail.parse_iso(str(info.get("sent") or ""))
-            except Exception:
-                sent = 0.0
-            entries.append((sent, str(mid)))
-        if not entries:
-            print(prompts.WAIT_NO_USABLE_MESSAGE_ID, flush=True)
-            return 1
-        target = sorted(entries)[-1][1]
-    if not isinstance(target, str) or not mail._MSGID_RE.fullmatch(target):
-        print(prompts.WAIT_BAD_MESSAGE_ID.format(message_id=target), flush=True)
-        return 1
-    deadline = time.time() + timeout_s
-    print(prompts.WAIT_START.format(message_id=target, timeout=int(timeout_s)), flush=True)
-    while True:
-        found = _find_replies(ctx.session, target)
-        if found:
-            for _path, env in found:
-                print(prompts.WAIT_REPLY.format(id=env.id, reply_to=env.re, sender=env.frm, kind=env.kind, summary=env.summary), flush=True)
-                if env.body not in (None, "", {}, []):
-                    print(mail.dump_yaml({"body": env.body}).rstrip(), flush=True)
-            return 0
-        now = time.time()
-        if now >= deadline:
-            print(prompts.WAIT_REPLY_TIMEOUT.format(message_id=target, timeout=int(timeout_s)), flush=True)
-            return 2
-        try:
-            ctx.session.beat()
-        except Exception:
-            pass
-        time.sleep(min(poll_s, max(0.0, deadline - now)))
 
 
 # ------------------------------------------------------------------------------ files: claims
@@ -945,7 +884,9 @@ def _in_ipc(ctx: Context, rel: str) -> bool:
         ipc_resolved = ipc_path.resolve()
         return resolved == ipc_resolved or ipc_resolved in resolved.parents
     except (OSError, RuntimeError, ValueError):
-        return False
+        # If a path cannot be resolved, treat it as protected IPC rather than allowing a
+        # write through an unknown alias.
+        return True
 
 
 def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str]:
@@ -995,8 +936,8 @@ def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str
         res = ctx.round.claim_for_write(rel)
         return None if res.ok else _refusal(ctx, res)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Coordination failed for %s %s (continuing unprotected): %s", name, raw, e)
-        return None
+        logger.warning(prompts.LOG_MESSAGES['sessions.coordination_s_s_refusing'], name, raw, e)
+        return prompts.SESSION_COORDINATION_REFUSED.format(path=raw, error=e)
 
 
 def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
@@ -1008,49 +949,64 @@ def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
 
 
 def _framework_refusal(ctx: Context) -> Optional[str]:
-    """Editing JINX's own source is for a session that has it to itself; None means go ahead."""
-    if ctx.session.holds_claim(FRAMEWORK_CLAIM):
-        return None
-    others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
-    if others:
-        return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
-    res = ctx.session.claim(FRAMEWORK_CLAIM)
-    if not res.ok:
-        return res.explain()
-    _ensure_baseline()
-    return None
+    """Editing JINX's own source requires exclusive ownership and a usable baseline."""
+    if not ctx.session.holds_claim(FRAMEWORK_CLAIM):
+        others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
+        if others:
+            return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
+        res = ctx.session.claim(FRAMEWORK_CLAIM)
+        if not res.ok:
+            return res.explain()
+    return None if _ensure_baseline() else prompts.SELF_PATCH_BASELINE_UNAVAILABLE
 
 
-def _ensure_baseline() -> None:
+def _ensure_baseline() -> bool:
     """Make sure a self-patch baseline exists before the edit that is about to be dispatched.
 
     A session that started while others were running did not take one (see the runner), and the
     previous owner may have dropped it when it finished. The gate verifies against it and
     restores from it, so an edit made without one would go unchecked.
     """
-    if not selfpatch.SELF_PATCH_ENABLED or selfpatch.BASELINE_DIR.exists():
-        return
+    if not selfpatch.SELF_PATCH_ENABLED:
+        return True
     try:
+        if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+            return True
         with selfpatch.gate_lock() as held:
-            if held and not selfpatch.BASELINE_DIR.exists():
-                selfpatch.capture_baseline()
+            if not held:
+                return False
+            if selfpatch.BASELINE_DIR.exists() and selfpatch._baseline_files():
+                return True
+            return bool(selfpatch.capture_baseline())
     except OSError as e:
-        logger.warning("Could not capture the self-patch baseline: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_capture_self_patch'], e)
+        return False
 
 
 def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses shell work before inspection, except the exact claim needed to inspect a new skill."""
+    """Refuses shell work before inspection, except exact skill-claim/cache-read commands."""
+    from . import filecache
+    cache_target = filecache.cache_read_command_target(
+        script if isinstance(script, str) else "", root=ctx.root,
+    )
     if not ctx.round.preflight_read:
         from . import skill_registry
-        if not skill_registry.is_skill_claim_command(
+        claim = skill_registry.is_skill_claim_command(
             script if isinstance(script, str) else "", ctx.sid, root=ctx.root,
-        ):
+        )
+        if cache_target:
+            # Preserve the same blob/lease baseline a normal file_read would establish.
+            try:
+                ctx.round.note_read(cache_target)
+            except (OSError, ValueError, mail.MailError) as exc:
+                return prompts.SESSION_COORDINATION_REFUSED.format(path=cache_target, error=exc)
+        elif not claim:
             return prompts.PREWRITE_INSPECTION_REQUIRED
     if ctx.split_task:
         if not isinstance(script, str):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         stripped = script.strip()
-        if not _SAFE_SPLIT_SHELL.fullmatch(stripped):
+        if cache_target is None and not _SAFE_SPLIT_SHELL.fullmatch(stripped):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
         if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
             return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
@@ -1081,6 +1037,11 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
     scripts = [str((c.get("params") or {}).get("script") or "") for c in calls if c.get("name") == "bash_exec"]
     if not scripts:
         return
+    from . import filecache
+    if len(scripts) == len([c for c in calls if c.get("name") == "bash_exec"]) and all(
+        filecache.cache_read_command_target(script, root=ctx.root) for script in scripts
+    ) and not any(c.get("name") != "bash_exec" for c in calls):
+        return
     started = time.time()
     try:
         if alone(ctx):
@@ -1093,17 +1054,17 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         pre = mail.dirty_files(ctx.root, _own_prefixes(ctx))
         if time.monotonic() - t0 > SHELL_WATCH_BUDGET_S:
             rnd.watch = False
-            logger.warning("Inspecting the working tree took %.1fs: shell changes are no longer attributed.",
+            logger.warning(prompts.LOG_MESSAGES['sessions.inspecting_working_tree_took'],
                            time.monotonic() - t0)
         rnd.shell = {
             "started": started,
             "dirty": {p: (list(e) if e else None) for p, e in pre.items()},
-            "script": "\n".join(scripts)[:SHELL_SCRIPT_KEEP],
+            "script": "\n".join(scripts)[:SHELL_SCRIPT_KEEP_CHARS],
         }
         rnd._save()
         ctx.session.beat(shell=started)       # the others see that a batch with a shell command is out
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not look at the tree before the shell command (continuing unprotected): %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_pre_shell'], e)
 
 
 def _mentions(script: str, rel: str) -> bool:
@@ -1242,7 +1203,7 @@ def after_batch(ctx: Context) -> List[str]:
             if not ours and foreign and named and not _only_appended(ctx, p, before):
                 notes.append(prompts.SHELL_CONFLICT % (p, holder))
                 try:
-                    ctx.session.send(holder, "conflict", f"{p}: a shell command of mine changed it while you hold it",
+                    ctx.session.send(holder, "conflict", prompts.SHELL_CONFLICT_MAIL.format(path=p),
                                      body={"path": p}, needs="reply")
                 except (mail.MailError, OSError):
                     pass
@@ -1253,17 +1214,17 @@ def after_batch(ctx: Context) -> List[str]:
             rnd.notes["shell_unattributed"] = kept[:SHELL_UNATTRIBUTED_CAP]
             rnd._save()
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not attribute the shell changes (continuing): %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_attribute_shell_changes'], e)
     return notes
 
 
 def note_preflight_read(
     ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]], round_number: Optional[int] = None,
 ) -> bool:
-    """Open this round's inspection gate only after a project file_read result returned.
+    """Open this round's inspection gate after an editor read or verified cache hit.
 
     Calls are the host-confirmed executed calls; results are the corresponding raw host
-    responses. IPC/mail reads and out-of-project paths do not count as project inspection.
+    responses. IPC/mail reads, cache misses and out-of-project paths do not count.
     """
     try:
         result_by_id = {
@@ -1271,15 +1232,7 @@ def note_preflight_read(
             if isinstance(item, dict) and isinstance(item.get("tool_use_id"), str)
         }
         for call in calls:
-            if call.get("name") != "file_read":
-                continue
             params = call.get("params") if isinstance(call.get("params"), dict) else {}
-            raw = params.get("path")
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            rel = project_rel(ctx, raw)
-            if rel is None or _in_ipc(ctx, rel):
-                continue
             result = result_by_id.get(call.get("id"))
             if not isinstance(result, dict):
                 continue
@@ -1289,10 +1242,25 @@ def note_preflight_read(
                     or result.get("executed") is False or result.get("blocked") is True
                     or result.get("synthetic") is True or failed_status):
                 continue
-            ctx.round.note_preflight_read(round_number)
-            return True
+            if call.get("name") == "file_read":
+                raw = params.get("path")
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                rel = project_rel(ctx, raw)
+                if rel is None or _in_ipc(ctx, rel):
+                    continue
+                ctx.round.note_preflight_read(round_number)
+                return True
+            if call.get("name") == "bash_exec":
+                from . import filecache
+                script = str(params.get("script") or "")
+                target = filecache.cache_read_command_target(script, root=ctx.root)
+                if target and filecache.result_is_cache_hit(result.get("content")):
+                    ctx.round.note_read(target)
+                    ctx.round.note_preflight_read(round_number)
+                    return True
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not record project inspection preflight: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_project_inspection'], e)
     return False
 
 
@@ -1325,7 +1293,7 @@ def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
                 except (mail.MailError, OSError):
                     pass
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Post-write check failed: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.post_write_check_s'], e)
     return notes
 
 
@@ -1354,7 +1322,7 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
         command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
         return split.handoff_request(ctx.office, ctx.sid, command, force=force)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-        logger.warning("Could not prepare split handoff for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
         return None
 
 
@@ -1367,7 +1335,7 @@ def split_status(ctx: Context) -> str:
                  for task_id, item in (tasks or {}).items() if isinstance(item, dict)]
         return prompts.SESSION_SPLIT_RESULTS % ("\n".join(lines) if lines else prompts.SESSION_SPLIT_RESULTS_EMPTY)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-        logger.warning("Could not read split status for %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, e)
         return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % e
 
 
@@ -1382,7 +1350,7 @@ def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[s
     try:
         out = ctx.round.close(rnd, summary, evidence)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not record round %s: %s", rnd, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_round_s'], rnd, e)
         try:
             ctx.session.release_all()
         except OSError:
@@ -1400,14 +1368,14 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
         for p in ctx.round.last_touched:
             touched.pop(p, None)
             touched[p] = rnd                       # re-inserted last: the dict is ordered by recency
-        while len(touched) > mail.MAX_TOUCHED:
+        while len(touched) > MAX_TOUCHED:
             touched.pop(next(iter(touched)))
         fields: Dict[str, Any] = {"touched": touched}
         if summary:
             fields["doing"] = mail._short(summary, 100)
         ctx.session.beat(**fields)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not update the session card after round %s: %s", rnd, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_update_session_card'], rnd, e)
 
 
 def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_children: bool = True) -> str:
@@ -1434,19 +1402,19 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             from . import barrier as _barrier
             _barrier.handoff(ctx)
         except Exception as e:
-            logger.warning("Team handoff failed for %s: %s", ctx.sid, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.team_handoff_s_s'], ctx.sid, e)
     if ctx.split_team and ctx.split_task:
         try:
             result = str((ctx.session.card().get("doing") or status)[:1000])
             split.complete_task(ctx.office, ctx.split_team, ctx.session, ctx.split_task, result,
                                 failed=(not completed or status != "exit"))
         except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-            logger.warning("Could not record split task %s completion: %s", ctx.split_task, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_record_split_task'], ctx.split_task, e)
     try:
         for item in ctx.session.flush_outbox():     # drafts written in the last round still go out
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not deliver the last drafts: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_last_drafts'], e)
     try:
         if completed and ctx.office.teammates(ctx.session.sid):
             card = ctx.session.card()
@@ -1456,7 +1424,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             body: Dict[str, Any] = {"status": status, "rounds": card.get("round"), "changed_rounds": len(changed)}
             ctx.session.send("room", "tell", prompts.TEAM_FINISHED_SUMMARY.format(status=status, task=task), body=body, refs=refs)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning("Could not announce the end of the session: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_announce_end_session'], e)
     exported = ""
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
@@ -1471,19 +1439,19 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             if close_children else ([], [])
         )
         if closed:
-            logger.info("Closed with %s: %s", ctx.sid, ", ".join(closed))
+            logger.info(prompts.LOG_MESSAGES['sessions.closed_s_s'], ctx.sid, ", ".join(closed))
         if busy:
-            logger.warning("Still being advanced, so not closed with %s: %s", ctx.sid, ", ".join(busy))
+            logger.warning(prompts.LOG_MESSAGES['sessions.still_being_advanced_so'], ctx.sid, ", ".join(busy))
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning("Could not close the runs inside %s: %s", ctx.sid, e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_runs_inside'], ctx.sid, e)
     try:
         ended = (scope.COMPLETE if status == "exit" else status) if completed else scope.ABORTED
         ctx.session.close(ended=ended, closed_by="self", closed_at=mail.utc_iso())
     except OSError as e:
-        logger.warning("Could not close the session cleanly: %s", e)
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_session_cleanly'], e)
     else:
         try:
             scope.discard_files(ctx.office, ctx.sid)
         except (OSError, ValueError, TypeError) as e:
-            logger.warning("Could not discard batch files for %s after close: %s", ctx.sid, e)
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_discard_batch_files'], ctx.sid, e)
     return exported

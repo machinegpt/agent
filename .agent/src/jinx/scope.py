@@ -39,7 +39,7 @@ rules (all enforced here, in code)
       staying "unfinished" for a week (:func:`reap`).
 
 This module decides when a model-facing notice is needed, but the wording of every such notice is defined in
-``prompts.py``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
+``prompts.yaml``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
 line of the round in which an exit is held back.
 
 The module needs nothing but ``mail.py``, so ``jinx.py --close`` runs without the runner, as ``--peek`` does.
@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import logging
 import math
 import os
@@ -63,21 +62,17 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
+from .config import LEASE_S, SESSIONS_ENABLED, SCOPE_REAP_AFTER_S as REAP_AFTER_S, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP
+from .locking import process_lock
+from .pathutil import relative_posix
 
 logger = logging.getLogger("jinx.scope")
 
 # Runtime session counts and nesting depth deliberately have no hard-coded,
 # environment, or protocol-declared ceiling. These compatibility fields remain
 # readable for old cards but cannot reject a child launch.
-DEFAULT_MAX_DEPTH = 0
-DEFAULT_MAX_CHILDREN = 0
-DEFAULT_MAX_SESSIONS = 0
-CEILING = {"children": math.inf, "depth": math.inf}
-EXIT_HOLDS = 1
-REAP_AFTER_S = 3600.0
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
-REQUEST_READ_CAP = 2_000_000
 LOCK_NAME = ".step.lock"
 ADMIT_LOCK = ".admit.lock"
 
@@ -128,6 +123,7 @@ def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) ->
 
 def sessions_allowed(parent: Optional[Dict[str, Any]]) -> float:
     return math.inf
+
 
 # --------------------------------------------------------------------------- reading the state
 def cards_of(office: mail.Office) -> Dict[str, Dict[str, Any]]:
@@ -193,7 +189,7 @@ def how_ended(card: Dict[str, Any]) -> str:
     by = str(card.get("closed_by") or "")
     if by in ("", "self"):
         return ended
-    return f"{ended} by {by.replace(':', ' ')}"
+    return prompts.SCOPE_ENDED_BY.format(state=ended, actor=by.replace(":", " "))
 
 
 def chain(cards: Dict[str, Dict[str, Any]], sid: str) -> List[str]:
@@ -397,65 +393,11 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
 # --------------------------------------------------------------------------- one step of a session at a time
 @contextlib.contextmanager
 def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
-    """An exclusive lock on the right to advance one session, held for the whole call and freed by the system.
-
-    ``jinx.py`` does one transition per call, and nothing used to stop two calls from doing it at the same moment
-    on one session: a double resume, or a command that runs inside a tool batch of the very session it resumes.
-    Both would read the same run state and each write its own successor. The lock is an operating-system file lock
-    (``flock``, ``msvcrt.locking`` on Windows), so a call that is killed frees it and there is no stale lock to break.
-
-    Yields True when the caller holds the lock, and False when another call kept it for the whole ``timeout``. A lock
-    that cannot exist here at all (the file cannot be opened, the platform has no file locks) is not held by anybody
-    else: that is warned about and the caller goes ahead, as a single process would. It never raises.
-    """
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "a+b")
-    except OSError as e:
-        logger.warning("%s: cannot open the step lock (%s); going on without it", path, e)
-        yield True
-        return
-    held = False
-    usable = True
-    try:
-        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as e:
-                if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
-                    usable = False
-                    logger.warning("%s: file locks are not usable here (%s); going on without the step lock", path, e)
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-            except ImportError:
-                usable = False
-                logger.warning("%s: this platform has no file locks; going on without the step lock", path)
-                break
-        yield held or not usable
-    finally:
-        if held:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except (OSError, ImportError):
-                pass
-        handle.close()
+    """Exclusively own one session transition, failing closed if locking is unavailable."""
+    with process_lock(path, timeout) as held:
+        if not held:
+            logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+        yield held
 
 
 @contextlib.contextmanager
@@ -465,10 +407,11 @@ def admission(office: mail.Office) -> Iterator[None]:
     A fan-out may start any number of child processes at once. Every launcher waits for the same OS lock, checks the
     current session state, and publishes its own card before the next launcher checks. The lock is released by the OS
     when its process exits, so waiting has no stale timeout and cannot let a crowded launch batch skip coordination.
-    If the platform cannot provide file locks at all, :func:`step_lock` records that limitation and retains its
-    documented single-process fallback.
+    If the lock cannot be acquired, admission is refused rather than publishing an uncoordinated session card.
     """
-    with step_lock(office.sessions_dir / ADMIT_LOCK, None):
+    with step_lock(office.sessions_dir / ADMIT_LOCK, None) as held:
+        if not held:
+            raise Refused(prompts.ERROR_MESSAGES['scope.admission_lock'])
         yield
 
 
@@ -477,7 +420,7 @@ def _remove(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError as e:
-        logger.warning("Could not remove %s: %s", path, e)
+        logger.warning(prompts.LOG_MESSAGES['scope.not_remove_s_s'], path, e)
 
 
 def discard_files(office: mail.Office, sid: str) -> None:
@@ -498,7 +441,7 @@ def _close_locked(office: mail.Office, sid: str, ended: str, by: str) -> bool:
     try:
         office.session(sid).close(ended=ended, closed_by=by, closed_at=mail.utc_iso())
     except (OSError, mail.MailError) as e:
-        logger.warning("Could not close session %s: %s", sid, e)
+        logger.warning(prompts.LOG_MESSAGES['scope.not_close_session_s'], sid, e)
         return False
     return True
 
@@ -649,14 +592,14 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
         with os.fdopen(descriptor, "rb") as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode):
-                return None, "state is not a regular file"
+                return None, prompts.SCOPE_STATE_NOT_REGULAR_FILE
             if before.st_size > REQUEST_READ_CAP:
-                return None, f"state exceeds the {REQUEST_READ_CAP}-byte safety limit"
+                return None, prompts.SCOPE_STATE_TOO_LARGE.format(limit=REQUEST_READ_CAP)
             raw_bytes = stream.read(REQUEST_READ_CAP + 1)
             after_fd = os.fstat(stream.fileno())
             after_path = path.stat()
         if len(raw_bytes) > REQUEST_READ_CAP:
-            return None, f"state exceeds the {REQUEST_READ_CAP}-byte safety limit"
+            return None, prompts.SCOPE_STATE_TOO_LARGE.format(limit=REQUEST_READ_CAP)
 
         def identity(st):
             return (
@@ -667,7 +610,7 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
         if (identity(before) != identity(after_fd)
                 or identity(after_fd) != identity(after_path)
                 or len(raw_bytes) != after_fd.st_size):
-            return None, "state changed while it was being read"
+            return None, prompts.SCOPE_STATE_CHANGED_DURING_READ
         raw = raw_bytes.decode("utf-8")
         data = load_yaml_document(raw, allow_flow=True)
     except FileNotFoundError:
@@ -724,7 +667,13 @@ def shared_refusal(run_state: Path, task: str, lease_s: float, force: bool, cmd:
 # --------------------------------------------------------------------------- jinx.py --close
 def _sessions_off() -> bool:
     """The same rule as ``sessions.enabled()`` (this module cannot import it: it runs before the runner does)."""
-    return os.environ.get("JINX_SESSIONS", "1").strip().lower() in ("0", "false", "no", "off")
+    return not SESSIONS_ENABLED
+
+
+def add_close_arguments(parser: argparse.ArgumentParser) -> None:
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_close_arguments as register
+    register(parser)
 
 
 def close_main(argv: Sequence[str], agent_dir: Path) -> int:
@@ -734,16 +683,14 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     with ``--force``: closing takes the run away from the editor that drives it. A session that is lost or already
     closed needs no force. With ``JINX_SESSIONS=0`` and no id, the one shared run is closed.
     """
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--close", nargs="*", default=None)
-    ap.add_argument("--force", action="store_true")
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_close_args
+    args = parse_close_args(argv)
     ids = [s.strip() for s in (args.close or []) if s.strip()]
     agent_dir = Path(agent_dir)
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
     try:
-        rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+        rel_agent = relative_posix(agent_dir, root)
     except ValueError:
         rel_agent = str(agent_dir)
     cmd = mail.jinx_command(rel_agent)
@@ -757,7 +704,7 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.NO_SESSIONS_YET)
         return 1
     try:
-        office = mail.Office(ipc, label=Path(os.path.relpath(ipc, root)).as_posix(), cmd=cmd)
+        office = mail.Office(ipc, label=relative_posix(ipc, root), cmd=cmd)
     except (OSError, ValueError, mail.MailError) as e:
         print(prompts.SCOPE_CANNOT_READ_IPC.format(ipc=ipc, error=e))
         return 1
@@ -813,10 +760,7 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
         if (error or state is None) and not force:
             print(prompts.SCOPE_SHARED_RUN_UNREADABLE.format(path=state_path, command=cmd))
             return 1
-        try:
-            lease = max(30, int(os.environ.get("JINX_LEASE_S", str(mail.DEFAULT_LEASE_S))))
-        except (TypeError, ValueError, OverflowError):
-            lease = mail.DEFAULT_LEASE_S
+        lease = LEASE_S
         if state is not None:
             age = max(0.0, time.time() - state["updated_at"])
             if state["waiting_for"] in _SHARED_WAITING_STATES and age < lease and not force:

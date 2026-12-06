@@ -70,6 +70,8 @@ Thumbs.db
 .agent/ipc/
 # Shared skill-readiness registry: runtime-owned; all local agents read the same approval state.
 .agent/skills.yaml
+# Fingerprint-verified snapshots of files already read; reproducible cache, never source.
+.agent/context-cache/
 # Durable cross-run lesson ledger: accumulated knowledge, regenerated as the
 # agent learns. Delete it to reset what JINX believes it has learned.
 .agent/lessons.yaml

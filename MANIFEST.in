@@ -6,3 +6,5 @@ prune tests
 prune .agent/tests
 global-exclude *.pyc
 prune __pycache__
+recursive-include .agent/src/jinx *.yaml
+prune .agent/src/jinx.egg-info

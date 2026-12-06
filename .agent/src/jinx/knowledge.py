@@ -29,7 +29,6 @@ every field; a malformed operation is rejected without losing the store.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import hashlib
 import logging
@@ -42,7 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -50,79 +49,39 @@ from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import prompts, selfpatch
+from .timeutil import format_utc_iso, utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
+from .config import (
+    KNOWLEDGE_STORE_PATH as STORE_PATH, KNOWLEDGE_ENABLED as ENABLED,
+    KNOWLEDGE_MAX_RECORDS as MAX_RECORDS, KNOWLEDGE_MAX_HISTORY as MAX_HISTORY,
+    KNOWLEDGE_MAX_RELATIONS as MAX_RELATIONS, KNOWLEDGE_MAX_TAGS as MAX_TAGS,
+    KNOWLEDGE_INJECT_LIMIT as INJECT_LIMIT, KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
+    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT, KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
+    KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
+    KNOWLEDGE_TOKEN_MATCH_LIMIT, KNOWLEDGE_SLUG_MAX_CHARS, KNOWLEDGE_CHAR_NGRAM_SIZE,
+    DEFAULT_FILE_LOCK_TIMEOUT_S,
+    KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
+    KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
+    KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
+    KNOWLEDGE_FIELD_WEIGHTS as _FIELD_WEIGHTS, KNOWLEDGE_PROJECT,
+)
 
 SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
 
 logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
-# one memory a project shares across sessions, not a per-run file.
-def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
-    """Parse an integer env var without crashing package import on garbage values.
-
-    Knowledge is optional (JINX_KNOWLEDGE=0). A typo in JINX_KNOWLEDGE_CAP must not
-    prevent ``import jinx`` — the same contract memory/selfpatch keep for their toggles.
-    """
-    raw = os.environ.get(name)
-    try:
-        value = int(raw) if raw is not None and str(raw).strip() != "" else default
-    except (TypeError, ValueError):
-        value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
-
-
-STORE_PATH: Path = Path(
-    os.environ.get("JINX_KNOWLEDGE_PATH", str(AGENT_DIR / "knowledge" / "store.yaml"))
-)
-ENABLED: bool = os.environ.get("JINX_KNOWLEDGE", "1").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-MAX_RECORDS: int = _env_int("JINX_KNOWLEDGE_CAP", 5000, minimum=50)
-MAX_HISTORY: int = _env_int("JINX_KNOWLEDGE_HISTORY_CAP", 500, minimum=50)
-MAX_RELATIONS: int = _env_int("JINX_KNOWLEDGE_RELATIONS_CAP", 64, minimum=4)
-MAX_TAGS: int = _env_int("JINX_KNOWLEDGE_TAGS_CAP", 24, minimum=4)
-INJECT_LIMIT: int = _env_int("JINX_KNOWLEDGE_INJECT_LIMIT", 8, minimum=1)
-BUDGET_CHARS: int = _env_int("JINX_KNOWLEDGE_BUDGET_CHARS", 1800, minimum=200)
-SEARCH_LIMIT: int = _env_int("JINX_KNOWLEDGE_SEARCH_LIMIT", 10, minimum=1)
-GRAPH_DEPTH: int = _env_int("JINX_KNOWLEDGE_GRAPH_DEPTH", 2, minimum=0, maximum=2)
-RECORD_LINE_CHARS: int = _env_int("JINX_KNOWLEDGE_LINE_CHARS", 320, minimum=80)
+# one memory a project shares across sessions, not a per-run file. Settings live
+# in ``config.yaml``; aliases above preserve this module's public API.
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
 )
 DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
-CANONICAL_TYPES: Tuple[str, ...] = (
-    "technical_fact", "decision", "hypothesis", "pattern", "research",
-    "project_map", "incident", "preference", "agent_experience", "note",
-)
-CANONICAL_PREDICATES: Tuple[str, ...] = (
-    "confirms", "contradicts", "derived_from", "depends_on", "used_in",
-    "supersedes", "refines", "related_to",
-)
 SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
 STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
-PREDICATE_WEIGHT: Dict[str, float] = {
-    "confirms": 1.0, "contradicts": 1.0, "depends_on": 0.9,
-    "derived_from": 0.9, "refines": 0.8, "supersedes": 0.7,
-    "used_in": 0.6, "related_to": 0.5,
-}
-STATUS_BOOST: Dict[str, float] = {
-    "active": 2.0, "disputed": 1.0, "archived": -2.0,
-    "superseded": -4.0, "retracted": -4.0,
-}
-
 # Search deliberately has no language-specific stopword list. Every query token
 # is retained; corpus statistics decide how informative it is.
-
-
-def _now() -> str:
-    """UTC timestamp in the same stable shape the rest of JINX writes."""
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -139,7 +98,7 @@ def _norm(value: Any) -> str:
     return " ".join(stripped.split())
 
 
-def _slug(value: Any, limit: int = 40) -> str:
+def _slug(value: Any, limit: int = KNOWLEDGE_SLUG_MAX_CHARS) -> str:
     text = _norm(value).replace(" ", "_")
     text = re.sub(r"[^0-9a-zа-яё_]+", "_", text, flags=re.IGNORECASE).strip("_")
     return text[:limit] or ""
@@ -162,14 +121,14 @@ def _content_tokens(text: Any) -> List[str]:
 def _iso_or_now(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
-        return _now()
+        return utc_now_iso("microseconds")
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return format_utc_iso(parsed, timespec="microseconds")
     except (TypeError, ValueError):
-        return _now()
+        return utc_now_iso("microseconds")
 
 
 def _age_days(value: Any) -> float:
@@ -185,7 +144,7 @@ def _age_days(value: Any) -> float:
 
 def default_project() -> str:
     """The project name a new record is filed under when the caller gives none."""
-    env = os.environ.get("JINX_KNOWLEDGE_PROJECT", "").strip()
+    env = KNOWLEDGE_PROJECT
     if env:
         return env
     root = os.environ.get("JINX_PROJECT_ROOT", "").strip()
@@ -242,8 +201,8 @@ class Provenance(BaseModel):
     session: str = ""
     source: str = ""
     evidence: str = ""
-    created_at: str = Field(default_factory=_now)
-    updated_at: str = Field(default_factory=_now)
+    created_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
+    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
 
     @field_validator("created_by", "session", "source", mode="before")
     @classmethod
@@ -492,7 +451,7 @@ class StoreData(BaseModel):
     schema_version: int = 1
     records: List[KnowledgeRecord] = Field(default_factory=list)
     history: List[Dict[str, Any]] = Field(default_factory=list)
-    updated_at: str = Field(default_factory=_now)
+    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
 
 
 def _clean_id(value: Any) -> str:
@@ -622,7 +581,7 @@ def _save(path: Path, data: StoreData) -> None:
         rest.sort(key=lambda r: _age_days(r.provenance.updated_at))
         data.records = (live + rest)[:MAX_RECORDS]
     data.history = data.history[-MAX_HISTORY:]
-    data.updated_at = _now()
+    data.updated_at = utc_now_iso("microseconds")
     atomic_write_yaml(path, data.model_dump(mode="python"))
 
 
@@ -639,23 +598,6 @@ class Hit:
     score: float = 0.0
     reasons: List[str] = field(default_factory=list)
 
-
-_FIELD_WEIGHTS: Tuple[Tuple[str, float], ...] = (
-    # Structured fields are stronger evidence than free-form explanations.
-    ("id", 2.4),
-    ("subject", 3.2),
-    ("object", 3.0),
-    ("relation", 2.2),
-    ("tags", 2.4),
-    ("type", 1.2),
-    ("body", 1.0),
-    ("context", 1.1),
-    ("evidence", 0.65),
-    ("source", 0.55),
-)
-
-_BM25_K1 = 1.2
-_BM25_B = 0.75
 
 
 @dataclass
@@ -688,7 +630,7 @@ def _field_text(record: KnowledgeRecord) -> Dict[str, str]:
     }
 
 
-def _char_ngrams(token: str, size: int = 3) -> set:
+def _char_ngrams(token: str, size: int = KNOWLEDGE_CHAR_NGRAM_SIZE) -> set:
     if len(token) < size:
         return {token} if token else set()
     return {token[i:i + size] for i in range(len(token) - size + 1)}
@@ -788,7 +730,11 @@ def _token_similarity(left: str, right: str) -> float:
     return 0.0
 
 
-def _best_token_matches(query_token: str, index: _SearchIndex, limit: int = 8) -> List[Tuple[str, float]]:
+def _best_token_matches(
+    query_token: str,
+    index: _SearchIndex,
+    limit: int = KNOWLEDGE_TOKEN_MATCH_LIMIT,
+) -> List[Tuple[str, float]]:
     """Return exact and nearby word forms, with exact matches ranked first."""
     if len(query_token) < 4 or not index.vocabulary:
         return [(query_token, 1.0)] if query_token in index.vocabulary else []
@@ -971,18 +917,6 @@ def _passes_filters(
     return True
 
 
-def _neighbors(record: KnowledgeRecord, records: Dict[str, KnowledgeRecord]) -> Iterable[Tuple[str, str, KnowledgeRecord]]:
-    """Yield ``(predicate, direction, other)`` for outgoing and incoming edges."""
-    for edge in record.relations:
-        other = records.get(edge.target)
-        if other is not None:
-            yield edge.predicate, "out", other
-    for other in records.values():
-        if other.id == record.id:
-            continue
-        for edge in other.relations:
-            if edge.target == record.id:
-                yield edge.predicate, "in", other
 
 
 def search(
@@ -1289,7 +1223,7 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
             if not dependent.state.stale:
                 dependent.state.stale = True
                 dependent.state.stale_reason = _clip(reason, 300)
-                dependent.provenance.updated_at = _now()
+                dependent.provenance.updated_at = utc_now_iso("microseconds")
                 stale.append(dependent.id)
             queue.append((dependent.id, depth + 1))
     return stale
@@ -1297,7 +1231,7 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
 
 def _history(data: StoreData, op: str, record_id: str, actor: str, session: str, **extra: Any) -> None:
     entry: Dict[str, Any] = {
-        "at": _now(), "op": op, "id": record_id, "by": actor, "session": session,
+        "at": utc_now_iso("microseconds"), "op": op, "id": record_id, "by": actor, "session": session,
     }
     entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
     data.history.append(entry)
@@ -1312,13 +1246,13 @@ class KnowledgeStore:
         self.actor = actor or self.session or os.environ.get("JINX_AGENT", "") or "jinx"
 
     @contextlib.contextmanager
-    def locked(self, timeout: float = 5.0):
+    def locked(self, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S):
         """One load-modify-save cycle under an OS file lock shared by sessions."""
         lock_path = self.path.with_name(self.path.name + ".lock")
         with selfpatch.file_lock(lock_path, timeout) as held:
             if not held:
                 raise KnowledgeBusy(
-                    "another session held the knowledge store lock for %ss" % timeout
+                    prompts.ERROR_MESSAGES['knowledge.lock_timeout'].format(timeout=timeout)
                 )
             yield
 
@@ -1340,8 +1274,8 @@ class KnowledgeStore:
         provenance.setdefault("created_by", self.actor)
         if self.session:
             provenance.setdefault("session", self.session)
-        provenance.setdefault("created_at", _now())
-        provenance.setdefault("updated_at", _now())
+        provenance.setdefault("created_at", utc_now_iso("microseconds"))
+        provenance.setdefault("updated_at", utc_now_iso("microseconds"))
         value["provenance"] = provenance
         record = KnowledgeRecord.model_validate(value)
         if record.revision_of:
@@ -1431,7 +1365,7 @@ class KnowledgeStore:
                 for key in ("source", "evidence"):
                     if prov_in.get(key):
                         setattr(existing.provenance, key, _clip(prov_in[key], 600 if key == "evidence" else 160))
-            existing.provenance.updated_at = _now()
+            existing.provenance.updated_at = utc_now_iso("microseconds")
             _refresh_dependency_staleness(data, existing)
             conflicts = _conflicts(data, existing)
             for other in conflicts:
@@ -1470,7 +1404,7 @@ class KnowledgeStore:
         for key in ("source", "evidence"):
             if raw.get(key):
                 setattr(record.provenance, key, _clip(raw[key], 600 if key == "evidence" else 160))
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "confirm", record.id, self.actor, self.session, delta=delta)
         return {"id": record.id, "action": "confirmed"}
 
@@ -1490,8 +1424,8 @@ class KnowledgeStore:
             other = _find(data, target)
             if other is not None:
                 _add_relation(other, predicate, record.id, _clip(raw.get("note"), 240))
-                other.provenance.updated_at = _now()
-        record.provenance.updated_at = _now()
+                other.provenance.updated_at = utc_now_iso("microseconds")
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "link", record.id, self.actor, self.session, predicate=predicate, target=target)
         return {"id": record.id, "action": "linked", "target": target, "predicate": predicate}
 
@@ -1511,9 +1445,9 @@ class KnowledgeStore:
             raise ValueError(prompts.KNOWLEDGE_SUPERSEDE_SELF.format(id=old.id))
         old.state.status = "superseded"
         old.superseded_by = new.id
-        old.provenance.updated_at = _now()
+        old.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
-        new.provenance.updated_at = _now()
+        new.provenance.updated_at = utc_now_iso("microseconds")
         stale = _mark_stale(data, old.id, "superseded by %s" % new.id)
         _history(data, "supersede", old.id, self.actor, self.session, new_id=new.id, stale=stale)
         return {"id": old.id, "new_id": new.id, "action": "superseded", "stale": stale}
@@ -1542,7 +1476,7 @@ class KnowledgeStore:
         new = self._new_record(data, payload)
         old.state.status = "superseded"
         old.superseded_by = new.id
-        old.provenance.updated_at = _now()
+        old.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(new, "supersedes", old.id, _clip(raw.get("reason"), 240))
         stale = _mark_stale(data, old.id, "revised as %s" % new.id)
         _history(data, "revise", old.id, self.actor, self.session, new_id=new.id, stale=stale)
@@ -1557,7 +1491,7 @@ class KnowledgeStore:
         record.provenance.evidence = _clip(
             (record.provenance.evidence + " | " if record.provenance.evidence else "") + reason, 600
         )
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         stale = _mark_stale(data, record.id, "dependency retracted: %s" % reason)
         _history(data, "retract", record.id, self.actor, self.session, reason=reason, stale=stale)
         return {"id": record.id, "action": "retracted", "stale": stale}
@@ -1578,10 +1512,10 @@ class KnowledgeStore:
         loser.provenance.evidence = _clip(
             (loser.provenance.evidence + " | " if loser.provenance.evidence else "") + reason, 600
         )
-        loser.provenance.updated_at = _now()
+        loser.provenance.updated_at = utc_now_iso("microseconds")
         keep.state.confidence = min(1.0, max(keep.state.confidence, 0.7) + 0.05)
         keep.state.confirmations += 1
-        keep.provenance.updated_at = _now()
+        keep.provenance.updated_at = utc_now_iso("microseconds")
         _add_relation(keep, "contradicts", loser.id, reason)
         _add_relation(loser, "contradicts", keep.id, reason)
         stale = _mark_stale(data, loser.id, "conflict resolved against %s" % loser.id)
@@ -1593,7 +1527,7 @@ class KnowledgeStore:
         if record is None:
             raise ValueError(prompts.KNOWLEDGE_ARCHIVE_UNKNOWN.format(id=raw.get("id")))
         record.state.status = "archived"
-        record.provenance.updated_at = _now()
+        record.provenance.updated_at = utc_now_iso("microseconds")
         _history(data, "archive", record.id, self.actor, self.session)
         return {"id": record.id, "action": "archived"}
 
@@ -1659,7 +1593,8 @@ class KnowledgeStore:
                         message = "%s: %s" % (type(e).__name__, e)
                         summary["errors"].append({"index": index, "op": op_name, "error": message})
                         if diagnostics is not None:
-                            diagnostics.append("knowledge op %d (%s) rejected: %s" % (index, op_name, message))
+                            diagnostics.append(prompts.RUNTIME_NOTICES["knowledge.operation_rejected"].format(
+                                index=index, operation=op_name, error=message))
                         continue
                     pending.append(result)
                 # Durability first — same honesty the lessons ledger keeps: an
@@ -1672,8 +1607,8 @@ class KnowledgeStore:
                     except Exception as e:
                         summary["errors"].append({
                             "index": 0, "op": "save",
-                            "error": "persist failed after %d op(s): %s: %s"
-                            % (len(pending), type(e).__name__, e),
+                            "error": prompts.RUNTIME_NOTICES["knowledge.persist_failed"].format(
+                                count=len(pending), type=type(e).__name__, error=e),
                         })
                         return summary
                     for result in pending:
@@ -1738,10 +1673,6 @@ def apply_ops(ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str,
     return default_store().apply_ops(ops, diagnostics=diagnostics)
 
 
-def search_records(query: str = "", **kwargs: Any) -> List[Hit]:
-    return search(default_store(), query, **kwargs)
-
-
 def render_for_run(task: str, **kwargs: Any) -> Dict[str, Any]:
     return render_for_task(default_store(), task, **kwargs)
 
@@ -1785,35 +1716,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
 
-    parser = argparse.ArgumentParser(prog="jinx --knowledge", description="Shared cross-session knowledge store.")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    apply_parser = sub.add_parser("apply", help="validate and apply a YAML list of operations")
-    apply_parser.add_argument("--file", default="-", help="YAML file with a knowledge:/ops: list, or - for stdin")
-    apply_parser.add_argument("--yaml", action="store_true", help="print the full result as YAML")
-
-    search_parser = sub.add_parser("search", help="rank knowledge records")
-    search_parser.add_argument("query", nargs="*", help="task or question to search for")
-    search_parser.add_argument("--limit", type=int, default=SEARCH_LIMIT)
-    search_parser.add_argument("--project", default="")
-    search_parser.add_argument("--component", default="")
-    search_parser.add_argument("--type", dest="types", action="append", default=[])
-    search_parser.add_argument("--status", dest="statuses", action="append", default=[])
-    search_parser.add_argument("--tag", dest="tags", action="append", default=[])
-    search_parser.add_argument("--yaml", action="store_true", help="print structured YAML results")
-
-    get_parser = sub.add_parser("get", help="print one record as YAML")
-    get_parser.add_argument("id")
-
-    render_parser = sub.add_parser("render", help="show the block that would be injected for a task")
-    render_parser.add_argument("query", nargs="*")
-    render_parser.add_argument("--budget", type=int, default=BUDGET_CHARS)
-    render_parser.add_argument("--limit", type=int, default=INJECT_LIMIT)
-
-    sub.add_parser("stats", help="counts by type and status")
-    sub.add_parser("path", help="print the store path")
-
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    from .cli import parse_knowledge_args
+    args = parse_knowledge_args(argv)
     store = default_store()
 
     try:

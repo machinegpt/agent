@@ -37,12 +37,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, team
+from .pathutil import relative_posix
+from .config import (
+    EXPORT_MAX_DETAIL_CHARS as MAX_DETAIL,
+    EXPORT_MAX_LABEL_SESSIONS as MAX_LABEL_SESSIONS,
+    EXPORT_DIR_NAME as EXPORT_DIR,
+    EXPORT_UNCOMMITTED_PATH_CAP,
+)
 
 logger = logging.getLogger("jinx.export")
 
-EXPORT_DIR = "export"           # under .agent/
-MAX_DETAIL = 240                # characters of git's complaint kept in the record
-MAX_LABEL_SESSIONS = 3          # more sessions than this are called "all" in the file name
 _DROP = ("jinx", "kind", "patch", "size")     # what a round's record says that the series does not need to repeat
 _PLAIN_WORD = re.compile(r"[\w@%+=:,./-]+")      # a path a shell reads as one word, with no quotes
 
@@ -81,13 +85,6 @@ class Result:
 
 
 # --------------------------------------------------------------------------- finding the rounds
-def _number(path: Path, record: Dict[str, Any]) -> int:
-    """The number of a round: the one its record gives, else the one its file name starts with (0 where neither is a
-    number)."""
-    try:
-        return int(record["round"] if record.get("round") is not None else path.name.split(".")[0])
-    except (KeyError, TypeError, ValueError):
-        return 0
 
 
 def _stem_number(stem: str, record: Dict[str, Any]) -> int:
@@ -122,23 +119,24 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
             if "mbox" not in kinds:
                 # Nothing to export, but the work is not to vanish unnoticed from the series.
                 if "patch" in kinds:
-                    why = "a round file of an older JINX (.patch): it is not part of the export"
+                    why = prompts.RUNTIME_NOTICES["export.legacy_patch"]
                 elif record.get("failed"):
-                    why = f"it changed files but could not be recorded: {record['failed']}"
+                    why = prompts.RUNTIME_NOTICES["export.unrecorded"].format(error=record["failed"])
                 else:
-                    why = "its .mbox is missing"
+                    why = prompts.RUNTIME_NOTICES["export.missing_mbox"]
                 skipped.append({"session": sid, "round": n, "why": why})
                 continue
             try:
                 data = p.read_bytes()
                 closed = float(record.get("closed") or p.stat().st_mtime)
             except (OSError, TypeError, ValueError) as e:
-                skipped.append({"session": sid, "round": n, "why": f"cannot be read: {e}"})
+                skipped.append({"session": sid, "round": n,
+                                "why": prompts.RUNTIME_NOTICES["export.read_failed"].format(error=e)})
                 continue
             want = record.get("sha256")
             if want and want != mail.checksum(data):
-                skipped.append({"session": sid, "round": n, "why": "the .mbox no longer matches the checksum in "
-                                                                    "its .yaml: it was changed after the round wrote it"})
+                skipped.append({"session": sid, "round": n,
+                                "why": prompts.RUNTIME_NOTICES["export.checksum_mismatch"]})
                 continue
             found.append(Found(sid, n, closed, data, record, bool(want)))
     found.sort(key=lambda f: (f.closed, f.sid, f.n))
@@ -170,7 +168,7 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
         r = subprocess.run(["git", "-C", str(repo), "read-tree", "HEAD" if has_head else "--empty"],
                            capture_output=True, env=env)
         if r.returncode != 0:
-            raise mail.MailError("git read-tree failed: " + r.stderr.decode(errors="replace").strip()[:MAX_DETAIL])
+            raise mail.MailError(prompts.ERROR_MESSAGES['export.git_read_tree_failed'].format(error=r.stderr.decode(errors='replace').strip()[:MAX_DETAIL]))
 
         def tree() -> str:
             """The tree that the private index holds now ('' where git cannot write it)."""
@@ -226,26 +224,26 @@ def check_series(repo: Path, rounds: Sequence[Found]) -> Tuple[str, str, bool]:
                 return "yes", "", keep
         for keep, ds in variants:
             if _apply_chain(repo, ds, reverse=True)[0] is None:
-                return "already", "HEAD already holds these changes", keep
+                return "already", prompts.EXPORT_CHECK_HEAD_ALREADY_HAS, keep
         failures: List[Tuple[int, str, bool]] = []      # (round that fails, git's complaint, the reading's keep_cr)
         for keep, ds in variants:
             bad, noops = _apply_chain(repo, ds, reverse=False, three_way=True)
             if bad is not None:
                 failures.append((bad[0], bad[1], keep))
             elif len(noops) == len(ds):
-                return "already", "HEAD already holds these changes", keep
+                return "already", prompts.EXPORT_CHECK_HEAD_ALREADY_HAS, keep
             elif noops:
                 f = rounds[noops[0]]
-                return "no", (f"round {f.n} of {f.sid} is in HEAD already, and `git am` stops at a patch that changes "
-                              "nothing (`git am --skip` goes on)"), keep
+                return "no", prompts.EXPORT_CHECK_ROUND_ALREADY_APPLIED.format(round=f.n, session=f.sid), keep
             else:
                 return "yes", "", keep
         # The reading that got further is the one that was meant, and its keep_cr is the one to print (the plain
         # reading on a tie): `--keep-cr` taken from the other reading would break the command on an LF repository.
         i, why, keep = max(failures, key=lambda b: b[0])
-        return "no", f"round {rounds[i].n} of {rounds[i].sid} does not apply to HEAD: {why}", keep
+        return "no", prompts.EXPORT_CHECK_ROUND_NOT_APPLICABLE.format(
+            round=rounds[i].n, session=rounds[i].sid, error=why), keep
     except (OSError, mail.MailError) as e:
-        return "unknown", f"could not check: {e}", has_cr
+        return "unknown", prompts.EXPORT_CHECK_FAILED.format(error=e), has_cr
 
 
 # --------------------------------------------------------------------------- writing
@@ -310,16 +308,8 @@ def _together(office: mail.Office, root: Path, found: Sequence[Found], sids: Seq
     if len(every) == len(found) or check_series(root, every)[0] != "yes":
         return res.applies, res.detail
     names = sorted({f.sid for f in every} - set(res.sessions))
-    return "together", (f"these rounds build on files that the sessions {', '.join(names)} changed first, so they apply "
-                        f"only together with theirs: {res.all_cmd}")
-
-
-def _rel(path: Path, root: Path) -> str:
-    """``path`` relative to ``root``, with forward slashes; as it is where there is no relative path (another drive)."""
-    try:
-        return Path(os.path.relpath(path, root)).as_posix()
-    except ValueError:
-        return str(path)
+    return "together", prompts.EXPORT_TOGETHER_DETAIL.format(
+        sessions=", ".join(names), command=res.all_cmd)
 
 
 def _command_path(path: Path, root: Path) -> str:
@@ -332,11 +322,11 @@ def _command_path(path: Path, root: Path) -> str:
     try:
         full = path.resolve().as_posix()
     except (OSError, RuntimeError):
-        return _rel(path, root)
+        return relative_posix(path, root)
     if _PLAIN_WORD.fullmatch(full):
         return full
     if any(c in full for c in "\"'\\`") or any(ord(c) < 32 for c in full):
-        return _rel(path, root)
+        return relative_posix(path, root)
     return f"'{full}'"                       # a space or another character a shell would split or expand
 
 
@@ -355,7 +345,7 @@ def line(res: Result, root: Path) -> str:
     """The one ``[JINX_EXPORT]`` line for the editor to pass on to the person."""
     if not res.mbox or not res.yaml:
         return ""
-    out = (f"[JINX_EXPORT] rounds={len(res.rounds)} mbox={_rel(res.mbox, root)} yaml={_rel(res.yaml, root)} "
+    out = (f"[JINX_EXPORT] rounds={len(res.rounds)} mbox={relative_posix(res.mbox, root)} yaml={relative_posix(res.yaml, root)} "
            f'apply="{apply_command(res, root)}"')
     if res.head:
         out += f" head={res.head[:10]}"
@@ -378,7 +368,7 @@ def _touched(f: Found) -> List[str]:
     return out
 
 
-def uncommitted(root: Path, rounds: Sequence[Found], cap: int = 400) -> List[str]:
+def uncommitted(root: Path, rounds: Sequence[Found], cap: int = EXPORT_UNCOMMITTED_PATH_CAP) -> List[str]:
     """Paths these rounds change that the working tree has changed too, uncommitted: ``git am`` will not overwrite them.
 
     That is the normal state right after a session ran in this very tree: its work is in the files already, and the
@@ -395,12 +385,16 @@ def uncommitted(root: Path, rounds: Sequence[Found], cap: int = 400) -> List[str
 
 
 # --------------------------------------------------------------------------- command line
+def add_export_arguments(parser: argparse.ArgumentParser) -> None:
+    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
+    from .cli import add_export_arguments as register
+    register(parser)
+
+
 def export_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --export [SESSION ...] [--out DIR]``: collect, print what was made, return an exit code."""
-    ap = argparse.ArgumentParser(prog="jinx.py", add_help=False)
-    ap.add_argument("--export", nargs="*", default=None)
-    ap.add_argument("--out", default=None)
-    args, _ = ap.parse_known_args(list(argv))
+    from .cli import parse_export_args
+    args = parse_export_args(argv)
     agent_dir = Path(agent_dir)
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (agent_dir / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or agent_dir.parent).resolve()
@@ -408,8 +402,8 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
         print(prompts.EXPORT_NO_SESSIONS)
         return 0
     try:
-        label = Path(os.path.relpath(ipc, root)).as_posix()
-        rel_agent = Path(os.path.relpath(agent_dir, root)).as_posix()
+        label = relative_posix(ipc, root)
+        rel_agent = relative_posix(agent_dir, root)
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
         print(prompts.EXPORT_CANNOT_READ.format(ipc=ipc, error=e))
@@ -431,7 +425,7 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
         return 0
     if res.mbox:
         print(line(res, root))
-        base = f" (on a checkout of {res.head[:10]})" if res.head else ""
+        base = prompts.EXPORT_CHECKOUT_BASE.format(head=res.head[:10]) if res.head else ""
         print(prompts.EXPORT_COMMIT_INSTRUCTIONS.format(command=apply_command(res, root), base=base))
         if res.applies == "yes":
             print(prompts.EXPORT_APPLIES_HEAD)

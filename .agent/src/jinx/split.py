@@ -17,13 +17,14 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
+from .config import (
+    SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
+    SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS, SPLIT_MAX_CRITERIA as MAX_CRITERIA,
+    SPLIT_MAX_TEXT_CHARS as MAX_TEXT, SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
+)
 
 
 PROTOCOL_VERSION = 1
-DEFAULT_MAX_ATTEMPTS = 2
-MAX_ATTEMPTS = 3
-MAX_CRITERIA = 20
-MAX_TEXT = 8_000
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _TERMINAL = frozenset(("completed", "failed", "blocked"))
 
@@ -304,9 +305,10 @@ def _lock_name(office: mail.Office, parent_sid: str) -> str:
 
 @contextmanager
 def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
-            timeout: float = 5.0) -> Iterator[Path]:
+            timeout: float = SPLIT_LOCK_TIMEOUT_S) -> Iterator[Path]:
     lock_name = _lock_name(office, parent_sid)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    attempt = 0
     while True:
         claim = owner.claim(lock_name)
         if claim.ok:
@@ -315,7 +317,13 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
             raise SplitBusy(prompts.SPLIT_PLAN_BUSY.format(
                 parent_sid=parent_sid, holder=claim.holder or "another session"
             ))
-        time.sleep(0.02)
+        # Many workers are started together by the editor host. A fixed 20 ms
+        # retry makes every process hammer the same file lease in lockstep; a
+        # bounded backoff gives the current writer room to publish the next
+        # queue generation and still lets waiters react quickly under low load.
+        delay = min(SPLIT_LOCK_POLL_MAX_S, 0.02 * (1 + attempt // 4))
+        time.sleep(delay)
+        attempt += 1
     try:
         yield _queue_path(office, parent_sid)
     finally:
@@ -445,7 +453,8 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         for task_id, item in tasks.items():
             if item.get("status") == "running" and item.get("worker") == worker.sid:
                 assignment = _assignment(plan, task_id, item)
-                worker.beat(split_team=parent_sid, split_task=task_id,
+                worker.beat(task=assignment["description"], doing=assignment["description"],
+                            split_team=parent_sid, split_task=task_id,
                             split_files=list(assignment["files"]), split_assignment=assignment)
                 return assignment
 
@@ -485,7 +494,8 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             _save(office, path, state)
             try:
                 assignment = _assignment(plan, task["id"], item)
-                worker.beat(split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
+                worker.beat(task=assignment["description"], doing=assignment["description"],
+                            split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
                             split_assignment=assignment)
             except (OSError, mail.MailError) as exc:
                 item.update(status="pending", worker="", attempts=previous_attempts, started_at=None)

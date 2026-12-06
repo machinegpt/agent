@@ -31,49 +31,48 @@ self-improving" become indistinguishable. See :data:`PROTECTED_SYMBOLS`.
 """
 
 import contextlib
-import errno
 import logging
-import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from . import prompts
+from . import config as runtime_config, prompts
+from .config import (
+    SELF_PATCH_SRC_DIR as SRC_DIR, SELF_PATCH_ENABLED,
+    SELF_PATCH_ALLOW_PROTECTED as ALLOW_PROTECTED,
+    SELF_PATCH_VERIFY_TIMEOUT_S as VERIFY_TIMEOUT,
+    SELF_PATCH_BASELINE_DIR as BASELINE_DIR,
+    SELF_PATCH_FILE_LOCK_TIMEOUT_S, SELF_PATCH_GATE_LOCK_TIMEOUT_S,
+)
+from .locking import process_lock
 
 logger = logging.getLogger("jinx.selfpatch")
 
-# The source tree JINX is allowed to self-patch.
-SRC_DIR: Path = Path(
-    os.environ.get("JINX_SRC_DIR", str(Path(__file__).resolve().parent))
-)
-
-# Set to 0 to disable the gate entirely (protection and rollback).
-SELF_PATCH_ENABLED: bool = os.environ.get("JINX_SELF_PATCH", "1") not in (
-    "0",
-    "false",
-    "False",
-)
-
-# Set to 1 to allow edits that touch protected symbols. Off by default: this is
-# the escape hatch for a human maintainer, not for the agent.
-ALLOW_PROTECTED: bool = os.environ.get("JINX_ALLOW_PROTECTED_EDITS", "0") in (
-    "1",
-    "true",
-    "True",
-)
-
-VERIFY_TIMEOUT: int = int(os.environ.get("JINX_SELF_PATCH_TIMEOUT", "600"))
+# Self-patch paths and operator-controlled flags/timeouts are configured in
+# ``config.yaml``; these imported names preserve the module's public API.
 
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
-# assignment that makes the ledger meaningful, and ``scope.py`` because it holds
-# lineage, recursive-task protection, admission and session-close coordination.
-PROTECTED_FILES = ("selfpatch.py", "learning.py", "scope.py", "skill_registry.py")
+# assignment that makes the ledger meaningful, ``scope.py`` because it holds
+# lineage/admission, ``skill_registry.py`` because it owns skill readiness,
+# ``context.py`` because it is the shared instruction/compaction boundary,
+# ``filecache.py`` because it validates project fingerprints before cache reuse,
+# ``config.py`` and ``package_data.py`` because they validate runtime data, ``prompts.yaml`` because instructions and security wording are operator-owned, and ``yamlutil.py``
+# because it validates persisted protocol documents, ``fileops.py`` because its
+# atomic replacement primitive underpins durable state, ``tools.py`` because it
+# declares the host execution contract and its parameter names, ``timeutil.py``
+# because persisted UTC formatting must stay stable, and ``pathutil.py`` because
+# it is the shared boundary for displayed project paths.
+PROTECTED_FILES = (
+    "selfpatch.py", "learning.py", "scope.py", "skill_registry.py",
+    "context.py", "filecache.py", "config.py", "prompts.py",
+    "prompts.yaml", "package_data.py", "yamlutil.py",
+    "fileops.py", "tools.py", "timeutil.py", "pathutil.py", "cli.py",
+)
 
 # Brake logic, protected at symbol granularity so the rest of the same file can
 # still be improved. Each entry is (filename, regex) and matches a definition
@@ -91,7 +90,7 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("state.py", r"^def _normalize_score_entry"),
     # Exit / deadlock policy and the flags gate in the YAML file transport.
     ("runner.py", r"^def check_exit"),
-    ("runner.py", r"^def check_deadlock"),
+    ("runner.py", r"^def _deadlock_signature"),
     ("runner.py", r"^def _resolve_min_rounds"),
     ("runner.py", r"^def _handle_llm_response"),
     ("runner.py", r"^def _handle_tool_response"),
@@ -115,13 +114,23 @@ PROTECTED_SYMBOLS: Tuple[Tuple[str, str], ...] = (
     ("mail.py", r"^class Round"),
     # The prompt contract and the first-round / ladder instructions backed by the runtime gates.
     ("prompts.py", r"^SYSTEM_PROMPT"),
+    ("prompts.py", r"^RUNTIME_CONTEXT_ROUTER"),
     ("prompts.py", r"^FIRST_ROUND_BRIEF"),
+    # The request builder, history windows and live packet sources are the
+    # context-retention boundary; weakening the anchor or pair rules can make a
+    # long-running agent continue without its current task.
+    ("runner.py", r"^def _request_window_indices"),
+    ("runner.py", r"^def _persist_window"),
+    ("runner.py", r"^def compact_history_for_request"),
+    ("runner.py", r"^def _request_messages"),
+    ("runner.py", r"^def _runtime_system_prompt"),
+    ("runner.py", r"^def _write_llm_request_no_tools"),
+    ("sessions.py", r"^def digest_message"),
+    ("team.py", r"^def _bound_swarm_context"),
+    ("team.py", r"^def swarm_context"),
     ("prompts.py", r"^PREWRITE_INSPECTION_REQUIRED"),
     ("prompts.py", r"^def note_skill_ladder"),
 )
-
-class ProtectionError(RuntimeError):
-    """Raised when a self-patch would modify protected brake logic."""
 
 
 def _protected_blocks(text: str, pattern: str) -> Tuple[str, ...]:
@@ -195,6 +204,11 @@ def _violations_against(
     found: List[str] = []
     if name in PROTECTED_FILES:
         found.append("%s (protected file)" % name)
+    elif Path(name).name == "config.yaml":
+        if old_text is None:
+            found.append("config.yaml (trusted baseline is missing)")
+        else:
+            found.extend(runtime_config.validate_agent_update(old_text, new_text))
     # Removal is only meaningful for a whole-file rewrite. A short fragment is
     # not a document that had a brake deleted from it; treating it as one would
     # make every small, legitimate write look like an attack on all four brakes.
@@ -300,13 +314,17 @@ def _target_for(name: str) -> Path:
 
 
 def _tracked_files() -> Dict[str, Path]:
-    """Framework Python files covered by the self-patch baseline."""
+    """Framework Python modules and canonical YAML data covered by the baseline."""
     tracked: Dict[str, Path] = {}
     if SRC_DIR.exists():
         for path in sorted(SRC_DIR.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
             tracked[path.relative_to(SRC_DIR).as_posix()] = path
+    for name in ("config.yaml", "prompts.yaml"):
+        path = SRC_DIR / name
+        if path.is_file():
+            tracked[name] = path
     return tracked
 
 
@@ -319,10 +337,8 @@ def snapshot() -> Dict[str, str]:
             # different subpackages cannot collide on restore.
             snap[name] = path.read_text(encoding="utf-8")
         except (OSError, ValueError, UnicodeDecodeError) as e:
-            logger.warning("Could not snapshot %s: %s", path, e)
+            logger.warning(prompts.LOG_MESSAGES['selfpatch.not_snapshot_s_s'], path, e)
     return snap
-
-
 def changed_files(snap: Dict[str, str]) -> List[str]:
     """Names of framework files that differ from the snapshot (or are new)."""
     changed: List[str] = []
@@ -351,7 +367,7 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
                 target.write_text(text, encoding="utf-8")
                 restored.append(name)
             except OSError as e:
-                logger.error("Could not restore %s: %s", name, e)
+                logger.error(prompts.LOG_MESSAGES['selfpatch.not_restore_s_s'], name, e)
     for name in current:
         if name in snap or (only is not None and not name.startswith(only)):
             continue
@@ -359,9 +375,9 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
             _target_for(name).unlink(missing_ok=True)
             restored.append("%s (deleted)" % name)
         except OSError as e:
-            logger.error("Could not remove new file %s: %s", name, e)
+            logger.error(prompts.LOG_MESSAGES['selfpatch.not_remove_new_file'], name, e)
     if restored:
-        logger.warning("Self-patch gate reverted: %s", ", ".join(restored))
+        logger.warning(prompts.LOG_MESSAGES['selfpatch.self_patch_gate_reverted'], ", ".join(restored))
     return restored
 
 
@@ -372,94 +388,29 @@ def restore(snap: Dict[str, str], only: Optional[str] = None) -> List[str]:
 # tree would make it grow with the codebase — the same unbounded-growth defect
 # this feature is meant to coexist with.
 
-BASELINE_DIR: Path = Path(
-    os.environ.get(
-        "JINX_SELF_PATCH_BASELINE",
-        str(Path(__file__).resolve().parent.parent.parent / ".selfpatch_baseline"),
-    )
-)
 
 
 _NO_LOCK_WARNED: set = set()
 
 
 def _warn_no_lock(path: Path, why: str) -> None:
-    """Say once per lock file (not once per round) that it cannot be used and work goes on without it."""
+    """Say once per lock file (not once per round) that the protected update was skipped."""
     key = str(path)
     if key not in _NO_LOCK_WARNED:
         _NO_LOCK_WARNED.add(key)
-        logger.warning("%s: %s; continuing without the lock", key, why)
+        logger.warning(prompts.LOG_MESSAGES['selfpatch.s_s'], key, why)
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, timeout: float = 10.0) -> Iterator[bool]:
-    """An exclusive lock between processes that disappears with its holder.
-
-    Several JINX sessions can run at once and each transition is its own process, so two of
-    them can reach the same read-modify-write at the same moment (the lesson ledger, the
-    self-patch baseline). The lock is an OS file lock (``flock``, ``msvcrt.locking`` on
-    Windows), so a process that is killed while holding it frees it: there is no stale lock to
-    detect or break, which is what makes lock files fragile everywhere else.
-
-    Yields True when the caller may go ahead and False when another process kept the lock for the
-    whole ``timeout`` seconds; the caller then skips its cycle. A lock that cannot exist here at all
-    (the lock file cannot be opened, or the file system or platform has no file locks) is not a lock
-    that somebody else holds: it is warned about once and the caller goes ahead without it, as a
-    single process would. Treating it as busy would switch the self-patch gate and the lesson ledger
-    off for good. It never raises for a locking problem.
-    """
-    held = False
-    handle = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "a+b")
-    except OSError as e:
-        _warn_no_lock(path, "cannot open the lock file: %s" % e)
-        yield True
-        return
-    usable = True
-    try:
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
-            except OSError as e:
-                busy = e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
-                if not busy or time.monotonic() >= deadline:
-                    if not busy:
-                        usable = False
-                        _warn_no_lock(path, "file locks are not usable here: %s" % e)
-                    break
-                time.sleep(0.02)
-            except ImportError:
-                usable = False
-                _warn_no_lock(path, "this platform has no file locks")
-                break
-        yield held or not usable
-    finally:
-        if held:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except (OSError, ImportError):
-                pass
-        handle.close()
+def file_lock(path: Path, timeout: float = SELF_PATCH_FILE_LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """Acquire a fail-closed cross-process lock for shared JINX state."""
+    with process_lock(path, timeout) as held:
+        if not held:
+            _warn_no_lock(path, prompts.SELF_PATCH_LOCK_UNAVAILABLE)
+        yield held
 
 
-def gate_lock(timeout: float = 30.0) -> "contextlib.AbstractContextManager[bool]":
+def gate_lock(timeout: float = SELF_PATCH_GATE_LOCK_TIMEOUT_S) -> "contextlib.AbstractContextManager[bool]":
     """The lock every baseline operation runs under (capture, verify-and-restore, clear).
 
     Two processes working on the baseline at once could leave it half written, and
@@ -508,7 +459,7 @@ def capture_baseline() -> bool:
             target.write_text(text, encoding="utf-8")
         return True
     except OSError as e:
-        logger.error("Could not capture self-patch baseline: %s", e)
+        logger.error(prompts.LOG_MESSAGES['selfpatch.not_capture_self_patch'], e)
         return False
 
 
@@ -564,9 +515,9 @@ def _run(cmd: List[str], cwd: Path, timeout: int) -> Tuple[bool, str]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return False, "timed out after %ss" % timeout
+        return False, prompts.SELF_PATCH_COMMAND_TIMEOUT % timeout
     except OSError as e:
-        return False, "could not launch: %s" % e
+        return False, prompts.SELF_PATCH_COMMAND_LAUNCH_FAILED % e
     output = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0, output
 

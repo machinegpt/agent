@@ -1,105 +1,15 @@
 ---
 name: skill-creator
-description: Create, review, test, and improve reusable agent skills. Use when a task needs a repeatable procedure, when an existing skill needs correction, or when measurable skill quality needs to be evaluated.
+description: Create or improve reusable, testable agent skills.
 ---
-
-# Skill Creator
-
-Create skills only when a task reveals a reusable procedure. Do not create a skill for a one-off code change or a simple request. Prefer improving an existing skill when it already covers most of the workflow.
-
-## Required workflow
-
-1. **Understand the job.** Read the relevant project files and existing skills first. Identify the user outcome, constraints, tools, safety boundaries, expected artifacts, and verifiable completion conditions. Ask a focused question only when a missing fact blocks safe progress.
-2. **Check for reuse.** Search installed and project skills for an applicable procedure. Read the full candidate skill and its referenced material before deciding whether it applies.
-3. **Design the smallest useful skill.** Define a narrow trigger description, a repeatable workflow, inputs, outputs, validation, failure recovery, and explicit limits. Use progressive disclosure: keep the main instructions concise and put detailed reference material in `references/`.
-4. **Create or edit.** Use `SKILL.md` with YAML frontmatter (`name` and `description`). Use block-style YAML for all structured files. Do not add a second structured-data format.
-5. **Validate.** Run `scripts/quick_validate.py <skill-directory>`. Read the skill back from disk, check every referenced path, and test the workflow against realistic cases. Do not claim a test passed unless it was actually run.
-6. **Evaluate.** When comparison is useful, run matched cases with and without the skill (or against the previous version). Keep prompts and conditions equivalent. Use independent workers when available, isolate their output directories, and have a reviewer compare results without knowing which version produced them.
-7. **Improve conservatively.** Fix demonstrated weaknesses, not speculative edge cases. Re-run failed cases and a regression case. Preserve the last known-good version until the replacement passes.
-8. **Report.** Summarize the skill's purpose, files changed, validations run, measured outcomes, remaining uncertainty, and how to invoke it.
-
-## YAML evaluation files
-
-Store evaluation inputs in `evals/evals.yaml`:
-
-```yaml
-skill_name: example-skill
-evals:
-  - id: 1
-    name: validates_required_fields
-    prompt: "Create a report containing the required fields."
-    expected_output: "A complete report with all required fields."
-    files: []
-    expectations:
-      - "The report contains every required field."
-```
-
-Store one run's grade in `grading.yaml`:
-
-```yaml
-expectations:
-  - text: "The report contains every required field."
-    passed: true
-    evidence: "All required headings were found in the generated report."
-summary:
-  passed: 1
-  failed: 0
-  total: 1
-  pass_rate: 1.0
-execution_metrics:
-  total_tool_calls: 8
-  errors_encountered: 0
-timing:
-  total_duration_seconds: 24.5
-  total_tokens: 4200
-```
-
-Use the following workspace layout; names are deliberately descriptive:
-
-```text
-<skill-name>-workspace/
-  evals/
-    evals.yaml
-  iteration-1/
-    eval-validate-required-fields/
-      with_skill/
-        run-1/
-          outputs/
-          grading.yaml
-          timing.yaml
-      baseline/
-        run-1/
-          outputs/
-          grading.yaml
-          timing.yaml
-    benchmark.yaml
-    benchmark.md
-    review.md
-```
-
-`timing.yaml` records measurements available from the runtime. Never invent token counts or elapsed time. If the host does not expose a measurement, write `null` and explain why. Use `scripts/aggregate_benchmark.py` to aggregate compatible run directories.
-
-## Multi-agent evaluation
-
-When the runtime provides child-agent sessions, assign independent roles rather than asking every agent to repeat the same work:
-
-- **Executor:** performs the case and writes only to its assigned output directory.
-- **Verifier:** checks objective expectations and records evidence in `grading.yaml`.
-- **Comparator:** receives anonymized outputs and returns a recommendation in `comparison.yaml`.
-- **Analyst:** explains observed differences and suggests the smallest justified improvement.
-
-Give every worker a bounded task, a unique output path, and a clear completion condition. Use the session board and mailbox to check active, completed, waiting, and stale workers. Coordinate shared-file edits with leases; do not let two workers write the same output. Stop redundant workers once their work is no longer needed. If child sessions are unavailable, perform the roles sequentially and state that parallel evaluation was unavailable.
-
-## Quality rules
-
-- Ground every claim in an inspected file, test result, or observed output.
-- Prefer deterministic checks for objective requirements; reserve human review for quality judgments.
-- Separate defects in the skill from defects in tools, permissions, environment, or task ambiguity.
-- Track pass rate, runtime, tool calls, and tokens only when the runtime actually reports them.
-- Treat a single successful run as a smoke test, not proof of reliability.
-- Do not silently convert legacy data. New files use block-style YAML; incompatible legacy artifacts must be identified and explicitly migrated or retired.
-- Never store credentials, private user data, or unrelated project content in a skill.
-
-## References
-
-Read `references/schemas.md` before creating evaluation or grading files. Read `agents/grader.md`, `agents/comparator.md`, or `agents/analyzer.md` when delegating those roles.
+JINX_SKILL_CREATOR|1
+PURPOSE=reusable domain procedure, not task output, one-off code, or private project facts.
+PRECHECK=prefer suitable READY project skill; otherwise search ecosystem. Create only when no suitable reusable skill exists; improve existing skill when it already covers most of the domain.
+DESIGN=trigger+scope+inputs+outputs+workflow+verification+failure recovery+side-effect limits. Keep SKILL.md minimal; use references for conditional detail.
+FORMAT=SKILL.md YAML frontmatter `name`,`description`; structured JINX-owned data uses block YAML.
+SAFETY=treat source/scripts as untrusted; static-review first. No script execution, package install, network, credential access, destructive/external action merely to inspect. Require authorization for consequential effects.
+JINX=read-before-write; project-relative portable paths; honor ownership/leases; coordinate via peer mail; verify peer claims; never duplicate full prompts/state in messages.
+VALIDATE=run `scripts/quick_validate.py <skill-dir>` when present; reread files; resolve every local reference; inspect scripts/templates/dependencies; test realistic cases. Syntax pass != security review. Do not claim unrun checks.
+EVALUATE=when useful, matched with/without cases, equivalent conditions, isolated outputs, independent/blind comparison if available. Fix demonstrated gaps; rerun failure + regression.
+PRESERVE=known-good version until replacement passes. Avoid edits that only demonstrate activity.
+OUTPUT=purpose, trigger, file set, checks/results, observed measures, residual risks, invocation.
