@@ -7,13 +7,25 @@ description: Read and safely tune JINX configuration; inspect canonical prompt d
 ## Sources of truth
 
 - `.agent/src/jinx/config.yaml` — all runtime defaults, limits, timeouts, paths and `JINX_*` bindings.
-- `.agent/src/jinx/prompts.yaml` — system instructions, agent/task templates, CLI wording, alerts, errors and message catalogs.
-- `config.py` and `prompts.py` are Python compatibility loaders/renderers, not data sources. Do not edit them to change values or wording.
+- `.agent/src/jinx/prompts.yaml` — all model-facing instructions and user-visible wording. `templates` contains system/round instructions, runtime gates, and renderer templates. `catalogs` contains domain-owned message dictionaries.
+- `.agent/src/jinx/config.py` and `prompts.py` are typed compatibility loaders/renderers, not wording or settings sources. Do not place new prose in Python consumers or duplicate YAML wording there.
 - `package_data.py` validates YAML syntax, duplicate keys, format and schema. It is runtime infrastructure; do not edit it.
 
 ## Read and search
 
-Search YAML by group, setting key, exported name, or `description`. A config setting is a record with `export`, `type`, `default` (or a derived default), optional `env`/bounds, `mutable`, and `description`. Prompt data is grouped under `templates` and `catalogs`; this includes system/round instructions, dynamic renderer templates, CLI wording, alerts, errors and message catalogs. Preserve each key exactly because Python modules import those names.
+Search YAML by group, setting key, exported name, or `description`. A config setting is a record with `export`, `type`, `default` (or a derived default), optional `env`/bounds, `mutable`, and `description`.
+
+Prompt ownership is intentionally split by purpose:
+
+- `templates.core` — system policy, host contract, and first-round instructions.
+- `templates.<consumer>` — model-facing runtime gates and dynamic templates used by that subsystem. A model instruction belongs here, not in an operational notice catalog.
+- `catalogs.cli` — argparse help text and CLI program names only.
+- `catalogs.alerts.RUNTIME_NOTICES` — concise operational outcomes/notices returned by runtime subsystems.
+- `catalogs.errors.ERROR_MESSAGES` — user-facing/domain errors, grouped by the stable subsystem prefix in each key (`yaml.*`, `install.*`, `knowledge.*`, etc.).
+- `catalogs.logging.LOG_MESSAGES` — logger-only diagnostics; do not reuse them as user-facing errors.
+- `catalogs.doctor`, `catalogs.install`, and `catalogs.skills` — their corresponding doctor, installer, and bundled-skill text.
+
+The loader enforces the ownership of the principal catalogs and validates interpolation syntax in both templates and catalog messages. Keep export names and interpolation placeholders stable because Python consumers import them. Low-level package/config loader diagnostics remain with their validators (`package_data.py` and `config.py`): those modules sit below the prompt loader in the import graph and must not depend on `prompts.yaml`.
 
 Use the normal `skill-preparer` read gate before the fingerprint cache. Fast read:
 

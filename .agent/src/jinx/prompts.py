@@ -20,6 +20,40 @@ PROMPTS_PATH = Path(__file__).with_name("prompts.yaml")
 _PROMPT_DOCUMENT = load_package_yaml(PROMPTS_PATH, expected_format="jinx-prompts")
 
 
+# These exports are public compatibility names, but their YAML ownership is
+# intentional: keeping errors out of the CLI catalog and operational notices out
+# of generic runtime templates makes the source tree navigable for maintainers.
+_CATALOG_EXPORT_GROUPS = {
+    "LOG_MESSAGES": "logging",
+    "CLI_TEXT": "cli",
+    "CLI_PROGRAMS": "cli",
+    "ERROR_MESSAGES": "errors",
+    "BUILTIN_SKILLS": "skills",
+    "DOCTOR_TEXT": "doctor",
+    "RUNTIME_NOTICES": "alerts",
+    "INSTALL_TEXT": "install",
+}
+
+
+def _validate_catalog_ownership(catalogs: Dict[str, Any]) -> None:
+    """Reject message catalogs placed under the wrong domain in prompts.yaml."""
+    locations: Dict[str, List[str]] = {}
+    for group, entries in catalogs.items():
+        if not isinstance(entries, dict):
+            continue
+        for export_name in entries:
+            locations.setdefault(export_name, []).append(group)
+
+    for export_name, expected_group in _CATALOG_EXPORT_GROUPS.items():
+        actual = locations.get(export_name, [])
+        if actual != [expected_group]:
+            rendered = ", ".join(actual) if actual else "missing"
+            raise PackageDataError(
+                "prompt catalog %s must be defined exactly once under catalogs.%s (found %s)"
+                % (export_name, expected_group, rendered)
+            )
+
+
 def validate_prompt_document(document: Dict[str, Any]) -> None:
     """Validate prompt catalog structure before exposing any runtime exports."""
     _reject_recursive_aliases(document, source="prompts.yaml")
@@ -59,6 +93,10 @@ def validate_prompt_document(document: Dict[str, Any]) -> None:
             return
         raise PackageDataError("prompt template %s must contain text or a text mapping" % path)
 
+    catalogs = document.get("catalogs")
+    if isinstance(catalogs, dict):
+        _validate_catalog_ownership(catalogs)
+
     for section in ("templates", "catalogs"):
         groups = document.get(section)
         if not isinstance(groups, dict) or not groups:
@@ -84,7 +122,12 @@ def validate_prompt_document(document: Dict[str, Any]) -> None:
                         and "\x00" not in key and "\x00" not in item
                         for key, item in value.items()
                     ):
-                        raise PackageDataError("prompt catalog %s must map NUL-free string keys to NUL-free string values" % name)
+                        raise PackageDataError(
+                            "prompt catalog %s must map NUL-free string keys to NUL-free string values"
+                            % name
+                        )
+                    for key, item in value.items():
+                        validate_template(item, "%s.%s.%s.%s" % (section, group_name, name, key))
 
 
 validate_prompt_document(_PROMPT_DOCUMENT)

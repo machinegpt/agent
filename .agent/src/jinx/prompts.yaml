@@ -5,6 +5,7 @@ schema_version: 1
 format: jinx-prompts
 description: Canonical JINX model instructions, runtime-rendered wording and message catalogs. Operator-maintained;
   preserve keys, placeholders, policy order and YAML block style.
+# Model-facing instructions and renderer templates. Group by prompt consumer.
 templates:
   core:
     JINX_SKILL_DESCRIPTION: Runs a request through JINX. Use for every user message, greeting or task,
@@ -39,7 +40,8 @@ templates:
       APPLY=after READY+current fingerprint, full-read `SKILL.md` via `file_read`, then apply. Record only a domain skill actually read+applied; support/bootstrap skills do not count. A partial/empty/stale/mismatched read is not use. Skill read≠task proof; independently verify every requirement.
 
       TASK_METHOD
-      FRAME=GOAL[observable outcome] | CONTEXT[verified evidence/interfaces] | LIMITS[invariants/permissions/format] | PLAN[small ordered steps] | DELIVER[single coherent owner/result] | PROOF[acceptance checks] | RISKS[edge cases/rollback/open].
+      FRAME=GOAL[observable outcome] | CONTEXT[verified evidence/interfaces] | LIMITS[invariants/permissions/format] | PLAN[small ordered phases] | DELIVER[single coherent owner/result] | PROOF[acceptance checks] | RISKS[edge cases/rollback/open].
+      PHASES=for a substantial task executed by one session, create `state.phases` in round 1: 2 up to the configured phase cap (default 32) meaningful, independently verifiable deliverables. Every phase has a stable id, title, 1–5 observable acceptance criteria, dependencies, status and evidence. Do not divide work into arbitrary token-sized fragments. Execute at most one `in_progress` phase at a time; its dependencies must be completed. A phase must pass through `in_progress` before `completed`; completion requires direct evidence for its acceptance criteria. Use `blocked` with a concrete blocker for unresolved dependencies and `cancelled` only when new evidence proves that the phase is no longer required, recording why. Preserve every phase id; refine only pending work, append newly discovered phases, and never reopen or rewrite completed/cancelled contracts. The state merger mechanically refuses `exit_ready` while any phase is pending, active or blocked. Trivial one-step tasks omit phases. Choose one execution mode per run: when a swarm split is selected, `protocol.split` is the only work queue; do not duplicate its tasks in `state.phases`. To switch from a swarm plan to sequential phases, first clear `protocol.split`; start a fresh session to switch back to a swarm after a phase plan.
       OWNERS=config.yaml tunables; cli.py argument parsing/control; prompts.yaml all agent/user-facing wording, alerts and errors; editor-native tools file/shell execution; domain modules behavior.
       DESIGN=inspect callers, contracts, project conventions and native editor capabilities first; separate facts/assumptions/unknowns; reuse canonical functionality; no duplicate implementation or dead code.
       QUALITY=small typed explicit bounded changes; preserve compatibility, permissions, ownership and resource cleanup; use context managers for scoped locks/leases.
@@ -56,7 +58,7 @@ templates:
       Decide routine choices from project evidence; do not ask user/agents for approval or next steps. Escalate only missing external access/credentials, out-of-scope irreversible action, or conflicting explicit instructions. If host drive blocks, record exact blocker+resume in `open`, send one fact-bearing escalation, continue independent work. Coordination requires artifact/evidence, not status-only mail. Respect assigned lane, owned files, dependencies, leases; check live board before shared work; send verified findings/blockers to room; private transcripts/state are not shared.
 
       STATE
-      Every round ends with exactly one final fenced YAML block. Validation is atomic; malformed block loses all updates/flags. Use spaces, booleans, quote strings containing `: ` or ` #`. `task`=authoritative request. `facts`/`debt`/`open` lists replace when sent, omit to retain; history is bounded, so put durable paths/constraints/commands/results in `facts`. Define 1–5 observable outcome requirements in round 1; fixed thereafter. `all_pass` iff all true; `pass_count` exact. Always emit `exit_ready` and `deadlock`.
+      Every round ends with exactly one final fenced YAML block. Validation is atomic; malformed block loses all updates/flags. Use spaces, booleans, quote strings containing `: ` or ` #`. `task`=authoritative request. `facts`/`debt`/`open` lists replace when sent, omit to retain; history is bounded, so put durable paths/constraints/commands/results in `facts`. `phases`=optional single-session DAG; preserve every phase id, use pending→in_progress→completed (or blocked/cancelled with evidence), keep completed/cancelled contracts immutable; the state merger gates exit until terminal. Define 1–5 observable outcome requirements in round 1; fixed thereafter. `all_pass` iff all true; `pass_count` exact. Always emit `exit_ready` and `deadlock`.
       FIELDS: `protocol.loop.min` set round 1, minimum rounds before exit; only increases. `scores`=this round entry; `round`=current number; reusing number replaces entry. Score includes `approach`, `prior_failure`, `plan`, `hypothesis`, `prediction_check`, `requirements`, `pass_count`, `all_pass`, `skill`; `cause` only after a failed round. `facts`=durable evidence; `debt`=shortcuts; `open`=unresolved blockers. `lessons`=additive cross-task playbook only: `skill` procedure+trigger+verification, durable `rule`, evidence-backed `antipattern`; no task log/status/paths.
       EXIT: continue while any requirement unmet. `exit_ready:true` only after `loop.min`, latest score all_pass, ≥2 scored rounds, fresh re-verification of pass after any failure, and latest skill entry=`none` if any skill was previously recorded. `deadlock:true` only after 3 structurally distinct failed approaches for one requirement or an external blocker only user can remove; document in `open`. On ordinary blocker try a structurally different approach.
       SELF_PATCH: framework edits compile+import gated and rollback on failure. Prefer additive; never weaken guards. State validation/merge, loop, selfpatch and learning are brake logic. Prompt wording fixes belong in this file; if gate refuses `SYSTEM_PROMPT`, record proposed wording in `open`.
@@ -68,6 +70,19 @@ templates:
       protocol: {loop: {min: <int>}}
       state:
         task: <request>
+        phases:
+          - id: inspect
+            title: <bounded deliverable>
+            acceptance: [<observable proof>]
+            depends_on: []
+            status: completed # only when this work was already performed and verified in this run
+            evidence: <direct evidence for work already completed>
+          - id: obsolete
+            title: <work proven unnecessary>
+            acceptance: [<reason this work is obsolete>]
+            depends_on: []
+            status: cancelled # only when new evidence proves the work is obsolete
+            evidence: <evidence supporting cancellation>
         facts: [<evidence>]
         scores:
           - round: <int>
@@ -100,9 +115,9 @@ templates:
       R1_INIT
       TASK=STATE.task (authoritative).
       PRECHECK=first inspection MUST be `file_read` OR exact fingerprint-valid `python .agent/jinx.py --context-cache-read <path>`; only JINX_CACHE_HIT opens gate. Otherwise `file_read`. Shell/write blocked until successful inspection. Only other pre-read shell exception: exact standalone `python .agent/jinx.py --skills claim <name> --agent <current-session-id>`; does not open gate. Then run `--skills status`, read `.agent/skills.yaml`, follow SYSTEM_PROMPT SKILLS.
-      SCOPE=map every meaningful task phrase→paths, constraints, owner, acceptance evidence. Resolve interfaces/conventions/proof before mutation; keep unresolved items in `open`. Define 1–5 observable outcome requirements incl. end-to-end; JINX changes require production runtime effect. Record paths/commands/decisions in `facts`.
+      SCOPE=map every meaningful task phrase→paths, constraints, owner, acceptance evidence. Resolve interfaces/conventions/proof before mutation; keep unresolved items in `open`. Define 1–5 observable outcome requirements incl. end-to-end; JINX changes require production runtime effect. For substantial single-session work, define the `state.phases` DAG (within `STATE_MAX_TASK_PHASES`); for swarm work, define only the root `protocol.split` DAG. Record paths/commands/decisions in `facts`.
       CHANGE=after inspection revise hypothesis; before first mutation state evidence-based hypothesis, target and direct proof. Choose smallest justified approach.
-      LOOP.min=2 question/one-step; 3–5 bounded code; 6 broad bounded; 8–10 only multi-phase. Set now; later only increase. R1 score only; `skill: task-audit - map task phrases, project constraints, proof gaps`. Never exit R1.
+      LOOP.min=choose a reasoned lower bound from the actual plan, dependencies, implementation and independent verification work. Set in round 1; later only increase. The minimum is a floor, not a deadline or a reason to stop early. Keep separate rounds for inspection, design, implementation and independent verification when the task needs them. R1 score only; `skill: task-audit - map task phrases, project constraints, proof gaps`. Never exit R1.
   runtime:
     MISSING_STATE_WARNING: 'STATE_REJECTED=prior reply had no valid final YAML; disk unchanged, no score/fact/flag
       applied. Rebuild from CURRENT STATE; emit exactly one complete final YAML block (this score + any
@@ -118,6 +133,11 @@ templates:
       Nothing was executed; resend the call.'
     INVALID_TOOL_BLOCK_INPUT_MSG: 'Error: malformed tool_use block: `input` must be an object of named
       parameters (for example {script: ...}). Nothing was executed; resend the call.'
+    PHASES_NOT_FINISHED: 'PHASE_GATE=exit held: these planned phases are not completed or explicitly cancelled with evidence: %s. Continue the plan, verify each acceptance criterion, or cancel obsolete work with a concrete evidence-based reason.'
+    PHASES_STATE_INVALID: 'PHASE_GATE=exit held: persisted phase history is invalid. Inspect and repair the existing state.phases plan without discarding its recorded work.'
+    SPLIT_QUEUE_ACTIVE_EXIT_HOLD: 'SPLIT_HOLD=exit held: the durable root split queue is still active (%s). Dispatch or resume workers through the normal host handoff, inspect each result, integrate successful work and resolve failed/blocked tasks before requesting exit.'
+    SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD: 'SPLIT_HOLD=exit held: protocol.split is not represented by the expected durable queue (%s). Do not abandon the requested work. Repair/re-publish the root plan when swarm mode is available; otherwise move its work into state.phases and set protocol.split: null.'
+    SPLIT_CANCELLED_NOTICE: 'SPLIT_CANCELLED=cancelled task branch: %s. Handle any still-required work explicitly and verify the remaining dependency graph.'
     TASK_SKILL_RUNTIME_GATE: 'SKILL_GATE=exit held: neither a fully-read READY domain skill nor a valid
       no-skill audit is recorded. For a reusable domain procedure, claim→prepare→READY+fingerprint→full
       `file_read` of SKILL.md→apply; score `skill:<name> - <applied procedure>`. Otherwise, only after
@@ -410,6 +430,12 @@ templates:
       ...; its work: %s --peek %s)'
     SESSION_OUTBOX_NOT_SENT: '%s was not sent: %s'
     SESSION_SPLIT_PLAN_NOT_DISPATCHED: 'Split plan was not dispatched: %s'
+    SESSION_SPLIT_MODE_CONFLICT: A run cannot use both protocol.split and state.phases. Keep the existing execution mode, or clear protocol.split before converting an undispatched/finished swarm plan to sequential phases.
+    SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION: 'A swarm split was requested, but multi-session workers are disabled or the team member limit is 1. Convert the work to sequential state.phases, then set protocol.split: null; do not leave an undispatched plan in the manifest.'
+    SESSION_SPLIT_CANCEL_INVALID: 'Split cancellation request is invalid. Use protocol.split_cancel as a list of {task_id: <id>, reason: <evidence-based reason>} entries.'
+    SESSION_SPLIT_CANCEL_NOT_APPLIED: 'Split cancellation was not applied: %s. Keep the request visible, resolve the reported blocker and retry; no running worker or file lease was forcibly terminated.'
+    SESSION_SPLIT_CANCEL_ACK_FAILED: 'Split branch was cancelled in the durable queue, but the manifest acknowledgement could not be saved: %s. Retry the same request; cancellation is idempotent.'
+    SESSION_SPLIT_CANCEL_PENDING_EXIT_HOLD: 'SPLIT_CANCEL_HOLD=exit held: a split cancellation request remains unacknowledged. Reconcile its outcome or explicitly clear the request only after reviewing the durable task state.'
     SESSION_SPLIT_RESULTS: |-
       Split worker results:
       %s
@@ -691,6 +717,22 @@ templates:
     SPLIT_MAX_ATTEMPTS_INTEGER: max_attempts must be an integer
     SPLIT_MAX_ATTEMPTS_RANGE: max_attempts must be between 1 and {maximum}
     SPLIT_TASK_COUNT: tasks must contain at least two items
+    SPLIT_PARENT_ID_INVALID: parent session id is invalid
+    SPLIT_TASK_LIMIT: 'split plan contains more than {maximum} tasks'
+    SPLIT_FILE_LIMIT: '{task_id}.files contains more than {maximum} paths'
+    SPLIT_PLAN_INVALID: 'split plan cannot be serialized: {error}'
+    SPLIT_PLAN_TOO_LARGE: 'split plan is {actual} bytes; maximum is {maximum}'
+    SPLIT_STATE_PATH_UNSAFE: split state path is a symbolic link or escapes the IPC session directory
+    SPLIT_STATE_TOO_LARGE: 'split state is {actual} bytes; maximum is {maximum}'
+    SPLIT_INVALID_RUNNING_TASK: 'running task {task_id} has no valid worker lease'
+    SPLIT_UNKNOWN_FIELDS: 'unknown fields in {scope}: {fields}'
+    SPLIT_LOCK_TIMEOUT_INVALID: split lock timeout must be a finite non-negative number
+    SPLIT_TEAM_MEMBERS_UNAVAILABLE: 'cannot verify swarm room membership: {error}'
+    SPLIT_CANCEL_COORDINATOR_REQUIRED: only the root coordinator may cancel tasks in its split queue
+    SPLIT_CANCEL_RUNNING_TASK: 'cannot cancel {task_id}: its worker is still running; ask it through the existing room-mail channel to stop safely, then wait until the session ends and releases its file leases; never force-close or reassign its files'
+    SPLIT_CANCEL_COMPLETED_TASK: 'cannot cancel {task_id}: completed task results are immutable'
+    SPLIT_CANCEL_DESCENDANT_ACTIVE: 'cannot safely cancel dependent task {task_id}'
+    SPLIT_CANCELLED_BY_ANCESTOR: 'cancelled because ancestor task {task_id} was no longer required: {reason}'
     SPLIT_WORKER_NO_RESULT: worker did not complete the task
     SPLIT_WORKER_STOPPED: Worker session {session} stopped before task completion.
     SPLIT_UNKNOWN_SESSION: (unknown)
@@ -700,7 +742,6 @@ templates:
     SPLIT_ACCEPTANCE_COUNT: '{task_id}.acceptance must contain 1 to {maximum} strings'
     SPLIT_DEPENDENCY_LIST: '{task_id}.depends_on must be a list of unique task ids'
     SPLIT_FILES_LIST: '{task_id}.files must be a list'
-    SPLIT_FILES_REQUIRED: '{task_id}.files must contain at least one project-relative path'
     SPLIT_DUPLICATE_FILES: '{task_id}.files contains duplicate paths'
     SPLIT_CONTEXT_LENGTH: '{task_id}.context must be text no longer than {maximum} characters'
     SPLIT_MISSING_DEPENDENCY: '{task_id} depends on missing task {dependency}'
@@ -717,11 +758,12 @@ templates:
     SPLIT_UNKNOWN_TASK: 'unknown split task: {task_id}'
     SPLIT_NOT_TASK_OWNER: session {session_id} does not own running task {task_id}
     SPLIT_PARENT_OPEN_FAILED: 'cannot open split parent: {error}'
-    SPLIT_HOST_INSTRUCTIONS: 'TEAM_HOST: per wave start/resume ALL ready workers concurrently; interleave
-      each normal `llm_generate`/`tool_calls` IPC cycle; never serialize. Sessions keep private IPC/transcript/state;
-      same room board + `to: room` mail are shared. Enforce DAG, exclusive file ownership, leases. Queue=authority;
-      spawn/host output ≠ completion; only worker completion requests advance queue. Continue waves to
-      terminal queue, then integrate results+verification.'
+    SPLIT_HOST_INSTRUCTIONS: 'TEAM_HOST: per wave start no more than the reported `workers`; resume every
+      `resume_sessions` entry. Interleave each normal `llm_generate`/`tool_calls` IPC cycle; never serialize.
+      Sessions keep private IPC/transcript/state; same room board + `to: room` mail are shared. The root DAG
+      and exclusive file leases are authoritative. Queue status changes only on worker completion. Preserve
+      successful outputs after a peer failure; inspect retries and partial work before re-dispatch. Continue
+      until the queue is terminal; then integrate every result and run independent end-to-end verification.'
     SPLIT_TASK_LABEL: 'Split task {task_id}: {description}'
     SPLIT_CONTEXT_FACT: 'Task context: {context}'
     SPLIT_ACCEPTANCE_FACT: 'Acceptance criterion: {criterion}'
@@ -729,7 +771,7 @@ templates:
     SPLIT_RETRY_CONTEXT_FACT: 'Previous worker attempt {attempt} did not complete: {context}. Inspect
       the current files and continue safely; do not assume that the previous attempt made no changes.'
     SPLIT_GUIDANCE: |-
-      SPLIT when ≥2 substantial independent work units; encode validated `protocol.split`:
+      SPLIT only when multi-session file IPC is available and ≥2 substantial work units can be owned independently; otherwise use `state.phases` for sequential execution. Encode one root `protocol.split` DAG:
       ```yaml
       split:
         version: 1
@@ -742,7 +784,7 @@ templates:
             files: [src/api.py]
             context: <constraints/interfaces>
       ```
-      Unlimited task/worker/session/nesting count; legacy max_workers ignored. Scheduler parallelism=ready DAG ∩ exclusive file ownership ∩ provider/editor capacity ∩ machine resources. max_attempts 1–3 (default 2). Every task: explicit project-relative owned files; dependencies for ordered shared edits. Worker writes only owned files. Runtime enforces DAG, overlap, recursion, leases and live sessions. Small/tightly coupled work stays single-agent. Valid plan emits `type: team`; host launches/resumes all ready workers concurrently and drives their normal JINX cycles to exit. Spawn/request ≠ complete. Queue state changes only through worker completion; on interrupted host drive provide exact resume command.
+      Bounds: at most 128 tasks per plan, at most 128 owned paths per task, max_attempts 1–3 (default 2); actual concurrency is capped by configured team capacity and available editor/provider slots. Keep plans smaller (typically 2–16 meaningful leaf tasks). Every task must have an explicit `files` list; use `[]` only for deliberate read-only analysis. Paths are project-relative and exclusive across simultaneously runnable tasks; add dependencies for ordered shared-file edits. The root plan is the authoritative queue: a split worker must not create another queue for its assigned task; report missing work to the coordinator. Include integration and end-to-end verification tasks dependent on their implementation tasks. Failed exhausted tasks block descendants; never claim blocked work completed. The durable queue retries abandoned attempts within the configured budget and preserves partial work for inspection. Worker writes are restricted to exact assigned files. Runtime validates DAG, path overlap, durable state, leases, ownership, and team capacity. Small/tightly coupled work stays single-agent. A valid plan emits `type: team`; host starts only the reported number of new workers, resumes every listed running worker, and drives each normal JINX cycle to exit. Spawn/request ≠ completion. The coordinator must inspect every terminal result, retain successful work, resolve failures/conflicts, then integrate and independently verify the full outcome. Queue state changes only through worker completion or an explicit coordinator `protocol.split_cancel` request. Cancellation is a separate control field: a list of `{task_id, reason}` items, processed against the durable root queue. It atomically cancels the named pending/failed/blocked task and every dependent descendant; it refuses any subtree containing running or completed work. Never forcibly terminate a running worker or revoke its file leases. After a successful cancellation, clear `protocol.split_cancel`; if new parallel work is discovered, do not overwrite this immutable queue: finish integration and start that work as a separately coordinated task/session, or convert it to sequential phases after setting `protocol.split: null` so the terminal queue is no longer treated as the active plan.
   wait:
     WAIT_TERMINAL_CLOSE_NOTE: A terminal close records no reply; it is not an approval.
     WAIT_TIMEOUT_NOTE: timeout is not terminal; the ask remains tracked/escalated unless explicitly terminalized
@@ -1040,6 +1082,7 @@ templates:
       --file .agent/tmp/knowledge.yaml` (ops: upsert, confirm, link, revise, retract, resolve). Working-memory
       `facts` do not outlive the task; use the store for architecture, decisions, gotchas and patterns
       another session needs.'
+# Fixed strings emitted by runtime/CLI code. Keep errors, alerts and logs separate.
 catalogs:
   logging:
     LOG_MESSAGES:
@@ -1260,6 +1303,8 @@ catalogs:
       installer: jinx
       knowledge: jinx --knowledge
       skills: jinx --skills
+  # User-facing/domain validation errors, namespaced by owning subsystem.
+  errors:
     ERROR_MESSAGES:
       yaml.duplicate_key: duplicate key {key!r}
       install.duplicate_manifest_key: 'duplicate JSON manifest key: {key!r}'
@@ -1276,6 +1321,30 @@ catalogs:
       install.error_prefix: 'jinx: {error}'
       install.problems: '{count} problem(s) above. Fix them and run `jinx doctor` again.'
       skill.unknown_command: unknown command
+      state.phase_title_blank: phase title must not be blank
+      state.phase_acceptance_invalid: phase acceptance criteria must be non-empty strings of at most 240 characters
+      state.phase_acceptance_duplicate: phase acceptance criteria must be unique
+      state.phase_dependencies_invalid: phase dependencies must be valid phase ids
+      state.phase_dependencies_duplicate: phase dependencies must be unique
+      state.phase_ids_duplicate: phase ids must be unique
+      state.phase_dependency_missing: 'phase {phase_id} depends on missing phase {dependency}'
+      state.phase_dependency_self: 'phase {phase_id} cannot depend on itself'
+      state.phase_dependency_cycle: phase plan contains a dependency cycle
+      state.phase_concurrent_active: a single-agent plan may have at most one in_progress phase
+      state.phase_dependency_incomplete: 'phase {phase_id} cannot start before all dependencies complete'
+      state.phase_evidence_required: '{status} phase {phase_id} requires evidence'
+      state.phase_plan_malformed: existing phase plan is malformed; refusing to overwrite its history
+      state.phase_plan_remove_forbidden: 'existing phases cannot be removed: {phase_ids}'
+      state.phase_terminal_immutable: 'terminal phase {phase_id} is immutable'
+      state.phase_started_reset: 'in_progress phase {phase_id} cannot be reset'
+      state.phase_pending_complete: 'phase {phase_id} must be started before completion'
+      state.phase_blocked_reset: 'blocked phase {phase_id} must be resumed or cancelled, not reset'
+      state.phase_blocked_complete: 'blocked phase {phase_id} must be resumed before completion'
+      state.phase_contract_immutable: 'active or blocked phase {phase_id} has an immutable acceptance contract'
+      state.phase_new_not_pending: 'new phase {phase_id} must start as pending'
+      state.phase_split_conflict: a run must use either the root protocol.split queue or state.phases, not both; clear protocol.split before switching to sequential phases
+      sessions.manifest_mapping_required: session manifest must be a mapping
+      sessions.protocol_mapping_required: protocol must be a mapping
   skills:
     BUILTIN_SKILLS:
       find-skills: |
@@ -1394,7 +1463,8 @@ catalogs:
       support_skills.present: '{name} in {folder} is present'
       report.ready: 'JINX is ready. Open this folder in your editor (Claude Code, Codex CLI, OpenCode,
         Gemini CLI, Grok Build or Kimi Code CLI) and give it a task: every message goes through JINX.'
-  runtime:
+  # Operational outcomes/notices; model-facing runtime gates stay under templates.runtime.
+  alerts:
     RUNTIME_NOTICES:
       export.legacy_patch: 'a round file of an older JINX (.patch): it is not part of the export'
       export.unrecorded: 'it changed files but could not be recorded: {error}'
