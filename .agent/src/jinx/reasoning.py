@@ -122,13 +122,13 @@ CAUSE_LABELS: Tuple[str, ...] = (
 )
 
 # Deadlock and similarity thresholds are shared with runner.py and live in
-# config.py so both implementations always use the same values.
+# config.yaml so both implementations always use the same values.
 _APPROACH_RESULT_NOISE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b|0x[0-9a-fA-F]+"
     r"|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?"
 )
 
-# Bounded diagnostic and history budgets are imported from config.py.
+# Bounded diagnostic and history budgets are loaded from config.yaml via config.py.
 PLAN_PATH_SUFFIXES = (
     ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
     ".txt", ".sh", ".cmd", ".ps1", ".json",

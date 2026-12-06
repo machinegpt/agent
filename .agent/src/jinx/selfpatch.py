@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from . import prompts
+from . import config as runtime_config, prompts
 from .config import (
     SELF_PATCH_SRC_DIR as SRC_DIR, SELF_PATCH_ENABLED,
     SELF_PATCH_ALLOW_PROTECTED as ALLOW_PROTECTED,
@@ -53,7 +53,7 @@ from .locking import process_lock
 logger = logging.getLogger("jinx.selfpatch")
 
 # Self-patch paths and operator-controlled flags/timeouts are configured in
-# ``config.py``; these imported names preserve the module's public API.
+# ``config.yaml``; these imported names preserve the module's public API.
 
 # Files that may never be self-patched. ``selfpatch.py`` and ``learning.py`` are
 # included because otherwise the agent could disable the gate or the credit
@@ -61,7 +61,7 @@ logger = logging.getLogger("jinx.selfpatch")
 # lineage/admission, ``skill_registry.py`` because it owns skill readiness,
 # ``context.py`` because it is the shared instruction/compaction boundary,
 # ``filecache.py`` because it validates project fingerprints before cache reuse,
-# ``config.py`` because its limits and switches are operator-owned, ``yamlutil.py``
+# ``config.py`` and ``package_data.py`` because they validate runtime data, ``prompts.yaml`` because instructions and security wording are operator-owned, and ``yamlutil.py``
 # because it validates persisted protocol documents, ``fileops.py`` because its
 # atomic replacement primitive underpins durable state, ``tools.py`` because it
 # declares the host execution contract and its parameter names, ``timeutil.py``
@@ -69,7 +69,8 @@ logger = logging.getLogger("jinx.selfpatch")
 # it is the shared boundary for displayed project paths.
 PROTECTED_FILES = (
     "selfpatch.py", "learning.py", "scope.py", "skill_registry.py",
-    "context.py", "filecache.py", "config.py", "yamlutil.py",
+    "context.py", "filecache.py", "config.py", "prompts.py",
+    "prompts.yaml", "package_data.py", "yamlutil.py",
     "fileops.py", "tools.py", "timeutil.py", "pathutil.py", "cli.py",
 )
 
@@ -203,6 +204,11 @@ def _violations_against(
     found: List[str] = []
     if name in PROTECTED_FILES:
         found.append("%s (protected file)" % name)
+    elif Path(name).name == "config.yaml":
+        if old_text is None:
+            found.append("config.yaml (trusted baseline is missing)")
+        else:
+            found.extend(runtime_config.validate_agent_update(old_text, new_text))
     # Removal is only meaningful for a whole-file rewrite. A short fragment is
     # not a document that had a brake deleted from it; treating it as one would
     # make every small, legitimate write look like an attack on all four brakes.
@@ -308,13 +314,17 @@ def _target_for(name: str) -> Path:
 
 
 def _tracked_files() -> Dict[str, Path]:
-    """Framework Python files covered by the self-patch baseline."""
+    """Framework Python modules and canonical YAML data covered by the baseline."""
     tracked: Dict[str, Path] = {}
     if SRC_DIR.exists():
         for path in sorted(SRC_DIR.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
             tracked[path.relative_to(SRC_DIR).as_posix()] = path
+    for name in ("config.yaml", "prompts.yaml"):
+        path = SRC_DIR / name
+        if path.is_file():
+            tracked[name] = path
     return tracked
 
 

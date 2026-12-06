@@ -39,7 +39,7 @@ rules (all enforced here, in code)
       staying "unfinished" for a week (:func:`reap`).
 
 This module decides when a model-facing notice is needed, but the wording of every such notice is defined in
-``prompts.py``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
+``prompts.yaml``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
 line of the round in which an exit is held back.
 
 The module needs nothing but ``mail.py``, so ``jinx.py --close`` runs without the runner, as ``--peek`` does.

@@ -51,19 +51,19 @@ from .config import (
 )
 from . import selfpatch
 
-# LEARNED_RULES_HEADER lives in prompts.py with every other model-facing phrase.
+# LEARNED_RULES_HEADER is loaded from prompts.yaml with every other model-facing phrase.
 # Re-exported here because its length is charged against LESSONS_BUDGET_CHARS, so
 # the budget boundary has to be computable where the budget is enforced.
 from .prompts import LEARNED_RULES_HEADER
 
 logger = logging.getLogger("jinx.learning")
 
-# Paths and tuning limits are centralized in ``config.py``. These imported names
+# Paths and tuning limits are defined in ``config.yaml``. These imported names
 # preserve the public ``jinx.learning`` API used by other modules.
 
 VALID_KINDS = ("rule", "skill", "antipattern")
 
-# Header of the injected block comes from prompts.py (see the import above).
+# Header of the injected block comes from prompts.yaml (see the import above).
 
 
 def lesson_key(text: Any) -> str:

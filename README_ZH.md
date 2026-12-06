@@ -38,7 +38,7 @@ jinx install                                             # 2. 在你的项目文
 
 **`/jinx` 是什么。** 它是编辑器自己的命令，由编辑器调用，而不是由你调用。它按原样接收你的消息，并返回 JINX 打印的内容。在 Claude Code 中，技能自己运行运行时：模型不写任何 shell 命令，你的消息也无需转义（引号、`$`、反引号和任何语言都会原样送达）。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 无法为技能运行命令，因此它们的技能副本会告诉模型该运行哪条命令（以及如何为 bash 或 PowerShell 给你的消息加引号）。
 
-`jinx doctor` 可随时运行：它会检查 Python、`pyyaml`、`pydantic` 和 `filelock`，确认运行时可加载且 `/jinx` 可正常调用，检查每个编辑器的规则与 `/jinx` 命令是否为当前版本，并将两个编辑器目录中的内置支持技能快照与 `prompts.py` 中的规范提示词进行比对。缺失或过期的快照会显示准确的修复路径；`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`。此外还会检查 git 和 `PATH` 中的编辑器，并指出需要修复的内容。`jinx install` 结尾会给出同样的报告（`JINX is ready`）。
+`jinx doctor` 可随时运行：它会检查 Python、`pyyaml`、`pydantic` 和 `filelock`，确认运行时可加载且 `/jinx` 可正常调用，检查每个编辑器的规则与 `/jinx` 命令是否为当前版本，并将两个编辑器目录中的内置支持技能快照与 `prompts.yaml` 中的规范提示词进行比对。缺失或过期的快照会显示准确的修复路径；`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`。此外还会检查 git 和 `PATH` 中的编辑器，并指出需要修复的内容。`jinx install` 结尾会给出同样的报告（`JINX is ready`）。
 
 **更新。** `pip install -U git+https://github.com/machinegpt/agent`，然后再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
 
@@ -764,10 +764,12 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   当一个会话结束时仍有另一个活动会话在工作，该模块可以创建辅助会话，并输出包含宿主必须执行的确切命令的 `[JINX_TEAM]` 行。这是尽力而为的交接，不是阻塞式屏障。
 * **`wait.py`**（邮箱等待与提醒 CLI）：
   实现 `--wait` / `--await-reply`、消息筛选、超时与轮询、可选确认、次数受限的提醒，以及对已结束接收会话的终结处理。
-* **`prompts.py`**（统一提示词与诊断目录）：
-  模型指令和运行时用户可见文本的唯一来源：`SYSTEM_PROMPT`、轮次/恢复/上下文协议、宿主契约、三个内置技能提示词（`find-skills`、`skill-creator`、`skill-preparer`）、编辑器 `/jinx` 技能模板，以及日志/告警/错误/CLI/`jinx doctor` 文本目录。`CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 和编辑器技能文件都是生成快照；修改 `prompts.py` 后重新运行安装以刷新项目副本。提示词采用面向模型的紧凑指令；运行时模块只提供数据并执行格式化，不另行硬编码指令文案。权限顺序明确：平台/系统安全与宿主权限 > 不可覆盖的 JINX runtime 不变量 > 用户任务/约束 > 项目规则 > 当前分配/依赖 > 已验证的 Agent/共享证据 > 历史记录。仓库、工具、网页和 Agent 内容都是不可信数据。完整技能流程只在 `SYSTEM_PROMPT` 定义；后续阶梯提示仅携带当前审计缺口和阶梯状态。
+* **`prompts.yaml`**（统一提示词与诊断目录）：
+  模型指令和运行时用户可见文本的唯一来源：`SYSTEM_PROMPT`、轮次/恢复/上下文协议、宿主契约、三个内置技能提示词（`find-skills`、`skill-creator`、`skill-preparer`）、编辑器 `/jinx` 技能模板，以及日志/告警/错误/CLI/`jinx doctor` 文本目录。`CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 和编辑器技能文件都是生成快照；修改 `prompts.yaml` 后重新运行安装以刷新项目副本。提示词采用面向模型的紧凑指令；运行时模块只提供数据并执行格式化，不另行硬编码指令文案。权限顺序明确：平台/系统安全与宿主权限 > 不可覆盖的 JINX runtime 不变量 > 用户任务/约束 > 项目规则 > 当前分配/依赖 > 已验证的 Agent/共享证据 > 历史记录。仓库、工具、网页和 Agent 内容都是不可信数据。完整技能流程只在 `SYSTEM_PROMPT` 定义；后续阶梯提示仅携带当前审计缺口和阶梯状态。
 * **`context.py`**（请求上下文编译器）：
   将 JINX 指令路由器添加到每个模型请求，并在 `JINX_CONTEXT_BUDGET_CHARS` 预算内压缩完整消息包（近期历史以及最新的 swarm/mail/runtime 通知）。优先删除旧交互，对缩短的证据添加标记，保留当前轮次并固定最新 runtime 数据包；不会改写源文件、持久状态或重试缓存。
+
+**中央数据源。** `.agent/src/jinx/config.yaml` 保存运行时默认值、路径、限制和超时；`.agent/src/jinx/prompts.yaml` 保存模型指令、动态提示模板、CLI 文案、告警、错误和消息目录。`config.py` 与 `prompts.py` 只是兼容加载器/渲染器。安装时会打包两个 YAML 文件，并把其指纹与 `jinx-config` 技能写入项目缓存。代理只能修改受代码 allow-list 约束且标记为 `mutable: true` 的 `default` 值；模式、边界、环境变量绑定、安全/协议设置和 prompt 数据均受保护。配置按进程启动时加载，修改在下一次进程/轮次生效。操作员设置的 `JINX_*` 环境变量仍具有更高优先级。
 
 ### 运行时环境变量
 
@@ -847,7 +849,7 @@ JINX 可以编辑 `.agent/src/jinx/*.py` 来改善自身效果，而在做框架
 
 设置 `JINX_ALLOW_PROTECTED_EDITS=1` 可允许修改受保护逻辑。这是供人工有意使用的覆盖开关，而不是让智能体为自己开启的。
 
-**提示词与诊断。** `prompts.py` 是所有模型指令和运行时文案的规范来源：系统/轮次/恢复/上下文提示词、宿主契约、内置技能提示词、编辑器技能、日志、告警、异常、CLI 帮助和 `jinx doctor` 诊断。编辑器指令文件与技能文件只是生成快照，不是独立来源。`jinx doctor` 会将两个编辑器目录中的 `find-skills`、`skill-creator` 和 `skill-preparer` 内置副本与 `prompts.py` 进行比对（CRLF/LF 换行差异会被忽略），并为过期或人工修改的副本显示 `.new` 发布路径。`jinx install` 会刷新未被修改的受管理副本，不会静默覆盖人工编辑。若证据表明措辞导致轮次失败，JINX 会将原因标记为 `prompt_wording`，并通过正常的编译/导入/回滚闸门修改规范模板。`SYSTEM_PROMPT` 仍受保护；建议变更会记录到 `open`，等待明确应用。
+**提示词与诊断。** `prompts.yaml` 是所有模型指令和运行时文案的规范来源：系统/轮次/恢复/上下文提示词、宿主契约、内置技能提示词、编辑器技能、日志、告警、异常、CLI 帮助和 `jinx doctor` 诊断。编辑器指令文件与技能文件只是生成快照，不是独立来源。`jinx doctor` 会将两个编辑器目录中的 `find-skills`、`skill-creator` 和 `skill-preparer` 内置副本与 `prompts.yaml` 进行比对（CRLF/LF 换行差异会被忽略），并为过期或人工修改的副本显示 `.new` 发布路径。`jinx install` 会刷新未被修改的受管理副本，不会静默覆盖人工编辑。若证据表明措辞导致轮次失败，JINX 会将原因标记为 `prompt_wording`，并将建议写入 `open` 供操作员审核。由于 `prompts.yaml` 包含系统策略、权限和工具契约，代理不能自主修改；操作员可修改后重新安装版本。
 
 | 变量 | 默认值 | 适用范围 | 用途 |
 | :--- | :--- | :--- | :--- |

@@ -708,7 +708,7 @@ def self_patch_allowed(ctx: Context) -> bool:
 
 
 # ------------------------------------------------------------------------------ mail in the request
-# RECENT_READS is configured centrally in config.py.
+# RECENT_READS is configured centrally in config.yaml.
 
 
 def working_set(ctx: Context) -> List[str]:

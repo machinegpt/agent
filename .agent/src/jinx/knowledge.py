@@ -72,7 +72,7 @@ logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
 # one memory a project shares across sessions, not a per-run file. Settings live
-# in ``config.py``; aliases above preserve this module's public API.
+# in ``config.yaml``; aliases above preserve this module's public API.
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",

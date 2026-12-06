@@ -29,6 +29,9 @@ jinx-cli = "jinx.cli:main"
 [tool.setuptools.packages.find]
 where = [".agent/src"]
 
+[tool.setuptools.package-data]
+jinx = ["*.yaml"]
+
 # One place for the version: jinx/__init__.py, so the package metadata cannot drift from it.
 [tool.setuptools.dynamic]
 version = { attr = "jinx.__version__" }

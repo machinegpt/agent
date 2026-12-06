@@ -1,27 +1,163 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA):
-# the LICENSE.md file at the root of the JINX repository and in the `.agent` folder.
-# ==============================================================================
-"""Central runtime configuration for JINX.
+# Use of this software is governed by the JINX End User License Agreement.
+"""Typed runtime configuration loaded from the editable, validated ``config.yaml``.
 
-Edit the defaults in this file to tune a JINX installation. Existing ``JINX_*``
-environment-variable overrides are retained for deployments that configure the
-runtime without editing the source tree. Values are read once when this module
-is imported (one JINX transition is one process).
+The YAML file is the source of defaults and descriptions. This module owns only
+loading, type conversion, validation, compatibility exports and the narrow
+allow-list of values agents may tune. Existing imports such as
+``from jinx.config import CONTEXT_BUDGET_CHARS`` remain stable.
 
-Protocol versions and data-schema identifiers are compatibility contracts, not
-ordinary tuning knobs. The two mail constants below are exposed here because the
-mail subsystem's settings live together, but changing them requires coordinated
-changes to the protocol implementation and all communicating peers.
+Configuration is loaded once per JINX process. A change made by an agent takes
+effect on the next JINX transition/process, never half-way through a running
+transition. Environment overrides remain available for operators.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional
+
+from .package_data import PackageDataError, load_package_yaml, load_yaml_text
+
+AGENT_DIR = Path(__file__).resolve().parent.parent.parent
+PACKAGE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = PACKAGE_DIR / "config.yaml"
+
+# This list is code-owned and protected by self-patch. YAML metadata cannot
+# grant an agent permission to change a setting by flipping ``mutable``.
+AGENT_MUTABLE_SETTINGS = frozenset({
+    "context.context_budget_chars",
+    "knowledge.knowledge_inject_limit",
+    "knowledge.knowledge_budget_chars",
+    "knowledge.knowledge_search_limit",
+    "knowledge.knowledge_graph_depth",
+    "lessons.lessons_inject_limit",
+    "lessons.lessons_budget_chars",
+    "runner.run_history_window",
+    "runner.run_history_persist_window",
+    "runner.run_history_tool_input_chars",
+    "runner.run_history_result_chars",
+    "runner.run_tool_result_cache_cap",
+    "wait.await_timeout_s",
+    "wait.await_poll_s",
+    "swarm.swarm_context_chars",
+    "team.team_swarm_member_limit",
+    "team.team_swarm_task_limit",
+    "team.team_swarm_queue_limit",
+})
+
+_ROOT_FIELDS = frozenset(("schema_version", "format", "description"))
+_ENTRY_FIELDS = frozenset((
+    "export", "default", "default_from", "derive_from", "derive", "suffix",
+    "type", "base", "env", "env_cast", "minimum", "maximum",
+    "minimum_from", "maximum_from", "strip", "mutable", "agent_minimum",
+    "agent_maximum", "description",
+))
+_TYPES = frozenset((
+    "integer", "number", "boolean", "string", "path", "optional_integer",
+    "mapping", "tuple",
+))
+_FALSE_WORDS = frozenset(("0", "false", "no", "off", "disabled"))
+_TRUE_WORDS = frozenset(("1", "true", "yes", "on", "enabled"))
+
+
+def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
+    specs: dict[str, tuple[str, dict]] = {}
+    exports: set[str] = set()
+    for group, values in document.items():
+        if group in _ROOT_FIELDS:
+            continue
+        if not isinstance(group, str) or not group.isidentifier() or group.lower() != group:
+            raise PackageDataError("config group names must be lowercase identifiers")
+        if not isinstance(values, dict):
+            raise PackageDataError("config group %s must be a mapping" % group)
+        for key, spec in values.items():
+            if not isinstance(key, str) or not key.isidentifier() or key.lower() != key:
+                raise PackageDataError("config setting names must be lowercase identifiers")
+            path = "%s.%s" % (group, key)
+            if not isinstance(spec, dict):
+                raise PackageDataError("config setting %s must be a mapping" % path)
+            export = spec.get("export")
+            if not isinstance(export, str) or not export.isidentifier() or not export.isupper():
+                raise PackageDataError("config setting %s has an invalid export name" % path)
+            if export in exports:
+                raise PackageDataError("duplicate config export %s" % export)
+            exports.add(export)
+            unknown = set(spec) - _ENTRY_FIELDS
+            if unknown:
+                raise PackageDataError("config setting %s has unknown fields: %s" % (path, ", ".join(sorted(unknown))))
+            if spec.get("type") not in _TYPES:
+                raise PackageDataError("config setting %s has an unsupported type" % path)
+            expected_mutable = path in AGENT_MUTABLE_SETTINGS
+            if spec.get("mutable") is not expected_mutable:
+                raise PackageDataError("config setting %s has an invalid mutability declaration" % path)
+            if not isinstance(spec.get("description"), str) or not spec["description"].strip():
+                raise PackageDataError("config setting %s needs a short description" % path)
+            for field in ("minimum", "maximum", "agent_minimum", "agent_maximum"):
+                bound = spec.get(field)
+                if bound is not None and (isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(float(bound))):
+                    raise PackageDataError("config setting %s has an invalid %s bound" % (path, field))
+            low, high = spec.get("minimum"), spec.get("maximum")
+            agent_low, agent_high = spec.get("agent_minimum"), spec.get("agent_maximum")
+            if low is not None and high is not None and low > high:
+                raise PackageDataError("config setting %s has inverted runtime bounds" % path)
+            if agent_low is not None and agent_high is not None and agent_low > agent_high:
+                raise PackageDataError("config setting %s has inverted agent bounds" % path)
+            if (agent_low is not None or agent_high is not None) and not expected_mutable:
+                raise PackageDataError("config setting %s has agent bounds but is not mutable" % path)
+            if not any(field in spec for field in ("default", "default_from", "derive_from")):
+                raise PackageDataError("config setting %s has no default" % path)
+            if sum(field in spec for field in ("default", "default_from", "derive_from")) != 1:
+                raise PackageDataError("config setting %s has conflicting default sources" % path)
+            specs[path] = (export, spec)
+    return specs
+
+
+def _to_tuple(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_to_tuple(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _to_tuple(item) for key, item in value.items()}
+    return value
+
+
+def _expect_type(value: Any, kind: str, path: str) -> Any:
+    if kind == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PackageDataError("%s must be an integer" % path)
+        return value
+    if kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise PackageDataError("%s must be a finite number" % path)
+        return float(value)
+    if kind == "boolean":
+        if not isinstance(value, bool):
+            raise PackageDataError("%s must be a boolean" % path)
+        return value
+    if kind == "string":
+        if not isinstance(value, str):
+            raise PackageDataError("%s must be a string" % path)
+        return value
+    if kind == "path":
+        if not isinstance(value, (str, Path)):
+            raise PackageDataError("%s must be a path string" % path)
+        return Path(value)
+    if kind == "optional_integer":
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise PackageDataError("%s must be an integer or null" % path)
+        return value
+    if kind == "mapping":
+        if not isinstance(value, dict):
+            raise PackageDataError("%s must be a mapping" % path)
+        return copy.deepcopy(value)
+    if kind == "tuple":
+        if not isinstance(value, list):
+            raise PackageDataError("%s must be a YAML sequence" % path)
+        return _to_tuple(copy.deepcopy(value))
+    raise PackageDataError("unsupported type %s for %s" % (kind, path))
 
 
 def _env_int(
@@ -31,7 +167,7 @@ def _env_int(
     minimum: Optional[int] = None,
     maximum: Optional[int] = None,
 ) -> int:
-    """Read an integer override; malformed values fall back to the safe default."""
+    """Backward-compatible bounded environment integer reader."""
     try:
         value = int(os.environ.get(name, str(default)))
     except (TypeError, ValueError, OverflowError):
@@ -43,8 +179,14 @@ def _env_int(
     return value
 
 
-def _env_float(name: str, default: float, *, minimum: Optional[float] = None) -> float:
-    """Read a floating-point override; malformed values fall back to the default."""
+def _env_float(
+    name: str,
+    default: float,
+    *,
+    minimum: Optional[float] = None,
+    maximum: Optional[float] = None,
+) -> float:
+    """Backward-compatible finite environment float reader."""
     try:
         value = float(os.environ.get(name, str(default)))
         if not math.isfinite(value):
@@ -53,293 +195,187 @@ def _env_float(name: str, default: float, *, minimum: Optional[float] = None) ->
         value = default
     if minimum is not None:
         value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
     return value
 
 
-# Paths -----------------------------------------------------------------------
-AGENT_DIR: Path = Path(__file__).resolve().parent.parent.parent
-KNOWLEDGE_STORE_PATH: Path = Path(
-    os.environ.get("JINX_KNOWLEDGE_PATH", str(AGENT_DIR / "knowledge" / "store.yaml"))
-)
-KNOWLEDGE_PROJECT = os.environ.get("JINX_KNOWLEDGE_PROJECT", "").strip()
-LESSONS_PATH: Path = Path(os.environ.get("JINX_LESSONS_PATH", str(AGENT_DIR / "lessons.yaml")))
-LESSONS_ARCHIVE_PATH: Path = Path(
-    os.environ.get(
-        "JINX_LESSONS_ARCHIVE_PATH",
-        str(LESSONS_PATH.with_name(LESSONS_PATH.stem + ".archive.yaml")),
-    )
-)
-SCOPED_LESSONS_DIR: Path = Path(
-    os.environ.get("JINX_SCOPED_LESSONS_DIR", str(AGENT_DIR / "lessons"))
-)
-SELF_PATCH_SRC_DIR: Path = Path(os.environ.get("JINX_SRC_DIR", str(Path(__file__).resolve().parent)))
-SELF_PATCH_BASELINE_DIR: Path = Path(
-    os.environ.get("JINX_SELF_PATCH_BASELINE", str(AGENT_DIR / ".selfpatch_baseline"))
-)
+def _parse_boolean(raw: str) -> Optional[bool]:
+    value = str(raw).strip().lower()
+    if value in _TRUE_WORDS:
+        return True
+    if value in _FALSE_WORDS:
+        return False
+    return None
 
 
-# Mail / inter-agent office ---------------------------------------------------
-# Compatibility invariants: do not change unless the wire protocol is upgraded.
-PROTOCOL = 1
-SEQ_BLOCK = 1
-
-MAX_YAML_BYTES = 64 * 1024
-MAX_SUMMARY = 160
-MAX_UNREAD: Optional[int] = None
-TMP_MAX_AGE_S = 600
-DEFAULT_LEASE_S = 900
-DEFAULT_TTL_S = 3600
-MAX_SHOWN = 3
-DEDUP_WINDOW_S = 24 * 3600
-BOARD_REFRESH_ROUNDS = 3
-MAX_BOARD = 6
-MAX_TOUCHED = 8
-DOING_CHARS = 56
-MAX_RECORDED_TOUCHES = 200
-MAIL_NAMES_PREVIEW_LIMIT = 3
-MAIL_BLOB_MAX_BYTES = _env_int(
-    "JINX_MAIL_BLOB_MAX_BYTES", 1_000_000, minimum=1024, maximum=64 * 1024 * 1024
-)
-MAIL_SWEEP_CURRENT_AGE_S = _env_float("JINX_MAIL_SWEEP_CURRENT_AGE_S", 24 * 3600, minimum=0.0)
-MAIL_SWEEP_ARCHIVE_AGE_S = _env_float("JINX_MAIL_SWEEP_ARCHIVE_AGE_S", 7 * 24 * 3600, minimum=0.0)
-MAIL_DIGEST_LIMIT = _env_int("JINX_MAIL_DIGEST_LIMIT", 5, minimum=1, maximum=100)
-MAIL_DIGEST_INLINE_CHARS = _env_int("JINX_MAIL_DIGEST_INLINE_CHARS", 300, minimum=0, maximum=10_000)
-MAIL_SEEN_CAP: int = _env_int("JINX_MAIL_SEEN_CAP", 300, minimum=1)
-MAIL_FORCE_PURE_YAML = bool(os.environ.get("JINX_MAIL_PURE_YAML"))
+def _parse_env(raw: str, spec: Mapping[str, Any], export: str) -> Any:
+    kind = spec["type"]
+    cast = spec.get("env_cast")
+    if kind == "boolean" or cast == "boolean":
+        return _parse_boolean(raw)
+    if kind == "integer":
+        if cast == "float_to_integer":
+            return int(float(raw))
+        return int(raw)
+    if kind == "number":
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+        return value
+    if kind == "optional_integer":
+        return None if raw.strip().lower() in ("", "none", "null") else int(raw)
+    if kind == "string":
+        return raw.strip() if spec.get("strip") else raw
+    if kind == "path":
+        return Path(raw)
+    raise ValueError("environment override is not supported for %s" % export)
 
 
-# Shared state and context budgets -------------------------------------------
-FACTS_CAP = _env_int("JINX_FACTS_CAP", 60, minimum=0)
-TEXT_ITEM_CHARS = _env_int("JINX_TEXT_ITEM_CHARS", 400, minimum=0)
-SKILL_CHARS = _env_int("JINX_SKILL_CHARS", 200, minimum=0)
-
-CONTEXT_DEFAULT_BUDGET_CHARS = 28_000
-CONTEXT_MIN_BUDGET_CHARS = 4_000
-CONTEXT_MAX_BUDGET_CHARS = 2_000_000
-CONTEXT_BUDGET_CHARS = _env_int(
-    "JINX_CONTEXT_BUDGET_CHARS",
-    CONTEXT_DEFAULT_BUDGET_CHARS,
-    minimum=CONTEXT_MIN_BUDGET_CHARS,
-    maximum=CONTEXT_MAX_BUDGET_CHARS,
-)
-
-
-# Project file cache ---------------------------------------------------------
-FILE_CACHE_MAX_FILE_BYTES = _env_int(
-    "JINX_FILE_CACHE_FILE_BYTES", 96 * 1024, minimum=1024, maximum=2 * 1024 * 1024
-)
-FILE_CACHE_MAX_TOTAL_BYTES = _env_int(
-    "JINX_FILE_CACHE_TOTAL_BYTES", 4 * 1024 * 1024,
-    minimum=64 * 1024, maximum=64 * 1024 * 1024,
-)
-FILE_CACHE_MAX_ENTRIES = _env_int(
-    "JINX_FILE_CACHE_ENTRIES", 256, minimum=8, maximum=4096
-)
-FILE_CACHE_LOCK_TIMEOUT_S = 5.0
-DEFAULT_FILE_LOCK_TIMEOUT_S = _env_float("JINX_LOCK_TIMEOUT_S", 5.0, minimum=0.0)
-FILE_CACHE_MAP_DEFAULT_LINES = _env_int("JINX_FILE_CACHE_MAP_LINES", 80, minimum=1, maximum=2000)
+def _check_bounds(value: Any, spec: Mapping[str, Any], export: str, values: Mapping[str, Any]) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    minimum = spec.get("minimum")
+    maximum = spec.get("maximum")
+    if spec.get("minimum_from"):
+        minimum = values[spec["minimum_from"]] if minimum is None else max(minimum, values[spec["minimum_from"]])
+    if spec.get("maximum_from"):
+        dynamic_max = values[spec["maximum_from"]]
+        maximum = dynamic_max if maximum is None else min(maximum, dynamic_max)
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
 
 
-# Shared knowledge store -----------------------------------------------------
-KNOWLEDGE_ENABLED = os.environ.get("JINX_KNOWLEDGE", "1").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-KNOWLEDGE_MAX_RECORDS: int = _env_int("JINX_KNOWLEDGE_CAP", 5000, minimum=50)
-KNOWLEDGE_MAX_HISTORY: int = _env_int("JINX_KNOWLEDGE_HISTORY_CAP", 500, minimum=50)
-KNOWLEDGE_MAX_RELATIONS: int = _env_int("JINX_KNOWLEDGE_RELATIONS_CAP", 64, minimum=4)
-KNOWLEDGE_MAX_TAGS: int = _env_int("JINX_KNOWLEDGE_TAGS_CAP", 24, minimum=4)
-KNOWLEDGE_INJECT_LIMIT: int = _env_int("JINX_KNOWLEDGE_INJECT_LIMIT", 8, minimum=1)
-KNOWLEDGE_BUDGET_CHARS: int = _env_int("JINX_KNOWLEDGE_BUDGET_CHARS", 1800, minimum=200)
-KNOWLEDGE_SEARCH_LIMIT: int = _env_int("JINX_KNOWLEDGE_SEARCH_LIMIT", 10, minimum=1)
-KNOWLEDGE_GRAPH_DEPTH: int = _env_int("JINX_KNOWLEDGE_GRAPH_DEPTH", 2, minimum=0, maximum=2)
-KNOWLEDGE_RECORD_LINE_CHARS: int = _env_int("JINX_KNOWLEDGE_LINE_CHARS", 320, minimum=80)
-KNOWLEDGE_TOKEN_MATCH_LIMIT = _env_int("JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT", 8, minimum=1, maximum=64)
-KNOWLEDGE_SLUG_MAX_CHARS = 40
-KNOWLEDGE_CHAR_NGRAM_SIZE = 3
-KNOWLEDGE_BM25_K1 = 1.2
-KNOWLEDGE_BM25_B = 0.75
-KNOWLEDGE_PREDICATE_WEIGHTS = {
-    "confirms": 1.0, "contradicts": 1.0, "depends_on": 0.9,
-    "derived_from": 0.9, "refines": 0.8, "supersedes": 0.7,
-    "used_in": 0.6, "related_to": 0.5,
-}
-KNOWLEDGE_STATUS_BOOSTS = {
-    "active": 2.0, "disputed": 1.0, "archived": -2.0,
-    "superseded": -4.0, "retracted": -4.0,
-}
-KNOWLEDGE_FIELD_WEIGHTS = (
-    ("id", 2.4), ("subject", 3.2), ("object", 3.0),
-    ("relation", 2.2), ("tags", 2.4), ("type", 1.2),
-    ("body", 1.0), ("context", 1.1), ("evidence", 0.65), ("source", 0.55),
-)
+def _default_value(spec: Mapping[str, Any], export: str, values: Mapping[str, Any]) -> Any:
+    if "default_from" in spec:
+        return copy.deepcopy(values[spec["default_from"]])
+    if "derive_from" in spec:
+        source = values[spec["derive_from"]]
+        if spec.get("derive") == "sibling_archive":
+            return source.with_name(source.stem + spec.get("suffix", ".archive.yaml"))
+        raise PackageDataError("unsupported derived default for %s" % export)
+    value = _expect_type(spec["default"], spec["type"], export)
+    if spec["type"] == "path":
+        base = spec.get("base")
+        root = AGENT_DIR if base == "agent" else PACKAGE_DIR if base == "package" else None
+        if root is None:
+            raise PackageDataError("path setting %s needs base=agent or base=package" % export)
+        if not value.is_absolute():
+            value = root / value
+    return value
 
 
-# Cross-run lessons / memory -------------------------------------------------
-LESSONS_CAP = _env_int("JINX_LESSONS_CAP", 40, minimum=0)
-LESSONS_INJECT_LIMIT = _env_int("JINX_LESSONS_INJECT_LIMIT", 12, minimum=0)
-LESSONS_BUDGET_CHARS = _env_int("JINX_LESSONS_BUDGET_CHARS", 1200, minimum=0)
-LESSONS_REBUILD_INTERVAL_S = _env_int("JINX_LESSONS_REBUILD_INTERVAL_S", 30, minimum=0)
-
-SCOPED_LESSONS_ENABLED = os.environ.get("JINX_SCOPED_LESSONS", "1").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-SESSIONS_ENABLED = os.environ.get("JINX_SESSIONS", "1").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-KEEP_IPC_ON_SIGNAL = os.environ.get("JINX_KEEP_IPC_ON_SIGNAL", "").strip().lower() in (
-    "1", "true", "yes", "on",
-)
-SIGNAL_TTL_S = _env_int("JINX_SIGNAL_TTL_S", 7 * 24 * 3600, minimum=0)
-CORE_PROMOTION_SOURCES = _env_int("JINX_CORE_PROMOTION_SOURCES", 2, minimum=1)
-LESSON_ARCHIVE_AFTER_S = _env_int("JINX_LESSON_ARCHIVE_S", 30 * 24 * 3600, minimum=0)
-
-SCOPED_SESSION_CAP = _env_int("JINX_SCOPED_SESSION_CAP", 60, minimum=0)
-SCOPED_PROJECT_CAP = _env_int("JINX_SCOPED_PROJECT_CAP", 80, minimum=0)
-SCOPED_CORE_CAP = _env_int("JINX_SCOPED_CORE_CAP", 80, minimum=0)
-SCOPED_INDEX_SHARDS = _env_int("JINX_SCOPED_INDEX_SHARDS", 256, minimum=1)
-SCOPED_INDEX_ENTRY_CAP = _env_int("JINX_SCOPED_INDEX_ENTRY_CAP", 128, minimum=1)
-SCOPED_PROJECT_AFTER = _env_int("JINX_SCOPED_PROJECT_AFTER", 3, minimum=1)
-SCOPED_CORE_AFTER = max(
-    SCOPED_PROJECT_AFTER, _env_int("JINX_SCOPED_CORE_AFTER", 10, minimum=1)
-)
-SCOPED_LESSON_PRIORITY = {"core": 1.0, "project": 2.0, "session": 3.0}
-SCOPED_INJECT_LIMIT = _env_int(
-    "JINX_SCOPED_INJECT_LIMIT", LESSONS_INJECT_LIMIT, minimum=1
-)
-SCOPED_BUDGET_CHARS = _env_int(
-    "JINX_SCOPED_BUDGET_CHARS", LESSONS_BUDGET_CHARS, minimum=1
-)
-
-
-# Runner limits and history windows ------------------------------------------
-RUN_HARD_CAP: int = 40
-RUN_TOOL_DEPTH_CAP: int = 20
-RUN_DEFAULT_MIN_ROUNDS: int = 10
-RUN_SIZING_ROUNDS: int = 2
-RUN_CONFIRM_ROUNDS: int = 1
-RUN_DEAD_ROUND_CAP: int = 4
-RUN_NO_PROGRESS_CAP = 4
-RUN_NO_STATE_CAP = 4
-RUN_FINAL_HARD_CAP: int = max(RUN_HARD_CAP, _env_int("JINX_FINAL_HARD_CAP", 120))
-RUN_REPEAT_WRITE_COOLDOWN_S: int = _env_int("JINX_REPEAT_WRITE_COOLDOWN_S", 30, minimum=1)
-RUN_LADDER_CAP = _env_int("JINX_LADDER_CAP", 12, minimum=1)
-RUN_REPEAT_NOTICE_AFTER = 3
-RUN_CALL_LEDGER_CAP = 48
-RUN_BACKGROUND_WAIT_TIMEOUT_S = _env_int("JINX_BACKGROUND_WAIT_TIMEOUT", 30, minimum=0)
-RUN_HISTORY_WINDOW = _env_int("JINX_HISTORY_WINDOW", 10, minimum=0)
-RUN_HISTORY_PERSIST_WINDOW = _env_int("JINX_HISTORY_PERSIST_WINDOW", 16, minimum=0)
-RUN_HISTORY_TOOL_INPUT_CHARS = _env_int("JINX_HISTORY_TOOL_INPUT_CHARS", 1500, minimum=0)
-RUN_HISTORY_RESULT_CHARS = _env_int("JINX_HISTORY_RESULT_CHARS", 800, minimum=0)
-RUN_TOOL_RESULT_CACHE_CAP = _env_int("JINX_TOOL_RESULT_CACHE_CAP", 64, minimum=0)
-RUN_FEEDBACK_DEDUP_MAX_CHARS = _env_int(
-    "JINX_RUN_FEEDBACK_DEDUP_MAX_CHARS", 4000, minimum=256, maximum=100_000
-)
+def _load_document(document: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
+    if document.get("format") != "jinx-config" or type(document.get("schema_version")) is not int or document.get("schema_version") != 1:
+        raise PackageDataError("unsupported JINX config format or schema")
+    if set(document) - (_ROOT_FIELDS | {key for key, value in document.items() if isinstance(value, dict)}):
+        raise PackageDataError("JINX config contains an unknown root field")
+    if not isinstance(document.get("description"), str):
+        raise PackageDataError("JINX config needs a description")
+    specs = _flatten_specs(document)
+    # Defaults with references are ordered after the source settings in config.yaml.
+    values: dict[str, Any] = {}
+    pending = dict(specs)
+    while pending:
+        progressed = False
+        for path, (export, spec) in list(pending.items()):
+            dependencies = [spec.get(key) for key in ("default_from", "derive_from", "minimum_from", "maximum_from") if spec.get(key)]
+            if any(dependency not in values for dependency in dependencies):
+                continue
+            value = _default_value(spec, export, values)
+            env_name = spec.get("env")
+            if env_name and env_name in environ:
+                try:
+                    parsed = _parse_env(environ[env_name], spec, export)
+                    if parsed is not None or spec["type"] == "optional_integer":
+                        value = parsed
+                except (TypeError, ValueError, OverflowError):
+                    pass  # Preserve the last known-safe YAML default on malformed operator input.
+            if spec["type"] == "string" and spec.get("strip"):
+                value = value.strip()
+            value = _check_bounds(value, spec, export, values)
+            if spec["type"] == "path" and not isinstance(value, Path):
+                value = Path(value)
+            values[export] = value
+            pending.pop(path)
+            progressed = True
+        if not progressed:
+            unresolved = ", ".join(pending)
+            raise PackageDataError("config defaults contain an unknown reference or cycle: %s" % unresolved)
+    values["AGENT_DIR"] = AGENT_DIR
+    return values
 
 
-# Waits, heartbeats and reminders --------------------------------------------
-LEASE_S = max(30, int(_env_float("JINX_LEASE_S", DEFAULT_LEASE_S)))
-AWAIT_TIMEOUT_S = _env_float("JINX_AWAIT_TIMEOUT_S", 0.0, minimum=0.0)
-AWAIT_POLL_S = _env_float("JINX_AWAIT_POLL_S", 2.0, minimum=0.01)
-MAIL_NUDGE_TTL_S = _env_float("JINX_MAIL_NUDGE_TTL_SEC", 300.0, minimum=0.0)
-MAIL_NUDGE_MAX = _env_int("JINX_MAIL_NUDGE_MAX", 1, minimum=0)
-AWAIT_NUDGE_EVERY_S = _env_float(
-    "JINX_AWAIT_NUDGE_EVERY_S", MAIL_NUDGE_TTL_S, minimum=0.0
-)
+def load_config(path: Path | str | None = None, environ: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+    """Load settings from a YAML path and optional environment mapping (mainly useful to tests)."""
+    document = load_package_yaml(path or CONFIG_PATH, expected_format="jinx-config")
+    return _load_document(document, os.environ if environ is None else environ)
 
 
-# Swarm and export output budgets --------------------------------------------
-SWARM_CONTEXT_CHARS = _env_int(
-    "JINX_SWARM_CONTEXT_CHARS", 10_000, minimum=2_500, maximum=100_000
-)
-EXPORT_MAX_DETAIL_CHARS = 240
-EXPORT_MAX_LABEL_SESSIONS = 3
-EXPORT_DIR_NAME = "export"
-EXPORT_UNCOMMITTED_PATH_CAP = _env_int(
-    "JINX_EXPORT_UNCOMMITTED_PATH_CAP", 400, minimum=1, maximum=10_000
-)
+def validate_agent_update(old_text: str, new_text: str) -> list[str]:
+    """Allow an agent to change only approved ``default`` values in config.yaml.
+
+    The allow-list and metadata rules live in protected Python code, not in the
+    editable YAML document. Protocol, security, paths, schema, bounds and env
+    bindings are therefore not self-grantable by an agent.
+    """
+    try:
+        old_doc = load_yaml_text(old_text, source="existing config.yaml")
+        new_doc = load_yaml_text(new_text, source="candidate config.yaml")
+        if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
+            return ["config.yaml must remain a YAML mapping"]
+        old_specs = _flatten_specs(old_doc)
+        new_specs = _flatten_specs(new_doc)
+        if set(old_doc) != set(new_doc) or set(old_specs) != set(new_specs):
+            return ["config.yaml schema, groups and setting keys are immutable to agents"]
+        for field in _ROOT_FIELDS:
+            if old_doc.get(field) != new_doc.get(field):
+                return ["config.yaml root metadata is operator-owned"]
+        violations: list[str] = []
+        for path in sorted(old_specs):
+            old_export, old_spec = old_specs[path]
+            new_export, new_spec = new_specs[path]
+            if old_export != new_export:
+                violations.append("%s export name is protected" % path)
+                continue
+            old_meta = {key: value for key, value in old_spec.items() if key != "default"}
+            new_meta = {key: value for key, value in new_spec.items() if key != "default"}
+            if old_meta != new_meta:
+                violations.append("%s metadata is protected; change only default" % path)
+                continue
+            if old_spec.get("default") == new_spec.get("default"):
+                continue
+            if path not in AGENT_MUTABLE_SETTINGS:
+                violations.append("%s is operator-only" % path)
+                continue
+            try:
+                value = _expect_type(new_spec.get("default"), new_spec["type"], path)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    low = new_spec.get("agent_minimum")
+                    high = new_spec.get("agent_maximum")
+                    if low is not None and value < low:
+                        raise PackageDataError("value is below the agent minimum %s" % low)
+                    if high is not None and value > high:
+                        raise PackageDataError("value is above the agent maximum %s" % high)
+                    if new_spec.get("minimum") is not None and value < new_spec["minimum"]:
+                        raise PackageDataError("value is below the runtime minimum %s" % new_spec["minimum"])
+                    if new_spec.get("maximum") is not None and value > new_spec["maximum"]:
+                        raise PackageDataError("value is above the runtime maximum %s" % new_spec["maximum"])
+            except (PackageDataError, TypeError, ValueError) as exc:
+                violations.append("%s has an invalid value: %s" % (path, exc))
+        return violations
+    except (PackageDataError, TypeError, ValueError) as exc:
+        return [str(exc)]
 
 
-# Session lifecycle and safe file reads --------------------------------------
-SCOPE_REAP_AFTER_S = 3600.0
-SCOPE_REQUEST_READ_CAP = 2_000_000
-SHELL_STALE_S = 3600
-SHELL_UNATTRIBUTED_CAP = 20
-SHELL_ADOPT_CAP = 100
-SHELL_APPEND_CAP = 1_000_000
-SHELL_WATCH_BUDGET_S = 2.5
-SHELL_SCRIPT_KEEP_CHARS = 8000
-RECENT_READS = 12
-GATE_ACTIVE_TTL_S = 3600.0
-DEFAULT_RAW_TAIL_LINES = 12
-EVIDENCE_CHARS = 300
-EVIDENCE_FAILED = 8
-STATE_REASON_MAX_FIELDS = 3
-STATE_REASON_INPUT_CHARS = 40
-IDENTITY_ENV_VALUE_CAP = 60
+def validate_config_file(path: Path | str | None = None) -> dict[str, Any]:
+    """Validate the complete shipped config and return its resolved values."""
+    return load_config(path=path, environ={})
 
 
-# Skill registry and split-task store ----------------------------------------
-SKILL_REGISTRY_MAX_FILES = 400
-SKILL_REGISTRY_MAX_BYTES = 12 * 1024 * 1024
-SKILL_REGISTRY_MAX_LEASE_SECONDS = 3600
-SKILL_REGISTRY_DEFAULT_LEASE_SECONDS = 1800
-
-SPLIT_DEFAULT_MAX_ATTEMPTS = 2
-SPLIT_MAX_ATTEMPTS = 3
-SPLIT_MAX_CRITERIA = 20
-SPLIT_MAX_TEXT_CHARS = 8_000
-SPLIT_LOCK_TIMEOUT_S = 60.0
-SPLIT_LOCK_POLL_MAX_S = 0.20
-
-
-# Reasoning diagnostics and decision thresholds ------------------------------
-REASONING_LADDER_CLIMBED_SHOWN = 6
-REASONING_LADDER_NAME_CHARS = 40
-REASONING_FACTS_BUDGET_ITEMS = 24
-REASONING_FACTS_BUDGET_CHARS = 2400
-REASONING_COMPACT_KEEP_SCORES = 1
-REASONING_DEADLOCK_ABORT_CLUSTERS = 3
-APPROACH_GRAPH_SIMILARITY_THRESHOLD = 0.7
-APPROACH_TEXT_SIMILARITY_THRESHOLD = 0.88
-REASONING_MIN_CHECKS_FOR_RECORD = 2
-REASONING_MAX_NAMES_IN_NOTE = 4
-REASONING_HISTORY_REQUIREMENTS = 4
-REASONING_HISTORY_ENTRIES_PER_REQUIREMENT = 6
-REASONING_PLAN_MAX_PATHS = 3
-REASONING_CITATION_MAX_FILES = 3
-REASONING_CITATION_MAX_CITATIONS = 3
-REASONING_MAX_NOTE_CHARS = 1800
-REASONING_SCORE_CONTRADICTION_WINDOW = 3
-REPEAT_CALL_HARD = 5
-
-
-# Output shaping and synchronization -----------------------------------------
-EVIDENCE_MAX_GROUPS = 8
-EVIDENCE_MAX_EXAMPLES = 3
-LOCK_POLL_INTERVAL_S = 0.02
-TEAM_STALLED_MIN_AGE_S = _env_float("JINX_TEAM_STALLED_MIN_AGE_S", 30.0, minimum=0.0)
-TEAM_METADATA_MAX_BYTES = _env_int("JINX_TEAM_METADATA_MAX_BYTES", 1_000_000, minimum=1024, maximum=64 * 1024 * 1024)
-TEAM_SWARM_MEMBER_LIMIT = _env_int("JINX_TEAM_SWARM_MEMBER_LIMIT", 16, minimum=1, maximum=128)
-TEAM_SWARM_TASK_LIMIT = _env_int("JINX_TEAM_SWARM_TASK_LIMIT", 16, minimum=1, maximum=128)
-TEAM_SWARM_QUEUE_LIMIT = _env_int("JINX_TEAM_SWARM_QUEUE_LIMIT", 8, minimum=1, maximum=128)
-TEAM_MAX_OUT_CHARS = 12_000
-TEAM_MAX_FULL_CHARS = 400_000
-TEAM_DIFF_LINES = 160
-TEAM_FILE_DIFF_LINES = 80
-TEAM_DIFF_ROUNDS = 3
-TEAM_ROUNDS_SHOWN = 8
-TEAM_LIST_SHOWN = 12
-TEAM_SYNCHRONIZE_BYTES = 1_048_576
-TEAM_MAX_FILE_BYTES = 400_000
-TEAM_MAX_PATCH_BYTES = 5_000_000
-
-
-# Self-patch controls ---------------------------------------------------------
-SELF_PATCH_ENABLED = os.environ.get("JINX_SELF_PATCH", "1") not in ("0", "false", "False")
-SELF_PATCH_ALLOW_PROTECTED = os.environ.get("JINX_ALLOW_PROTECTED_EDITS", "0") in (
-    "1", "true", "True",
-)
-SELF_PATCH_VERIFY_TIMEOUT_S = _env_int("JINX_SELF_PATCH_TIMEOUT", 600, minimum=0)
-SELF_PATCH_FILE_LOCK_TIMEOUT_S = _env_float("JINX_SELF_PATCH_FILE_LOCK_TIMEOUT_S", 10.0, minimum=0.0)
-SELF_PATCH_GATE_LOCK_TIMEOUT_S = _env_float("JINX_SELF_PATCH_GATE_LOCK_TIMEOUT_S", 30.0, minimum=0.0)
-INSTALL_COMMAND_TIMEOUT_S = _env_int("JINX_INSTALL_COMMAND_TIMEOUT_S", 120, minimum=1, maximum=900)
+# Stable Python exports consumed throughout JINX. The data source is config.yaml.
+CONFIG_VALUES = load_config()
+globals().update(CONFIG_VALUES)

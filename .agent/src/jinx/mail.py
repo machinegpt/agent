@@ -78,8 +78,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 logger = logging.getLogger("jinx.mail")
 
-# Mail defaults are imported from config.py above.
-# Model-facing mail wording is defined centrally in prompts.py.
+# Mail defaults are loaded from config.yaml through config.py.
+# Model-facing mail wording is loaded from prompts.yaml through prompts.py.
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
 
