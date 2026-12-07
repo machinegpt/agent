@@ -14,13 +14,12 @@ wipe each other's work. Here each session gets a directory of its own,
     .agent/ipc/sessions/<sid>/   jinx_request.yaml, jinx_response.yaml, jinx_run_state.yaml,
                                  JINX.yaml, mailbox, outbox, a .mbox and a .yaml per round
 
-and the sessions talk to each other through ``mail.py``: they see who else is running, take
-exclusive write leases on files, and exchange short YAML messages.
+and the sessions talk to each other through ``mail.py``: they see who else is running, coordinate
+short-lived task operations, and exchange short YAML messages.
 
 The runner is the only caller. Most functions return model-facing diagnostics or do bookkeeping.
-Critical file and session transitions fail closed: if the runtime cannot verify a path lease or
-session lock, the operation is refused instead of being dispatched without coordination. Non-critical
-observability failures are logged and may omit a digest or diagnostic, but never grant write access.
+Session locks and atomic state updates coordinate concurrent runs. Project file reads and writes
+are dispatched directly through the editor tools; session tracking is observational.
 """
 
 import contextlib
@@ -36,12 +35,12 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from . import export, identity, mail, prompts, scope, selfpatch, split, team
+from . import export, identity, mail, prompts, scope, split, team
 from .pathutil import relative_posix
 from .state import AGENT_DIR
 from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
-    SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP, SHELL_APPEND_CAP,
+    SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP,
     SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
     TEAM_SWARM_MEMBER_LIMIT,
 )
@@ -54,30 +53,12 @@ RESPONSE_NAME = "jinx_response.yaml"
 RUN_STATE_NAME = "jinx_run_state.yaml"
 MANIFEST_NAME = "JINX.yaml"
 
-# Pseudo-path claimed by whoever edits JINX's own source. The self-patch gate compares the whole
-# source tree with one baseline, so two sessions editing it at once would revert each other.
-FRAMEWORK_CLAIM = ".agent/src/jinx"
-
 # Shell commands change files without telling anybody which. Around a batch that runs one, the tree is
 # compared before and after (git status), and what changed is attributed to the round. The other sessions
 # learn from the card whether such a batch is out (``shell``: when it began) and when the last one ended
 # (``shell_ended``), which is how they tell whether they overlapped it.
 
 
-# What `git` commands throw away other sessions' uncommitted work. Best effort: it is a pattern, not a sandbox.
-_DESTRUCTIVE_GIT = re.compile(
-    r"\bgit\b(?:\s+-C\s+\S+)?\s+(?:"
-    r"reset\b[^;&|\n]*--hard"
-    r"|clean\b[^;&|\n]*(?:\s-[a-zA-Z]*f|\s--force)"
-    r"|stash\b(?!\s+(?:list|show)\b)"
-    r"|checkout\b[^;&|\n]*(?:\s-f\b|\s--force\b|\s(?:--\s+)?\.(?=\s|$|[;&|]))"
-    r"|restore\b[^;&|\n]*\s\.(?=\s|$|[;&|])"
-    r")"
-)
-_SAFE_SPLIT_SHELL = re.compile(
-    r"^(?:git\s+(?:status|diff|log|show)\b|rg\b|codegraph\s+explore\b|"
-    r"Get-Content\b|cat\b|type\b)[^;&|<>\x60$\r\n]*$", re.IGNORECASE
-)
 
 class SessionError(Exception):
     """A problem with the way the session was asked for; the message is for the person at the CLI."""
@@ -144,11 +125,6 @@ class Context:
         """``path`` as the editor should write it: relative to the project when it lies inside it."""
         return relative_posix(path, self.root)
 
-    @property
-    def outbox_rel(self) -> str:
-        """The outbox of this session, written as ``rel`` writes a path."""
-        return self.rel(self.session.outbox)
-
 
 def _office() -> mail.Office:
     """The post office of this project: its folder, its label for the model, and the command that calls JINX again."""
@@ -164,7 +140,7 @@ def _office() -> mail.Office:
 
 
 def _lease() -> int:
-    """The seconds a heartbeat of a session holds: ``JINX_LEASE_S`` (at least 30), else the default."""
+    """How long a session stays live after its last heartbeat: ``JINX_LEASE_S`` (at least 30), else the default."""
     return LEASE_S
 
 
@@ -539,12 +515,7 @@ def describe_shared() -> str:
 
 
 def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
-    """Tells the other sessions that this one is working and binds the inspection gate to ``rnd``."""
-    if rnd is not None:
-        try:
-            ctx.round.set_round(rnd)
-        except (AttributeError, TypeError, ValueError):
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_bind_session_inspection'], rnd)
+    """Tells the other sessions that this one is working."""
     try:
         fields: Dict[str, Any] = {"state": "working"}
         if rnd is not None:
@@ -755,24 +726,8 @@ def shared_refusal(run_state: Path, task: str, force: bool) -> Optional[str]:
     return scope.shared_refusal(run_state, task, _lease(), force, mail.jinx_command(agent))
 
 
-def alone(ctx: Context) -> bool:
-    """Whether no other session is running; unknown state is never treated as alone."""
-    try:
-        return ctx.session.alone()
-    except OSError:
-        return False
-
-
-def self_patch_allowed(ctx: Context) -> bool:
-    """The self-patch gate may act when nobody else is running, or when this session holds the source."""
-    try:
-        return ctx.session.alone() or ctx.session.holds_claim(FRAMEWORK_CLAIM)
-    except OSError:
-        return False
-
-
 # ------------------------------------------------------------------------------ mail in the request
-# RECENT_READS is configured centrally in config.yaml.
+# RECENT_READS is configured centrally in config.py.
 
 
 def working_set(ctx: Context) -> List[str]:
@@ -782,7 +737,7 @@ def working_set(ctx: Context) -> List[str]:
     """
     card = ctx.session.card()
     rnd = ctx.round
-    files = list((card.get("holds") or {}).keys()) + list(rnd.base) + list(mail.touched_of(card))
+    files = list(rnd.base) + list(mail.touched_of(card))
     files += list(rnd.seen)[-RECENT_READS:]
     return list(dict.fromkeys(files))
 
@@ -923,7 +878,7 @@ def flush_outbox(ctx: Context) -> None:
     _auto_nudge_awaiting(ctx)
 
 
-# ------------------------------------------------------------------------------ files: claims
+# ------------------------------------------------------------------------------ file observations
 def project_rel(ctx: Context, raw: str) -> Optional[str]:
     """``raw`` relative to the project root, or None when it lies outside the project."""
     try:
@@ -948,221 +903,73 @@ def _in_ipc(ctx: Context, rel: str) -> bool:
         ipc_resolved = ipc_path.resolve()
         return resolved == ipc_resolved or ipc_resolved in resolved.parents
     except (OSError, RuntimeError, ValueError):
-        # If a path cannot be resolved, treat it as protected IPC rather than allowing a
-        # write through an unknown alias.
+        # If a path cannot be resolved, omit it from observational snapshots.
         return True
 
 
-def screen_call(ctx: Context, name: str, params: Dict[str, Any]) -> Optional[str]:
-    """Checks one file_read / file_write before it is dispatched. Returns a refusal for the model, or None.
-
-    A read is only noted: it is the version the model is about to see. A write needs the exclusive
-    lease on its path, and is refused when the file changed after the model read it, because
-    file_write replaces the whole file and would silently discard that change.
-    """
+def record_file_read(ctx: Context, params: Dict[str, Any]) -> None:
+    """Record a project read for round summaries; never gate editor access."""
     raw = params.get("path")
-    if name not in ("file_read", "file_write") or not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not raw.strip():
         return None
     rel = project_rel(ctx, raw)
-    if name == "file_write" and not ctx.round.preflight_read:
-        return prompts.PREWRITE_INSPECTION_REQUIRED
-    if name == "file_write" and ctx.split_task:
-        if rel is not None:
-            outbox = ctx.outbox_rel
-            if (rel == outbox or rel.startswith(outbox + "/")) and rel.endswith(".yaml"):
-                return None
-        try:
-            plan = split.read_plan(ctx.office, ctx.split_team)
-            item = (plan.get("tasks") or {}).get(ctx.split_task)
-            if not isinstance(item, dict) or item.get("status") != "running" or item.get("worker") != ctx.sid:
-                return prompts.SESSION_SPLIT_NO_LONGER_OWNER % ctx.split_task
-        except (OSError, mail.MailError, split.SplitError):
-            return prompts.SESSION_SPLIT_OWNER_UNKNOWN % ctx.split_task
-        if rel is None or rel not in set(ctx.split_files):
-            return prompts.SESSION_SPLIT_WRITE_SCOPE % (ctx.split_task, ", ".join(ctx.split_files) or "(none)")
     if rel is None:
-        return None                                   # outside the project: nobody else is coordinated there
+        return
     try:
-        if _in_ipc(ctx, rel):
-            if name == "file_read":
-                return None
-            outbox = ctx.outbox_rel
-            if Path(rel).parent.as_posix() == outbox and rel.endswith(".yaml"):
-                return None                           # a mail draft: the one thing the model may write here
-            return prompts.SESSION_REFUSE_IPC_WRITE % (rel, outbox)
-        if name == "file_read":
+        if not _in_ipc(ctx, rel):
             ctx.round.note_read(rel)
-            return None
-        if selfpatch.within_src_tree(raw):
-            if rel.casefold() == ".agent/src/jinx/config.yaml":
-                busy = _config_framework_refusal(ctx)
-            else:
-                busy = _framework_refusal(ctx)
-            if busy:
-                return busy
-        res = ctx.round.claim_for_write(rel)
-        return None if res.ok else _refusal(ctx, res)
-    except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.coordination_s_s_refusing'], name, raw, e)
-        return prompts.SESSION_COORDINATION_REFUSED.format(path=raw, error=e)
-
-
-def _refusal(ctx: Context, res: mail.ClaimResult) -> str:
-    """Why a write was refused, and for a file somebody else holds, how to reach the holder and see its work."""
-    text = res.explain()
-    if res.holder and res.reason != "stale":
-        text += prompts.SESSION_WRITE_LEASE_MESSAGE % (ctx.outbox_rel, res.holder, ctx.office.cmd, res.holder)
-    return text
-
-
-def _config_framework_refusal(ctx: Context) -> Optional[str]:
-    """Allow a config-only worker without granting concurrent access to runtime code.
-
-    config.yaml is independently guarded by validate_agent_update and the normal
-    exact-path write lease. It may be changed while unrelated swarm workers run,
-    but never while another session holds the whole-framework edit claim: a
-    failed code self-patch would otherwise roll the config change back with it.
-    """
-    peers = ctx.office.peers(exclude=ctx.sid)
-    framework_owners = [
-        str(peer.get("id") or "unknown")
-        for peer in peers
-        if FRAMEWORK_CLAIM in (peer.get("holds") or {})
-    ]
-    if framework_owners:
-        return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(framework_owners)
-    return None if _ensure_baseline() else prompts.SELF_PATCH_BASELINE_UNAVAILABLE
-
-
-def _framework_refusal(ctx: Context) -> Optional[str]:
-    """Editing JINX's own source requires exclusive ownership and a usable baseline."""
-    if not ctx.session.holds_claim(FRAMEWORK_CLAIM):
-        others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
-        if others:
-            return prompts.SESSION_FRAMEWORK_BUSY % ", ".join(others)
-        res = ctx.session.claim(FRAMEWORK_CLAIM)
-        if not res.ok:
-            return res.explain()
-    return None if _ensure_baseline() else prompts.SELF_PATCH_BASELINE_UNAVAILABLE
-
-
-def _ensure_baseline() -> bool:
-    """Ensure the self-patch baseline is complete before dispatching an edit.
-
-    A session that starts while other sessions are running may not have captured a
-    baseline yet. A non-empty directory is not sufficient: if even one tracked file
-    is absent, later protection checks cannot verify edits to that file. Rebuild the
-    snapshot under the self-patch gate and verify its complete file set afterwards.
-    """
-    if not selfpatch.SELF_PATCH_ENABLED:
-        return True
-
-    def baseline_is_complete() -> bool:
-        try:
-            expected = set(selfpatch._tracked_files())
-            actual = set(selfpatch._baseline_files())
-            return bool(expected) and actual == expected
-        except OSError:
-            return False
-
-    try:
-        if baseline_is_complete():
-            return True
-        with selfpatch.gate_lock() as held:
-            if not held:
-                return False
-            if baseline_is_complete():
-                return True
-            if not selfpatch.capture_baseline():
-                return False
-            return baseline_is_complete()
-    except OSError as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_capture_self_patch'], e)
-        return False
-
-
-def screen_shell(ctx: Context, script: Any) -> Optional[str]:
-    """Refuses shell work before inspection, except exact skill-claim/cache-read commands."""
-    from . import filecache
-    cache_target = filecache.cache_read_command_target(
-        script if isinstance(script, str) else "", root=ctx.root,
-    )
-    if not ctx.round.preflight_read:
-        from . import skill_registry
-        claim = skill_registry.is_skill_claim_command(
-            script if isinstance(script, str) else "", ctx.sid, root=ctx.root,
-        )
-        if cache_target:
-            # Preserve the same blob/lease baseline a normal file_read would establish.
-            try:
-                ctx.round.note_read(cache_target)
-            except (OSError, ValueError, mail.MailError) as exc:
-                return prompts.SESSION_COORDINATION_REFUSED.format(path=cache_target, error=exc)
-        elif not claim:
-            return prompts.PREWRITE_INSPECTION_REQUIRED
-    if ctx.split_task:
-        if not isinstance(script, str):
-            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
-        stripped = script.strip()
-        if cache_target is None and not _SAFE_SPLIT_SHELL.fullmatch(stripped):
-            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
-        if re.search(r"(?i)(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|\S|$))", stripped):
-            return prompts.SESSION_SPLIT_READ_ONLY_SHELL % ctx.split_task
-    if not isinstance(script, str) or not _DESTRUCTIVE_GIT.search(script):
-        return None
-    try:
-        others = [p["id"] for p in ctx.office.peers(exclude=ctx.sid)]
-    except OSError:
-        return None
-    return prompts.SESSION_SHELL_DESTRUCTIVE % ", ".join(others) if others else None
+    except (OSError, ValueError, mail.MailError) as exc:
+        logger.debug("Could not record file read %s: %s", raw, exc)
 
 
 def _own_prefixes(ctx: Context) -> List[str]:
     """Paths of JINX's own bookkeeping: never part of anybody's round."""
     agent = ctx.rel(AGENT_DIR)
-    return [f"{agent}/ipc/", f"{agent}/{export.EXPORT_DIR}/", f"{agent}/notices/", f"{agent}/.selfpatch",
+    return [f"{agent}/ipc/", f"{agent}/{export.EXPORT_DIR}/",
             f"{agent}/lessons.yaml", f"{agent}/JINX.yaml", f"{agent}/jinx_"]
 
 
 def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
-    """A batch with a shell command is about to go to the editor: remember what the tree looks like now.
+    """Snapshot the working tree before editor writes so round patches can be recorded.
 
-    Files are changed by shell commands (sed, a Python script, a formatter) as often as by file_write, and
-    only file_write says which file. So the tree is compared before and after the batch (see
-    :func:`after_batch`) and the difference is attributed to this round. Skipped when the project is not
-    a git working tree, or when looking at it is slow (a huge tree is not worth a delay on every batch).
+    This is passive bookkeeping for completed file_write and bash_exec calls. It
+    does not inspect permissions, lock a target file, or reject an editor action.
     """
-    scripts = [str((c.get("params") or {}).get("script") or "") for c in calls if c.get("name") == "bash_exec"]
-    if not scripts:
-        return
-    from . import filecache
-    if len(scripts) == len([c for c in calls if c.get("name") == "bash_exec"]) and all(
-        filecache.cache_read_command_target(script, root=ctx.root) for script in scripts
-    ) and not any(c.get("name") != "bash_exec" for c in calls):
+    shell_scripts = [
+        str((call.get("params") or {}).get("script") or "")
+        for call in calls if call.get("name") == "bash_exec"
+    ]
+    write_paths = [
+        rel for call in calls if call.get("name") == "file_write"
+        for rel in [project_rel(ctx, (call.get("params") or {}).get("path"))]
+        if rel is not None and not _in_ipc(ctx, rel)
+    ]
+    if not shell_scripts and not write_paths:
         return
     started = time.time()
     try:
-        if alone(ctx):
-            _ensure_baseline()                # a framework edit by a shell command must be verifiable too
         rnd = ctx.round
-        rnd.begin()                           # the commit this round starts from: the command may commit
+        rnd.begin()
         if not rnd.git or not rnd.watch or rnd.shell:
-            return                            # (a record that exists is the earliest state: this is a retry)
+            return
         t0 = time.monotonic()
         pre = mail.dirty_files(ctx.root, _own_prefixes(ctx))
-        if time.monotonic() - t0 > SHELL_WATCH_BUDGET_S:
+        elapsed = time.monotonic() - t0
+        if elapsed > SHELL_WATCH_BUDGET_S:
             rnd.watch = False
-            logger.warning(prompts.LOG_MESSAGES['sessions.inspecting_working_tree_took'],
-                           time.monotonic() - t0)
+            logger.warning(prompts.LOG_MESSAGES['sessions.inspecting_working_tree_took'], elapsed)
         rnd.shell = {
             "started": started,
-            "dirty": {p: (list(e) if e else None) for p, e in pre.items()},
-            "script": "\n".join(scripts)[:SHELL_SCRIPT_KEEP_CHARS],
+            "dirty": {path: (list(entry) if entry else None) for path, entry in pre.items()},
+            "script": "\n".join(shell_scripts)[:SHELL_SCRIPT_KEEP_CHARS],
+            "paths": sorted(set(write_paths)),
+            "has_shell": bool(shell_scripts),
         }
         rnd._save()
-        ctx.session.beat(shell=started)       # the others see that a batch with a shell command is out
-    except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_pre_shell'], e)
+        if shell_scripts:
+            ctx.session.beat(shell=started)
+    except (OSError, ValueError, mail.MailError) as exc:
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_pre_shell'], exc)
 
 
 def _mentions(script: str, rel: str) -> bool:
@@ -1174,30 +981,6 @@ def _mentions(script: str, rel: str) -> bool:
         if name and re.search(r"(?<![\w.\-])" + re.escape(name) + r"(?![\w\-]|\.\w)", script):
             return True
     return False
-
-
-def _only_appended(ctx: Context, rel: str, before: mail.Entry) -> bool:
-    """Whether the file is now what it was before the command plus text added at its end.
-
-    Lines appended to a file somebody else holds merge by themselves, so they are no conflict: nobody is
-    interrupted. What protects the holder is the stale-read guard, which refuses its next whole-file write
-    until it has read the file again.
-    """
-    if before is None:
-        return False
-    try:
-        full = ctx.root / rel
-        if not full.is_file() or full.is_symlink() or full.stat().st_size > SHELL_APPEND_CAP:
-            return False
-        old = mail.blob_bytes(ctx.root, before[1], SHELL_APPEND_CAP)
-        if old is None:
-            return False
-        cur = full.read_bytes()
-    except (OSError, mail.MailError):
-        return False
-    old_norm = old.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    cur_norm = cur.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return len(cur_norm) > len(old_norm) and cur_norm.startswith(old_norm)
 
 
 def _shell_overlap(ctx: Context, started: float) -> bool:
@@ -1226,173 +1009,69 @@ def _shell_overlap(ctx: Context, started: float) -> bool:
     return False
 
 
-def after_batch(ctx: Context) -> List[str]:
-    """The batch is done: give the files a shell command changed to this round. Returns notes for the model.
+def after_batch(ctx: Context) -> None:
+    """Attribute shell changes to this round when they can be identified safely.
 
-    A file that changed and that nobody else holds is leased to this session now and enters the round's
-    patch with its state from before the batch as the baseline. A file another session holds is not ours to
-    take: if the command names it, both sessions are told. Normal cases say nothing, so cost no tokens.
-
-    The comparison sees every change in the tree, whoever made it. While another session was running shell
-    commands too, a change is taken only when this session's own command names the file; the rest is
-    listed in the round's record as not attributable instead of being credited to whichever session looks first.
+    This is bookkeeping only. A concurrent change can make attribution ambiguous,
+    but it never blocks, rejects, or asks the editor to retry a file operation.
     """
-    if not ctx.session.card().get("shell"):
-        return []                             # before_batch started no watch: nothing to attribute (and no git to spawn)
     rnd = ctx.round
     if not rnd.shell:
-        # The record is gone (round.yaml was lost): do not leave the others waiting for a batch that is over.
-        ctx.session.beat(shell=None, shell_ended=time.time())
-        return []
-    notes: List[str] = []
+        return
     try:
         data = rnd.shell
         pre: Dict[str, mail.Entry] = {p: (tuple(e) if e else None) for p, e in (data.get("dirty") or {}).items()}
         script = str(data.get("script") or "")
+        direct_paths = set(data.get("paths") or [])
+        has_shell = bool(data.get("has_shell"))
         try:
             started = float(data.get("started") or 0.0)
         except (TypeError, ValueError):
             started = 0.0
-        rnd.shell = None                      # consumed, whatever happens below
+        rnd.shell = None
         rnd._save()
-        # One write: the batch stops counting as running at the moment its end is stamped, so there is no gap for the others.
-        ctx.session.beat(shell=None, shell_ended=time.time())
+        if has_shell:
+            ctx.session.beat(shell=None, shell_ended=time.time())
         post = mail.dirty_files(ctx.root, _own_prefixes(ctx), store=False)
         changed: List[Tuple[str, mail.Entry]] = []
-        for p in sorted(set(pre) | set(post)):
-            before = pre[p] if p in pre else mail.head_entry(ctx.root, p)      # not dirty before: as committed
-            after = post[p] if p in post else mail.head_entry(ctx.root, p)     # not dirty now: as committed
+        for path in sorted(set(pre) | set(post)):
+            before = pre[path] if path in pre else mail.head_entry(ctx.root, path)
+            after = post[path] if path in post else mail.head_entry(ctx.root, path)
             if before != after:
-                changed.append((p, before))
+                changed.append((path, before))
         if not changed:
-            return []
-        # The runner's exit-confirmation ledger must know about shell writes as
-        # well as explicit file_write calls. Increment a monotonic generation
-        # only when the before/after tree comparison observes real changes;
-        # guessing from shell syntax would misclassify read-only checks.
-        rnd.shell_write_generation += 1
-        rnd._save()
-        if len(changed) > SHELL_ADOPT_CAP:
-            rnd.notes["shell_unrecorded"] = len(changed)       # said in the round's record: it is incomplete
+            return
+
+        if has_shell:
+            rnd.shell_write_generation += 1
             rnd._save()
-            return []
-        peers = [x["id"] for x in ctx.office.peers(exclude=ctx.sid)]
+        if len(changed) > SHELL_ADOPT_CAP:
+            rnd.notes["shell_unrecorded"] = len(changed)
+            rnd._save()
+            return
+
+        peers = [item["id"] for item in ctx.office.peers(exclude=ctx.sid)]
         overlap = bool(peers) and _shell_overlap(ctx, started)
         unattributed: List[str] = []
-        for p, before in changed:
-            if p in rnd.base:
+        for path, before in changed:
+            if path in rnd.base:
                 continue
-            named = _mentions(script, p)
-            info = ctx.session.claim_info(p) or {}
-            holder = str(info.get("owner") or "") if info.get("state") == "held" else ""
-            foreign = bool(holder) and holder != ctx.sid and ctx.office.alive(holder)
-            if not foreign and overlap and not named:
-                unattributed.append(p)        # it may as well be the other session's command
+            named = path in direct_paths or _mentions(script, path)
+            if overlap and not named:
+                unattributed.append(path)
                 continue
-            ours = False
-            if not foreign:
-                # While another session's command was running, the file may already hold its unrecorded change:
-                # start from the committed state then, so that change lands in some patch instead of in none.
-                got = rnd.adopt(p, before, mail.head_entry(ctx.root, p)) if overlap else rnd.adopt(p, before)
-                ours = got == "adopted"
-                if got == "busy":             # somebody took the lease between the look and the claim
-                    holder = str((ctx.session.claim_info(p) or {}).get("owner") or "")
-                    foreign = bool(holder) and holder != ctx.sid
-            if not ours and foreign and named and not _only_appended(ctx, p, before):
-                notes.append(prompts.SHELL_CONFLICT % (p, holder))
-                try:
-                    ctx.session.send(holder, "conflict", prompts.SHELL_CONFLICT_MAIL.format(path=p),
-                                     body={"path": p}, needs="reply")
-                except (mail.MailError, OSError):
-                    pass
-            if (ours or named) and peers and selfpatch.within_src_tree(str(ctx.root / p)):
-                notes.append(prompts.SHELL_FRAMEWORK % (p, ", ".join(peers)))
+            # This snapshot is only for the round patch; it never gates editor access.
+            if overlap:
+                rnd.adopt(path, before, mail.head_entry(ctx.root, path))
+            else:
+                rnd.adopt(path, before)
+
         if unattributed:
             kept = sorted(set(rnd.notes.get("shell_unattributed") or []) | set(unattributed))
             rnd.notes["shell_unattributed"] = kept[:SHELL_UNATTRIBUTED_CAP]
             rnd._save()
-    except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_attribute_shell_changes'], e)
-    return notes
-
-
-def note_preflight_read(
-    ctx: Context, calls: List[Dict[str, Any]], results: List[Dict[str, Any]], round_number: Optional[int] = None,
-) -> bool:
-    """Open this round's inspection gate after an editor read or verified cache hit.
-
-    Calls are the host-confirmed executed calls; results are the corresponding raw host
-    responses. IPC/mail reads, cache misses and out-of-project paths do not count.
-    """
-    try:
-        result_by_id = {
-            item.get("tool_use_id"): item for item in results
-            if isinstance(item, dict) and isinstance(item.get("tool_use_id"), str)
-        }
-        for call in calls:
-            params = call.get("params") if isinstance(call.get("params"), dict) else {}
-            result = result_by_id.get(call.get("id"))
-            if not isinstance(result, dict):
-                continue
-            status = str(result.get("status") or "").strip().casefold()
-            failed_status = any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
-            if (result.get("error") not in (None, "", False)
-                    or result.get("executed") is False or result.get("blocked") is True
-                    or result.get("synthetic") is True or failed_status):
-                continue
-            if call.get("name") == "file_read":
-                raw = params.get("path")
-                if not isinstance(raw, str) or not raw.strip():
-                    continue
-                rel = project_rel(ctx, raw)
-                if rel is None or _in_ipc(ctx, rel):
-                    continue
-                ctx.round.note_preflight_read(round_number)
-                return True
-            if call.get("name") == "bash_exec":
-                from . import filecache
-                script = str(params.get("script") or "")
-                target = filecache.cache_read_command_target(script, root=ctx.root)
-                if target and filecache.result_is_cache_hit(result.get("content")):
-                    ctx.round.note_read(target)
-                    ctx.round.note_preflight_read(round_number)
-                    return True
-    except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_project_inspection'], e)
-    return False
-
-
-def check_writes(ctx: Context, calls: List[Dict[str, Any]]) -> List[str]:
-    """After a tool batch: which writes landed after the session had lost its lease on the path.
-
-    The check before the write and this one bracket it. Generations only ever grow, so if the lease
-    is still this session's now, nobody else can have held the path while the write happened.
-    """
-    notes: List[str] = []
-    try:
-        for c in calls:
-            params = c.get("params") if isinstance(c.get("params"), dict) else {}
-            raw = params.get("path")
-            if c.get("name") != "file_write" or not isinstance(raw, str):
-                continue
-            rel = project_rel(ctx, raw)
-            if rel is None or _in_ipc(ctx, rel) or rel not in ctx.round.base:
-                continue
-            if ctx.session.holds_claim(rel):
-                ctx.round.note_written(rel)           # the model knows what it has just written
-                continue
-            info = ctx.session.claim_info(rel) or {}
-            holder = str(info.get("owner") or "another session")
-            notes.append(prompts.SESSION_LOST_WRITE % (rel, holder))
-            if holder.startswith("s"):
-                try:
-                    ctx.session.send(holder, "conflict", prompts.SESSION_CONFLICT_MAIL_SUMMARY.format(path=rel),
-                                     body={"path": rel}, needs="reply")
-                except (mail.MailError, OSError):
-                    pass
-    except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.post_write_check_s'], e)
-    return notes
+    except (OSError, ValueError, mail.MailError) as exc:
+        logger.warning(prompts.LOG_MESSAGES['sessions.not_attribute_shell_changes'], exc)
 
 
 # ------------------------------------------------------------------------------ rounds and the end
@@ -1549,7 +1228,7 @@ def split_status(ctx: Context) -> str:
 
 
 def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[str, Any]] = None) -> Optional[Path]:
-    """The model's round ended: record it as rounds/NNNN.mbox + NNNN.yaml, release the file leases, update the card.
+    """The model's round ended: record it as rounds/NNNN.mbox + NNNN.yaml and update the card.
 
     ``evidence`` is what the model said about the round (see runner._round_evidence); it goes into the .yaml.
     """
@@ -1560,10 +1239,6 @@ def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[s
         out = ctx.round.close(rnd, summary, evidence)
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_record_round_s'], rnd, e)
-        try:
-            ctx.session.release_all()
-        except OSError:
-            pass
     _prepare_split_plan(ctx)
     _publish_round(ctx, rnd, summary)
     return out

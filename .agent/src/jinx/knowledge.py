@@ -48,7 +48,8 @@ import yaml
 from .yamlutil import load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import prompts, selfpatch
+from . import prompts
+from .locking import process_lock
 from .timeutil import format_utc_iso, utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
 from .config import (
@@ -71,8 +72,8 @@ SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
 logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
-# one memory a project shares across sessions, not a per-run file. Settings live
-# in ``config.yaml``; aliases above preserve this module's public API.
+# one memory a project shares across sessions, not a per-run file. Engine settings
+# are code-owned in ``config.py``; aliases above preserve this module's public API.
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
@@ -437,14 +438,6 @@ class KnowledgeRecord(BaseModel):
     def statement(self) -> str:
         parts = [part for part in (self.subject, self.relation, self.object) if part]
         return " ".join(parts) if parts else (self.body or self.id)
-
-    @property
-    def search_text(self) -> str:
-        return " ".join((
-            self.id, self.type, self.subject, self.relation, self.object, self.body,
-            " ".join(self.tags), " ".join(f"{k} {v}" for k, v in self.context.items()),
-            self.provenance.source, self.provenance.evidence,
-        ))
 
 
 class StoreData(BaseModel):
@@ -1249,7 +1242,7 @@ class KnowledgeStore:
     def locked(self, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S):
         """One load-modify-save cycle under an OS file lock shared by sessions."""
         lock_path = self.path.with_name(self.path.name + ".lock")
-        with selfpatch.file_lock(lock_path, timeout) as held:
+        with process_lock(lock_path, timeout) as held:
             if not held:
                 raise KnowledgeBusy(
                     prompts.ERROR_MESSAGES['knowledge.lock_timeout'].format(timeout=timeout)
@@ -1722,7 +1715,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "apply":
-            # Match the lessons/self-patch toggles: a disabled layer is a hard
+            # Match the lessons toggle: a disabled layer is a hard
             # refusal, not a silent no-op that reports success.
             if not ENABLED:
                 msg = prompts.KNOWLEDGE_CLI_DISABLED

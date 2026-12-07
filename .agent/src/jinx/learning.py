@@ -49,21 +49,21 @@ from .config import (
     LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
     LESSONS_BUDGET_CHARS, DEFAULT_FILE_LOCK_TIMEOUT_S,
 )
-from . import selfpatch
+from .locking import process_lock
 
-# LEARNED_RULES_HEADER is loaded from prompts.yaml with every other model-facing phrase.
+# LEARNED_RULES_HEADER is owned by the built-in prompt catalog in prompts.py.
 # Re-exported here because its length is charged against LESSONS_BUDGET_CHARS, so
 # the budget boundary has to be computable where the budget is enforced.
 from .prompts import LEARNED_RULES_HEADER
 
 logger = logging.getLogger("jinx.learning")
 
-# Paths and tuning limits are defined in ``config.yaml``. These imported names
+# Paths and tuning limits are code-owned in ``config.py``. These imported names
 # preserve the public ``jinx.learning`` API used by other modules.
 
 VALID_KINDS = ("rule", "skill", "antipattern")
 
-# Header of the injected block comes from prompts.yaml (see the import above).
+# Header of the injected block comes from the built-in prompt catalog above.
 
 
 def lesson_key(text: Any) -> str:
@@ -282,9 +282,9 @@ def ledger_lock(timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_S) -> ContextManager[
     False if another session kept the lock for the whole timeout: losing a lesson's credit is
     cheaper than stalling a round, so that cycle is skipped (see :func:`update_ledger`). A lock
     that cannot be used at all on this file system is not "held by another session": the cycle
-    goes ahead without it (see :func:`selfpatch.file_lock`).
+    goes ahead without it (see :func:`process_lock`).
     """
-    return selfpatch.file_lock(LESSONS_PATH.with_name(LESSONS_PATH.name + ".lock"), timeout)
+    return process_lock(LESSONS_PATH.with_name(LESSONS_PATH.name + ".lock"), timeout)
 
 
 def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:

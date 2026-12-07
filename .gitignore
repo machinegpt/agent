@@ -60,25 +60,15 @@ Thumbs.db
 .agent/jinx_request.yaml
 .agent/jinx_response.yaml
 .agent/jinx_run_state.yaml
-# Verdicts of the self-patch preflight waiting for the next prompt (removed as they are read). With
-# JINX_SESSIONS=0 they are here; with sessions they sit in the session's own folder under .agent/ipc/.
-.agent/notices/
 # The rounds of a finished run collected into one .mbox and .yaml (jinx.py --export): a copy, never source.
 .agent/export/
-# Per-session subtree (JINX_SESSION). Claims, bus notes and per-session manifest,
-# baseline and IPC live here; deleting it forgets every session at once.
+# Per-session subtree (JINX_SESSION). Claims, bus notes, manifests and IPC live here.
 .agent/ipc/
 # Shared skill-readiness registry: runtime-owned; all local agents read the same approval state.
-.agent/skills.yaml
-# Fingerprint-verified snapshots of files already read; reproducible cache, never source.
-.agent/context-cache/
 # Durable cross-run lesson ledger: accumulated knowledge, regenerated as the
 # agent learns. Delete it to reset what JINX believes it has learned.
 .agent/lessons.yaml
-# Self-patch baseline: a throwaway copy of framework source used to roll back a
-# failed self-edit. Never source of truth.
-.agent/.selfpatch_baseline/
-# Lock files of the cross-process locks (lesson ledger, self-patch baseline).
+# Lock files of the cross-process locks (lesson ledger and shared runtime state).
 .agent/*.lock
 # Bytecode of the runtime itself.
 .agent/**/__pycache__/

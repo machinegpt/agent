@@ -1,15 +1,13 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # Use of this software is governed by the JINX End User License Agreement.
-"""Typed runtime configuration loaded from the editable, validated ``config.yaml``.
+"""Typed JINX engine defaults and compatibility exports.
 
-The YAML file is the source of defaults and descriptions. This module owns only
-loading, type conversion, validation, compatibility exports and the integrity
-settings agents may not change. Existing imports such as
-``from jinx.config import CONTEXT_BUDGET_CHARS`` remain stable.
+Engine defaults and host-level invariants are code-owned. The editable
+``config.yaml`` is a task-local workspace copied into each JINX session; it
+does not mutate the engine configuration or another worker session.
 
-Configuration is loaded once per JINX process. A change made by an agent takes
-effect on the next JINX transition/process, never half-way through a running
-transition. Environment overrides remain available for operators.
+Defaults are loaded once per process. Operator environment overrides remain
+available, and existing imports such as ``CONTEXT_BUDGET_CHARS`` stay stable.
 """
 
 from __future__ import annotations
@@ -21,28 +19,15 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from .package_data import PackageDataError, load_package_yaml, load_yaml_text
+from .package_data import PackageDataError
 
 AGENT_DIR = Path(__file__).resolve().parent.parent.parent
 PACKAGE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = PACKAGE_DIR / "config.yaml"
-
-# These settings define the self-patch trust boundary itself. Agents may tune
-# every other existing default, but must not disable the verifier or redirect
-# the source/baseline it protects. This list is code-owned and self-patch protected.
-AGENT_PROTECTED_SETTINGS = frozenset({
-    "paths.self_patch_src_dir",
-    "paths.self_patch_baseline_dir",
-    "self_patch.self_patch_enabled",
-    "self_patch.self_patch_allow_protected",
-})
-
 _ROOT_FIELDS = frozenset(("schema_version", "format", "description"))
 _ENTRY_FIELDS = frozenset((
     "export", "default", "default_from", "derive_from", "derive", "suffix",
     "type", "base", "env", "env_cast", "minimum", "maximum",
-    "minimum_from", "maximum_from", "strip", "mutable", "agent_minimum",
-    "agent_maximum", "description",
+    "minimum_from", "maximum_from", "strip", "description",
 ))
 _TYPES = frozenset((
     "integer", "number", "boolean", "string", "path", "optional_integer",
@@ -50,6 +35,835 @@ _TYPES = frozenset((
 ))
 _FALSE_WORDS = frozenset(("0", "false", "no", "off", "disabled"))
 _TRUE_WORDS = frozenset(("1", "true", "yes", "on", "enabled"))
+
+
+# Canonical engine defaults. Keep these out of task-editable YAML so workers can
+# rewrite their own config.yaml without changing JINX process behavior.
+DEFAULT_CONFIG_DOCUMENT = {'schema_version': 1,
+ 'format': 'jinx-config',
+ 'description': 'Canonical typed JINX engine settings; task-specific context belongs in each session profile.',
+ 'paths': {'knowledge_store_path': {'export': 'KNOWLEDGE_STORE_PATH',
+                                    'default': 'knowledge/store.yaml',
+                                    'type': 'path',
+                                    'base': 'agent',
+                                    'env': 'JINX_KNOWLEDGE_PATH',
+                                    'description': 'Knowledge store path.'},
+           'lessons_path': {'export': 'LESSONS_PATH',
+                            'default': 'lessons.yaml',
+                            'type': 'path',
+                            'base': 'agent',
+                            'env': 'JINX_LESSONS_PATH',
+                            'description': 'Lessons path.'},
+           'lessons_archive_path': {'export': 'LESSONS_ARCHIVE_PATH',
+                                    'derive_from': 'LESSONS_PATH',
+                                    'derive': 'sibling_archive',
+                                    'suffix': '.archive.yaml',
+                                    'type': 'path',
+                                    'base': 'agent',
+                                    'env': 'JINX_LESSONS_ARCHIVE_PATH',
+                                    'description': 'Lessons archive path.'},
+           'scoped_lessons_dir': {'export': 'SCOPED_LESSONS_DIR',
+                                  'default': 'lessons',
+                                  'type': 'path',
+                                  'base': 'agent',
+                                  'env': 'JINX_SCOPED_LESSONS_DIR',
+                                  'description': 'Scoped lessons dir.'}},
+ 'knowledge': {'knowledge_project': {'export': 'KNOWLEDGE_PROJECT',
+                                     'default': '',
+                                     'type': 'string',
+                                     'env': 'JINX_KNOWLEDGE_PROJECT',
+                                     'strip': True,
+                                     'description': 'Knowledge project.'},
+               'knowledge_enabled': {'export': 'KNOWLEDGE_ENABLED',
+                                     'default': True,
+                                     'type': 'boolean',
+                                     'env': 'JINX_KNOWLEDGE',
+                                     'env_cast': 'boolean',
+                                     'description': 'Knowledge enabled.'},
+               'knowledge_max_records': {'export': 'KNOWLEDGE_MAX_RECORDS',
+                                         'default': 5000,
+                                         'type': 'integer',
+                                         'env': 'JINX_KNOWLEDGE_CAP',
+                                         'minimum': 50,
+                                         'description': 'Knowledge max records.'},
+               'knowledge_max_history': {'export': 'KNOWLEDGE_MAX_HISTORY',
+                                         'default': 500,
+                                         'type': 'integer',
+                                         'env': 'JINX_KNOWLEDGE_HISTORY_CAP',
+                                         'minimum': 50,
+                                         'description': 'Knowledge max history.'},
+               'knowledge_max_relations': {'export': 'KNOWLEDGE_MAX_RELATIONS',
+                                           'default': 64,
+                                           'type': 'integer',
+                                           'env': 'JINX_KNOWLEDGE_RELATIONS_CAP',
+                                           'minimum': 4,
+                                           'description': 'Knowledge max relations.'},
+               'knowledge_max_tags': {'export': 'KNOWLEDGE_MAX_TAGS',
+                                      'default': 24,
+                                      'type': 'integer',
+                                      'env': 'JINX_KNOWLEDGE_TAGS_CAP',
+                                      'minimum': 4,
+                                      'description': 'Knowledge max tags.'},
+               'knowledge_inject_limit': {'export': 'KNOWLEDGE_INJECT_LIMIT',
+                                          'default': 8,
+                                          'type': 'integer',
+                                          'env': 'JINX_KNOWLEDGE_INJECT_LIMIT',
+                                          'minimum': 1,
+                                          'description': 'Knowledge inject limit.'},
+               'knowledge_budget_chars': {'export': 'KNOWLEDGE_BUDGET_CHARS',
+                                          'default': 1800,
+                                          'type': 'integer',
+                                          'env': 'JINX_KNOWLEDGE_BUDGET_CHARS',
+                                          'minimum': 200,
+                                          'description': 'Knowledge budget chars.'},
+               'knowledge_search_limit': {'export': 'KNOWLEDGE_SEARCH_LIMIT',
+                                          'default': 10,
+                                          'type': 'integer',
+                                          'env': 'JINX_KNOWLEDGE_SEARCH_LIMIT',
+                                          'minimum': 1,
+                                          'description': 'Knowledge search limit.'},
+               'knowledge_graph_depth': {'export': 'KNOWLEDGE_GRAPH_DEPTH',
+                                         'default': 2,
+                                         'type': 'integer',
+                                         'env': 'JINX_KNOWLEDGE_GRAPH_DEPTH',
+                                         'minimum': 0,
+                                         'maximum': 2,
+                                         'description': 'Knowledge graph depth.'},
+               'knowledge_record_line_chars': {'export': 'KNOWLEDGE_RECORD_LINE_CHARS',
+                                               'default': 320,
+                                               'type': 'integer',
+                                               'env': 'JINX_KNOWLEDGE_LINE_CHARS',
+                                               'minimum': 80,
+                                               'description': 'Knowledge record line chars.'},
+               'knowledge_token_match_limit': {'export': 'KNOWLEDGE_TOKEN_MATCH_LIMIT',
+                                               'default': 8,
+                                               'type': 'integer',
+                                               'env': 'JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT',
+                                               'minimum': 1,
+                                               'maximum': 64,
+                                               'description': 'Knowledge token match limit.'},
+               'knowledge_slug_max_chars': {'export': 'KNOWLEDGE_SLUG_MAX_CHARS',
+                                            'default': 40,
+                                            'type': 'integer',
+                                            'description': 'Knowledge slug max chars.'},
+               'knowledge_char_ngram_size': {'export': 'KNOWLEDGE_CHAR_NGRAM_SIZE',
+                                             'default': 3,
+                                             'type': 'integer',
+                                             'description': 'Knowledge char ngram size.'},
+               'knowledge_bm25_k1': {'export': 'KNOWLEDGE_BM25_K1',
+                                     'default': 1.2,
+                                     'type': 'number',
+                                     'description': 'Knowledge bm25 k1.'},
+               'knowledge_bm25_b': {'export': 'KNOWLEDGE_BM25_B',
+                                    'default': 0.75,
+                                    'type': 'number',
+                                    'description': 'Knowledge bm25 b.'},
+               'knowledge_predicate_weights': {'export': 'KNOWLEDGE_PREDICATE_WEIGHTS',
+                                               'default': {'confirms': 1.0,
+                                                           'contradicts': 1.0,
+                                                           'depends_on': 0.9,
+                                                           'derived_from': 0.9,
+                                                           'refines': 0.8,
+                                                           'supersedes': 0.7,
+                                                           'used_in': 0.6,
+                                                           'related_to': 0.5},
+                                               'type': 'mapping',
+                                               'description': 'Knowledge predicate weights.'},
+               'knowledge_status_boosts': {'export': 'KNOWLEDGE_STATUS_BOOSTS',
+                                           'default': {'active': 2.0,
+                                                       'disputed': 1.0,
+                                                       'archived': -2.0,
+                                                       'superseded': -4.0,
+                                                       'retracted': -4.0},
+                                           'type': 'mapping',
+                                           'description': 'Knowledge status boosts.'},
+               'knowledge_field_weights': {'export': 'KNOWLEDGE_FIELD_WEIGHTS',
+                                           'default': [['id', 2.4],
+                                                       ['subject', 3.2],
+                                                       ['object', 3.0],
+                                                       ['relation', 2.2],
+                                                       ['tags', 2.4],
+                                                       ['type', 1.2],
+                                                       ['body', 1.0],
+                                                       ['context', 1.1],
+                                                       ['evidence', 0.65],
+                                                       ['source', 0.55]],
+                                           'type': 'tuple',
+                                           'description': 'Knowledge field weights.'}},
+ 'protocol': {'protocol': {'export': 'PROTOCOL',
+                           'default': 1,
+                           'type': 'integer',
+                           'description': 'Protocol.'},
+              'seq_block': {'export': 'SEQ_BLOCK',
+                            'default': 1,
+                            'type': 'integer',
+                            'description': 'Seq block.'}},
+ 'mail': {'max_yaml_bytes': {'export': 'MAX_YAML_BYTES',
+                             'default': 65536,
+                             'type': 'integer',
+                             'description': 'Max yaml bytes.'},
+          'max_summary': {'export': 'MAX_SUMMARY',
+                          'default': 160,
+                          'type': 'integer',
+                          'description': 'Max summary.'},
+          'max_unread': {'export': 'MAX_UNREAD',
+                         'default': None,
+                         'type': 'optional_integer',
+                         'description': 'Max unread.'},
+          'tmp_max_age_s': {'export': 'TMP_MAX_AGE_S',
+                            'default': 600,
+                            'type': 'integer',
+                            'description': 'Tmp max age s.'},
+          'default_lease_s': {'export': 'DEFAULT_LEASE_S',
+                              'default': 900,
+                              'type': 'integer',
+                              'description': 'Default lease s.'},
+          'default_ttl_s': {'export': 'DEFAULT_TTL_S',
+                            'default': 3600,
+                            'type': 'integer',
+                            'description': 'Default ttl s.'},
+          'max_shown': {'export': 'MAX_SHOWN',
+                        'default': 3,
+                        'type': 'integer',
+                        'description': 'Max shown.'},
+          'dedup_window_s': {'export': 'DEDUP_WINDOW_S',
+                             'default': 86400,
+                             'type': 'integer',
+                             'description': 'Dedup window s.'},
+          'board_refresh_rounds': {'export': 'BOARD_REFRESH_ROUNDS',
+                                   'default': 3,
+                                   'type': 'integer',
+                                   'description': 'Board refresh rounds.'},
+          'max_board': {'export': 'MAX_BOARD',
+                        'default': 6,
+                        'type': 'integer',
+                        'description': 'Max board.'},
+          'max_touched': {'export': 'MAX_TOUCHED',
+                          'default': 8,
+                          'type': 'integer',
+                          'description': 'Max touched.'},
+          'doing_chars': {'export': 'DOING_CHARS',
+                          'default': 56,
+                          'type': 'integer',
+                          'description': 'Doing chars.'},
+          'max_recorded_touches': {'export': 'MAX_RECORDED_TOUCHES',
+                                   'default': 200,
+                                   'type': 'integer',
+                                   'description': 'Max recorded touches.'},
+          'mail_names_preview_limit': {'export': 'MAIL_NAMES_PREVIEW_LIMIT',
+                                       'default': 3,
+                                       'type': 'integer',
+                                       'description': 'Mail names preview limit.'},
+          'mail_blob_max_bytes': {'export': 'MAIL_BLOB_MAX_BYTES',
+                                  'default': 1000000,
+                                  'type': 'integer',
+                                  'env': 'JINX_MAIL_BLOB_MAX_BYTES',
+                                  'minimum': 1024,
+                                  'maximum': 67108864,
+                                  'description': 'Mail blob max bytes.'},
+          'mail_sweep_current_age_s': {'export': 'MAIL_SWEEP_CURRENT_AGE_S',
+                                       'default': 86400.0,
+                                       'type': 'number',
+                                       'env': 'JINX_MAIL_SWEEP_CURRENT_AGE_S',
+                                       'minimum': 0.0,
+                                       'description': 'Mail sweep current age s.'},
+          'mail_sweep_archive_age_s': {'export': 'MAIL_SWEEP_ARCHIVE_AGE_S',
+                                       'default': 604800.0,
+                                       'type': 'number',
+                                       'env': 'JINX_MAIL_SWEEP_ARCHIVE_AGE_S',
+                                       'minimum': 0.0,
+                                       'description': 'Mail sweep archive age s.'},
+          'mail_digest_limit': {'export': 'MAIL_DIGEST_LIMIT',
+                                'default': 5,
+                                'type': 'integer',
+                                'env': 'JINX_MAIL_DIGEST_LIMIT',
+                                'minimum': 1,
+                                'maximum': 100,
+                                'description': 'Mail digest limit.'},
+          'mail_digest_inline_chars': {'export': 'MAIL_DIGEST_INLINE_CHARS',
+                                       'default': 300,
+                                       'type': 'integer',
+                                       'env': 'JINX_MAIL_DIGEST_INLINE_CHARS',
+                                       'minimum': 0,
+                                       'maximum': 10000,
+                                       'description': 'Mail digest inline chars.'},
+          'mail_seen_cap': {'export': 'MAIL_SEEN_CAP',
+                            'default': 300,
+                            'type': 'integer',
+                            'env': 'JINX_MAIL_SEEN_CAP',
+                            'minimum': 1,
+                            'description': 'Mail seen cap.'},
+          'mail_force_pure_yaml': {'export': 'MAIL_FORCE_PURE_YAML',
+                                   'default': False,
+                                   'type': 'boolean',
+                                   'env': 'JINX_MAIL_PURE_YAML',
+                                   'env_cast': 'boolean',
+                                   'description': 'Mail force pure yaml.'},
+          'mail_nudge_ttl_s': {'export': 'MAIL_NUDGE_TTL_S',
+                               'default': 300.0,
+                               'type': 'number',
+                               'env': 'JINX_MAIL_NUDGE_TTL_SEC',
+                               'minimum': 0.0,
+                               'description': 'Mail nudge ttl s.'},
+          'mail_nudge_max': {'export': 'MAIL_NUDGE_MAX',
+                             'default': 1,
+                             'type': 'integer',
+                             'env': 'JINX_MAIL_NUDGE_MAX',
+                             'minimum': 0,
+                             'description': 'Mail nudge max.'}},
+ 'context': {'facts_cap': {'export': 'FACTS_CAP',
+                           'default': 60,
+                           'type': 'integer',
+                           'env': 'JINX_FACTS_CAP',
+                           'minimum': 0,
+                           'description': 'Facts cap.'},
+             'text_item_chars': {'export': 'TEXT_ITEM_CHARS',
+                                 'default': 400,
+                                 'type': 'integer',
+                                 'env': 'JINX_TEXT_ITEM_CHARS',
+                                 'minimum': 0,
+                                 'description': 'Text item chars.'},
+             'context_max_budget_chars': {'export': 'CONTEXT_MAX_BUDGET_CHARS',
+                                          'default': 2000000,
+                                          'type': 'integer',
+                                          'description': 'Context max budget chars.'},
+             'context_budget_chars': {'export': 'CONTEXT_BUDGET_CHARS',
+                                      'default': 28000,
+                                      'type': 'integer',
+                                      'env': 'JINX_CONTEXT_BUDGET_CHARS',
+                                      'minimum': 4000,
+                                      'maximum': 2000000,
+                                      'description': 'Context budget chars.'}},
+ 'locking': {'default_file_lock_timeout_s': {'export': 'DEFAULT_FILE_LOCK_TIMEOUT_S',
+                                             'default': 5.0,
+                                             'type': 'number',
+                                             'env': 'JINX_LOCK_TIMEOUT_S',
+                                             'minimum': 0.0,
+                                             'description': 'Default file lock timeout s.'}},
+ 'lessons': {'lessons_cap': {'export': 'LESSONS_CAP',
+                             'default': 40,
+                             'type': 'integer',
+                             'env': 'JINX_LESSONS_CAP',
+                             'minimum': 0,
+                             'description': 'Lessons cap.'},
+             'lessons_inject_limit': {'export': 'LESSONS_INJECT_LIMIT',
+                                      'default': 12,
+                                      'type': 'integer',
+                                      'env': 'JINX_LESSONS_INJECT_LIMIT',
+                                      'minimum': 0,
+                                      'description': 'Lessons inject limit.'},
+             'lessons_budget_chars': {'export': 'LESSONS_BUDGET_CHARS',
+                                      'default': 1200,
+                                      'type': 'integer',
+                                      'env': 'JINX_LESSONS_BUDGET_CHARS',
+                                      'minimum': 0,
+                                      'description': 'Lessons budget chars.'},
+             'lessons_rebuild_interval_s': {'export': 'LESSONS_REBUILD_INTERVAL_S',
+                                            'default': 30,
+                                            'type': 'integer',
+                                            'env': 'JINX_LESSONS_REBUILD_INTERVAL_S',
+                                            'minimum': 0,
+                                            'description': 'Lessons rebuild interval s.'}},
+ 'scoped_lessons': {'scoped_lessons_enabled': {'export': 'SCOPED_LESSONS_ENABLED',
+                                               'default': True,
+                                               'type': 'boolean',
+                                               'env': 'JINX_SCOPED_LESSONS',
+                                               'env_cast': 'boolean',
+                                               'description': 'Scoped lessons enabled.'},
+                    'scoped_session_cap': {'export': 'SCOPED_SESSION_CAP',
+                                           'default': 60,
+                                           'type': 'integer',
+                                           'env': 'JINX_SCOPED_SESSION_CAP',
+                                           'minimum': 0,
+                                           'description': 'Scoped session cap.'},
+                    'scoped_project_cap': {'export': 'SCOPED_PROJECT_CAP',
+                                           'default': 80,
+                                           'type': 'integer',
+                                           'env': 'JINX_SCOPED_PROJECT_CAP',
+                                           'minimum': 0,
+                                           'description': 'Scoped project cap.'},
+                    'scoped_core_cap': {'export': 'SCOPED_CORE_CAP',
+                                        'default': 80,
+                                        'type': 'integer',
+                                        'env': 'JINX_SCOPED_CORE_CAP',
+                                        'minimum': 0,
+                                        'description': 'Scoped core cap.'},
+                    'scoped_index_shards': {'export': 'SCOPED_INDEX_SHARDS',
+                                            'default': 256,
+                                            'type': 'integer',
+                                            'env': 'JINX_SCOPED_INDEX_SHARDS',
+                                            'minimum': 1,
+                                            'description': 'Scoped index shards.'},
+                    'scoped_index_entry_cap': {'export': 'SCOPED_INDEX_ENTRY_CAP',
+                                               'default': 128,
+                                               'type': 'integer',
+                                               'env': 'JINX_SCOPED_INDEX_ENTRY_CAP',
+                                               'minimum': 1,
+                                               'description': 'Scoped index entry cap.'},
+                    'scoped_project_after': {'export': 'SCOPED_PROJECT_AFTER',
+                                             'default': 3,
+                                             'type': 'integer',
+                                             'env': 'JINX_SCOPED_PROJECT_AFTER',
+                                             'minimum': 1,
+                                             'description': 'Scoped project after.'},
+                    'scoped_core_after': {'export': 'SCOPED_CORE_AFTER',
+                                          'default': 10,
+                                          'type': 'integer',
+                                          'env': 'JINX_SCOPED_CORE_AFTER',
+                                          'minimum': 1,
+                                          'minimum_from': 'SCOPED_PROJECT_AFTER',
+                                          'description': 'Scoped core after.'},
+                    'scoped_lesson_priority': {'export': 'SCOPED_LESSON_PRIORITY',
+                                               'default': {'core': 1.0,
+                                                           'project': 2.0,
+                                                           'session': 3.0},
+                                               'type': 'mapping',
+                                               'description': 'Scoped lesson priority.'},
+                    'scoped_inject_limit': {'export': 'SCOPED_INJECT_LIMIT',
+                                            'default_from': 'LESSONS_INJECT_LIMIT',
+                                            'type': 'integer',
+                                            'env': 'JINX_SCOPED_INJECT_LIMIT',
+                                            'minimum': 1,
+                                            'description': 'Scoped inject limit.'},
+                    'scoped_budget_chars': {'export': 'SCOPED_BUDGET_CHARS',
+                                            'default_from': 'LESSONS_BUDGET_CHARS',
+                                            'type': 'integer',
+                                            'env': 'JINX_SCOPED_BUDGET_CHARS',
+                                            'minimum': 1,
+                                            'description': 'Scoped budget chars.'}},
+ 'runtime': {'sessions_enabled': {'export': 'SESSIONS_ENABLED',
+                                  'default': True,
+                                  'type': 'boolean',
+                                  'env': 'JINX_SESSIONS',
+                                  'env_cast': 'boolean',
+                                  'description': 'Sessions enabled.'},
+             'keep_ipc_on_signal': {'export': 'KEEP_IPC_ON_SIGNAL',
+                                    'default': False,
+                                    'type': 'boolean',
+                                    'env': 'JINX_KEEP_IPC_ON_SIGNAL',
+                                    'env_cast': 'boolean',
+                                    'description': 'Keep ipc on signal.'},
+             'signal_ttl_s': {'export': 'SIGNAL_TTL_S',
+                              'default': 604800,
+                              'type': 'integer',
+                              'env': 'JINX_SIGNAL_TTL_S',
+                              'minimum': 0,
+                              'description': 'Signal ttl s.'},
+             'core_promotion_sources': {'export': 'CORE_PROMOTION_SOURCES',
+                                        'default': 2,
+                                        'type': 'integer',
+                                        'env': 'JINX_CORE_PROMOTION_SOURCES',
+                                        'minimum': 1,
+                                        'description': 'Core promotion sources.'},
+             'lesson_archive_after_s': {'export': 'LESSON_ARCHIVE_AFTER_S',
+                                        'default': 2592000,
+                                        'type': 'integer',
+                                        'env': 'JINX_LESSON_ARCHIVE_S',
+                                        'minimum': 0,
+                                        'description': 'Lesson archive after s.'}},
+ 'runner': {'run_hard_cap': {'export': 'RUN_HARD_CAP',
+                             'default': 40,
+                             'type': 'integer',
+                             'description': 'Run hard cap.'},
+            'run_tool_depth_cap': {'export': 'RUN_TOOL_DEPTH_CAP',
+                                   'default': 20,
+                                   'type': 'integer',
+                                   'description': 'Run tool depth cap.'},
+            'run_default_min_rounds': {'export': 'RUN_DEFAULT_MIN_ROUNDS',
+                                       'default': 10,
+                                       'type': 'integer',
+                                       'description': 'Run default min rounds.'},
+            'run_sizing_rounds': {'export': 'RUN_SIZING_ROUNDS',
+                                  'default': 2,
+                                  'type': 'integer',
+                                  'description': 'Run sizing rounds.'},
+            'run_confirm_rounds': {'export': 'RUN_CONFIRM_ROUNDS',
+                                   'default': 1,
+                                   'type': 'integer',
+                                   'description': 'Run confirm rounds.'},
+            'run_dead_round_cap': {'export': 'RUN_DEAD_ROUND_CAP',
+                                   'default': 4,
+                                   'type': 'integer',
+                                   'description': 'Run dead round cap.'},
+            'run_no_progress_cap': {'export': 'RUN_NO_PROGRESS_CAP',
+                                    'default': 4,
+                                    'type': 'integer',
+                                    'description': 'Run no progress cap.'},
+            'run_no_state_cap': {'export': 'RUN_NO_STATE_CAP',
+                                 'default': 4,
+                                 'type': 'integer',
+                                 'description': 'Run no state cap.'},
+            'run_final_hard_cap': {'export': 'RUN_FINAL_HARD_CAP',
+                                   'default': 120,
+                                   'type': 'integer',
+                                   'env': 'JINX_FINAL_HARD_CAP',
+                                   'minimum_from': 'RUN_HARD_CAP',
+                                   'description': 'Run final hard cap.'},
+            'run_repeat_notice_after': {'export': 'RUN_REPEAT_NOTICE_AFTER',
+                                        'default': 3,
+                                        'type': 'integer',
+                                        'description': 'Run repeat notice after.'},
+            'run_call_ledger_cap': {'export': 'RUN_CALL_LEDGER_CAP',
+                                    'default': 48,
+                                    'type': 'integer',
+                                    'description': 'Run call ledger cap.'},
+            'run_background_wait_timeout_s': {'export': 'RUN_BACKGROUND_WAIT_TIMEOUT_S',
+                                              'default': 30,
+                                              'type': 'integer',
+                                              'env': 'JINX_BACKGROUND_WAIT_TIMEOUT',
+                                              'minimum': 0,
+                                              'description': 'Run background wait timeout s.'},
+            'run_history_window': {'export': 'RUN_HISTORY_WINDOW',
+                                   'default': 10,
+                                   'type': 'integer',
+                                   'env': 'JINX_HISTORY_WINDOW',
+                                   'minimum': 0,
+                                   'description': 'Run history window.'},
+            'run_history_persist_window': {'export': 'RUN_HISTORY_PERSIST_WINDOW',
+                                           'default': 16,
+                                           'type': 'integer',
+                                           'env': 'JINX_HISTORY_PERSIST_WINDOW',
+                                           'minimum': 0,
+                                           'description': 'Run history persist window.'},
+            'run_history_tool_input_chars': {'export': 'RUN_HISTORY_TOOL_INPUT_CHARS',
+                                             'default': 1500,
+                                             'type': 'integer',
+                                             'env': 'JINX_HISTORY_TOOL_INPUT_CHARS',
+                                             'minimum': 0,
+                                             'description': 'Run history tool input chars.'},
+            'run_history_result_chars': {'export': 'RUN_HISTORY_RESULT_CHARS',
+                                         'default': 800,
+                                         'type': 'integer',
+                                         'env': 'JINX_HISTORY_RESULT_CHARS',
+                                         'minimum': 0,
+                                         'description': 'Run history result chars.'},
+            'run_tool_result_cache_cap': {'export': 'RUN_TOOL_RESULT_CACHE_CAP',
+                                          'default': 64,
+                                          'type': 'integer',
+                                          'env': 'JINX_TOOL_RESULT_CACHE_CAP',
+                                          'minimum': 0,
+                                          'description': 'Run tool result cache cap.'}},
+ 'wait': {'lease_s': {'export': 'LEASE_S',
+                      'default_from': 'DEFAULT_LEASE_S',
+                      'type': 'integer',
+                      'env': 'JINX_LEASE_S',
+                      'minimum': 30,
+                      'env_cast': 'float_to_integer',
+                      'description': 'Lease s.'},
+          'await_timeout_s': {'export': 'AWAIT_TIMEOUT_S',
+                              'default': 0.0,
+                              'type': 'number',
+                              'env': 'JINX_AWAIT_TIMEOUT_S',
+                              'minimum': 0.0,
+                              'description': 'Await timeout s.'},
+          'await_poll_s': {'export': 'AWAIT_POLL_S',
+                           'default': 2.0,
+                           'type': 'number',
+                           'env': 'JINX_AWAIT_POLL_S',
+                           'minimum': 0.01,
+                           'description': 'Await poll s.'},
+          'await_nudge_every_s': {'export': 'AWAIT_NUDGE_EVERY_S',
+                                  'default_from': 'MAIL_NUDGE_TTL_S',
+                                  'type': 'number',
+                                  'env': 'JINX_AWAIT_NUDGE_EVERY_S',
+                                  'minimum': 0.0,
+                                  'description': 'Await nudge every s.'}},
+ 'swarm': {'swarm_context_chars': {'export': 'SWARM_CONTEXT_CHARS',
+                                   'default': 10000,
+                                   'type': 'integer',
+                                   'env': 'JINX_SWARM_CONTEXT_CHARS',
+                                   'minimum': 2500,
+                                   'maximum': 100000,
+                                   'description': 'Swarm context chars.'}},
+ 'export': {'export_max_detail_chars': {'export': 'EXPORT_MAX_DETAIL_CHARS',
+                                        'default': 240,
+                                        'type': 'integer',
+                                        'description': 'Export max detail chars.'},
+            'export_max_label_sessions': {'export': 'EXPORT_MAX_LABEL_SESSIONS',
+                                          'default': 3,
+                                          'type': 'integer',
+                                          'description': 'Export max label sessions.'},
+            'export_dir_name': {'export': 'EXPORT_DIR_NAME',
+                                'default': 'export',
+                                'type': 'string',
+                                'description': 'Export dir name.'},
+            'export_uncommitted_path_cap': {'export': 'EXPORT_UNCOMMITTED_PATH_CAP',
+                                            'default': 400,
+                                            'type': 'integer',
+                                            'env': 'JINX_EXPORT_UNCOMMITTED_PATH_CAP',
+                                            'minimum': 1,
+                                            'maximum': 10000,
+                                            'description': 'Export uncommitted path cap.'}},
+ 'scope': {'scope_reap_after_s': {'export': 'SCOPE_REAP_AFTER_S',
+                                  'default': 3600.0,
+                                  'type': 'number',
+                                  'description': 'Scope reap after s.'},
+           'scope_request_read_cap': {'export': 'SCOPE_REQUEST_READ_CAP',
+                                      'default': 2000000,
+                                      'type': 'integer',
+                                      'description': 'Scope request read cap.'}},
+ 'sessions': {'shell_stale_s': {'export': 'SHELL_STALE_S',
+                                'default': 3600,
+                                'type': 'integer',
+                                'description': 'Shell stale s.'},
+              'shell_unattributed_cap': {'export': 'SHELL_UNATTRIBUTED_CAP',
+                                         'default': 20,
+                                         'type': 'integer',
+                                         'description': 'Shell unattributed cap.'},
+              'shell_adopt_cap': {'export': 'SHELL_ADOPT_CAP',
+                                  'default': 100,
+                                  'type': 'integer',
+                                  'description': 'Shell adopt cap.'},
+              'shell_watch_budget_s': {'export': 'SHELL_WATCH_BUDGET_S',
+                                       'default': 2.5,
+                                       'type': 'number',
+                                       'description': 'Shell watch budget s.'},
+              'shell_script_keep_chars': {'export': 'SHELL_SCRIPT_KEEP_CHARS',
+                                          'default': 8000,
+                                          'type': 'integer',
+                                          'description': 'Shell script keep chars.'},
+              'recent_reads': {'export': 'RECENT_READS',
+                               'default': 12,
+                               'type': 'integer',
+                               'description': 'Recent reads.'},
+              'gate_active_ttl_s': {'export': 'GATE_ACTIVE_TTL_S',
+                                    'default': 3600.0,
+                                    'type': 'number',
+                                    'description': 'Gate active ttl s.'}},
+ 'evidence': {'evidence_chars': {'export': 'EVIDENCE_CHARS',
+                                 'default': 300,
+                                 'type': 'integer',
+                                 'description': 'Evidence chars.'},
+              'evidence_failed': {'export': 'EVIDENCE_FAILED',
+                                  'default': 8,
+                                  'type': 'integer',
+                                  'description': 'Evidence failed.'},
+              'state_reason_max_fields': {'export': 'STATE_REASON_MAX_FIELDS',
+                                          'default': 3,
+                                          'type': 'integer',
+                                          'description': 'State reason max fields.'},
+              'state_reason_input_chars': {'export': 'STATE_REASON_INPUT_CHARS',
+                                           'default': 40,
+                                           'type': 'integer',
+                                           'description': 'State reason input chars.'},
+              'state_max_task_phases': {'export': 'STATE_MAX_TASK_PHASES',
+                                        'default': 32,
+                                        'type': 'integer',
+                                        'minimum': 2,
+                                        'maximum': 64,
+                                        'description': 'Maximum phases in a single-session task '
+                                                       'plan.'}},
+ 'identity': {'identity_env_value_cap': {'export': 'IDENTITY_ENV_VALUE_CAP',
+                                         'default': 60,
+                                         'type': 'integer',
+                                         'description': 'Identity env value cap.'}},
+ 'split': {'split_max_tasks': {'export': 'SPLIT_MAX_TASKS',
+                               'default': 128,
+                               'type': 'integer',
+                               'minimum': 2,
+                               'maximum': 128,
+                               'description': 'Maximum tasks accepted in one split plan.'},
+           'split_max_files_per_task': {'export': 'SPLIT_MAX_FILES_PER_TASK',
+                                        'default': 128,
+                                        'type': 'integer',
+                                        'minimum': 1,
+                                        'maximum': 512,
+                                        'description': 'Maximum project-relative file hints in one '
+                                                       'split task.'},
+           'split_max_plan_bytes': {'export': 'SPLIT_MAX_PLAN_BYTES',
+                                    'default': 524288,
+                                    'type': 'integer',
+                                    'minimum': 16384,
+                                    'maximum': 2097152,
+                                    'description': 'Maximum serialized size of a split plan in '
+                                                   'bytes.'},
+           'split_max_queue_bytes': {'export': 'SPLIT_MAX_QUEUE_BYTES',
+                                     'default': 4194304,
+                                     'type': 'integer',
+                                     'minimum': 32768,
+                                     'maximum': 8388608,
+                                     'description': 'Maximum serialized size of a durable split '
+                                                    'queue in bytes.'},
+           'split_default_max_attempts': {'export': 'SPLIT_DEFAULT_MAX_ATTEMPTS',
+                                          'default': 2,
+                                          'type': 'integer',
+                                          'description': 'Split default max attempts.'},
+           'split_max_attempts': {'export': 'SPLIT_MAX_ATTEMPTS',
+                                  'default': 3,
+                                  'type': 'integer',
+                                  'description': 'Split max attempts.'},
+           'split_max_criteria': {'export': 'SPLIT_MAX_CRITERIA',
+                                  'default': 20,
+                                  'type': 'integer',
+                                  'description': 'Split max criteria.'},
+           'split_max_text_chars': {'export': 'SPLIT_MAX_TEXT_CHARS',
+                                    'default': 8000,
+                                    'type': 'integer',
+                                    'description': 'Split max text chars.'},
+           'split_lock_timeout_s': {'export': 'SPLIT_LOCK_TIMEOUT_S',
+                                    'default': 60.0,
+                                    'type': 'number',
+                                    'description': 'Split lock timeout s.'},
+           'split_lock_poll_max_s': {'export': 'SPLIT_LOCK_POLL_MAX_S',
+                                     'default': 0.2,
+                                     'type': 'number',
+                                     'description': 'Split lock poll max s.'}},
+ 'reasoning': {'reasoning_compact_keep_scores': {'export': 'REASONING_COMPACT_KEEP_SCORES',
+                                                 'default': 1,
+                                                 'type': 'integer',
+                                                 'description': 'Reasoning compact keep scores.'},
+               'reasoning_deadlock_abort_clusters': {'export': 'REASONING_DEADLOCK_ABORT_CLUSTERS',
+                                                     'default': 3,
+                                                     'type': 'integer',
+                                                     'description': 'Reasoning deadlock abort '
+                                                                    'clusters.'},
+               'approach_graph_similarity_threshold': {'export': 'APPROACH_GRAPH_SIMILARITY_THRESHOLD',
+                                                       'default': 0.7,
+                                                       'type': 'number',
+                                                       'description': 'Approach graph similarity '
+                                                                      'threshold.'},
+               'approach_text_similarity_threshold': {'export': 'APPROACH_TEXT_SIMILARITY_THRESHOLD',
+                                                      'default': 0.88,
+                                                      'type': 'number',
+                                                      'description': 'Approach text similarity '
+                                                                     'threshold.'},
+               'reasoning_min_checks_for_record': {'export': 'REASONING_MIN_CHECKS_FOR_RECORD',
+                                                   'default': 2,
+                                                   'type': 'integer',
+                                                   'description': 'Reasoning min checks for '
+                                                                  'record.'},
+               'reasoning_max_names_in_note': {'export': 'REASONING_MAX_NAMES_IN_NOTE',
+                                               'default': 4,
+                                               'type': 'integer',
+                                               'description': 'Reasoning max names in note.'},
+               'reasoning_history_requirements': {'export': 'REASONING_HISTORY_REQUIREMENTS',
+                                                  'default': 4,
+                                                  'type': 'integer',
+                                                  'description': 'Reasoning history requirements.'},
+               'reasoning_history_entries_per_requirement': {'export': 'REASONING_HISTORY_ENTRIES_PER_REQUIREMENT',
+                                                             'default': 6,
+                                                             'type': 'integer',
+                                                             'description': 'Reasoning history '
+                                                                            'entries per '
+                                                                            'requirement.'},
+               'reasoning_plan_max_paths': {'export': 'REASONING_PLAN_MAX_PATHS',
+                                            'default': 3,
+                                            'type': 'integer',
+                                            'description': 'Reasoning plan max paths.'},
+               'reasoning_citation_max_files': {'export': 'REASONING_CITATION_MAX_FILES',
+                                                'default': 3,
+                                                'type': 'integer',
+                                                'description': 'Reasoning citation max files.'},
+               'reasoning_citation_max_citations': {'export': 'REASONING_CITATION_MAX_CITATIONS',
+                                                    'default': 3,
+                                                    'type': 'integer',
+                                                    'description': 'Reasoning citation max '
+                                                                   'citations.'},
+               'reasoning_max_note_chars': {'export': 'REASONING_MAX_NOTE_CHARS',
+                                            'default': 1800,
+                                            'type': 'integer',
+                                            'description': 'Reasoning max note chars.'},
+               'reasoning_score_contradiction_window': {'export': 'REASONING_SCORE_CONTRADICTION_WINDOW',
+                                                        'default': 3,
+                                                        'type': 'integer',
+                                                        'description': 'Reasoning score '
+                                                                       'contradiction window.'},
+               'repeat_call_hard': {'export': 'REPEAT_CALL_HARD',
+                                    'default': 5,
+                                    'type': 'integer',
+                                    'description': 'Repeat call hard.'}},
+ 'locks': {'lock_poll_interval_s': {'export': 'LOCK_POLL_INTERVAL_S',
+                                    'default': 0.02,
+                                    'type': 'number',
+                                    'description': 'Lock poll interval s.'}},
+ 'team': {'team_stalled_min_age_s': {'export': 'TEAM_STALLED_MIN_AGE_S',
+                                     'default': 30.0,
+                                     'type': 'number',
+                                     'env': 'JINX_TEAM_STALLED_MIN_AGE_S',
+                                     'minimum': 0.0,
+                                     'description': 'Team stalled min age s.'},
+          'team_metadata_max_bytes': {'export': 'TEAM_METADATA_MAX_BYTES',
+                                      'default': 1000000,
+                                      'type': 'integer',
+                                      'env': 'JINX_TEAM_METADATA_MAX_BYTES',
+                                      'minimum': 1024,
+                                      'maximum': 67108864,
+                                      'description': 'Team metadata max bytes.'},
+          'team_swarm_member_limit': {'export': 'TEAM_SWARM_MEMBER_LIMIT',
+                                      'default': 16,
+                                      'type': 'integer',
+                                      'env': 'JINX_TEAM_SWARM_MEMBER_LIMIT',
+                                      'minimum': 1,
+                                      'maximum': 128,
+                                      'description': 'Team swarm member limit.'},
+          'team_swarm_task_limit': {'export': 'TEAM_SWARM_TASK_LIMIT',
+                                    'default': 16,
+                                    'type': 'integer',
+                                    'env': 'JINX_TEAM_SWARM_TASK_LIMIT',
+                                    'minimum': 1,
+                                    'maximum': 128,
+                                    'description': 'Team swarm task limit.'},
+          'team_swarm_queue_limit': {'export': 'TEAM_SWARM_QUEUE_LIMIT',
+                                     'default': 8,
+                                     'type': 'integer',
+                                     'env': 'JINX_TEAM_SWARM_QUEUE_LIMIT',
+                                     'minimum': 1,
+                                     'maximum': 128,
+                                     'description': 'Team swarm queue limit.'},
+          'team_max_out_chars': {'export': 'TEAM_MAX_OUT_CHARS',
+                                 'default': 12000,
+                                 'type': 'integer',
+                                 'description': 'Team max out chars.'},
+          'team_max_full_chars': {'export': 'TEAM_MAX_FULL_CHARS',
+                                  'default': 400000,
+                                  'type': 'integer',
+                                  'description': 'Team max full chars.'},
+          'team_diff_lines': {'export': 'TEAM_DIFF_LINES',
+                              'default': 160,
+                              'type': 'integer',
+                              'description': 'Team diff lines.'},
+          'team_file_diff_lines': {'export': 'TEAM_FILE_DIFF_LINES',
+                                   'default': 80,
+                                   'type': 'integer',
+                                   'description': 'Team file diff lines.'},
+          'team_diff_rounds': {'export': 'TEAM_DIFF_ROUNDS',
+                               'default': 3,
+                               'type': 'integer',
+                               'description': 'Team diff rounds.'},
+          'team_rounds_shown': {'export': 'TEAM_ROUNDS_SHOWN',
+                                'default': 8,
+                                'type': 'integer',
+                                'description': 'Team rounds shown.'},
+          'team_list_shown': {'export': 'TEAM_LIST_SHOWN',
+                              'default': 12,
+                              'type': 'integer',
+                              'description': 'Team list shown.'},
+          'team_synchronize_bytes': {'export': 'TEAM_SYNCHRONIZE_BYTES',
+                                     'default': 1048576,
+                                     'type': 'integer',
+                                     'description': 'Team synchronize bytes.'},
+          'team_max_file_bytes': {'export': 'TEAM_MAX_FILE_BYTES',
+                                  'default': 400000,
+                                  'type': 'integer',
+                                  'description': 'Team max file bytes.'},
+          'team_max_patch_bytes': {'export': 'TEAM_MAX_PATCH_BYTES',
+                                   'default': 5000000,
+                                   'type': 'integer',
+                                   'description': 'Team max patch bytes.'}},
+ 'install': {'install_command_timeout_s': {'export': 'INSTALL_COMMAND_TIMEOUT_S',
+                                           'default': 120,
+                                           'type': 'integer',
+                                           'env': 'JINX_INSTALL_COMMAND_TIMEOUT_S',
+                                           'minimum': 1,
+                                           'maximum': 900,
+                                           'description': 'Install command timeout s.'},
+             'install_lock_timeout_s': {'export': 'INSTALL_LOCK_TIMEOUT_S',
+                                        'default': 180,
+                                        'type': 'integer',
+                                        'env': 'JINX_INSTALL_LOCK_TIMEOUT_S',
+                                        'minimum': 1,
+                                        'maximum': 900,
+                                        'description': 'Install lock wait timeout s.'}}}
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -168,38 +982,22 @@ def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
                     if not isinstance(reference, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", reference):
                         raise PackageDataError("config setting %s has an invalid %s reference" % (path, reference_field))
             if kind in ("integer", "optional_integer"):
-                for field in ("minimum", "maximum", "agent_minimum", "agent_maximum"):
+                for field in ("minimum", "maximum"):
                     if field in spec and spec[field] is not None and type(spec[field]) is not int:
                         raise PackageDataError("config setting %s %s must be an integer" % (path, field))
-            elif kind == "number":
-                pass
-            elif any(field in spec for field in ("minimum", "maximum", "agent_minimum", "agent_maximum")):
+            elif kind != "number" and any(field in spec for field in ("minimum", "maximum")):
                 raise PackageDataError("config setting %s uses numeric bounds on a non-numeric type" % path)
             if kind in ("mapping", "tuple") and "env" in spec:
                 raise PackageDataError("config setting %s cannot use environment overrides for this type" % path)
-            # ``mutable`` is retained as legacy descriptive metadata. It no
-            # longer grants or denies agent edits; every existing default is
-            # eligible for autonomous tuning unless its path is protected above.
-            if "mutable" in spec and type(spec["mutable"]) is not bool:
-                raise PackageDataError("config setting %s mutable must be a boolean" % path)
             if not isinstance(spec.get("description"), str) or not spec["description"].strip():
                 raise PackageDataError("config setting %s needs a short description" % path)
-            for field in ("minimum", "maximum", "agent_minimum", "agent_maximum"):
+            for field in ("minimum", "maximum"):
                 bound = spec.get(field)
                 if bound is not None and not _is_finite_number(bound):
                     raise PackageDataError("config setting %s has an invalid %s bound" % (path, field))
             low, high = spec.get("minimum"), spec.get("maximum")
-            agent_low, agent_high = spec.get("agent_minimum"), spec.get("agent_maximum")
             if low is not None and high is not None and low > high:
                 raise PackageDataError("config setting %s has inverted runtime bounds" % path)
-            if agent_low is not None and agent_high is not None and agent_low > agent_high:
-                raise PackageDataError("config setting %s has inverted agent bounds" % path)
-            if low is not None and agent_low is not None and agent_low < low:
-                raise PackageDataError("config setting %s agent minimum is below its runtime minimum" % path)
-            if high is not None and agent_high is not None and agent_high > high:
-                raise PackageDataError("config setting %s agent maximum exceeds its runtime maximum" % path)
-            if (agent_low is not None or agent_high is not None) and spec.get("mutable") is not True:
-                raise PackageDataError("config setting %s has agent bounds without its legacy mutable marker" % path)
             if "default" in spec and kind in ("mapping", "tuple"):
                 _validate_structured_default(path, kind, spec["default"])
             if not any(field in spec for field in ("default", "default_from", "derive_from")):
@@ -255,46 +1053,6 @@ def _expect_type(value: Any, kind: str, path: str) -> Any:
             raise PackageDataError("%s must be a YAML sequence" % path)
         return _to_tuple(copy.deepcopy(value))
     raise PackageDataError("unsupported type %s for %s" % (kind, path))
-
-
-def _env_int(
-    name: str,
-    default: int,
-    *,
-    minimum: Optional[int] = None,
-    maximum: Optional[int] = None,
-) -> int:
-    """Backward-compatible bounded environment integer reader."""
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError, OverflowError):
-        value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
-
-
-def _env_float(
-    name: str,
-    default: float,
-    *,
-    minimum: Optional[float] = None,
-    maximum: Optional[float] = None,
-) -> float:
-    """Backward-compatible finite environment float reader."""
-    try:
-        value = float(os.environ.get(name, str(default)))
-        if not math.isfinite(value):
-            value = default
-    except (TypeError, ValueError, OverflowError):
-        value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
 
 
 def _parse_boolean(raw: str) -> Optional[bool]:
@@ -394,7 +1152,7 @@ def _load_document(document: Mapping[str, Any], environ: Mapping[str, str]) -> d
     if not isinstance(document.get("description"), str) or not document["description"].strip():
         raise PackageDataError("JINX config needs a description")
     specs = _flatten_specs(document)
-    # Defaults with references are ordered after the source settings in config.yaml.
+    # Defaults with references are ordered after the settings they depend on.
     values: dict[str, Any] = {}
     pending = dict(specs)
     while pending:
@@ -428,94 +1186,22 @@ def _load_document(document: Mapping[str, Any], environ: Mapping[str, str]) -> d
     return values
 
 
-def load_config(path: Path | str | None = None, environ: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
-    """Load settings from a YAML path and optional environment mapping (mainly useful to tests)."""
-    document = load_package_yaml(path or CONFIG_PATH, expected_format="jinx-config")
-    return _load_document(document, os.environ if environ is None else environ)
+def load_config(environ: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+    """Load the code-owned engine defaults with operator environment overrides.
 
-
-def validate_agent_update(old_text: str, new_text: str) -> list[str]:
-    """Allow autonomous edits to existing config defaults, with integrity checks.
-
-    Agents may change the default of any existing setting. The YAML schema,
-    setting identities, exports, types, bounds, environment bindings and other
-    metadata remain code-validated and immutable to agent writes. The small
-    self-patch integrity set is also immutable so config edits cannot disable
-    or redirect the verifier that protects framework source.
+    ``config.yaml`` is a free-form, per-session task profile, not an engine
+    settings file. Runtime invariants therefore cannot be replaced by loading
+    a task profile or a project-local YAML document.
     """
-    try:
-        old_doc = load_yaml_text(old_text, source="existing config.yaml")
-        new_doc = load_yaml_text(new_text, source="candidate config.yaml")
-        if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
-            return ["config.yaml must remain a YAML mapping"]
-        old_specs = _flatten_specs(old_doc)
-        new_specs = _flatten_specs(new_doc)
-        if set(old_doc) != set(new_doc) or set(old_specs) != set(new_specs):
-            return ["config.yaml schema, groups and setting keys are immutable to agents"]
-        for field in _ROOT_FIELDS:
-            if old_doc.get(field) != new_doc.get(field):
-                return ["config.yaml root metadata is operator-owned"]
-
-        violations: list[str] = []
-        changed: list[tuple[str, str, dict]] = []
-        for path in sorted(old_specs):
-            old_export, old_spec = old_specs[path]
-            new_export, new_spec = new_specs[path]
-            if old_export != new_export:
-                violations.append("%s export name is protected" % path)
-                continue
-            old_meta = {key: value for key, value in old_spec.items() if key != "default"}
-            new_meta = {key: value for key, value in new_spec.items() if key != "default"}
-            if old_meta != new_meta:
-                violations.append("%s metadata is protected; change only default" % path)
-                continue
-            if old_spec.get("default") == new_spec.get("default"):
-                continue
-            if path in AGENT_PROTECTED_SETTINGS:
-                violations.append("%s is protected self-patch integrity configuration" % path)
-                continue
-            try:
-                value = _expect_type(new_spec.get("default"), new_spec["type"], path)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    low = new_spec.get("agent_minimum")
-                    high = new_spec.get("agent_maximum")
-                    if low is not None and value < low:
-                        raise PackageDataError("value is below the agent minimum %s" % low)
-                    if high is not None and value > high:
-                        raise PackageDataError("value is above the agent maximum %s" % high)
-            except (PackageDataError, TypeError, ValueError) as exc:
-                violations.append("%s has an invalid value: %s" % (path, exc))
-                continue
-            changed.append((path, new_export, new_spec))
-
-        if violations:
-            return violations
-        if not changed:
-            return []
-
-        # Run the complete runtime loader with operator environment overrides
-        # omitted. _check_bounds clamps values for normal startup; compare the
-        # requested defaults with the resolved values so an out-of-range edit is
-        # rejected rather than silently accepted with a different effective value.
-        resolved = _load_document(new_doc, {})
-        for path, export, spec in changed:
-            requested = _expect_type(spec["default"], spec["type"], path)
-            if spec["type"] == "path":
-                requested = _resolve_path(requested, spec, export)
-            elif spec["type"] == "string" and spec.get("strip"):
-                requested = requested.strip()
-            if requested != resolved[export]:
-                violations.append("%s default is outside its resolved runtime bounds" % path)
-        return violations
-    except (PackageDataError, TypeError, ValueError) as exc:
-        return [str(exc)]
+    return _load_document(
+        copy.deepcopy(DEFAULT_CONFIG_DOCUMENT),
+        os.environ if environ is None else environ,
+    )
 
 
-def validate_config_file(path: Path | str | None = None) -> dict[str, Any]:
-    """Validate the complete shipped config and return its resolved values."""
-    return load_config(path=path, environ={})
 
 
-# Stable Python exports consumed throughout JINX. The data source is config.yaml.
+
+# Stable Python exports consumed throughout JINX. The source is DEFAULT_CONFIG_DOCUMENT in this module.
 CONFIG_VALUES = load_config()
 globals().update(CONFIG_VALUES)

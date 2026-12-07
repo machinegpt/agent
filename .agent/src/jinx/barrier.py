@@ -105,7 +105,7 @@ def handoff(ctx: Any) -> Optional[str]:
         except Exception:
             lock = f"sessions/{host}/auto-helper"
         try:
-            claim = owner.claim(lock)
+            claim = owner.claim(lock, exclusive=True)
         except Exception as e:
             logger.warning(prompts.BARRIER_SLOT_CLAIM_FAILED, host, e)
             continue

@@ -1,16 +1,14 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # Use of this software is governed by the JINX End User License Agreement.
-"""Strict loading for YAML data shipped inside the JINX Python package.
+"""Strict YAML parsing shared by task-local profile handling.
 
-This module deliberately has no dependency on prompts or runtime configuration:
-those modules load packaged YAML during import, so the parser must sit below
-both of them in the dependency graph.
+Engine defaults and built-in prompt text are code-owned. This module parses
+editable per-session YAML without importing the runtime modules that consume it.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import yaml
 
@@ -108,27 +106,3 @@ def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:
         raise
     except (yaml.YAMLError, RecursionError) as exc:
         raise PackageDataError("cannot parse %s: %s" % (source, exc)) from exc
-
-
-def load_package_yaml(
-    path: Path | str,
-    *,
-    expected_format: str,
-    expected_schema: int = 1,
-) -> dict:
-    """Read and validate a packaged YAML mapping with a stable format header."""
-    resource = Path(path)
-    try:
-        raw = resource.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise PackageDataError("cannot read packaged YAML %s: %s" % (resource, exc)) from exc
-    if len(raw.encode("utf-8")) > 2 * 1024 * 1024:
-        raise PackageDataError("packaged YAML %s exceeds 2 MiB" % resource)
-    document = load_yaml_text(raw, source=str(resource))
-    if not isinstance(document, dict):
-        raise PackageDataError("%s must have a YAML mapping at its root" % resource)
-    if document.get("format") != expected_format:
-        raise PackageDataError("%s has an unsupported format" % resource)
-    if type(document.get("schema_version")) is not int or document.get("schema_version") != expected_schema:
-        raise PackageDataError("%s has an unsupported schema version" % resource)
-    return document

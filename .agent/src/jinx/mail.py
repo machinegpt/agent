@@ -2,11 +2,11 @@
 
 Several JINX sessions can run in one project at the same time. This module is what
 keeps them from overwriting or ignoring each other: they exchange short messages,
-announce who is working on what, and take exclusive write leases on files.
+announce who is working on what, and coordinate short-lived task operations.
 
 Everything stored on disk is one of two formats:
 
-    *.yaml    messages, presence cards, path claims, the record of a round
+    *.yaml    messages, presence cards, coordination claims, the record of a round
     *.mbox    the code of one round, as a mail message `git am` can apply (see "round files" below)
 
 There is no database and no server process. The file system is the broker, and
@@ -25,16 +25,16 @@ four rules make it safe for any number of agents on one machine:
 
 Layout under the office root (JINX uses .agent/ipc/):
 
-    sessions/<sid>/card.yaml          presence: task, room, round, what it is doing, files held and
-                                      changed, heartbeat, a fingerprint of its editor (identity.py)
+    sessions/<sid>/card.yaml          presence: task, room, round, what it is doing, recently changed
+                                      files, heartbeat, a fingerprint of its editor (identity.py)
     sessions/<sid>/.card.lock         serialises read/modify/write updates to the presence card
     sessions/<sid>/mail.yaml          what the session has been shown, and the drafts it has under way
-    sessions/<sid>/round.yaml         the round in progress: what each file was when the session took it
+    sessions/<sid>/round.yaml         the round in progress: first-observed file snapshots for patch attribution
     sessions/<sid>/inbox/{new,cur,bad}/   mail for <sid>: many writers, one reader
     sessions/<sid>/outbox/            drafts the agent writes; the runner delivers
     sessions/<sid>/rounds/NNNN.mbox   the change of one round, as one mail message (`git am` applies it)
     sessions/<sid>/rounds/NNNN.yaml   its record: tree ids, checksum, files, flags, what the model said
-    claims/<key>/<generation>.yaml    exclusive write leases on paths, with fencing
+    claims/<key>/<generation>.yaml    short-lived coordination claims
 
 Dependencies: the standard library, pyyaml, pydantic and filelock (JINX already needs them).
 """
@@ -78,8 +78,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 logger = logging.getLogger("jinx.mail")
 
-# Mail defaults are loaded from config.yaml through config.py.
-# Model-facing mail wording is loaded from prompts.yaml through prompts.py.
+# Mail defaults are code-owned in config.py.
+# Model-facing mail wording is owned by the built-in prompt catalog in prompts.py.
 
 KINDS = ("tell", "ask", "reply", "patch", "conflict", "ack", "nack")
 
@@ -288,10 +288,10 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
     delivered to many inboxes. A file system without them gets a copy instead, and then
     the two guarantees can no longer both be kept with what every platform offers:
 
-    * ``exclusive=True`` (the default; a lease generation, where two claimers must never
+    * ``exclusive=True`` (the default; a coordination-claim generation, where two claimers must never
       both get the same name) creates dst with O_EXCL and writes into it, so a reader can
       see it half written for the length of one small write. A reader of such a file already
-      treats an unreadable one as a lease that nobody holds. ``os.rename`` would not do:
+      treats an unreadable one as a claim nobody holds. ``os.rename`` would not do:
       on POSIX it replaces an existing file, and on Windows it raises.
     * ``exclusive=False`` (a message, whose name is unique anyway) copies under a temporary
       name and renames, which keeps the "never half visible" rule.
@@ -597,16 +597,7 @@ class ClaimResult:
     holder: Optional[str] = None
     task: Optional[str] = None
     since: Optional[str] = None
-    reason: str = ""          # "" | "stale": the lease is yours but the file changed after you read it
-    prev: Optional[Dict[str, Any]] = None    # the record of the generation this one replaced (see Round.adopt)
 
-    def explain(self) -> str:
-        if self.reason == "stale":
-            return prompts.SESSION_WRITE_LEASE_STALE % self.path
-        if self.ok:
-            return "%s: held (generation %s)" % (self.path, self.gen)
-        who = f"session {self.holder}" + (f" ({self.task})" if self.task else "")
-        return prompts.SESSION_WRITE_LEASE_HELD % (self.path, who, self.since)
 
 
 @dataclass
@@ -908,20 +899,10 @@ def closed_word(card: Dict[str, Any]) -> str:
 
 
 def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", parent: str = "") -> str:
-    """What the board says about one live session, in one line.
-
-    ``r4 fixing the table; holds a.py, b.py; on your files: c.py``. ``mine`` are the files the reader works
-    with: those the other session also holds or has changed are named apart, because that is the part of
-    its work the reader has to know about. Everything else about it is one ``--peek`` away.
-
-    A run that was started inside another one says so, to the two of them only: ``r2 child ...`` on the line of a
-    session that ``reader`` started, ``r2 parent ...`` on the line of the session ``parent`` that started the reader
-    (a word each, and only when runs are nested at all).
-    """
+    """Describe a live session and call out recent changes to files the reader uses."""
     mine = set(mine)
-    holds = sorted((p.get("holds") or {}).keys())
     touched = touched_of(p)
-    both = sorted((set(holds) | set(touched)) & mine)
+    both = sorted(set(touched) & mine)
     head = prompts.MAIL_PEER_ROUND.format(round=int(p.get("round") or 0))
     if reader and p.get("parent") == reader:
         head += prompts.MAIL_PEER_CHILD
@@ -932,25 +913,20 @@ def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", par
     bits = [prompts.MAIL_PEER_DOING.format(
         head=head, doing=_short(p.get("doing") or p.get("task"), DOING_CHARS)
     ).rstrip()]
-    only = [f for f in holds if f not in both]
-    if only:
-        bits.append(prompts.MAIL_PEER_HOLDS.format(files=_names(only)))
-    elif not holds and touched:
-        last = max(touched.values())
-        fresh = [f for f, r in touched.items() if r == last and f not in both]
-        if fresh:
-            bits.append(prompts.MAIL_PEER_CHANGED.format(files=_names(fresh)))
+    last = max(touched.values(), default=None)
+    fresh = [f for f, r in touched.items() if r == last and f not in both] if last is not None else []
+    if fresh:
+        bits.append(prompts.MAIL_PEER_CHANGED.format(files=_names(fresh)))
     if both:
         bits.append(prompts.MAIL_PEER_ON_FILES.format(files=_names(both)))
     return "; ".join(bits)
 
 
 def _snapshot(peers: Sequence[Dict[str, Any]], mine: Set[str]) -> Dict[str, Dict[str, Any]]:
-    """The part of every live session's state that concerns ``mine``: what it holds and what it changed there."""
+    """The latest touched-file revisions from every live session for ``mine``."""
     out: Dict[str, Dict[str, Any]] = {}
     for p in peers:
-        out[p["id"]] = {"h": sorted(set((p.get("holds") or {}).keys()) & mine),
-                        "t": {f: r for f, r in touched_of(p).items() if f in mine}}
+        out[p["id"]] = {"t": {f: r for f, r in touched_of(p).items() if f in mine}}
     return out
 
 
@@ -961,18 +937,11 @@ def _news(prev: Dict[str, Any], now: Dict[str, Dict[str, Any]]) -> List[str]:
         was = prev.get(sid)
         if not isinstance(was, dict):
             continue                                    # it joined since: the board names it
-        was_h = set(was.get("h") or [])
         was_t = was.get("t") if isinstance(was.get("t"), dict) else {}
-        took = [f for f in cur["h"] if f not in was_h]
         changed = [f for f, r in cur["t"].items() if was_t.get(f) != r]
-        let_go = [f for f in sorted(was_h) if f not in cur["h"] and f not in changed]
         bits = []
-        if took:
-            bits.append("now holds " + _names(took))
         if changed:
             bits.append("changed " + _names(changed))
-        if let_go:
-            bits.append("let go of " + _names(let_go))
         if bits:
             out.append(f"{sid} " + "; ".join(bits))
     return out
@@ -1029,21 +998,17 @@ class Session:
                 return c
 
     def close(self, **fields: Any) -> None:
-        """Release every lease and mark the session done. ``fields`` go on the card with it: how it ended and who
-        closed it (see scope.py).
+        """Release every coordination claim and mark the session done. ``fields`` go on the card with it: how it
+        ended and who closed it (see scope.py).
 
         A caller that already names the state (``close(state="done")``, or a scope that passes the whole ending
         as one mapping) used to reach ``beat`` with ``state`` twice and raise TypeError, leaving the session
-        alive with its leases still held. The closing state is what this method is for, so it wins and the
+        alive with its claims still held. The closing state is what this method is for, so it wins and the
         duplicate is dropped instead of crashing.
         """
         fields.pop("state", None)
         self.release_all()
         self.beat(state="done", **fields)
-
-    def alone(self) -> bool:
-        """True when no other session is alive: the only moment exclusive, project-wide work is safe."""
-        return not self.office.peers(exclude=self.sid)
 
     # -- sending ------------------------------------------------------------------
     def _next_seq(self) -> int:
@@ -1680,7 +1645,7 @@ class Session:
             atomic_write(self.dir / "mail.yaml", dump_yaml(new))      # only when it changed
         self.ack(expired)
 
-    # -- exclusive write claims -----------------------------------------------------
+    # -- coordination claims --------------------------------------------------------
     @staticmethod
     def _claim_key(path: str) -> str:
         slug = re.sub(r"[^a-z0-9_-]+", "_", path.rsplit("/", 1)[-1].lower())[:24].strip("_") or "f"
@@ -1688,7 +1653,7 @@ class Session:
 
     @staticmethod
     def _top_claim(d: Path) -> Optional[Tuple[int, Dict[str, Any]]]:
-        """The highest-generation claim file. That file alone decides who holds the path."""
+        """The latest generation of a coordination claim."""
         try:
             names = sorted(e.name for e in os.scandir(d) if _CLAIM_FILE_RE.match(e.name))
         except FileNotFoundError:
@@ -1707,14 +1672,11 @@ class Session:
         return None
 
     def claim(self, path: str) -> ClaimResult:
-        """Try to take the exclusive write lease on a path. Never blocks.
+        """Acquire a short-lived coordination claim without blocking.
 
-        Each takeover creates the *next generation* file with an exclusive link, so two
-        claimers can never both win, and nobody ever deletes someone else's file (which
-        is what makes the classic "break a stale lock" race impossible). The holder is
-        the owner of the highest generation, and a lease is live only while its owner's
-        card has a fresh heartbeat. After taking a generation the claimer re-reads the
-        directory and keeps the lease only if its file is still the highest.
+        Each claim uses an immutable generation file created with an exclusive link, so
+        simultaneous callers cannot both acquire the same generation. Claims coordinate
+        queue and handoff updates only; editor file access is never gated by them.
         """
         p = check_relpath(path)
         d = self.office.claims_dir / self._claim_key(p)
@@ -1752,7 +1714,7 @@ class Session:
             if after and after[0] == nxt and after[1].get("owner") == self.sid:
                 self._prune(d, nxt)
                 self._remember_hold(p, nxt)
-                return ClaimResult(True, p, nxt, prev=(top[1] if top else None))
+                return ClaimResult(True, p, nxt)
             _unlink(d / f"{nxt:08d}.yaml")    # a higher generation exists: ours is void
         raise MailError(prompts.MAIL_CLAIM_CONTENTION.format(path=p))
 
@@ -1772,23 +1734,8 @@ class Session:
             holds[path] = gen
             self.beat(holds=holds)
 
-    def holds_claim(self, path: str) -> bool:
-        """Fencing check, cheap enough to run right before a write: is this still my lease?"""
-        p = check_relpath(path)
-        top = self._top_claim(self.office.claims_dir / self._claim_key(p))
-        return bool(top and top[1].get("state") == "held" and top[1].get("owner") == self.sid)
-
-    def claim_info(self, path: str) -> Optional[Dict[str, Any]]:
-        """The newest claim record of a path (``owner``, ``state``, ``gen``, ``at``), or None if never claimed."""
-        p = check_relpath(path)
-        top = self._top_claim(self.office.claims_dir / self._claim_key(p))
-        if not top:
-            return None
-        gen, data = top
-        return {**data, "gen": gen}
-
     def release(self, path: str, record: Optional[Dict[str, Any]] = None) -> bool:
-        """Give the lease back. ``record`` is kept in the released generation for the next claimer to read."""
+        """Release a coordination claim; optional metadata remains on its generation record."""
         p = check_relpath(path)
         d = self.office.claims_dir / self._claim_key(p)
         released = False
@@ -1845,26 +1792,6 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
 
 
 
-def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[str] = (".agent/ipc",)) -> str:
-    """The working tree as a git tree object, made through a private index file.
-
-    It never touches HEAD, the real index, any branch or the stash, so it can run while
-    the user has staged and unstaged work of their own.
-    """
-    git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.decode().strip())
-    tmp_index = Path(tmp_dir) / f"index.{os.getpid()}.{secrets.token_hex(3)}"
-    try:
-        real = git_dir / "index"
-        if real.exists():
-            shutil.copyfile(real, tmp_index)          # keeps the stat cache, so big trees stay fast
-        env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
-        # Naming a path that .gitignore already ignores makes `git add` fail, so exclude only the rest.
-        skip = [p for p in exclude if _git(repo, "check-ignore", "-q", "--", p, check=False).returncode != 0]
-        _git(repo, "add", "-A", "--", ".", *[f":(exclude){p}" for p in skip], env=env)
-        return _git(repo, "write-tree", env=env).stdout.decode().strip()
-    finally:
-        _unlink(tmp_index)
-
 # --------------------------------------------------------------------------- round files: .mbox + .yaml
 # A round that changed files leaves two files in the session's rounds/ folder, written together when the round
 # closes. NNNN.mbox is the change, as one mail message in the layout `git format-patch` makes: `git am` applies it
@@ -1874,7 +1801,7 @@ def snapshot_tree(repo: "str | Path", tmp_dir: "str | Path", exclude: Sequence[s
 # name, they do not repeat each other. A round that changed files but could not be written leaves a .yaml with
 # ``failed`` and no .mbox (``write_failed_round``), so that the export can name it.
 # Several of them concatenated are one mbox, which is what `jinx.py --export` makes (export.py).
-FLAGS = ("lost_claims", "shell_unattributed", "includes_unrecorded", "shell_unrecorded")   # see Round
+FLAGS = ("shell_unattributed", "includes_unrecorded", "shell_unrecorded")   # see Round
 _AUTHOR = "JINX"
 # `git am` takes off a leading "Re:" and any leading [bracket] of a subject, and a leading colon or space:
 _SUBJECT_UNSAFE = re.compile(r"^(?:\s|:|\[|re:)", re.I)
@@ -2027,7 +1954,7 @@ def write_failed_round(session: "Session", n: int, why: Any, touches: Iterable[s
         pass
 
 
-# --------------------------------------------------------------------------- rounds: a claim is a transaction
+# --------------------------------------------------------------------------- rounds: observational snapshots
 def _file_mode(p: Path) -> str:
     return "100755" if os.access(p, os.X_OK) else "100644"
 
@@ -2041,8 +1968,8 @@ def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[
     """(mode, blob id) of a working-tree file; None if absent.
 
     ``store=True`` also writes the blob into git's object database, which a patch needs later,
-    when the file will have changed. A plain look at the file (the stale-read guard) passes
-    ``store=False``: the id is computed without git and nothing is added to the repository.
+    when the file will have changed. A plain observational read passes ``store=False``:
+    the id is computed without git and nothing is added to the repository.
 
     A symbolic link is recorded the way git records it: mode 120000, the blob being the path the
     link holds. The link is never followed (``hash-object -- rel`` would hash what it points to), and
@@ -2142,14 +2069,11 @@ _NO_HEAD = object()             # Round.adopt(): "start from the state before th
 
 
 class Round:
-    """One round of code work by one session, recorded as a .mbox and a .yaml (see ``write_round``).
+    """One round of code work, recorded as a .mbox patch and a .yaml summary.
 
-    Several sessions can edit one working tree without a worktree each, because a claim
-    gives exclusive write access: from the moment a session claims a file until it closes
-    the round, nobody else may write it. So the baseline is taken at claim time, and the
-    difference between that baseline and the file at round end is *only* this session's
-    work, however many other sessions were editing other files (or the same file earlier)
-    at the same moment. A full-tree snapshot diff could not tell them apart.
+    Before/after snapshots attribute changes to the current round on a best-effort basis.
+    Concurrent edits can make a patch ambiguous, but this bookkeeping never locks a
+    project file or controls whether an editor operation is allowed.
     """
 
     SEEN_CAP = MAIL_SEEN_CAP       # paths remembered across rounds; oldest are forgotten first
@@ -2166,14 +2090,6 @@ class Round:
         self.base: Dict[str, Optional[List[str]]] = dict(data.get("base") or {})
         self.seen: Dict[str, Optional[str]] = dict(data.get("seen") or {})   # path -> blob id the model last read
         self.notes: Dict[str, Any] = dict(data.get("notes") or {})          # the flags of this round's files (see FLAGS)
-        # The gate is valid only for the exact round that recorded a successful read.
-        stored_preflight_round = data.get("preflight_read_round")
-        self.preflight_read_round: Optional[int] = (
-            stored_preflight_round if isinstance(stored_preflight_round, int)
-            and not isinstance(stored_preflight_round, bool) and stored_preflight_round >= 0 else None
-        )
-        self.current_round: Optional[int] = None
-        self.preflight_read: bool = False
         self.watch: bool = bool(data.get("watch", True))                    # attribute shell changes (see sessions.py)
         raw_shell_generation = data.get("shell_write_generation", 0)
         self.shell_write_generation: int = (
@@ -2190,16 +2106,14 @@ class Round:
         # The commit the project was at when this round began (see begin): what a round's files say it applies to.
         # None: not noted yet; "": noted, and there was no commit yet.
         self.head: Optional[str] = data["head"] if isinstance(data.get("head"), str) else None
-        # Round files need git, and a git whose top directory is the project. Without that the round
-        # still gets claims and the stale-read guard; it just leaves no .mbox behind.
+        # Round patches need the project root to be a git repository. Without it,
+        # snapshots are skipped and no .mbox is produced.
         self.git: bool = is_git_root(self.repo)
         self.last_touched: List[str] = []        # the files the round closed last changed (set by close())
 
     def _save(self) -> None:
         data: Dict[str, Any] = {"started": self.started, "base": self.base, "seen": self.seen,
-                                "notes": self.notes, "preflight_read": self.preflight_read,
-                                "preflight_read_round": self.preflight_read_round,
-                                "watch": self.watch,
+                                "notes": self.notes, "watch": self.watch,
                                 "shell_write_generation": self.shell_write_generation}
         if self.head is not None:
             data["head"] = self.head
@@ -2230,153 +2144,45 @@ class Round:
         self._see(p, e[1] if e else None)
         self._save()
 
-    def set_round(self, round_number: int) -> None:
-        """Bind this process to its current work round and discard stale read permission."""
-        if isinstance(round_number, bool) or not isinstance(round_number, int) or round_number < 0:
-            raise ValueError(prompts.MAIL_ROUND_NUMBER_INVALID)
-        self.current_round = round_number
-        self.preflight_read = self.preflight_read_round == round_number
-        if not self.preflight_read and self.preflight_read_round is not None:
-            self.preflight_read_round = None
-            self._save()
-
-    def note_preflight_read(self, round_number: Optional[int] = None) -> None:
-        """Remember a successful project-file read for this exact work round."""
-        current = self.current_round if round_number is None else round_number
-        if current is None or isinstance(current, bool) or not isinstance(current, int) or current < 0:
-            return
-        self.current_round = current
-        if not self.preflight_read or self.preflight_read_round != current:
-            self.preflight_read = True
-            self.preflight_read_round = current
-            self._save()
-
-    def _recorded(self, prev: Optional[Dict[str, Any]]) -> Tuple[bool, Entry]:
-        """The state the previous round on a file left behind, if its lease record says: (known, entry)."""
-        if self.git and prev and prev.get("state") == "released" and "rec" in prev:
-            try:
-                rec = prev["rec"]
-                return True, ((str(rec[0]), str(rec[1])) if rec else None)
-            except (TypeError, IndexError):
-                pass
-        return False, None
-
     def _note_unrecorded(self, p: str) -> None:
         lst = list(self.notes.get("includes_unrecorded") or [])
         if p not in lst:
             self.notes["includes_unrecorded"] = sorted(lst + [p])[:20]
 
-    def _note_lost(self, p: str, prev: Optional[Dict[str, Any]]) -> None:
-        """A path this round already held was taken over by somebody else and claimed again.
+    def adopt(self, path: str, before: Entry, head: Any = _NO_HEAD) -> str:
+        """Record a file changed by a completed shell command; this never controls file access.
 
-        The round's baseline for the file was fixed when the round first claimed it, so a patch
-        taken from it would show the other session's edits as this round's own. The mark tells
-        the reader (and ``close``, which merges it with the claims found lost at the end) so.
-        """
-        if prev and prev.get("owner") != self.s.sid:
-            lst = list(self.notes.get("lost_claims") or [])
-            if p not in lst:
-                self.notes["lost_claims"] = sorted(lst + [p])[:20]
-
-    def claim_for_write(self, path: str) -> ClaimResult:
-        """Claim a path before the editor writes it, and remember what it contained.
-
-        Two hazards are covered. Someone else is writing the file: refused, with who. The file
-        changed after the model last saw it (the whole-file replace of file_write would silently
-        discard that change): refused as stale until the model reads the file again. "Saw" is what
-        the model read, wrote or changed with a shell command (see note_read, note_written, adopt);
-        it is remembered across rounds, so a change another session made between two of this
-        session's writes is caught too. A file the model never looked at is overwritten on purpose.
-
-        The round's patch starts from the state the last round on this file recorded (kept in the
-        released lease), so the patches of one file always chain. That is the file as it is now, unless
-        something changed it outside any round (a shell command of a session that has not finished its
-        batch, a person); the patch then carries that change too, and its header says so.
+        ``before`` is the observed pre-command state. During overlapping shell activity,
+        ``head`` can provide a conservative baseline so another worker's unrecorded edits
+        are not silently attributed to this round. Ambiguity affects patch attribution only.
         """
         p = check_relpath(path)
         self.begin()
-        res = self.s.claim(p)
-        if not res.ok:
-            return res
-        e = blob_entry(self.repo, p, store=self.git)
-        now_id = e[1] if e else None
-        if p not in self.base:
-            known, rec = self._recorded(res.prev)
-            start = rec if known else e
-            self.base[p] = list(start) if start else None
-            if known and (rec[1] if rec else None) != now_id:
-                self._note_unrecorded(p)
-        else:
-            self._note_lost(p, res.prev)
-        self._save()
-        if p in self.seen and self.seen[p] != now_id:
-            return ClaimResult(False, p, res.gen, reason="stale")
-        return res
-
-    def note_written(self, path: str) -> None:
-        """Call after a file_write of this path has run: the file holds what the model wrote, and it knows it."""
-        p = check_relpath(path)
-        e = blob_entry(self.repo, p, store=False)
-        self._see(p, e[1] if e else None)
-        self._save()
-
-    def adopt(self, path: str, before: Entry, head: Any = _NO_HEAD) -> str:
-        """Take a file into the round after a shell command has already changed it.
-
-        ``before`` is its state from before the command, so the patch shows what the command did. The
-        lease is taken now, which keeps the others off the file until the round ends.
-
-        If a round on this file was recorded before (its state is kept in the released lease), the patch
-        starts from that state instead, so the patches of one file always chain, even when two sessions
-        changed it with shell commands at the same moment: a change that was already in the file when
-        this command began, but that nobody had recorded yet, is credited to this round (and the header
-        says so), never dropped. With no such record, ``head`` (when given, as an Entry or None for "not
-        tracked") is the starting point: the caller passes it when another session's command was running
-        meanwhile, because then the file may already hold that session's unrecorded change.
-
-        Returns "adopted"; "busy" (somebody else holds the file: nothing is recorded); or "same" (the file
-        is exactly what the last round on it left, so there is nothing to record and the lease is not kept).
-        """
-        p = check_relpath(path)
-        self.begin()                                     # normally already done by before_batch, which saw the tree first
-        res = self.s.claim(p)
-        if not res.ok:
-            return "busy"
-        pre = before                                     # the state before the command, as the caller saw it
-        prev = res.prev or {}
-        known, rec = self._recorded(prev)
-        if not known and head is not _NO_HEAD and self.git:
-            known, rec = True, (tuple(head) if head else None)
+        pre = before
+        baseline = before
+        known = head is not _NO_HEAD and self.git
         if known:
-            before = rec
+            baseline = tuple(head) if head else None
+            if (tuple(pre) if pre else None) != baseline:
+                self._note_unrecorded(p)
         e = blob_entry(self.repo, p, store=False)
-        if p not in self.base and (tuple(before) if before else None) == (tuple(e) if e else None):
-            self.s.release(p, {k: prev[k] for k in ("rec", "t") if k in prev})     # pass the record on
+        if p not in self.base and (tuple(baseline) if baseline else None) == (tuple(e) if e else None):
             return "same"
         if p not in self.base:
-            self.base[p] = list(before) if before else None
-            if known and (tuple(pre) if pre else None) != (tuple(rec) if rec else None):
-                self._note_unrecorded(p)
-        else:
-            self._note_lost(p, res.prev)
-        known_id = self.seen.get(p)
-        if p not in self.seen or known_id == (pre[1] if pre else None):
-            self._see(p, e[1] if e else None)          # the model knew the file, and knows what its command made of it
+            self.base[p] = list(baseline) if baseline else None
+        self._see(p, e[1] if e else None)
         self._save()
         return "adopted"
 
     def close(self, n: int, summary: str = "", evidence: Optional[Dict[str, Any]] = None) -> Optional[Path]:
-        """Write rounds/NNNN.mbox and NNNN.yaml (None if nothing changed), then release every claim.
+        """Write the round patch and summary, then clear the local snapshots.
 
-        ``evidence`` is what the model said about the round, for the record (see ``write_round``). The claims are
-        released and the round starts afresh even when the files cannot be written; the error is then raised, after
-        a note for ``jinx.py --export`` that the round was not recorded (``write_failed_round``).
+        ``evidence`` is what the model said about the round. Failure leaves a note for
+        ``jinx.py --export``; no project-file locks need releasing.
         """
         after: Dict[str, Entry] = {}
         out: Optional[Path] = None
         try:
-            # Paths whose lease is not ours at the end, and paths that were taken over and claimed again meanwhile.
-            lost = sorted({p for p in self.base if not self.s.holds_claim(p)} | set(self.notes.get("lost_claims") or []))
             after = {p: blob_entry(self.repo, p, store=self.git) for p in self.base}
             self.last_touched = sorted(p for p, e in self.base.items() if (tuple(e) if e else None) != after[p])
             if self.git and self.base:
@@ -2385,22 +2191,13 @@ class Round:
                 t1 = tree_from_entries(self.repo, self.tmp, after)
                 if t0 != t1:
                     flags = dict(self.notes)
-                    if lost:
-                        flags["lost_claims"] = lost        # the lease lapsed mid-round: the diff may hold foreign edits
                     out = write_round(self.s, self.repo, n, summary, t0, t1, flags, evidence, head=self.head)
         except (OSError, ValueError, MailError) as e:
             write_failed_round(self.s, n, e, self.last_touched or self.base)
             raise
         finally:
-            now = time.time()
-            try:
-                self.s.release_all({p: {"rec": list(e) if e else None, "t": now} for p, e in after.items()})
-            finally:
-                self.base, self.notes, self.head = {}, {}, None
-                self.preflight_read = False
-                self.preflight_read_round = None
-                self.current_round = None
-                self._save()
+            self.base, self.notes, self.head = {}, {}, None
+            self._save()
         return out
 
 

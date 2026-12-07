@@ -13,7 +13,7 @@ import unicodedata
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import yaml
 
@@ -73,40 +73,12 @@ def _path(value: Any) -> str:
         raise SplitError(prompts.SPLIT_CANNOT_OWN_GIT)
     if folded == ".agent/ipc" or folded.startswith(".agent/ipc/"):
         raise SplitError(prompts.SPLIT_CANNOT_OWN_IPC)
-    # The canonical config is independently validated and protected by its
-    # own per-file lease, so a swarm may assign it as one exclusive work lane.
-    if folded == ".agent/src/jinx/config.yaml":
-        # Preserve one canonical spelling even on case-sensitive filesystems.
-        # Otherwise a plan could reserve an uppercase alias while file_write
-        # targets a different path (or the same file on Windows).
-        return ".agent/src/jinx/config.yaml"
-    protected = (
-        ".agent/src/jinx",
-        ".agent/jinx.py",
-        ".agent/lessons.yaml",
-        ".agent/jinx.yaml",
-        ".agent/notices",
-        ".agent/.selfpatch",
-        ".claude/skills/jinx",
-    )
-    if any(folded == prefix or folded.startswith(prefix + "/") for prefix in protected):
-        raise SplitError(prompts.SPLIT_CANNOT_OWN_FRAMEWORK)
     return path
 
 
 def _path_key(path: str) -> str:
     """Portable comparison key; actual spelling is retained for editor writes."""
     return unicodedata.normalize("NFC", path).casefold()
-
-
-def _paths_overlap(left: str, right: str) -> bool:
-    """Treat exact, case-folded and parent/child paths as one write lane."""
-    a, b = _path_key(left), _path_key(right)
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
-def _path_sets_overlap(left: Sequence[str], right: Sequence[str]) -> bool:
-    return any(_paths_overlap(a, b) for a in left for b in right)
 
 
 def _valid_timestamp(value: Any) -> bool:
@@ -141,7 +113,7 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
 
     Plan shape: {version: 1, max_attempts: 1..3,
     tasks: [{id, description, acceptance: [str], depends_on: [id],
-    files: [project-relative path], context?: str}]}.
+    files: [project-relative context hint], context?: str}]}.
     """
     if not isinstance(raw, Mapping):
         raise SplitError(prompts.SPLIT_PLAN_MAPPING)
@@ -161,7 +133,7 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
 
     # Legacy max_workers fields are deliberately ignored. A fixed per-plan
     # throttle would reintroduce a ceiling on otherwise independent work.
-    # Concurrency follows the ready tasks and their exclusive file ownership.
+    # Concurrency follows ready tasks and available editor/provider slots. File lists are hints.
     max_attempts = raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
         raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_INTEGER)
@@ -196,16 +168,16 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
                 or len(set(dependencies)) != len(dependencies)):
             raise SplitError(prompts.SPLIT_DEPENDENCY_LIST.format(task_id=task_id))
 
-        # New prompt contracts require an explicit files list. Legacy plans
-        # that omit it normalize to an empty (read-only) scope, never write access.
-        owned = item.get("files", [])
-        if not isinstance(owned, list):
+        # File lists provide task context and coordination hints only; they do
+        # not grant or restrict editor file access.
+        file_hints = item.get("files", [])
+        if not isinstance(file_hints, list):
             raise SplitError(prompts.SPLIT_FILES_LIST.format(task_id=task_id))
-        if len(owned) > MAX_FILES_PER_TASK:
+        if len(file_hints) > MAX_FILES_PER_TASK:
             raise SplitError(prompts.SPLIT_FILE_LIMIT.format(
                 task_id=task_id, maximum=MAX_FILES_PER_TASK
             ))
-        normalized_files = [_path(value) for value in owned]
+        normalized_files = [_path(value) for value in file_hints]
         keys = [_path_key(path) for path in normalized_files]
         if len(set(keys)) != len(keys):
             raise SplitError(prompts.SPLIT_DUPLICATE_FILES.format(task_id=task_id))
@@ -247,65 +219,6 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
                 ready.append(child)
     if len(topological) != len(by_id):
         raise SplitError(prompts.SPLIT_DEPENDENCY_CYCLE)
-    topological_rank = {task_id: index for index, task_id in enumerate(topological)}
-
-    def depends_on(task_id: str, ancestor_id: str) -> bool:
-        """Iterative reachability; called only for tasks sharing an owned path."""
-        pending = list(by_id[task_id]["depends_on"])
-        seen: set[str] = set()
-        while pending:
-            current = pending.pop()
-            if current == ancestor_id:
-                return True
-            if current not in seen:
-                seen.add(current)
-                pending.extend(by_id[current]["depends_on"])
-        return False
-
-    owners_by_path: Dict[str, List[str]] = {}
-    display_path: Dict[str, str] = {}
-    for task_id, task in by_id.items():
-        for owned_path in task["files"]:
-            key = _path_key(owned_path)
-            owners_by_path.setdefault(key, []).append(task_id)
-            display_path.setdefault(key, owned_path)
-
-    def require_order(left_id: str, right_id: str, owned_path: str) -> None:
-        if left_id == right_id:
-            return
-        if depends_on(left_id, right_id) or depends_on(right_id, left_id):
-            return
-        raise SplitError(prompts.SPLIT_OVERLAPPING_OWNERSHIP.format(
-            left_id=left_id, right_id=right_id, path=owned_path
-        ))
-
-    # Owners of the same path must form a dependency chain. Adjacent owners
-    # in topological order are enough because dependency reachability is
-    # transitive.
-    for key, owners in owners_by_path.items():
-        ordered = sorted(owners, key=topological_rank.__getitem__)
-        for left_id, right_id in zip(ordered, ordered[1:]):
-            if not depends_on(right_id, left_id):
-                raise SplitError(prompts.SPLIT_OVERLAPPING_OWNERSHIP.format(
-                    left_id=left_id, right_id=right_id, path=display_path[key]
-                ))
-
-    # Directory-like scopes overlap every descendant. This matters even when
-    # the planner names a not-yet-created file path: a later worker may create
-    # the descendant while the broad-scope worker edits its parent or layout.
-    # Only actual path ancestors (slash-delimited) are considered; README and
-    # README.old remain independent.
-    for key, descendants in owners_by_path.items():
-        segments = key.split("/")
-        for index in range(1, len(segments)):
-            ancestor = "/".join(segments[:index])
-            ancestors = owners_by_path.get(ancestor)
-            if not ancestors:
-                continue
-            for ancestor_id in ancestors:
-                for descendant_id in descendants:
-                    require_order(ancestor_id, descendant_id, display_path[ancestor])
-
     plan = {
         "version": PROTOCOL_VERSION,
         "max_attempts": max_attempts,
@@ -410,9 +323,9 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
             continue
         old_sid = str(item.get("worker") or "")
         card = office.card(old_sid) if old_sid else {}
-        # A running assignment is leased to the session identity. It is reclaimed
-        # only when that session ends or its heartbeat lease expires; moving a
-        # still-live session between rooms does not revoke file locks atomically.
+        # A running task stays assigned to the session identity. It is reclaimed
+        # only when that session ends or its heartbeat expires; moving a live
+        # session between rooms does not transfer its durable task assignment.
         if not old_sid or card.get("state") == "done" or not office.alive(old_sid, card):
             reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
             _mark_failed(item, reason, max_attempts, now)
@@ -458,7 +371,6 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
         raise SplitError(prompts.SPLIT_STATE_INVALID)
 
     max_attempts = _attempt_budget(plan_raw)
-    running_paths: List[Tuple[str, List[str]]] = []
     running_workers: set[str] = set()
     statuses = {"pending", "running", "completed", "failed", "blocked", "cancelled"}
 
@@ -503,7 +415,6 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
             ):
                 raise SplitError(prompts.SPLIT_INVALID_RUNNING_TASK.format(task_id=task_id))
             running_workers.add(worker)
-            running_paths.append((task_id, task["files"]))
         elif status == "pending":
             # A pending task may carry a prior failed attempt as retry context,
             # but it must still have budget left and a concrete reason for retry.
@@ -557,11 +468,6 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
         # partially cancelled branch must never leave runnable work behind.
         if "cancelled" in dependency_states and item_status != "cancelled":
             raise SplitError(prompts.SPLIT_STATE_INVALID)
-
-    for index, (left_id, left_files) in enumerate(running_paths):
-        for right_id, right_files in running_paths[index + 1:]:
-            if _path_sets_overlap(left_files, right_files):
-                raise SplitError(prompts.SPLIT_STATE_INVALID)
 
     # Queue timestamps are the publication boundary for every task transition.
     # Reject future/out-of-order task records instead of granting work from a
@@ -619,7 +525,7 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
                 parent_sid=parent_sid, holder=claim.holder or "another session"
             ))
         # Many workers are started together by the editor host. A fixed 20 ms
-        # retry makes every process hammer the same file lease in lockstep; a
+        # retry makes every process hammer the same coordination claim in lockstep; a
         # bounded backoff gives the current writer room to publish the next
         # queue generation and still lets waiters react quickly under low load.
         delay = min(SPLIT_LOCK_POLL_MAX_S, 0.02 * (2 ** min(attempt // 4, 5)))
@@ -865,7 +771,6 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             _save(office, path, state)
             return None
 
-        by_id = {task["id"]: task for task in plan["tasks"]}
         pending_ready = [
             task for task in plan["tasks"]
             if tasks[task["id"]].get("status") == "pending"
@@ -876,10 +781,6 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             if item.get("status") != "pending":
                 continue
             if any(tasks[dep].get("status") != "completed" for dep in task["depends_on"]):
-                continue
-            files = task["files"]
-            if any(_path_sets_overlap(files, by_id[other_id]["files"])
-                   for other_id, other in tasks.items() if other.get("status") == "running"):
                 continue
             previous_attempts = _attempt_count(item)
             transition_at = _queue_time(state)
@@ -953,9 +854,9 @@ def cancel_task(
 ) -> List[str]:
     """Cancel a pending task and its dependent subtree atomically.
 
-    Running work is never force-cancelled: its owner may still hold filesystem
-    leases. The coordinator must let that worker stop and release its leases
-    before retrying the cancellation. Completed work is immutable.
+    Running work is never force-cancelled: its worker may still be executing.
+    The coordinator must let that worker stop before retrying cancellation.
+    Completed work is immutable.
     """
     parent_sid = _session_id(parent_sid)
     if not isinstance(coordinator, mail.Session) or coordinator.sid != parent_sid:
@@ -1075,8 +976,8 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         configured_limit = TEAM_SWARM_MEMBER_LIMIT
         live_teammates = _team_peers(office, parent_sid)
         # Count both current room members and live sessions that still own a
-        # running assignment from this room. Moving a session does not release
-        # its project file leases, so it must not free a concurrency slot.
+        # running assignment from this room. A running assignment continues to occupy a worker slot even if its
+        # session moves out of the visible room roster.
         occupied_members = {peer["id"] for peer in live_teammates} | _running_worker_ids(state)
         available_members = max(0, configured_limit - 1 - len(occupied_members))
         workers = min(len(ready), available_members)

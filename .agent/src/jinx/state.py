@@ -21,30 +21,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import prompts
 from .config import (
-    AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS, SKILL_CHARS,
+    AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS,
     STATE_REASON_MAX_FIELDS as REASON_MAX_FIELDS,
     STATE_REASON_INPUT_CHARS as REASON_INPUT_CHARS,
     STATE_MAX_TASK_PHASES,
 )
 
 logger = logging.getLogger("jinx.state")
-
-
-def one_line_skill(value: Any) -> Optional[str]:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, dict):
-        text = ": ".join(str(v).strip() for v in value.values() if str(v).strip())
-    elif isinstance(value, (list, tuple)):
-        text = "; ".join(str(v).strip() for v in value if str(v).strip())
-    else:
-        text = str(value)
-    text = " ".join(text.split()).strip()
-    if not text:
-        return None
-    if SKILL_CHARS > 0 and len(text) > SKILL_CHARS:
-        text = text[:SKILL_CHARS] + "…"
-    return text
 
 
 def _safe_approach_text(value: Any, default: str = "unspecified") -> str:
@@ -81,7 +64,7 @@ def _resolve_jinx_path() -> Path:
 def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
     """Atomically writes data to a YAML file via a temporary staging file.
 
-    Used for state, knowledge, lessons, skill-registry and file-cache documents.
+    Used for state, knowledge, and lesson documents.
     The runner keeps its specialized Dumper for model-facing IPC formatting, but
     shares the same low-level Windows-safe replace operation through ``fileops``.
 
@@ -159,12 +142,7 @@ class ScoreEntry(BaseModel):
     prediction_check: Optional[str] = None
     cause: Optional[str] = None
     plan: Optional[str] = None
-    skill: Optional[str] = None
     abridged: Optional[bool] = None
-    @field_validator("skill", mode="before")
-    @classmethod
-    def validate_skill(cls, value: Any) -> Optional[str]:
-        return one_line_skill(value)
     # Simplified format fields (optional, auto-converted)
     verdict: Optional[str] = None
     detail: Optional[str] = None
@@ -338,25 +316,6 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     if not isinstance(entry, dict):
         return entry
     entry = dict(entry)
-    if "skill" in entry:
-        entry["skill"] = one_line_skill(entry.get("skill"))
-        if entry["skill"] is None:
-            entry.pop("skill", None)
-
-    round_number = entry.get("round")
-    skill_value = entry.get("skill")
-    closes_ladder = isinstance(skill_value, str) and skill_value.strip().casefold().startswith("none")
-    verdict_pass = str(entry.get("verdict") or "").strip().casefold() in (
-        "pass", "passed", "ok", "true", "1",
-    )
-    stated_all_pass = entry.get("all_pass")
-    all_pass = stated_all_pass if isinstance(stated_all_pass, bool) else verdict_pass
-    if isinstance(round_number, int) and not isinstance(round_number, bool):
-        if round_number == 1 and (not skill_value or closes_ladder):
-            entry["skill"] = "task-audit - mandatory first-round task and scope audit"
-        elif closes_ladder and not all_pass:
-            entry["skill"] = "task-audit - requirements or verification remain unresolved"
-
     # Already in full format with requirements
     if entry.get("requirements") and isinstance(entry["requirements"], dict):
         return entry
@@ -364,10 +323,9 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     # Simplified verdict format
     verdict = entry.get("verdict")
     if verdict is not None:
-        # An explicit all_pass flag is stronger than the shorthand verdict;
-        # otherwise a contradictory simplified entry could close the skill
-        # audit while one or more requirements are still marked as failing.
-        is_pass = all_pass if isinstance(stated_all_pass, bool) else verdict_pass
+        is_pass = str(entry.get("verdict") or "").strip().casefold() in (
+            "pass", "passed", "ok", "true", "1",
+        )
         detail_value = entry.get("detail")
         approach_value = entry.get("approach")
         normalized = {
@@ -381,7 +339,7 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
             normalized["prior_failure"] = entry["prior_failure"]
         if entry.get("approach_graph"):
             normalized["approach_graph"] = entry["approach_graph"]
-        for field in ("hypothesis", "prediction_check", "cause", "plan", "skill"):
+        for field in ("hypothesis", "prediction_check", "cause", "plan"):
             value = entry.get(field)
             if value is not None and str(value).strip():
                 normalized[field] = value

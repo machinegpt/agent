@@ -1,10 +1,10 @@
 ---
 name: jinx
-description: Runs a request through JINX. Use for every user message, greeting or task, and to go on with a JINX run in progress.
+description: Runs requests through JINX. Use it for every user message, including greetings and tasks, and to continue an in-progress JINX run.
 ---
 RUN=project-root
 COMMAND:
 python .agent/jinx.py <arguments>
-ARGS: pass JINX options unchanged (`--session`, `--peek`, `--join`, `--export`, `--wait`); otherwise pass the exact user request as one quoted shell argument. Prefix `--` when it starts with `-`.
+ARGS: pass JINX options unchanged (for example `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--close`, `--force`, `--export`, `--wait`, and `--knowledge`); otherwise pass the exact user request as one quoted shell argument. Prefix `--` when it starts with `-`.
 LOOP: use the `resume` command printed by `[JINX_SESSION]`; repeat until its request file disappears. For `llm_generate`, follow YAML system/messages/tools and write the response YAML. For `tool_calls`, execute each call and write matching tool results. A non-zero result is reported as `[JINX_EXIT]`.
-TEAM_HOST: concurrent ready-worker start/resume; interleave `llm_generate`/`tool_calls`; private IPC, shared room board/mail; enforce DAG/files/leases; queue terminal only on worker completion; drive helper handoffs to exit.
+TEAM_HOST: start/resume ready workers concurrently; interleave `llm_generate`/`tool_calls`; keep IPC private and coordinate through the shared room board/mail. File lists are context hints, not access permissions; normal editor file operations do not require a separate file lease or ownership check. Each worker owns private session-local config.yaml/prompts.yaml files; exchange shared decisions through mail, never co-write profiles. Queue terminal only on worker completion; drive helper handoffs to exit.

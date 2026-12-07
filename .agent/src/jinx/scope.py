@@ -38,15 +38,14 @@ rules (all enforced here, in code)
     * a child that nobody has driven for a long time, whose parent is gone too, is closed as ``lost`` instead of
       staying "unfinished" for a week (:func:`reap`).
 
-This module decides when a model-facing notice is needed, but the wording of every such notice is defined in
-``prompts.yaml``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
+This module decides when a model-facing notice is needed, but the wording of every such notice is defined in the
+built-in prompt catalog in ``prompts.py``. The model sees it only when a rule actually acts: as the output of a refused command, or as one
 line of the round in which an exit is held back.
 
 The module needs nothing but ``mail.py``, so ``jinx.py --close`` runs without the runner, as ``--peek`` does.
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
 import logging
 import math
@@ -68,9 +67,8 @@ from .pathutil import relative_posix
 
 logger = logging.getLogger("jinx.scope")
 
-# Runtime session counts and nesting depth deliberately have no hard-coded,
-# environment, or protocol-declared ceiling. These compatibility fields remain
-# readable for old cards but cannot reject a child launch.
+# Legacy protocol.scope and card limit fields are ignored; admission enforces only
+# parent and ancestor-task rules.
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
 LOCK_NAME = ".step.lock"
@@ -97,32 +95,6 @@ class Busy(Exception):
     def __init__(self, sid: str):
         super().__init__(sid)
         self.sid = sid
-
-
-# --------------------------------------------------------------------------- how much room a run needs
-# These compatibility helpers intentionally report unlimited capacity. Older
-# cards and protocol.scope declarations are tolerated but cannot reintroduce a
-# finite runtime limit.
-def sized(protocol: Any) -> Dict[str, int]:
-    """Legacy protocol.scope fields are ignored: JINX imposes no numeric swarm ceilings."""
-    return {}
-
-
-def asked(card: Dict[str, Any], key: str) -> Optional[int]:
-    """Old card limits are informational only and never restrict a new session."""
-    return None
-
-
-def children_allowed(card: Dict[str, Any]) -> float:
-    return math.inf
-
-
-def depth_allowed(cards: Dict[str, Dict[str, Any]], ancestors: Sequence[str]) -> Tuple[float, Optional[str]]:
-    return math.inf, None
-
-
-def sessions_allowed(parent: Optional[Dict[str, Any]]) -> float:
-    return math.inf
 
 
 # --------------------------------------------------------------------------- reading the state
@@ -433,7 +405,7 @@ def discard_files(office: mail.Office, sid: str) -> None:
 
 
 def _close_locked(office: mail.Office, sid: str, ended: str, by: str) -> bool:
-    """Closes a session whose step lock the caller holds: its files go, its leases are released, its card says how it ended.
+    """Closes a session whose step lock the caller holds: its IPC files go, its coordination claims are released, and its card records how it ended.
 
     What it changed in the working tree stays, and so do its round files.
     """
@@ -668,12 +640,6 @@ def shared_refusal(run_state: Path, task: str, lease_s: float, force: bool, cmd:
 def _sessions_off() -> bool:
     """The same rule as ``sessions.enabled()`` (this module cannot import it: it runs before the runner does)."""
     return not SESSIONS_ENABLED
-
-
-def add_close_arguments(parser: argparse.ArgumentParser) -> None:
-    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
-    from .cli import add_close_arguments as register
-    register(parser)
 
 
 def close_main(argv: Sequence[str], agent_dir: Path) -> int:
