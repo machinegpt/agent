@@ -26,24 +26,20 @@ from .config import (
 logger = logging.getLogger("jinx.cli")
 
 
-def add_peek_arguments(
-    parser: argparse.ArgumentParser, *, include_advanced: bool = True, include_yaml: bool = True,
-) -> None:
-    """Define the single CLI contract for listing peer sessions."""
+def add_peek_arguments(parser: argparse.ArgumentParser) -> None:
+    """Define the CLI contract for listing peer sessions and inspecting stalled requests."""
     parser.add_argument("--peek", nargs="?", const="*", default=None, metavar="SESSION",
                         help=prompts.CLI_TEXT["cli.look_at_other_sessions"])
     parser.add_argument("--all", action="store_true", help=prompts.TEAM_PEEK_ALL_HELP)
     parser.add_argument("--diff", action="store_true", help=prompts.CLI_TEXT["cli.peek_id_also_show"])
     parser.add_argument("--full", action="store_true", help=prompts.CLI_TEXT["cli.peek_id_no_line"])
-    if include_advanced:
-        parser.add_argument("--stalled", action="store_true", help=prompts.CLI_TEXT["cli.peek_stalled_sessions"])
-        parser.add_argument("--min-age", type=float, default=TEAM_STALLED_MIN_AGE_S,
-                            help=prompts.CLI_TEXT["cli.peek_minimum_stalled_age"])
-        parser.add_argument("--resume-cmds", action="store_true",
-                            help=prompts.CLI_TEXT["cli.peek_print_resume_commands"])
-    if include_yaml:
-        parser.add_argument("--yaml", action="store_true",
-                            help=prompts.CLI_TEXT["team.print_structured_yaml_output"])
+    parser.add_argument("--stalled", action="store_true", help=prompts.CLI_TEXT["cli.peek_stalled_sessions"])
+    parser.add_argument("--min-age", type=float, default=TEAM_STALLED_MIN_AGE_S,
+                        help=prompts.CLI_TEXT["cli.peek_minimum_stalled_age"])
+    parser.add_argument("--resume-cmds", action="store_true",
+                        help=prompts.CLI_TEXT["cli.peek_print_resume_commands"])
+    parser.add_argument("--yaml", action="store_true",
+                        help=prompts.CLI_TEXT["team.print_structured_yaml_output"])
 
 
 def add_close_arguments(parser: argparse.ArgumentParser) -> None:
@@ -104,16 +100,6 @@ def build_runtime_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("task", nargs="*",
                         help=prompts.CLI_TEXT["cli.specific_task_description_or"])
-    parser.add_argument("--context-cache-read", default=None, metavar="PATH",
-                        help=prompts.FILE_CACHE_CLI_READ_HELP)
-    parser.add_argument("--context-cache-map", nargs="?", const="", default=None, metavar="SUBSTRING",
-                        help=prompts.FILE_CACHE_CLI_MAP_HELP)
-    parser.add_argument("--context-cache-status", action="store_true",
-                        help=prompts.FILE_CACHE_CLI_STATUS_HELP)
-    parser.add_argument("--context-cache-start-line", type=int, default=None,
-                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
-    parser.add_argument("--context-cache-end-line", type=int, default=None,
-                        help=prompts.FILE_CACHE_CLI_LINE_HELP)
     parser.add_argument("--min", type=int, default=None,
                         help=prompts.CLI_TEXT["cli.override_minimum_loop_iteration"])
     parser.add_argument("--session", default=None,
@@ -124,7 +110,7 @@ def build_runtime_parser() -> argparse.ArgumentParser:
                         help=prompts.CLI_TEXT["cli.start_new_session_as_2"])
     parser.add_argument("--split-worker", action="store_true",
                         help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
-    add_peek_arguments(parser, include_advanced=False, include_yaml=False)
+    add_peek_arguments(parser)
     add_close_arguments(parser)
     add_export_arguments(parser)
     add_wait_arguments(
@@ -205,63 +191,8 @@ def parse_knowledge_args(argv: Optional[Sequence[str]] = None) -> argparse.Names
     return _build_knowledge_parser().parse_args(list(argv) if argv is not None else None)
 
 
-def _build_skill_registry_parser() -> argparse.ArgumentParser:
-    from .config import SKILL_REGISTRY_DEFAULT_LEASE_SECONDS
-    from .skill_registry import SKILL_SOURCES
-
-    parser = argparse.ArgumentParser(
-        prog=prompts.CLI_PROGRAMS["skills"],
-        description=prompts.CLI_TEXT["skill_registry.shared_yaml_registry_preparation"],
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-    status_parser = sub.add_parser("status", help=prompts.SKILL_STATUS_HELP)
-    status_parser.add_argument("name", nargs="?", help=prompts.SKILL_STATUS_NAME_HELP)
-    inspect_parser = sub.add_parser("inspect", help=prompts.SKILL_INSPECT_HELP)
-    inspect_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
-    claim_parser = sub.add_parser("claim", help=prompts.SKILL_HELP_CLAIM)
-    claim_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
-    claim_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    claim_parser.add_argument("--source", default="existing",
-                               choices=SKILL_SOURCES,
-                               help=prompts.SKILL_HELP_SOURCE)
-    claim_parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
-    claim_parser.add_argument("--lease", type=int, default=SKILL_REGISTRY_DEFAULT_LEASE_SECONDS,
-                               help=prompts.SKILL_HELP_LEASE)
-    complete_parser = sub.add_parser("complete", help=prompts.SKILL_HELP_COMPLETE)
-    complete_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
-    complete_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    complete_parser.add_argument("--evidence", required=True, help=prompts.SKILL_HELP_EVIDENCE)
-    abandon_parser = sub.add_parser("abandon", help=prompts.SKILL_HELP_ABANDON)
-    abandon_parser.add_argument("name", help=prompts.SKILL_STATUS_NAME_HELP)
-    abandon_parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    abandon_parser.add_argument("--reason", required=True, help=prompts.SKILL_HELP_REASON)
-    sub.add_parser("path", help=prompts.SKILL_HELP_PATH)
-    return parser
 
 
-def parse_skill_registry_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    return _build_skill_registry_parser().parse_args(list(argv) if argv is not None else None)
-
-
-def parse_skill_claim_args(argv: Sequence[str]) -> argparse.Namespace:
-    """Parse the exact claim grammar without allowing argparse to exit the runtime."""
-    from .config import SKILL_REGISTRY_DEFAULT_LEASE_SECONDS
-    from .skill_registry import SKILL_SOURCES
-
-    class StrictArgumentParser(argparse.ArgumentParser):
-        def error(self, message: str) -> None:
-            raise ValueError(message)
-
-    parser = StrictArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("name")
-    parser.add_argument("--agent", required=True, help=prompts.SKILL_HELP_AGENT)
-    parser.add_argument("--source", default="existing",
-                        choices=SKILL_SOURCES,
-                        help=prompts.SKILL_HELP_SOURCE)
-    parser.add_argument("--path", default=None, help=prompts.SKILL_HELP_PATH_ARG)
-    parser.add_argument("--lease", type=int, default=SKILL_REGISTRY_DEFAULT_LEASE_SECONDS,
-                        help=prompts.SKILL_HELP_LEASE)
-    return parser.parse_args(list(argv))
 
 
 def parse_install_args(
@@ -304,36 +235,6 @@ def main() -> None:
 
     parser = build_runtime_parser()
     args = parser.parse_args()
-
-    cache_requested = (
-        args.context_cache_read is not None or args.context_cache_map is not None
-        or args.context_cache_status or args.context_cache_start_line is not None
-        or args.context_cache_end_line is not None
-    )
-    if cache_requested:
-        other_modes = any((
-            args.task, args.session, args.join, args.parent, args.peek is not None,
-            args.split_worker, args.close is not None, args.export is not None,
-            args.wait_mode,
-        ))
-        if other_modes:
-            parser.error(prompts.FILE_CACHE_STANDALONE_REQUIRED)
-        from . import filecache
-        root = sessions.project_root()
-        selected = sum((args.context_cache_read is not None, args.context_cache_map is not None,
-                        args.context_cache_status))
-        if selected != 1:
-            parser.error(prompts.FILE_CACHE_ONE_MODE_REQUIRED)
-        if args.context_cache_read is not None:
-            sys.exit(filecache.read_main(
-                args.context_cache_read, root=root,
-                start_line=args.context_cache_start_line, end_line=args.context_cache_end_line,
-            ))
-        if args.context_cache_start_line is not None or args.context_cache_end_line is not None:
-            parser.error(prompts.FILE_CACHE_LINE_READ_ONLY)
-        if args.context_cache_map is not None:
-            sys.exit(filecache.map_main(root, args.context_cache_map))
-        sys.exit(filecache.status_main(root))
 
     if args.peek is not None:
         sys.exit(team.peek_main(sys.argv[1:], AGENT_DIR))
@@ -397,6 +298,7 @@ def main() -> None:
             if why:
                 print(prompts.CLI_REFUSED_PREFIX + str(why), flush=True)       # before the [JINX_SESSION] line: no run was started
                 sys.exit(3)
+            runner.bind_shared_profile()
             print(sessions.describe_shared(), flush=True)    # JINX_SESSIONS=0: the line is there in every mode
 
         is_resuming = runner.RUN_STATE_PATH.exists()

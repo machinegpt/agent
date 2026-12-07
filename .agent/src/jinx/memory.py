@@ -180,13 +180,6 @@ def _active(full: List[Dict[str, Any]], now: Optional[float] = None) -> List[Dic
     return out
 
 
-def compact(
-    lessons: Optional[List[Dict[str, Any]]], now: Optional[float] = None
-) -> Tuple[List[Dict[str, Any]], List[str]]:
-    full, delta = _compact_full(lessons, now)
-    return _active(full, now), delta
-
-
 _REBUILD_CACHE: Dict[str, Any] = {"ts": 0.0, "active": [], "delta": [], "mtime": None, "archive_mtime": None}
 
 

@@ -9,7 +9,8 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from jinx.state import atomic_write_yaml
-from jinx import learning, prompts, selfpatch
+from jinx import learning, prompts
+from jinx.locking import process_lock
 from .config import (
     SCOPED_LESSONS_DIR as ROOT, SCOPED_SESSION_CAP as SESSION_CAP,
     SCOPED_PROJECT_CAP as PROJECT_CAP, SCOPED_CORE_CAP as CORE_CAP,
@@ -52,7 +53,7 @@ def _index_path(key: str) -> Path:
 
 
 def _lock(path: Path) -> Any:
-    return selfpatch.file_lock(path.with_name(path.name + ".lock"), 5.0)
+    return process_lock(path.with_name(path.name + ".lock"), 5.0)
 
 
 def _read(path: Path) -> List[Dict[str, Any]]:
@@ -167,48 +168,6 @@ def _tokens(text: str) -> set:
 def _relevance(entry: Dict[str, Any], task_tokens: set) -> float:
     overlap = len(_tokens(str(entry.get("text") or "")) & task_tokens)
     return learning.lesson_score(entry) + SCOPE_PRIORITY.get(str(entry.get("scope") or "core"), 0.0) + min(overlap, 4) * 1.25
-
-
-
-def migrate_legacy(legacy_path: Optional[Path] = None) -> Dict[str, int]:
-    path = legacy_path or learning.LESSONS_PATH
-    rows = []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = load_yaml_document(f, allow_flow=True)
-        raw = data.get("lessons") if isinstance(data, dict) else data if isinstance(data, list) else []
-        rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
-    except FileNotFoundError:
-        rows = []
-    except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
-        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped'], exc)
-        return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
-    migrated = 0
-    project_rows: List[Dict[str, Any]] = []
-    core_rows: List[Dict[str, Any]] = []
-    for raw in rows:
-        entry = _entry(raw, "project")
-        if not entry:
-            continue
-        migrated += 1
-        target = core_rows if str(raw.get("state") or "").lower() == "core" else project_rows
-        target.append(entry)
-    try:
-        if project_rows:
-            with _lock(_project_path()) as held:
-                if held:
-                    _write(_project_path(), _merge(_read(_project_path()), project_rows, PROJECT_CAP))
-        if core_rows:
-            with _lock(_core_path()) as held:
-                if held:
-                    _write(_core_path(), _merge(_read(_core_path()), core_rows, CORE_CAP))
-    except (ScopedLearningError, OSError) as exc:
-        # A pre-existing unreadable destination is not an empty store. Skip the
-        # migration rather than replacing that file or aborting the current run.
-        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_migration_skipped_2'], exc)
-        return {"migrated": 0, "project": 0, "core": 0, "skipped": 1}
-    return {"migrated": migrated, "project": len(project_rows), "core": len(core_rows), "skipped": 0}
-
 
 
 def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], task: str = "") -> Dict[str, Any]:

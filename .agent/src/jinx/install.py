@@ -13,8 +13,7 @@
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
-for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``),
-every other skill shipped with the release (``find-skills``, ``skill-creator``, ``skill-preparer``) into both of those folders, and the lines that
+for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
 keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
 ``pip install -U`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
@@ -29,7 +28,6 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 """
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
 import os
@@ -52,7 +50,6 @@ from .yamlutil import load_yaml_document
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
 MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
-BASELINE = ".selfpatch_baseline"                    # under .agent/: the source a run is judged against (selfpatch.BASELINE_DIR)
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
@@ -73,11 +70,10 @@ INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
 CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
 AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
 SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI"))
+LEGACY_BUILTIN_SKILLS = frozenset(("find-skills", "jinx-config", "skill-creator", "skill-preparer"))
 # The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
-SKILL_FOLDERS = (".claude/skills", ".agents/skills")
 # Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
 _NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
-_SKIP_SKILL_FILES = ("__pycache__", "*.pyc", ".DS_Store")
 _EDITORS = ("claude", "codex", "opencode", "gemini", "grok", "kimi")        # how the editors are started
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
@@ -88,18 +84,11 @@ class InstallError(Exception):
 
 
 class Kit:
-    """Release payload: runtime entry, .gitignore template, license files and shipped skills.
+    """Release payload: runtime entry, .gitignore template and license files."""
 
-    All instruction, skill, alert and error text is generated from prompts.yaml.
-    """
-
-    def __init__(self, entry: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None,
-                 skill_folders: Optional[Sequence[Path]] = None):
-        """``entry``: jinx.py. ``ignore``: the source of the .gitignore lines. Prompt/rule text is generated from prompts.yaml.
-        ``package``: the folder of the jinx package. ``licenses``: license files by name. ``skill_folders``: shipped skills."""
+    def __init__(self, entry: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None):
         self.entry, self.ignore, self.package = entry, ignore, package
         self.licenses: Dict[str, Path] = licenses or {}
-        self.skill_folders: Sequence[Path] = tuple(skill_folders or ())
 
     @property
     def version(self) -> str:
@@ -116,13 +105,11 @@ def find_kit() -> Kit:
     """The kit of this copy of JINX: packed next to the package by the build (``pip install``), or the checkout itself."""
     packed = PKG / "_kit"
     if (packed / "jinx.py").is_file():
-        kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed),
-                  tuple(packed / "skills" / folder for folder in SKILL_FOLDERS))
+        kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed))
     else:
         agent = PKG.parent.parent                   # a checkout: .agent/src/jinx
         root = agent.parent
-        kit = Kit(agent / "jinx.py", root / ".gitignore", PKG, _licenses(root),
-                  tuple(root / folder for folder in SKILL_FOLDERS))
+        kit = Kit(agent / "jinx.py", root / ".gitignore", PKG, _licenses(root))
     missing = [p.name for p in (kit.entry, kit.ignore) if not p.is_file()]
     if LICENSE_FILES[0] not in kit.licenses:
         missing.append(LICENSE_FILES[0])
@@ -142,12 +129,12 @@ def read_version(init: Path) -> Optional[str]:
 
 # --------------------------------------------------------------------------- the /jinx skill
 def claude_skill(python: str = "python", shell: str = "bash") -> str:
-    """Backward-compatible installer wrapper; prompt text lives in prompts.yaml."""
+    """Backward-compatible installer wrapper for the built-in Claude skill renderer."""
     return prompts.claude_skill(python, shell)
 
 
 def agents_skill(python: str = "python", shell: str = "bash") -> str:
-    """Backward-compatible installer wrapper; prompt text lives in prompts.yaml."""
+    """Backward-compatible installer wrapper for the built-in Agents skill renderer."""
     return prompts.agents_skill(python, shell)
 
 
@@ -247,79 +234,12 @@ def _chosen_shell(root: Path) -> str:
         return default_shell()
 
 
-def _skill_tree(source: Path) -> Dict[str, bytes]:
-    """{path inside a skill folder: content} of every file of one skill."""
-    files: Dict[str, bytes] = {}
-    for path in sorted(source.rglob("*")):
-        if not path.is_file() or any(fnmatch.fnmatch(path.name, pat) for pat in _SKIP_SKILL_FILES):
-            continue
-        files[path.relative_to(source).as_posix()] = path.read_bytes()
-    return files
 
 
-def release_skills(kit: Kit) -> Dict[str, bytes]:
-    """Build both editor skill trees; bundled model prompts are sourced only from prompts.yaml."""
-    sources: Dict[str, Path] = {}
-    for folder in kit.skill_folders:
-        if not folder.is_dir():
-            continue
-        for skill in sorted(folder.iterdir()):
-            if skill.is_dir() and skill.name not in ("jinx", *prompts.BUILTIN_SKILLS):
-                sources.setdefault(skill.name, skill)
-    files: Dict[str, bytes] = {}
-    for name, text in prompts.BUILTIN_SKILLS.items():
-        data = text.encode("utf-8")
-        for folder in SKILL_FOLDERS:
-            files[f"{folder}/{name}/SKILL.md"] = data
-    for name, source in sorted(sources.items()):
-        for rel, data in _skill_tree(source).items():
-            for folder in SKILL_FOLDERS:
-                files[f"{folder}/{name}/{rel}"] = data
-    return files
 
 
-def _is_support_skill(rel: str) -> bool:
-    """``rel`` is a file of a skill other than /jinx in one of the editor skill folders."""
-    parts = rel.split("/")
-    return len(parts) > 3 and "/".join(parts[:2]) in SKILL_FOLDERS and parts[2] != "jinx"
 
 
-def install_skills(root: Path, files: Dict[str, bytes], known: Dict[str, str], force: bool = False,
-                   record: Optional[Dict[str, str]] = None) -> Tuple[List[Tuple[str, str]], Dict[str, str]]:
-    """Writes the skills of the release into the project's skill folders. Returns (what happened, path) per file and
-    the digests to record, in the same shape as ``install_runtime``: a file changed by hand is kept, not overwritten."""
-    done: List[Tuple[str, str]] = []
-    record = {} if record is None else record
-    for rel, data in sorted(files.items()):
-        target, note = _write_target(root, rel)
-        if target is None:
-            _write(root / AGENT_DIR / _new_name(rel), data)
-            done.append(("kept", rel))
-            continue
-        status, want = put_file(target, data.decode("utf-8"), known.get(rel), force)
-        if want is not None:
-            record[rel] = want
-        elif rel in known:
-            record[rel] = known[rel]
-        release_copy = root / AGENT_DIR / _new_name(rel)
-        if status == "kept":
-            _write(release_copy, data)
-        elif release_copy.exists():
-            release_copy.unlink()
-        done.append((status, rel + (f" ({note})" if note else "")))
-    for rel, old in sorted(known.items()):             # a skill file of an earlier release, not part of this one
-        if not _is_support_skill(rel) or rel in files:
-            continue
-        target, _note = _write_target(root, rel)
-        if target is None or not target.is_file():
-            continue
-        if digest(target.read_bytes()) == old or force:
-            target.unlink()
-            done.append(("removed", rel))
-        else:
-            record[rel] = old
-            done.append(("kept", rel))
-    return done, record
 
 
 # --------------------------------------------------------------------------- files
@@ -427,17 +347,48 @@ def _real_inside(agent: Path, rel: str) -> bool:
     return True
 
 
-def _active_runs(agent: Path) -> List[str]:
-    """Runs that have not ended: the run state is their flag. Their source is not to change under them.
+def _remove_legacy_builtin_skills(root: Path, agent: Path, recorded: Dict[str, str], force: bool) -> None:
+    """Remove only unmodified copies of the old built-in helper skills.
 
-    So is a self-patch baseline: it is dropped when a run ends cleanly and left when one died with an edit of JINX's
-    own source in flight, for the next start to judge. A runtime replaced under it would be rolled back to it.
+    User-edited files are preserved. Their manifest entries are intentionally
+    retired so future installs no longer manage them.
     """
+    folders = {".agents/skills", ".claude/skills"}
+    for rel, old_digest in list(recorded.items()):
+        parts = rel.replace("\\", "/").split("/")
+        if len(parts) < 4 or "/".join(parts[:2]) not in folders or parts[2] not in LEGACY_BUILTIN_SKILLS:
+            continue
+        target = root.joinpath(*parts)
+        try:
+            target.parent.resolve().relative_to(root.resolve())
+            safe = True
+        except (OSError, ValueError, RuntimeError):
+            safe = False
+        try:
+            if safe and target.is_file() and (force or digest(target.read_bytes()) == old_digest):
+                target.unlink()
+                parent = target.parent
+                while parent != root and parent != root.parent:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+        except OSError:
+            pass
+        release_copy = agent / _new_name(rel)
+        try:
+            release_copy.unlink(missing_ok=True)
+        except OSError:
+            pass
+        recorded.pop(rel, None)
+
+
+def _active_runs(agent: Path) -> List[str]:
+    """Runs that have not ended: the run state is their flag."""
     found = [p for p in [agent / "jinx_run_state.yaml", *sorted((agent / "ipc" / "sessions").glob("*/jinx_run_state.yaml"))]
              if p.is_file()]
     names = [p.parent.name if p.parent != agent else "the shared run" for p in found]
-    if (agent / BASELINE).exists():
-        names.append("a self-patch check that did not finish")
     return names
 
 
@@ -629,11 +580,14 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
     files: Dict[str, str] = {}
     blocks: Dict[str, str] = {}
     progress: Dict[str, str] = {}
-    skill_progress: Dict[str, str] = {}
     own_tree, written = True, False             # a manifest is kept only where the runtime is written (not in JINX's own tree)
     try:
         known = _load_manifest(agent)
         files, blocks = dict(known["files"]), dict(known["blocks"])
+        _remove_legacy_builtin_skills(root, agent, blocks, force)
+        blocks = {rel: value for rel, value in blocks.items()
+                  if not (rel.startswith((".agents/skills/", ".claude/skills/"))
+                          and "/jinx/" not in rel)}
         own_tree = (agent / "src" / "jinx").resolve() == kit.package.resolve()
         if own_tree:
             out(prompts.INSTALL_TEXT["own_tree"])
@@ -649,9 +603,6 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 files = {**files, **progress}           # the files it wrote before it failed are on record all the same
                 raise
             _save_manifest(agent, kit.version, files, blocks)       # at once: a failure below must not leave the runtime unrecorded
-            if (agent / BASELINE).exists():             # --force: the baseline is the old release, it would undo this one
-                shutil.rmtree(agent / BASELINE, ignore_errors=True)
-                out(prompts.INSTALL_TEXT["baseline_dropped"].format(baseline=BASELINE))
             tally: Dict[str, int] = {}
             for status, _rel in done:
                 tally[status] = tally.get(status, 0) + 1
@@ -722,38 +673,11 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                     force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
-        done_skills, skill_progress = install_skills(root, release_skills(kit), blocks, force, skill_progress)
-        # Keep the short settings skill and its canonical source immediately
-        # available through the fingerprint-verified project file cache.
-        from . import filecache
-        for rel in (
-            ".agents/skills/jinx-config/SKILL.md",
-            ".claude/skills/jinx-config/SKILL.md",
-            ".agent/src/jinx/config.py",
-            ".agent/src/jinx/config.yaml",
-            ".agent/src/jinx/prompts.py",
-            ".agent/src/jinx/prompts.yaml",
-        ):
-            filecache.seed_path(root, rel)
-        for rel in [rel for rel in blocks if _is_support_skill(rel)]:
-            del blocks[rel]
-        blocks.update(skill_progress)
-        skill_tally: Dict[str, int] = {}
-        for status, _rel in done_skills:
-            skill_tally[status] = skill_tally.get(status, 0) + 1
-        if skill_tally:
-            out(prompts.INSTALL_TEXT["support_skill_tally"].format(
-                tally=", ".join(f"{n} {s}" for s, n in sorted(skill_tally.items()))))
-        for status, rel in (d for d in done_skills if d[0] == "kept"):
-            out(prompts.INSTALL_TEXT["kept_support_skill"].format(
-                rel=rel, agent=AGENT_DIR, new_name=_new_name(rel),
-                force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
         if not own_tree:
             _save_manifest(agent, kit.version, files, blocks)
     except (OSError, InstallError) as e:
         if written:                                     # what was written before the failure is on record, as far as it got
             try:
-                blocks.update(skill_progress)
                 _save_manifest(agent, kit.version, files, blocks)
             except OSError:
                 pass
@@ -843,7 +767,6 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     works = _interpreters(root)
     usable = works[0] if works else None
     out.extend(_check_editors(root, kit, usable))
-    out.extend(_check_skills(root, kit))
     ignore_ok = False
     try:
         ignore_ok = bool(_IGNORE.search((root / ".gitignore").read_text(encoding="utf-8")))
@@ -888,7 +811,7 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
 
 
 def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> List[Check]:
-    """Check editor instruction blocks and the matching /jinx skill."""
+    """Check editor instruction blocks and the matching /jinx entrypoint."""
     current: Optional[str] = prompts.project_instruction_block() if kit else None
     states = [(name, editor, _rules_state(root / name)) for name, editor in INSTRUCTION_FILES]
     told = any(state != "none" for _name, _editor, state in states)
@@ -947,44 +870,6 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
     return out
 
 
-def _check_skills(root: Path, kit: Optional[Kit]) -> List[Check]:
-    """Check bundled skill snapshots against their canonical release text.
-
-    Presence alone is not enough: a stale copy would keep feeding an old prompt to
-    the editor even after prompts.yaml changed. Built-in prompt skills are compared
-    byte-for-byte after newline normalization. Locally edited copies are reported
-    but never overwritten by doctor; install writes the new release beside them.
-    """
-    names = set(prompts.BUILTIN_SKILLS)
-    names.update(path.name for folder in (kit.skill_folders if kit else ()) if folder.is_dir()
-                 for path in folder.iterdir() if path.is_dir() and path.name not in ("jinx", *prompts.BUILTIN_SKILLS))
-    if not names:
-        return []
-    out: List[Check] = []
-    for folder in SKILL_FOLDERS:
-        for name in sorted(names):
-            target = root / folder / name / "SKILL.md"
-            if not target.is_file():
-                out.append(("warn", _doctor("support_skills.missing.label", folder=folder, name=name),
-                            _doctor("support_skills.missing", names=name)))
-                continue
-            canonical = prompts.BUILTIN_SKILLS.get(name)
-            if canonical is not None:
-                try:
-                    actual = target.read_bytes()
-                except OSError as e:
-                    out.append(("warn", _doctor("support_skills.unreadable.label", folder=folder, name=name),
-                                _doctor("support_skills.unreadable", error=e)))
-                    continue
-                if digest(actual) != digest(canonical.encode("utf-8")):
-                    rel = f"{folder}/{name}/SKILL.md"
-                    release_copy = f"{AGENT_DIR}/{_new_name(rel)}"
-                    out.append(("warn", _doctor("support_skills.outdated.label", folder=folder, name=name),
-                                _doctor("support_skills.outdated", path=release_copy)))
-                    continue
-            ready_key = "support_skills.ready" if canonical is not None else "support_skills.present"
-            out.append(("ok", _doctor(ready_key, folder=folder, name=name), ""))
-    return out
 
 
 def report(checks: Sequence[Check], out=print) -> bool:

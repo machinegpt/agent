@@ -30,22 +30,22 @@ from .state import (
 )
 from .tools import tool_schema
 from .pathutil import relative_posix
-from . import evidence, knowledge, memory, selfpatch, sessions
+from . import knowledge, memory, sessions
+from .locking import process_lock
 from .config import (
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
-    RUN_REPEAT_WRITE_COOLDOWN_S as REPEAT_WRITE_COOLDOWN_S,
     RUN_TOOL_DEPTH_CAP as TOOL_DEPTH_CAP, RUN_DEFAULT_MIN_ROUNDS as DEFAULT_MIN_ROUNDS,
     RUN_SIZING_ROUNDS as SIZING_ROUNDS, RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
     RUN_DEAD_ROUND_CAP as DEAD_ROUND_CAP, RUN_NO_PROGRESS_CAP as NO_PROGRESS_CAP,
-    RUN_NO_STATE_CAP as NO_STATE_CAP, RUN_LADDER_CAP as LADDER_CAP,
+    RUN_NO_STATE_CAP as NO_STATE_CAP,
     RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
     RUN_BACKGROUND_WAIT_TIMEOUT_S as BACKGROUND_WAIT_TIMEOUT,
     RUN_HISTORY_WINDOW as HISTORY_WINDOW, RUN_HISTORY_PERSIST_WINDOW as HISTORY_PERSIST_WINDOW,
     RUN_HISTORY_TOOL_INPUT_CHARS as HISTORY_TOOL_INPUT_CHARS,
     RUN_HISTORY_RESULT_CHARS as JINX_HISTORY_RESULT_CHARS,
-    RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, RUN_FEEDBACK_DEDUP_MAX_CHARS, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
+    RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
     APPROACH_GRAPH_SIMILARITY_THRESHOLD, APPROACH_TEXT_SIMILARITY_THRESHOLD,
-    GATE_ACTIVE_TTL_S, DEFAULT_RAW_TAIL_LINES, EVIDENCE_CHARS, EVIDENCE_FAILED,
+    GATE_ACTIVE_TTL_S, EVIDENCE_CHARS, EVIDENCE_FAILED,
 )
 
 logger = logging.getLogger("jinx.runner")
@@ -69,12 +69,10 @@ logger = logging.getLogger("jinx.runner")
 # ``--min`` pins the sizing to an exact value and wins over the model; the other
 # two still apply on top of it, because "at least N" is what the flag promises.
 # The extra rounds are bounded and never push the count past HARD_CAP - 1, so an
-# exit stays reachable. These are brake logic: selfpatch protects them.
+# exit stays reachable.
 # No-progress detection is a recovery trigger, not a terminal condition. It is
 # checked after the round verdict so verified completion still has priority.
 # Recovery counters live in the run ledger and survive File-IPC restarts.
-# The task-audit rung opens the skill ladder in round 1; check_exit waits for a
-# closing "none" after every task phrase is verified. LADDER_CAP keeps exit reachable.
 # Identical (call, result) pairs before the model is told it is repeating itself,
 # and how many of them the ledger remembers (bounded: it lives in the run state).
 
@@ -299,11 +297,9 @@ def _clean_block(block: Any) -> Dict[str, Any]:
 def check_exit(
     scores: List[Dict[str, Any]], min_rounds: int, rnd: int,
     *, last_round_had_command: Optional[bool] = None,
-    confirmation_pending: bool = False, skill_gate_passed: bool = True,
+    confirmation_pending: bool = False,
 ) -> bool:
-    """Evaluate exit conditions, including command confirmation and applied-skill evidence."""
-    if not skill_gate_passed:
-        return False
+    """Evaluate exit conditions, including command confirmation."""
     if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
@@ -329,159 +325,7 @@ def check_exit(
             if last3_best > prior_best:
                 return False
 
-    if _ladder_open(scores):
-        return False
-
     return True
-
-
-def _task_skill_gate_passed(
-    scores: List[Any], run_state: Optional[Dict[str, Any]],
-) -> bool:
-    """Require a used READY domain skill, or an evidence-backed no-skill audit."""
-    if not isinstance(run_state, dict) or not isinstance(scores, (list, tuple)) or not scores:
-        return False
-    raw_used = run_state.get("skills_used", [])
-    if raw_used is None:
-        raw_used = []
-    if not isinstance(raw_used, (list, tuple, set)) or any(not isinstance(name, str) for name in raw_used):
-        return False
-    used = {name.strip().lower() for name in raw_used if name.strip()}
-    support = {"task-audit", "skill-preparer", "find-skills", "skill-creator"}
-    domain_used = used - support
-    from . import skill_registry
-    root = SESSION.root if SESSION is not None else AGENT_DIR.parent
-    for score in scores:
-        value = _get_val(score, "skill", None)
-        if not isinstance(value, str) or not value.strip():
-            continue
-        declared = value.strip().split(" - ", 1)[0].strip()
-        if declared.casefold().startswith("none") or declared.casefold() in support:
-            continue
-        name = re.sub(r"[^a-z0-9._-]+", "-", declared.lower()).strip("-.")
-        if name in domain_used and skill_registry.is_ready(name, root=root):
-            return True
-
-    # No-skill closure is an explicit, evidence-bearing alternative for tasks
-    # that have no reusable procedure. The model cannot close it in round 1,
-    # on an unfinished score, or merely by writing the word "none".
-    if domain_used:
-        return False
-    # State merge may retain legacy unnumbered entries before numbered rounds.
-    # Find the actual round-1 audit rather than assuming scores[0] is round 1.
-    has_round_one_audit = any(
-        isinstance(_get_val(entry, "round", None), int)
-        and not isinstance(_get_val(entry, "round", None), bool)
-        and _get_val(entry, "round", None) == 1
-        and isinstance(_get_val(entry, "skill", None), str)
-        and _get_val(entry, "skill", "").strip().casefold().startswith("task-audit")
-        for entry in scores
-    )
-    if not has_round_one_audit:
-        return False
-    latest = scores[-1]
-    latest_round = _get_val(latest, "round", 0)
-    if not isinstance(latest_round, int) or isinstance(latest_round, bool) or latest_round < 2:
-        return False
-    if _get_val(latest, "all_pass", False) is not True:
-        return False
-    requirements = _get_val(latest, "requirements", None)
-    if not isinstance(requirements, dict) or not requirements or any(value is not True for value in requirements.values()):
-        return False
-    pass_count = _get_val(latest, "pass_count", None)
-    if not isinstance(pass_count, int) or isinstance(pass_count, bool) or pass_count != len(requirements):
-        return False
-    skill_value = _get_val(latest, "skill", None)
-    if not isinstance(skill_value, str):
-        return False
-    audit = skill_value.strip()
-    # ScoreEntry.skill is intentionally bounded to a single 200-char line;
-    # reject the model's truncated marker rather than treating an incomplete
-    # scope/proof pair as a valid no-skill audit.
-    if audit.endswith("…"):
-        return False
-    match = re.fullmatch(
-        r"none\s*-\s*no reusable procedure applies;\s*scope=(.+?);\s*proof=(.+)",
-        audit,
-        flags=re.IGNORECASE,
-    )
-    return bool(match and match.group(1).strip() and match.group(2).strip())
-
-
-def _complete_skill_entrypoint_read(
-    path_value: Any, params: Any, result: Any, root: Path,
-) -> Optional[str]:
-    """Return a skill name only for a successful read covering its full SKILL.md."""
-    if not isinstance(params, dict):
-        return None
-    from . import filecache, skill_registry
-    skill_name = skill_registry.skill_name_for_path(path_value, root=root)
-    if not skill_name:
-        return None
-    observed = filecache.read_payload_text(result)
-    if not isinstance(observed, str) or not observed.strip():
-        return None
-    target = Path(str(path_value or ""))
-    if not target.is_absolute():
-        target = root / target
-    try:
-        source = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeError, ValueError):
-        return None
-    total_lines = len(source.splitlines())
-    if total_lines < 1:
-        return None
-    start = params.get("start_line")
-    end = params.get("end_line")
-    if start is not None and (not isinstance(start, int) or isinstance(start, bool) or start < 1):
-        return None
-    if end is not None and (not isinstance(end, int) or isinstance(end, bool) or end < 1):
-        return None
-    first_line = 1 if start is None else start
-    last_line = total_lines if end is None else end
-    if first_line > 1 or last_line < total_lines:
-        return None
-    source_text = source.replace("\r\n", "\n").replace("\r", "\n")
-    observed_text = observed.replace("\r\n", "\n").replace("\r", "\n")
-    if observed_text == source_text:
-        return skill_name
-    source_lines = source_text.splitlines()
-    observed_lines = observed_text.splitlines()
-    if len(observed_lines) != len(source_lines):
-        return None
-    # Some editor adapters prefix each line with its 1-based line number.
-    # Strip only a prefix matching that exact line number; arbitrary output
-    # with the same line count must never satisfy the skill-use gate.
-    numbered_lines = []
-    for number, line in enumerate(observed_lines, 1):
-        patterns = (
-            rf"^\s*{number}:\s?(.*)$",
-            rf"^\s*{number}\t(.*)$",
-            rf"^\s*{number}\s*\|\s?(.*)$",
-            rf"^\s*{number}\s{{2,}}(.*)$",
-        )
-        stripped = None
-        for pattern in patterns:
-            match = re.match(pattern, line)
-            if match:
-                stripped = match.group(1)
-                break
-        numbered_lines.append(line if stripped is None else stripped)
-    if numbered_lines != source_lines:
-        return None
-    return skill_name
-
-
-def _ladder_open(scores: List[Any]) -> bool:
-    """True while a run that climbs the skill ladder has not closed it."""
-    rungs = []
-    for entry in scores:
-        value = _get_val(entry, "skill", None)
-        if isinstance(value, str) and value.strip():
-            rungs.append(value.strip())
-    if not rungs or len(rungs) >= LADDER_CAP:
-        return False
-    return re.match(r"none(?=$|[\s:;,.])", rungs[-1], re.IGNORECASE) is None
 
 
 def _get_val(obj: Any, key: str, default: Any = None) -> Any:
@@ -714,7 +558,6 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
-    run_state: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
@@ -725,10 +568,9 @@ def _goal_unresolved(
         return True
     command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
     pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
-    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
     if not check_exit(
         scores, exit_floor, rnd, last_round_had_command=command_evidence,
-        confirmation_pending=pending_confirmation, skill_gate_passed=skill_gate_passed,
+        confirmation_pending=pending_confirmation,
     ):
         return True
     return False
@@ -738,6 +580,8 @@ REQUEST_PATH: Path = AGENT_DIR / "jinx_request.yaml"
 RESPONSE_PATH: Path = AGENT_DIR / "jinx_response.yaml"
 RUN_STATE_PATH: Path = AGENT_DIR / "jinx_run_state.yaml"
 SESSION: Optional["sessions.Context"] = None
+_TASK_PROFILE_PATHS: Optional[tuple[Path, Path]] = None
+_TASK_PROFILE_ROOT: Optional[Path] = None
 
 
 def bind_session(ctx: "sessions.Context") -> None:
@@ -748,57 +592,29 @@ def bind_session(ctx: "sessions.Context") -> None:
     at call time, so rebinding them here is all the rest of the runner needs.
     """
     global SESSION, REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH
+    global _TASK_PROFILE_PATHS, _TASK_PROFILE_ROOT
+    from . import task_profiles
+
     SESSION = ctx
     REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH = ctx.request, ctx.response, ctx.run_state
     # state._resolve_jinx_path() reads this variable on every access, so the manifest follows the session.
     os.environ["JINX_PATH"] = str(ctx.manifest)
+    _TASK_PROFILE_PATHS = task_profiles.ensure_session_profiles(ctx.dir)
+    _TASK_PROFILE_ROOT = ctx.root
 
 
-NOTICES_DIR = "notices"      # the same name as in jinx.py, which cannot import the package it guards
+def bind_shared_profile() -> None:
+    """Bind task profiles for the explicitly single-session compatibility mode.
 
+    The CLI holds the shared-run OS lock for the whole transition, so this one
+    profile pair cannot race with another JINX driver when sessions are disabled.
+    """
+    global _TASK_PROFILE_PATHS, _TASK_PROFILE_ROOT
+    from . import task_profiles
 
-def _notice_files() -> List[Path]:
-    """The verdicts the bootstrap preflight left for this run, oldest first (see jinx.py)."""
-    try:
-        return sorted((RUN_STATE_PATH.parent / NOTICES_DIR).iterdir())
-    except OSError:
-        return []
-
-
-def _dedup_feedback(text: str, limit: int = RUN_FEEDBACK_DEDUP_MAX_CHARS) -> str:
-    """Collapse identical feedback blocks to avoid context-window spam."""
-    if not isinstance(text, str):
-        return ""
-    parts = [p.strip() for p in re.split(r"\n\n+", text) if p and p.strip()]
-    seen: set = set()
-    uniq: List[str] = []
-    for part in parts:
-        key = " ".join(part.split())
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(part)
-    out = "\n\n".join(uniq)
-    if len(out) > limit:
-        out = out[: max(0, limit - 40)].rstrip() + "\n\n[feedback truncated]"
-    return out
-
-
-def _take_notices() -> str:
-    """Reads and removes the preflight's verdicts; the empty string when there are none."""
-    messages: List[str] = []
-    for p in _notice_files():
-        if p.suffix != ".yaml":
-            continue
-        try:
-            data = Yaml.load_from_file(p)
-        except Exception:
-            data = None
-        p.unlink(missing_ok=True)       # an unreadable notice helps nobody, so it goes as well
-        text = data.get("message") if isinstance(data, dict) else None
-        if isinstance(text, str) and text.strip():
-            messages.append(text.strip())
-    return _dedup_feedback("\n\n".join(messages))
+    profile_dir = AGENT_DIR / "ipc" / "shared-profile"
+    _TASK_PROFILE_PATHS = task_profiles.ensure_session_profiles(profile_dir)
+    _TASK_PROFILE_ROOT = AGENT_DIR.parent
 
 
 JINX_GATE_PATH = AGENT_DIR / "ipc" / "jinx_gate.yaml"
@@ -908,7 +724,7 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # Several sessions write this file at once, so it is a registry and not a single slot: the entries
         # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
         # ledger uses, so two writers cannot drop each other's entry.
-        with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+        with process_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
             if not held:
                 logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate'])
             else:
@@ -946,7 +762,7 @@ def _clear_jinx_gate() -> None:
             # The file is shared by every session, so this is a read-modify-write like the write above:
             # under the lock, and it removes this session's entry only. Dropping the whole file would
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
-            with selfpatch.file_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+            with process_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
                 if not held:
                     logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate_2'])
                     return
@@ -968,7 +784,7 @@ def _clear_jinx_gate() -> None:
 def _remove_ipc_files() -> None:
     """Remove this process's YAML IPC files without touching another session."""
     if _IPC_OWNER:
-        for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH, *_notice_files()):
+        for p in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH):
             p.unlink(missing_ok=True)
     _clear_jinx_gate()
 
@@ -978,16 +794,6 @@ def clean_up_ipc_files() -> None:
     _remove_ipc_files()
     if SESSION is not None:
         sessions.end(SESSION)
-
-
-def _gate_owner() -> bool:
-    """May this process run the self-patch gate (capture, verify, restore, clear the baseline)?
-
-    Always, without sessions. With them, only a session that runs alone or holds the framework
-    source: the baseline is one copy of the whole source tree, so a second session reverting
-    "changes" would be reverting the first one's work.
-    """
-    return SESSION is None or sessions.self_patch_allowed(SESSION)
 
 
 # AGENT_DIR is derived from this module's location, not from the CWD, so the IPC
@@ -1161,6 +967,10 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
             ))
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
+    # Phases belong to one task. A fresh task must not inherit the previous
+    # task's immutable phase history or hit the phase-count cap; resumed sessions
+    # do not enter this initializer and therefore retain their existing plan.
+    jinx["state"].pop("phases", None)
     jinx["state"].update({
         "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False
@@ -1205,7 +1015,7 @@ def _new_ledger() -> Dict[str, Any]:
         "terminal_min_rounds": None,
         "file_write_count": 0, "confirmed_file_write_count": 0,
         "shell_write_generation": 0,
-        "write_retry_after": {}, "round_checks": 0, "round_file_writes": 0,
+        "round_checks": 0, "round_file_writes": 0,
         "last_round_calls": 0, "last_round_checks": 0,
         "last_round_novel": 0, "last_round_file_writes": 0,
         "last_round_confirming": False,
@@ -1290,11 +1100,6 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     ledger["last_round_confirming"] = bool(last_confirming)
     pending_round = raw.get("confirmation_pending_round") if isinstance(raw, dict) else None
     ledger["confirmation_pending_round"] = pending_round if is_count(pending_round) and pending_round > 0 else 0
-    retry_after = raw.get("write_retry_after") if isinstance(raw, dict) else None
-    if isinstance(retry_after, dict):
-        for key, value in list(retry_after.items())[-CALL_LEDGER_CAP:]:
-            if isinstance(key, str) and isinstance(value, (int, float)) and value > 0:
-                ledger["write_retry_after"][key] = float(value)
     recovery_mode = raw.get("recovery_mode") if isinstance(raw, dict) else False
     ledger["recovery_mode"] = bool(recovery_mode)
     for key in ("deadlock_signature", "deadlock_reference"):
@@ -1420,12 +1225,7 @@ def _record_tool_results(
             continue
         ledger["round_calls"] += 1
         if call.get("name") == "bash_exec":
-            # Replaying an already verified file snapshot is inspection, not a
-            # fresh execution check for a pass that follows a failed score.
-            from . import filecache
-            script = str((call.get("params") or {}).get("script") or "")
-            if not filecache.looks_like_cache_read_command(script):
-                ledger["round_checks"] = ledger.get("round_checks", 0) + 1
+            ledger["round_checks"] = ledger.get("round_checks", 0) + 1
         elif call.get("name") == "file_write":
             # A check in the same round as a write cannot prove the final file
             # version: tool batches may be reordered or executed concurrently
@@ -1471,44 +1271,6 @@ def _record_shell_write_generation(ledger: Dict[str, Any], generation: Any) -> i
         ledger["file_write_count"] = ledger.get("file_write_count", 0) + delta
     ledger["shell_write_generation"] = max(previous, generation)
     return delta
-
-
-def _blocked_repeat_tool_call(ledger: Dict[str, Any], call: Dict[str, Any]) -> Optional[str]:
-    """Pause an inert identical file_write briefly, then allow a guarded retry.
-
-    This is not a permanent deny-list. A host denial, expired lease or external
-    precondition can change while the parameters remain identical. Every allowed
-    retry still passes the normal session, permission and self-patch guards.
-    """
-    if call.get("name") != "file_write":
-        return None
-    key = _call_fingerprint(call.get("name"), call.get("params"))
-    entry = (ledger.get("calls") or {}).get(key)
-    if not (
-        isinstance(entry, list) and len(entry) == 3
-        and isinstance(entry[0], str) and is_count(entry[1])
-        and entry[1] >= prompts.REPEAT_CALL_HARD
-    ):
-        return None
-
-    now = time.time()
-    retry_after = ledger.setdefault("write_retry_after", {})
-    allowed_at = retry_after.get(key)
-    if isinstance(allowed_at, (int, float)) and now >= float(allowed_at):
-        # Reset only the consecutive-identical count. Keep the last digest and
-        # lifetime total so later attempts remain observable in diagnostics.
-        entry[1] = 0
-        retry_after.pop(key, None)
-        return None
-    if not isinstance(allowed_at, (int, float)):
-        allowed_at = now + REPEAT_WRITE_COOLDOWN_S
-        retry_after[key] = allowed_at
-        while len(retry_after) > CALL_LEDGER_CAP:
-            retry_after.pop(next(iter(retry_after)))
-
-    return prompts.REPEAT_WRITE_BLOCKED % (
-        _call_label(call), entry[1], REPEAT_WRITE_COOLDOWN_S,
-    )
 
 
 def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> bool:
@@ -1805,16 +1567,12 @@ def _is_noop_score(score: Any) -> bool:
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
-    run_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     latest_noop = bool(scores) and _is_noop_score(scores[-1])
-    skill_gate_passed = _task_skill_gate_passed(scores, run_state)
-    if flags.get("exit_ready") and not skill_gate_passed:
-        diagnostics.append(prompts.TASK_SKILL_RUNTIME_GATE)
     if flags.get("exit_ready") and confirmation_pending:
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
             "failed_round": ledger.get("last_fail", "?"),
@@ -1823,13 +1581,13 @@ def _round_verdict(
     if flags.get("exit_ready") and latest_noop and check_exit(
         scores, exit_floor, rnd,
         last_round_had_command=bool(ledger.get("last_round_checks", 0)),
-        confirmation_pending=confirmation_pending, skill_gate_passed=skill_gate_passed,
+        confirmation_pending=confirmation_pending,
     ):
         diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
 
     if (
         flags.get("exit_ready") and not counted_dead and not latest_noop
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, run_state)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
     ):
         return "exit"
 
@@ -1908,8 +1666,7 @@ def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
 def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
     """Renders bounded LEARNED RULES plus SHARED KNOWLEDGE for the next prompt.
 
-    Knowledge injection is independent of the self-patch switch: it reads the
-    project's own store and edits no framework source. The lesson ledger keeps
+    Knowledge injection reads the project's own store. The lesson ledger keeps
     its scoped core+project+session rule; the knowledge store is already
     project-level, so every session sees the same records.
     """
@@ -1921,8 +1678,6 @@ def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
         task = str(run_state.get("task") or "")
 
     knowledge_text = _inject_knowledge(run_state, task)
-    if not selfpatch.SELF_PATCH_ENABLED:
-        return knowledge_text, []
     try:
         rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
@@ -1950,204 +1705,9 @@ def _close_lesson_bookkeeping(
         run_state.pop("applied_lessons", None)
 
 
-def _rollback_and_report(reason: str) -> str:
-    """Rolls the self-patch back and builds the model's refusal message.
-
-    The rollback is reported separately from the reason because the two can
-    disagree: a partially failed restore leaves files on disk that the model
-    believes were undone, and saying so is the only way it can find out.
-    """
-    try:
-        restored = selfpatch.restore_baseline()
-    except Exception as e:
-        logger.error(prompts.LOG_MESSAGES['runner.self_patch_rollback_s'], e, exc_info=True)
-        return prompts.SELF_PATCH_ROLLBACK_FAILED % (reason, type(e).__name__, e)
-    logger.warning(prompts.LOG_MESSAGES['runner.self_patch_protection_gate'], len(restored))
-    return prompts.SELF_PATCH_REFUSED % (reason, ", ".join(restored) or "none")
-
-
-def _enforce_self_patch_gate(run_state: Dict[str, Any]) -> Optional[str]:
-    """Verifies or reverts self-edits. Returns feedback for the model, or None.
-
-    Returning the message rather than pushing it into ``history`` and a carried
-    ``self_patch_feedback`` field keeps a single delivery path: the caller
-    appends it once, after the tool results, so the model reads it in the order
-    the protocol requires and cannot receive it twice.
-    """
-    if not selfpatch.SELF_PATCH_ENABLED:
-        return None
-    if not selfpatch.BASELINE_DIR.exists():
-        return None
-    if not _gate_owner():
-        # Another session is running and this one does not hold the framework source: the
-        # baseline is not this session's to judge against.
-        return None
-    # One process at a time may verify and restore. The lock is released when this process
-    # ends, even if it is killed, so it cannot be left behind.
-    with selfpatch.gate_lock() as held:
-        if not held:
-            logger.warning(
-                prompts.LOG_MESSAGES['runner.another_process_running_self']
-            )
-            return None
-        return _verify_or_revert()
-
-
-def _verify_or_revert() -> Optional[str]:
-    """The body of the gate, called with the gate lock held (see ``_enforce_self_patch_gate``)."""
-    try:
-        changed = selfpatch.baseline_changed()
-    except Exception as e:
-        logger.error(prompts.LOG_MESSAGES['runner.self_patch_diff_s'], e, exc_info=True)
-        return None
-    if not changed:
-        # Keep the baseline: it is the reference for the whole run, not a
-        # one-shot checkpoint. Clearing it on an unchanged round would disarm
-        # the gate before any tool call had a chance to break something.
-        return None
-
-    # Re-check protection against the baseline before verifying. `guard_tool_call`
-    # only ever sees `file_write`, so a brake weakened through `bash_exec` must
-    # never be adopted merely because it passes a later structural check.
-    try:
-        baseline = selfpatch._baseline_files()
-        current = selfpatch.snapshot()
-        for name in changed:
-            # 1. Block any edit to PROTECTED_FILES
-            if name in selfpatch.PROTECTED_FILES:
-                return _rollback_and_report(
-                    prompts.PROTECTED_FILE_REFUSAL % name
-                )
-
-            # 2. Check for symbol violations in other files.
-            # We must treat the change as a whole-file rewrite to detect
-            # deletions or shadowing of protected symbols. The prior text is the
-            # BASELINE's: the file under the source tree is the edited one, and
-            # comparing it with itself reports nothing whatever the edit did. A
-            # file the baseline does not have is new (None).
-            base_path = baseline.get(name)
-            old_text = (
-                base_path.read_text(encoding="utf-8", errors="replace")
-                if base_path is not None else None
-            )
-            current_text = current.get(name, "")
-
-            violations = selfpatch._violations_against(
-                name, current_text, old_text, whole_file=True
-            )
-            if violations:
-                detail = "; ".join(violations)
-                return _rollback_and_report(
-                    prompts.PROTECTED_SYMBOL_REFUSAL % (name, detail)
-                )
-    except Exception as e:
-        # Fail closed. If the check itself cannot run, this round has no evidence
-        # that the brake survived, and "no evidence of a violation" is not the
-        # same as "no violation": continuing would let `capture_baseline` adopt
-        # whatever is on disk as the new trusted reference.
-        logger.error(prompts.LOG_MESSAGES['runner.self_patch_protection_check'], e, exc_info=True)
-        return _rollback_and_report(
-            prompts.PROTECTION_CHECK_FAILURE % (type(e).__name__, e)
-        )
-
-    # Functional tests belong to the editor CLI and the current task. The gate
-    # performs only the fast checks (compile, then import) that keep a source
-    # tree which cannot be loaded from becoming the next trusted baseline.
-    result = selfpatch.verify()
-    if result["ok"]:
-        logger.info(prompts.LOG_MESSAGES['runner.self_patch_check_passed'], result["summary"], ", ".join(changed))
-        # Adopt the structurally valid edit as the new reference so the same
-        # diff is not re-checked on every later round.
-        selfpatch.capture_baseline()
-        return None
-
-    # Route the rollback through the shared handler. `restore_baseline` reads
-    # every baseline file, and a source file that is no longer valid UTF-8 raises
-    # UnicodeDecodeError -- which is a ValueError, not an OSError, so it escapes
-    # the (IPCError, OSError, JinxError) guard in `run_file_ipc` and kills the run
-    # with no message to the model at all. The refusal branches already prove the
-    # shared path is the correct one here.
-    revert_notice = prompts.SELF_PATCH_REVERTED % (
-        ", ".join(changed),
-        result["summary"],
-        _render_check_failures(result["checks"]),
-    )
-    return _rollback_and_report(revert_notice)
-
-
-def _elide_tail(tail: str, max_lines: int = DEFAULT_RAW_TAIL_LINES) -> str:
-    """Shortens a captured tail to its head and tail, marking what was dropped.
-
-    The tail arrives already truncated to 25 lines from the end, so the head is
-    where the traceback detail lives. Keeping the first and last few lines and
-    eliding the middle bounds the notice while preserving both the traceback and
-    the summary line that identifies the failures.
-    """
-    lines = [evidence.strip_noise(l) for l in tail.rstrip().splitlines()]
-    lines = [l for l in lines if l.strip()]
-    if len(lines) <= max_lines:
-        return "\n".join(lines)
-    head = max(1, max_lines // 2)
-    tail_lines = max(1, max_lines - head)
-    dropped = len(lines) - head - tail_lines
-    middle = [prompts.HISTORY_ELISION_MARKER % dropped]
-    return "\n".join(lines[:head] + middle + lines[-tail_lines:])
-
-
-def _render_check_failures(checks: List[Dict[str, Any]]) -> str:
-    """Renders failed checks grouped by cause instead of as raw tails.
-
-    A tail is a symptom list capped at 25 lines and truncated from the start, so
-    one broken helper arrives as dozens of near-identical lines with the common
-    cause out of view. Grouping collapses that to the file, the cause and how
-    many tests share it.
-
-    A bounded, elided tail is still kept underneath: grouping infers a cause from
-    message text, and keeping the original lets the model check that inference
-    instead of trusting it. It is elided rather than pasted whole because the
-    grouping already covers what the repetition was used for.
-    """
-    lines: List[str] = []
-    for check in checks:
-        if check.get("ok"):
-            continue
-        name = str(check.get("name") or "?")
-        tail = str(check.get("tail") or "")
-        digest = evidence.evidence_from_check(check)
-        if digest:
-            lines.append(digest)
-        else:
-            lines.append(
-                prompts.CHECK_FAILURE_LINE % (name, tail or "(no output captured)")
-            )
-        if tail.strip():
-            lines.append(prompts.RUNTIME_NOTICES["runner.raw_tail_header"].format(name=name))
-            if digest:
-                lines.append(_elide_tail(tail))
-            else:
-                lines.append(tail)
-    if not lines:
-        lines.append(prompts.CHECK_FAILURE_LINE % ("?", "verification failed with no output"))
-    return "\n".join(lines)
-
-
 def _finish_run(status: str = "exit", *, close_children: bool = True) -> None:
-    """Terminal cleanup for a run that ended on its own terms.
-
-    The self-patch baseline is dropped here because the run is over and the next
-    task recaptures it. It is intentionally NOT dropped on the error exits: a run
-    that died with a half-applied self-edit should leave the baseline behind so
-    the bootstrap preflight can still roll that edit back on the next invocation.
-
-    With sessions the baseline is only dropped by the last session standing (or the one
-    holding the framework source): another session may still be relying on it. ``status``
-    ("exit", "deadlock", "hard_cap") is what the other sessions are told.
-    """
+    """Terminal cleanup for a run that ended on its own terms."""
     _clear_jinx_gate()
-    if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
-        with selfpatch.gate_lock() as held:
-            if held:
-                selfpatch.clear_baseline()
     if SESSION is not None:
         exported = sessions.end(SESSION, completed=True, status=status, close_children=close_children)
         if exported:
@@ -2219,9 +1779,8 @@ def _host_resume_command() -> str:
 def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Extracts the latest tool_use blocks that have no result yet.
 
-    A call that already has a ``tool_result`` further down the history was answered
-    without being dispatched (refused as a protected self-patch, or malformed), so
-    re-issuing it would run exactly what the guard turned down.
+    A call that already has a ``tool_result`` further down the history was already
+    answered; re-issuing it would duplicate an executed tool call.
     """
     answered = set()
     for msg in reversed(history):
@@ -2246,35 +1805,6 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
         if calls:
             return calls
     return []
-
-
-def _revalidate_retry_skill_calls(
-    calls: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Re-check the skill readiness boundary before a timed-out host batch is reissued."""
-    from . import skill_registry
-
-    allowed: List[Dict[str, Any]] = []
-    refusals: List[Dict[str, Any]] = []
-    owner = str(getattr(SESSION, "sid", "") or "single")
-    root = SESSION.root if SESSION is not None else None
-    for call in calls:
-        name = call.get("name")
-        params = call.get("params") if isinstance(call.get("params"), dict) else {}
-        reason = None
-        if name in ("file_read", "file_write"):
-            guard = skill_registry.guard_file_read if name == "file_read" else skill_registry.guard_file_write
-            reason = guard(str(params.get("path") or ""), owner, root=root)
-        elif name == "bash_exec":
-            reason = skill_registry.guard_shell_command(str(params.get("script") or ""), owner, root=root)
-        if reason:
-            refusals.append({
-                "type": "tool_result", "tool_use_id": call.get("id"),
-                "content": prompts.RUNTIME_NOTICES["runner.retry_refused"].format(reason=reason),
-            })
-        else:
-            allowed.append(call)
-    return allowed, refusals
 
 
 # A past tool call can carry a whole file (``file_write``), and the window ships it
@@ -2739,8 +2269,18 @@ def _request_messages(
 
 
 def _runtime_system_prompt() -> str:
-    """All JINX-managed instruction routing passes through the runtime envelope."""
-    return runtime_context.system_prompt(SYSTEM_PROMPT)
+    """Build the protected runtime envelope with this session's latest task profile."""
+    base = runtime_context.system_prompt(SYSTEM_PROMPT)
+    if _TASK_PROFILE_PATHS is None or _TASK_PROFILE_ROOT is None:
+        return base
+    from . import task_profiles
+
+    profile = task_profiles.render_session_context(
+        _TASK_PROFILE_PATHS[0], _TASK_PROFILE_PATHS[1], project_root=_TASK_PROFILE_ROOT,
+    )
+    # Put editable task data before the immutable runtime envelope so its rules and
+    # authority hierarchy remain the final, higher-priority instructions in the prompt.
+    return profile + "\n\n" + base
 
 
 def _update_tool_result_cache(
@@ -2966,15 +2506,6 @@ def write_llm_request(
     mail_msg = None
     fresh_messages: List[Dict[str, Any]] = []
     if request_payload is None:
-        # A self-patch reverted by the bootstrap preflight leaves its explanation as a file in the
-        # notices folder. Only consume it for an llm_generate payload: a team handoff must not lose
-        # the verdict or acknowledge mail that was never shown to the model.
-        feedback = carried.get("self_patch_feedback") if retry else None
-        if not (isinstance(feedback, str) and feedback):
-            feedback = _take_notices()
-        if feedback:
-            fresh_messages.append({"role": "user", "content": feedback})
-
         if SESSION is not None:
             if retry and isinstance(carried.get("mail_digest"), dict):
                 mail_msg = carried["mail_digest"]
@@ -3020,7 +2551,6 @@ def write_llm_request(
             applied_knowledge if applied_knowledge is not None
             else carried.get("applied_knowledge") or []
         ),
-        "skills_used": list(carried.get("skills_used") or []),
         "updated_at": time.time()
     }
     if override is not None:
@@ -3028,12 +2558,8 @@ def write_llm_request(
     ledger = rounds if rounds is not None else carried.get("rounds")
     if isinstance(ledger, dict):
         run_state["rounds"] = ledger
-    if isinstance(carried.get("preflight"), dict):
-        run_state["preflight"] = dict(carried["preflight"])
     if mail_msg:
         run_state["mail_digest"] = mail_msg
-    if feedback:
-        run_state["self_patch_feedback"] = feedback
     try:
         Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except JinxError as e:
@@ -3073,20 +2599,10 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         # Only the files: with sessions, clean_up_ipc_files() would end the session just opened.
         _remove_ipc_files()
 
-        # Baseline the framework source before any tool call this round can
-        # modify it, and start from a fresh lesson-credit slate. With sessions
-        # only a session that runs alone does so: the baseline is one copy of the
-        # source tree for everybody (see _gate_owner); a session that starts later
-        # takes it when it first needs to edit the framework (sessions.screen_call).
-        if selfpatch.SELF_PATCH_ENABLED and _gate_owner():
-            with selfpatch.gate_lock() as held:
-                if held:
-                    selfpatch.capture_baseline()
 
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
-            "skills_used": [],
         }
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
@@ -3102,7 +2618,6 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
         )
-        user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
         try:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
@@ -3150,13 +2665,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             if waiting_for == "tool_calls":
                 tool_calls = _extract_last_tool_calls(history)
                 if tool_calls:
-                    tool_calls, refusals = _revalidate_retry_skill_calls(tool_calls)
-                    if refusals:
-                        history.append({"role": "user", "content": refusals})
-                    if tool_calls:
-                        _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
-                    else:
-                        write_llm_request(history, rnd, tool_depth, min_rounds, rounds=_ledger_of(run_state))
+                    _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
                     return
             write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
                               force_team=(waiting_for == "team"))
@@ -3243,147 +2752,19 @@ def _handle_llm_response(
     tool_blocks = [b for b in content_blocks if b.get("type") == "tool_use"]
     valid_calls: List[Dict[str, Any]] = []
     malformed_results: List[Dict[str, Any]] = []
-    refused_results: List[Dict[str, Any]] = []
-
-    if SESSION is None:
-        preflight = run_state.get("preflight")
-        if not isinstance(preflight, dict) or preflight.get("round") != rnd:
-            run_state["preflight"] = {"round": rnd, "read": False}
 
     for b in tool_blocks:
         tool_use_id, name, params, err = _validate_tool_use_block(b)
         if err:
             malformed_results.append(err)
             continue
-        # Refuse a self-patch that would rewrite brake logic BEFORE dispatching
-        # it. Undo-after-the-fact is not good enough here: the model must be told
-        # it was refused, or it will keep re-attempting the same edit and read
-        # the failure as "verification is broken".
-        if name in ("file_read", "file_write") and isinstance(params, dict):
-            from . import skill_registry
-            skill_owner = str(getattr(SESSION, "sid", "") or "single")
-            guard = (
-                skill_registry.guard_file_read if name == "file_read"
-                else skill_registry.guard_file_write
-            )
-            reason = guard(
-                str(params.get("path") or ""), skill_owner,
-                root=(SESSION.root if SESSION is not None else None),
-            )
-            if reason:
-                refused_results.append(
-                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
-                )
-                continue
-            if name == "file_write":
-                reason = selfpatch.guard_tool_call(
-                    str(params.get("path") or ""), str(params.get("content") or "")
-                )
-                if reason:
-                    logger.warning(prompts.LOG_MESSAGES['runner.refused_protected_self_patch'], params.get("path"))
-                    refused_results.append(
-                        {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
-                    )
-                    continue
-        elif name == "bash_exec" and isinstance(params, dict):
-            from . import skill_registry
-            skill_owner = str(getattr(SESSION, "sid", "") or "single")
-            reason = skill_registry.guard_shell_command(
-                str(params.get("script") or ""), skill_owner,
-                root=(SESSION.root if SESSION is not None else None),
-            )
-            if reason:
-                refused_results.append(
-                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
-                )
-                continue
-        # With several sessions in one project a file belongs to one writer at a time: take
-        # the lease on the path before the write is dispatched, and refuse it, with the
-        # holder's name, when somebody else has it (or changed the file since it was read).
-        if SESSION is not None and name in ("file_read", "file_write", "bash_exec") and isinstance(params, dict):
-            reason = (
-                sessions.screen_shell(SESSION, params.get("script")) if name == "bash_exec"
-                else sessions.screen_call(SESSION, name, params)
-            )
-            if reason:
-                logger.info(prompts.LOG_MESSAGES['runner.refused_session_guard_s'], name, params.get("path"))
-                refused_results.append(
-                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": reason}
-                )
-                continue
-        elif SESSION is None and name in ("file_write", "bash_exec"):
-            preflight = run_state.get("preflight")
-            has_project_read = (
-                isinstance(preflight, dict) and preflight.get("round") == rnd and preflight.get("read")
-            )
-            claim_bootstrap = False
-            cache_preflight = False
-            if name == "bash_exec" and isinstance(params, dict):
-                from . import filecache, skill_registry
-                script = str(params.get("script") or "")
-                claim_bootstrap = skill_registry.is_skill_claim_command(script, "single")
-                cache_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
-                cache_preflight = bool(filecache.cache_read_command_target(script, root=cache_root))
-            if not has_project_read and not claim_bootstrap and not cache_preflight:
-                refused_results.append(
-                    {"type": "tool_result", "tool_use_id": tool_use_id,
-                     "content": prompts.PREWRITE_INSPECTION_REQUIRED}
-                )
-                continue
-        # Repeat throttling comes after every normal write guard. Even a paused
-        # retry must re-check protected paths and the current session lease.
-        repeat_ledger = _ledger_of(run_state)
-        repeat_reason = _blocked_repeat_tool_call(
-            repeat_ledger, {"name": name, "params": params}
-        )
-        if repeat_reason:
-            logger.warning(prompts.LOG_MESSAGES['runner.temporarily_paused_repeated_inert'], name)
-            refused_results.append(
-                {"type": "tool_result", "tool_use_id": tool_use_id, "content": repeat_reason}
-            )
-            continue
+        if SESSION is not None and name == "file_read" and isinstance(params, dict):
+            sessions.record_file_read(SESSION, params)
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
 
     if malformed_results:
         history.append({"role": "user", "content": malformed_results})
 
-    if refused_results:
-        # Paired refusals are delivered as a normal tool_result turn so the model
-        # stays in the tool-calling protocol instead of falling through to a
-        # state-block parse it did not intend.
-        history.append({"role": "user", "content": refused_results})
-        if not valid_calls:
-            # Every call was refused, but the loop still advanced: the model spent
-            # a turn. Counting it against the depth cap is what stops a model that
-            # keeps re-proposing the same forbidden write from spinning forever
-            # without ever reaching the cap that would break it out.
-            next_depth = tool_depth + 1
-            if next_depth >= TOOL_DEPTH_CAP:
-                logger.warning(prompts.TOOL_DEPTH_RECOVERY)
-                run_state["tool_depth"] = next_depth
-                history.append({
-                    "role": "user",
-                    "content": [{"type": "text", "text": TOOL_DEPTH_CRITICAL_MSG}],
-                })
-                try:
-                    _write_llm_request_no_tools(history, rnd, run_state)
-                except (IPCError, OSError, JinxError) as e:
-                    logger.error(
-                        prompts.LOG_MESSAGES['runner.ipc_after_refusing_or'], e, exc_info=True
-                    )
-                    clean_up_ipc_files()
-                    sys.exit(1)
-                return
-            try:
-                write_llm_request(
-                    history, rnd, next_depth, min_rounds,
-                    rounds=_ledger_of(run_state),
-                )
-            except (IPCError, OSError, JinxError) as e:
-                logger.error(prompts.LOG_MESSAGES['runner.ipc_after_refusing_or'], e, exc_info=True)
-                clean_up_ipc_files()
-                sys.exit(1)
-            return
 
     if valid_calls:
         if SESSION is not None:
@@ -3412,8 +2793,8 @@ def _handle_llm_response(
     jinx, scores = closed["jinx"], closed["scores"]
     floor, min_rounds = closed["floor"], closed["exit_floor"]
     if SESSION is not None:
-        # The round is over whatever its verdict: record what it changed as a .mbox and a .yaml, and
-        # give the file leases back. A block that was rejected says nothing about this round.
+        # The round is over whatever its verdict: record its observed changes as a .mbox and a .yaml.
+        # A block that was rejected says nothing about this round.
         said = scores if closed["applied"] else []
         sessions.round_closed(SESSION, rnd, _round_summary(said), _round_evidence(said))
         if closed["applied"]:
@@ -3442,7 +2823,7 @@ def _handle_llm_response(
 
             verdict = _round_verdict(
                 jinx, scores, round_ledger, closed["dead"], floor, min_rounds, rnd,
-                diagnostics, run_state=run_state,
+                diagnostics,
             )
             if verdict == "exit":
                 # Runs that this one started and that are still open keep it from ending, for a bounded number
@@ -3513,7 +2894,6 @@ def _handle_llm_response(
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
         confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
     )
-    user_msg += "\n\n" + prompts.skill_readiness_context(str(getattr(SESSION, "sid", "") or "single"))
     round_ledger["shown"] = min_rounds
     if diagnostics:
         _seen_diag = set()
@@ -3571,19 +2951,9 @@ def _handle_tool_response(
         for r in results
     ]
 
-    # The model may edit JINX's own source. That is allowed and sometimes the
-    # right move, but it must not be allowed to leave a broken framework behind,
-    # so verify-and-revert runs before the results are handed back for a new turn.
-    feedback = _enforce_self_patch_gate(run_state)
-    if feedback:
-        # Appended after the tool results, not before: the protocol requires every
-        # tool_result first, and the model should read the verdict as a
-        # conclusion on those results rather than as an instruction preceding them.
-        tool_results.append({"type": "text", "text": feedback})
-
     all_calls_by_id = _tool_calls_in(history)
-    # The model still receives every tool result, including a synthetic refusal.
-    # Only explicitly executed host calls contribute command/progress evidence.
+    # The model still receives every tool result. Only explicitly executed host
+    # calls contribute command/progress evidence.
     calls_by_id = {
         r["tool_use_id"]: all_calls_by_id[r["tool_use_id"]]
         for r in results
@@ -3591,78 +2961,8 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
-    from . import skill_registry
-    raw_skills_used = run_state.get("skills_used", [])
-    skills_used = (
-        {name.strip().lower() for name in raw_skills_used if isinstance(name, str) and name.strip()}
-        if isinstance(raw_skills_used, (list, tuple, set)) else set()
-    )
-    skill_root = SESSION.root if SESSION is not None else AGENT_DIR.parent
-    for result in results:
-        tool_id = result.get("tool_use_id")
-        call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
-        params = call.get("params") if isinstance(call, dict) else None
-        raw_path = params.get("path") if isinstance(params, dict) else None
-        status = str(result.get("status") or "").strip().casefold()
-        failed = (
-            bool(result.get("error")) or result.get("blocked") is True
-            or result.get("executed") is False
-            or any(word in status for word in ("error", "fail", "blocked", "refused", "denied"))
-        )
-        if isinstance(call, dict) and call.get("name") == "file_read" and not failed:
-            skill_name = skill_registry.skill_name_for_path(raw_path, root=skill_root)
-            if skill_name and skill_registry.is_ready(skill_name, root=skill_root):
-                full_read_skill = _complete_skill_entrypoint_read(raw_path, params, result, skill_root)
-                if full_read_skill == skill_name:
-                    skills_used.add(skill_name)
-            # Cache only successful reads whose exact text payload matches disk;
-            # filecache also enforces path, size, encoding, symlink and secret exclusions.
-            from . import filecache
-            filecache.capture_path(
-                skill_root, str(raw_path or ""),
-                observed_content=filecache.read_payload_text(result),
-            )
-    run_state["skills_used"] = sorted(skills_used)
-    if SESSION is None:
-        preflight = run_state.get("preflight")
-        if not isinstance(preflight, dict) or preflight.get("round") != rnd:
-            preflight = {"round": rnd, "read": False}
-        if not preflight.get("read"):
-            for result in results:
-                tool_id = result.get("tool_use_id")
-                call = calls_by_id.get(tool_id) if isinstance(tool_id, str) else None
-                params = call.get("params") if isinstance(call, dict) else None
-                raw_path = params.get("path") if isinstance(params, dict) else None
-                status = str(result.get("status") or "").strip().casefold()
-                failed_status = any(
-                    word in status for word in ("error", "fail", "blocked", "refused", "denied")
-                )
-                executed_ok = (
-                    not result.get("error") and result.get("executed") is not False
-                    and result.get("blocked") is not True and result.get("synthetic") is not True
-                    and not failed_status
-                )
-                if isinstance(call, dict) and call.get("name") == "file_read" and executed_ok and _is_project_inspection_path(raw_path):
-                    preflight["read"] = True
-                    break
-                if isinstance(call, dict) and call.get("name") == "bash_exec" and executed_ok:
-                    from . import filecache
-                    script = str(params.get("script") or "") if isinstance(params, dict) else ""
-                    target = filecache.cache_read_command_target(script, root=skill_root)
-                    if target and filecache.result_is_cache_hit(result.get("content")):
-                        preflight["read"] = True
-                        break
-        run_state["preflight"] = preflight
     if SESSION is not None:
-        # A refused write did not touch the path and must not enter post-write lease checks.
-        answered = [
-            calls_by_id[r["tool_use_id"]] for r in results
-            if _tool_result_was_executed(r)
-            and isinstance(r.get("tool_use_id"), str) and r["tool_use_id"] in calls_by_id
-        ]
-        sessions.note_preflight_read(SESSION, answered, results, rnd)
-        for note in sessions.check_writes(SESSION, answered) + sessions.after_batch(SESSION):
-            tool_results.append({"type": "text", "text": note})
+        sessions.after_batch(SESSION)
 
     # Measure what the batch returned against what the same calls returned before.
     # A call that keeps returning the identical result cannot change anything, and
@@ -3815,28 +3115,3 @@ def run(task: Optional[str], min_override: Optional[int]) -> None:
     """Run one transition of the durable YAML file-IPC state machine."""
     _install_signal_handlers()
     run_file_ipc(task, min_override)
-
-
-def _is_project_inspection_path(raw_path: Any) -> bool:
-    """Whether a file_read target is inside the project and outside JINX's IPC inbox."""
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        return False
-    try:
-        root = Path(os.path.realpath(sessions.project_root()))
-        candidate = Path(raw_path)
-        if not candidate.is_absolute():
-            candidate = root / candidate
-        resolved = Path(os.path.realpath(candidate))
-        resolved.relative_to(root)
-        ipc_raw = Path(sessions.ipc_dir())
-        ipc = Path(os.path.realpath(ipc_raw if ipc_raw.is_absolute() else root / ipc_raw))
-        if resolved == ipc or ipc in resolved.parents:
-            return False
-        # The host protocol files are control-plane state, not project-source
-        # inspection. Reading one must never unlock writes in sessionless mode.
-        control_files = {Path(os.path.realpath(path)) for path in (REQUEST_PATH, RESPONSE_PATH, RUN_STATE_PATH)}
-        if resolved in control_files:
-            return False
-        return True
-    except (OSError, ValueError, TypeError):
-        return False

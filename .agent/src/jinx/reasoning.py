@@ -45,12 +45,12 @@ and imports nothing from the rest of the package: ``runner`` imports the prompt
 module, so importing the runner from here would be circular.
 ``check_exit`` validates readiness; ``runner._round_verdict`` owns the final exit/deadlock decision.
 
-The note renderers are pure functions over score dictionaries, in the same spirit
-as ``evidence.py``, with two exceptions, both of them deliberate and both bounded.
+The note renderers are pure functions over score dictionaries, with two bounded
+filesystem/runtime probes described below.
 The module reaches the runner through a lazy, failure-safe probe that checks the
 advisory mirrors still agree with the protected logic they describe: a mirror
 nobody compares is a mirror nobody maintains, and the one place a comparison can
-survive the self-patch gate is here. And ``render_plan_note`` looks at the
+survive a runtime check is here. And ``render_plan_note`` looks at the
 filesystem, because the plan field is the only claim in the state block that can
 be checked against anything outside it, and a loop that only reads what the model
 wrote about itself cannot tell a real edit from a described one. Both probes are
@@ -70,11 +70,6 @@ import yaml
 
 from .yamlutil import load_yaml_document
 from .config import (
-    RUN_LADDER_CAP as DEFAULT_LADDER_CAP,
-    REASONING_LADDER_CLIMBED_SHOWN as LADDER_CLIMBED_SHOWN,
-    REASONING_LADDER_NAME_CHARS as LADDER_NAME_CHARS,
-    REASONING_FACTS_BUDGET_ITEMS as FACTS_BUDGET_ITEMS,
-    REASONING_FACTS_BUDGET_CHARS as FACTS_BUDGET_CHARS,
     REASONING_COMPACT_KEEP_SCORES as COMPACT_KEEP_SCORES,
     REASONING_DEADLOCK_ABORT_CLUSTERS as DEADLOCK_ABORT_CLUSTERS,
     APPROACH_GRAPH_SIMILARITY_THRESHOLD as SIMILARITY_THRESHOLD,
@@ -89,11 +84,6 @@ from .config import (
     REASONING_MAX_NOTE_CHARS as MAX_NOTE_CHARS,
     REASONING_SCORE_CONTRADICTION_WINDOW as SCORE_CONTRADICTION_WINDOW,
 )
-
-SCHEMA: str = "jinx.reasoning/1"
-_CLOSING_RUNG = re.compile(r"none(?=$|[\s:;,.])", re.IGNORECASE)
-_RUNG_NAME_END = re.compile(r"\s+[-–—]\s+|:\s|;")
-
 
 # Words a model may use for a prediction verdict. Matching looks at the first
 # token, so "missed - the guard runs before the write" reads as a miss instead of
@@ -122,13 +112,13 @@ CAUSE_LABELS: Tuple[str, ...] = (
 )
 
 # Deadlock and similarity thresholds are shared with runner.py and live in
-# config.yaml so both implementations always use the same values.
+# config.py so both implementations always use the same values.
 _APPROACH_RESULT_NOISE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b|0x[0-9a-fA-F]+"
     r"|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?"
 )
 
-# Bounded diagnostic and history budgets are loaded from config.yaml via config.py.
+# Bounded diagnostic and history budgets are loaded from config.py.
 PLAN_PATH_SUFFIXES = (
     ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
     ".txt", ".sh", ".cmd", ".ps1", ".json",
@@ -152,7 +142,7 @@ CITATION_PATTERN = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+)")
 # active plateau window from protected check_exit logic whenever possible.
 
 # Score histories whose verdict depends on the plateau window, used to derive that
-# window from the protected code. Each row is (pass counts, round numbers, min
+# window from the runtime. Each row is (pass counts, round numbers, min
 # rounds). The histories are shaped so that together they rule out every window
 # size but three: the 4-entry case rules out 1, 2 and 4, the 5-entry case rules out
 # 1, 2 and 5, the 6-entry case rules out 1, 2 and 6. A window larger than the
@@ -665,44 +655,14 @@ def render_requirement_note(scores: List[Any]) -> str:
     )
 
 
-def rungs_of(scores: List[Any]) -> List[str]:
-    rungs: List[str] = []
-    for entry in scores or []:
-        value = _val(entry, "skill", None)
-        if isinstance(value, str) and value.strip():
-            rungs.append(value.strip())
-    return rungs
 
 
-def is_closing_rung(rung: str) -> bool:
-    return bool(_CLOSING_RUNG.match(rung.strip()))
 
 
-def rung_name(rung: str) -> str:
-    text = rung.strip()
-    match = _RUNG_NAME_END.search(text)
-    if match:
-        text = text[:match.start()].strip()
-    if len(text) > LADDER_NAME_CHARS:
-        text = text[:max(0, LADDER_NAME_CHARS - 1)].rstrip() + "…"
-    return text
 
 
-def ladder_cap() -> int:
-    try:
-        from . import runner
-        value = getattr(runner, "LADDER_CAP", DEFAULT_LADDER_CAP)
-    except Exception:
-        value = DEFAULT_LADDER_CAP
-    return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_LADDER_CAP
 
 
-def open_rung(scores: List[Any]) -> str:
-    rungs = rungs_of(scores)
-    if not rungs or len(rungs) >= ladder_cap():
-        return ""
-    latest = rungs[-1]
-    return rung_name(latest) if not is_closing_rung(latest) else ""
 
 
 def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
@@ -788,28 +748,6 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
     return compact
 
 
-def render_skill_ladder(state_dump: str, rnd: int) -> str:
-    if rnd < 2:
-        return ""
-    state = state_from_dump(state_dump)
-    rung = open_rung(state.get("scores") or [])
-    if not rung:
-        return ""
-    facts = state.get("facts")
-    fact_count = len(facts) if isinstance(facts, list) else 0
-    fact_chars = sum(len(str(item)) for item in facts) if isinstance(facts, list) else 0
-    rungs = rungs_of(state.get("scores") or [])
-    shown = rungs[-LADDER_CLIMBED_SHOWN:]
-    text = _prompts()
-    if text is None:
-        return ""
-    return text.note_skill_ladder(
-        len(rungs) + 1,
-        [rung_name(item) for item in shown],
-        hidden=max(0, len(rungs) - len(shown)),
-        facts=(fact_count, fact_chars) if fact_chars else None,
-        budget=(FACTS_BUDGET_ITEMS, FACTS_BUDGET_CHARS),
-    )
 
 
 def exit_blockers(
@@ -860,9 +798,6 @@ def exit_blockers(
                 prior_best = max(_pass_count(s) for s in prior)
                 if last3 > prior_best:
                     blockers.append(text.exit_blocker_plateau(last3, prior_best))
-    rung = open_rung(scores)
-    if rung:
-        blockers.append(text.exit_blocker_rung_open(rung))
     return blockers
 
 
@@ -1227,7 +1162,7 @@ def contradiction_window(probe: Any = None) -> int:
 
     The window is the one ``check_exit`` takes its plateau rule from, so an entry
     outside it cannot change a brake decision and a contradiction in it is history
-    rather than a hazard. That is a claim about the protected code, so when the
+    rather than a hazard. That is a claim about the runtime, so when the
     code can be loaded the window is derived from it - asking ``check_exit`` for
     each verdict and keeping the window size that would reproduce it - and the
     constant is only the fallback for a probe that cannot answer. Passing a probe
@@ -1308,9 +1243,9 @@ def _window_blocked(counts: List[int], window: int) -> bool:
 
 
 def _observed_plateau_window(probe: Any) -> Optional[int]:
-    """The plateau window the protected check_exit implements, or None.
+    """The plateau window the check_exit implementation uses, or None.
 
-    Each case in ``PLATEAU_WINDOW_CASES`` is built so that the protected verdict
+    Each case in ``PLATEAU_WINDOW_CASES`` is built so that the verdict
     rules out every window size but one. Asking the protected function for the
     verdict, then keeping the window sizes that agree with it, derives the window
     from behaviour: if the protected window ever moves, this follows it, and
@@ -1343,21 +1278,15 @@ def _exit_probe() -> List[Tuple[List[Dict[str, Any]], int, int]]:
     The table carries no expected answers: it exists to make the protected rule
     and the advisory mirror disagree if they ever do, not to re-state what either
     one is supposed to decide. The histories span the min_rounds floor, the
-    two-round evidence requirement, plateau refusal and release, latest all_pass,
-    and the skill-ladder closing, omission, parsing and cap cases.
+    two-round evidence requirement, plateau refusal and release, and latest all_pass.
     """
     def one(passed: bool, count: int, rnd: int) -> Dict[str, Any]:
         return {"round": rnd, "all_pass": passed, "pass_count": count,
                 "requirements": {"a": passed}}
 
-    def many(rounds: Any, counts: Any, skills: Any = None) -> List[Dict[str, Any]]:
-        entries = [{"round": r, "all_pass": True, "pass_count": c,
-                    "requirements": {"a": True}} for r, c in zip(rounds, counts)]
-        if skills is not None:
-            for entry, skill in zip(entries, skills):
-                if skill is not None:
-                    entry["skill"] = skill
-        return entries
+    def many(rounds: Any, counts: Any) -> List[Dict[str, Any]]:
+        return [{"round": r, "all_pass": True, "pass_count": c,
+                 "requirements": {"a": True}} for r, c in zip(rounds, counts)]
 
     probes = [
         ([], 10, 2),
@@ -1366,25 +1295,7 @@ def _exit_probe() -> List[Tuple[List[Dict[str, Any]], int, int]]:
         (many((1, 2, 3, 4, 5), (1, 2, 3, 4, 5)), 2, 5),
         (many((1, 2, 3, 4), (3, 3, 3, 3)), 2, 4),
         ([one(False, 0, 2)], 2, 2),
-        (many((1, 2), (1, 1), ("audit - gap remains", None)), 2, 2),
-        (many((1, 2, 3), (1, 1, 1), ("audit - gap", "none - audited", None)), 2, 3),
-        (many((1, 2), (1, 1), ("none-handler - not closing", None)), 2, 2),
-        (many((1, 2), (1, 1), ("   ", None)), 2, 2),
     ]
-    cap = ladder_cap()
-    if cap > 1:
-        before_cap = max(2, cap - 1)
-        probes.append((
-            many(tuple(range(1, before_cap + 1)), (1,) * before_cap,
-                 ("audit - gap",) * (cap - 1) + (None,) * (before_cap - cap + 1)),
-            2, before_cap,
-        ))
-    cap_rounds = max(2, cap)
-    cap_skills = ("audit - gap",) * cap + (None,) * (cap_rounds - cap)
-    probes.append((
-        many(tuple(range(1, cap_rounds + 1)), (1,) * cap_rounds, cap_skills),
-        2, cap_rounds,
-    ))
     return probes
 
 
@@ -1561,7 +1472,7 @@ def _mirror_status(
 
     A mirror is only as good as the last time somebody compared it, and the only
     place a comparison can live is here: the test tree is restored to the baseline
-    before the self-patch gate verifies, so a test added there is deleted, and an
+    before verification runs, so a test added there is deleted, and an
     import-time assertion in this module would be a side effect in production.
     A drift here is not a crash and not a wrong note - the dependent notes are
     withheld and the model is told why, because an advisory computed from a rule

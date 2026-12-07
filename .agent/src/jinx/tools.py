@@ -7,11 +7,10 @@
 # ==============================================================================
 """Canonical tool contract between JINX and the editor CLI host.
 
-The editor owns execution of these tools. JINX declares the stable names and
-input shapes, applies its policy gates, and receives the host's results; it does
-not implement a second filesystem editor or shell. Keep protocol field names
-stable across supported editor integrations. Descriptions may explain JINX
-policy that the host's native tools do not know.
+The editor owns execution of these tools. JINX declares only the stable names
+and input shapes, then receives the host's results; it does not implement a
+second filesystem editor, shell, or file-access policy. Keep protocol field
+names stable across supported editor integrations.
 """
 
 import copy
@@ -22,9 +21,8 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "file_read",
         "description": (
-            "Read a project text file; fallback when cache is missing/stale/excluded. A successful read "
-            "seeds fingerprint-verified reuse. Use line bounds for large files; editor-added line numbers "
-            "are not file content."
+            "Read a project text file using the editor's native file access. Use line bounds for large files; "
+            "editor-added line numbers are not file content."
         ),
         "input_schema": {
             "type": "object",
@@ -45,8 +43,7 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bash_exec",
         "description": (
-            "Run a bounded project shell command. Before inspection, only exact JINX `--context-cache-read` "
-            "with a valid fingerprint is allowed; otherwise blocked until successful `file_read`. Show concise output."
+            "Run a project shell command using the editor's native shell. Show concise output."
         ),
         "input_schema": {
             "type": "object",
@@ -63,8 +60,7 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
         "name": "file_write",
         "description": (
             "Create or fully replace a file: `content` is the complete file, never fragments, "
-            "placeholders or line-number prefixes. Blocked until successful `file_read` or fingerprint-valid "
-            "cache inspection this round. For small edits in large files, use `bash_exec` and inspect the diff."
+            "placeholders or line-number prefixes. For small edits in large files, use `bash_exec` and inspect the diff."
         ),
         "input_schema": {
             "type": "object",

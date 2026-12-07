@@ -26,7 +26,6 @@ longer matches the checksum its .yaml holds, one that could not be recorded, and
 """
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 import re
@@ -385,12 +384,6 @@ def uncommitted(root: Path, rounds: Sequence[Found], cap: int = EXPORT_UNCOMMITT
 
 
 # --------------------------------------------------------------------------- command line
-def add_export_arguments(parser: argparse.ArgumentParser) -> None:
-    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
-    from .cli import add_export_arguments as register
-    register(parser)
-
-
 def export_main(argv: Sequence[str], agent_dir: Path) -> int:
     """``jinx.py --export [SESSION ...] [--out DIR]``: collect, print what was made, return an exit code."""
     from .cli import parse_export_args

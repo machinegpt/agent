@@ -5,11 +5,11 @@
 """Cross-process locks for synchronous JINX state transitions."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
-from typing import AsyncIterator, Iterator, Optional, Union
+from typing import Iterator, Optional, Union
 
-from filelock import AsyncFileLock, FileLock, Timeout
+from filelock import FileLock, Timeout
 
 from .config import DEFAULT_FILE_LOCK_TIMEOUT_S, LOCK_POLL_INTERVAL_S as POLL_INTERVAL
 
@@ -42,24 +42,3 @@ def process_lock(path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TI
         yield True
     finally:
         lock.release()
-
-
-@asynccontextmanager
-async def async_process_lock(
-    path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TIMEOUT_S,
-) -> AsyncIterator[bool]:
-    """Acquire the cross-process lock without blocking the event loop."""
-    try:
-        lock_path = Path(path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = AsyncFileLock(
-            str(lock_path), timeout=_timeout(timeout), poll_interval=POLL_INTERVAL,
-        )
-        await lock.acquire()
-    except (Timeout, OSError):
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        await lock.release()

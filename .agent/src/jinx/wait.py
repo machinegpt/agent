@@ -254,16 +254,6 @@ def _text(result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def add_wait_arguments(
-    parser: argparse.ArgumentParser, *, include_session: bool = True, include_yaml: bool = True,
-    timeout_default: Optional[float] = None, poll_default: Optional[float] = None,
-) -> None:
-    """Compatibility wrapper; CLI option definitions live in :mod:`jinx.cli`."""
-    from .cli import add_wait_arguments as register
-    register(parser, include_session=include_session, include_yaml=include_yaml,
-             timeout_default=timeout_default, poll_default=poll_default)
-
-
 def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     if any(str(arg) == "--json" or str(arg).startswith("--json=") for arg in argv):
         print(prompts.WAIT_JSON_REFUSAL, file=sys.stderr)
