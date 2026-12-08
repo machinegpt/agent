@@ -12,6 +12,11 @@ helper, prioritizes hosts that look stuck or behind, records the handoff on the
 host card so other finishing sessions do not duplicate help, and prints a
 ``[JINX_TEAM]`` line with the exact command the editor must run to drive the
 helper: a helper card alone is not work, because no editor resumes it.
+
+A live helper card without an editor-driven process is still one session: do not
+create another helper for the same host. Re-print the stored resume command so
+the CLI editor can pick the work up; creating additional sessions for the same
+host is the failure mode this module exists to prevent.
 """
 
 import logging
@@ -22,6 +27,7 @@ from . import identity, prompts, sessions
 logger = logging.getLogger("jinx.barrier")
 
 HELP_KEY = "auto_helper"
+HELP_CMD_KEY = "auto_helper_cmd"
 
 
 def _card(office: Any, sid: str) -> Dict[str, Any]:
@@ -53,6 +59,14 @@ def _has_live_helper(office: Any, card: Dict[str, Any]) -> bool:
     return bool(_live_helper(office, card))
 
 
+def _helper_command(office: Any, host: str, card: Dict[str, Any], helper_sid: str) -> str:
+    """Exact editor resume command for an existing or newly created helper."""
+    stored = str(card.get(HELP_CMD_KEY) or "").strip()
+    if stored and helper_sid and f"--session {helper_sid}" in stored:
+        return stored
+    return f"{office.cmd} --session {helper_sid}"
+
+
 def _host_priority(office: Any, sid: str, card: Dict[str, Any]) -> Tuple[int, int, int, str]:
     """Lower tuple = more urgent host. Prefer unfinished, no helper, behind, silent."""
     state = str(card.get("state") or "")
@@ -67,6 +81,7 @@ def _host_priority(office: Any, sid: str, card: Dict[str, Any]) -> Tuple[int, in
 
 
 def hosts(office: Any, sid: str) -> List[str]:
+    """Unfinished room-root peers that may still need a driven helper."""
     try:
         active = set(sessions._active(office))
     except Exception:
@@ -124,12 +139,26 @@ def handoff(ctx: Any) -> Optional[str]:
         if not claim.ok:                       # another finishing agent is already helping this host
             continue
         helper_sid = ""
+        command = ""
         try:
-            if _has_live_helper(office, _card(office, host)):
-                continue
-            helper = sessions._join(office, host, None, None, identity.fingerprint())
-            helper_sid = helper.sid
-            owner.beat(**{HELP_KEY: helper_sid})
+            host_card = _card(office, host)
+            existing = _live_helper(office, host_card)
+            if existing:
+                # One live helper is enough. Re-print the stored editor command so
+                # the CLI host can drive it; do not open another session for the
+                # same host (that is how a swarm request balloons into many idle
+                # sessions).
+                helper_sid = existing
+                command = _helper_command(office, host, host_card, helper_sid)
+                try:
+                    owner.beat(**{HELP_KEY: helper_sid, HELP_CMD_KEY: command})
+                except Exception:
+                    pass
+            else:
+                helper = sessions._join(office, host, None, None, identity.fingerprint())
+                helper_sid = helper.sid
+                command = f"{office.cmd} --session {helper_sid}"
+                owner.beat(**{HELP_KEY: helper_sid, HELP_CMD_KEY: command})
         except Exception as e:
             logger.warning(prompts.BARRIER_HANDOFF_FAILED, host, e)
             continue
@@ -138,7 +167,10 @@ def handoff(ctx: Any) -> Optional[str]:
                 claimant.release(lock, record={"helper": helper_sid} if helper_sid else None)
             except Exception as e:
                 logger.warning(prompts.BARRIER_SLOT_RELEASE_FAILED, host, e)
-        command = f"{office.cmd} --session {helper_sid}"
+        if not helper_sid:
+            continue
+        if not command:
+            command = f"{office.cmd} --session {helper_sid}"
         print(prompts.BARRIER_TEAM_HANDOFF.format(helper=helper_sid, host=host, command=command), flush=True)
         return helper_sid
     return None

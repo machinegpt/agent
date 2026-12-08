@@ -104,7 +104,7 @@ JINX представляет собой среду выполнения аге�
 В `stdout` попадают маркеры запуска, например `[JINX_WAITING]`, `[JINX_COMPLETE]` и `[JINX_INCOMPLETE]`, а также маркеры сессии / запуска: `[JINX_SESSION]`, `[JINX_REFUSED]`, `[JINX_BUSY]` и `[JINX_CLOSED]`. Структурированная диагностика `jinx.cli` / `jinx.runner` уходит в `stderr`.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
     classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
     classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
@@ -464,7 +464,7 @@ python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --y
 Работа JINX управляется итерационным циклом, выполняемым по чётко разграниченным фазам. Параметры состояния сохраняются между итерациями в файле `JINX.yaml`.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
@@ -555,7 +555,7 @@ flowchart TD
 ### Блок-схема когнитивного цикла / Cognitive Control Flow
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
