@@ -97,6 +97,11 @@ def handoff(ctx: Any) -> Optional[str]:
     try:
         office = ctx.office
         sid = str(getattr(ctx, "sid", "") or "")
+        # The claim must belong to the finishing worker, not the target host.
+        # Claims are re-entrant for the same session id; using the host as owner
+        # lets two different workers appear to be one claimant and both create a
+        # helper concurrently.
+        claimant = office.session(sid)
     except Exception as e:
         logger.warning(prompts.BARRIER_CONTEXT_FAILED, e)
         return None
@@ -112,7 +117,7 @@ def handoff(ctx: Any) -> Optional[str]:
         except Exception:
             lock = f"sessions/{host}/auto-helper"
         try:
-            claim = owner.claim(lock, exclusive=True)
+            claim = claimant.claim(lock)
         except Exception as e:
             logger.warning(prompts.BARRIER_SLOT_CLAIM_FAILED, host, e)
             continue
@@ -130,7 +135,7 @@ def handoff(ctx: Any) -> Optional[str]:
             continue
         finally:
             try:
-                owner.release(lock, record={"helper": helper_sid} if helper_sid else None)
+                claimant.release(lock, record={"helper": helper_sid} if helper_sid else None)
             except Exception as e:
                 logger.warning(prompts.BARRIER_SLOT_RELEASE_FAILED, host, e)
         command = f"{office.cmd} --session {helper_sid}"

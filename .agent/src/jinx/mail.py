@@ -1588,7 +1588,9 @@ class Session:
         if due:
             room = card.get("room") or self.sid
             in_room = lambda p: (p.get("room") or p["id"]) == room          # noqa: E731
-            hot = lambda p: bool(now[p["id"]]["h"] or now[p["id"]]["t"])    # noqa: E731
+            def hot(p: Dict[str, Any]) -> bool:
+                snapshot = now.get(p["id"]) or {}
+                return bool(snapshot.get("h") or snapshot.get("t"))
             order = sorted(peers, key=lambda p: (not in_room(p), not hot(p), p["id"]))
             named = order[:MAX_BOARD]
             up = str(card.get("parent") or "")
