@@ -555,6 +555,19 @@ flowchart TD
    * **Repeats.** The same tool call returning the same result 3 times gets a `REPEATED CALL` notice appended to those very results (at 5 it forbids the call until something it depends on changed), and the same `approach` restated with no further requirement passing gets a `REPEATED ATTEMPT` note in the next prompt. The wording escalates with the streak and only ever asks for a *different* approach; no notice offers a way to stop.
    * The notices are advice; the counts are enforced by the runner. Dead-round and confirmation reserves can raise the terminal floor, while rolling checkpoints keep long-running tasks observable. A model that ignores every notice still reaches the immutable terminal cap.
 
+### Evidence-Grounded Cognitive Context
+
+Every round now receives a bounded cognitive snapshot compiled by `cognition.py` from the canonical persisted task state and the canonical host-tool contract. It does not create a second source of truth or a second queue:
+
+* **Goal stack:** shows the primary task, active phase or first dependency-ready phase, its acceptance criteria, phase progress and unresolved phase dependencies. The `state.phases` DAG remains optional; when a swarm split is active, `protocol.split` remains the only work queue.
+* **World snapshot:** surfaces task-local `facts`, `open` blockers and `debt`, while explicitly treating carried facts as claims that must be rechecked before they support a critical decision. Provenance-bearing project knowledge continues to come from `knowledge.py`.
+* **Runtime self-model:** derives the exposed action names from `tools.py` and states the boundary clearly: the editor host executes tools and enforces permissions; a declared capability is not proof of successful execution or universal access.
+* **Prediction calibration:** summarizes `prediction_check` values from at most the latest eight score entries and consecutive repeated failure labels. These are model-authored observations, not an independent benchmark of general ability.
+
+The companion `COGNITIVE_PROTOCOL` asks the model to separate observed evidence, inference and unknowns; state falsifiable hypotheses and predictions before consequential actions; compare predictions with actual tool output; consider alternative explanations; and verify acceptance criteria independently. Durable project beliefs still belong in the provenance-aware knowledge graph, while reusable behavioural lessons remain in scoped learning.
+
+This is an orchestration and prompting improvement, not a claim that JINX has consciousness, subjective experience, a causal simulator, or the ability to train its underlying model weights. The cognitive snapshot is derived, bounded and advisory; validated state, the knowledge store, host permissions and runner exit checks remain authoritative.
+
 ### Cognitive Loop Control Flow
 
 ```mermaid
@@ -615,92 +628,63 @@ flowchart TD
 ### Cognitive Process Sequence Flow
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "actorBkg": "#21262d", "actorBorder": "#30363d", "actorTextColor": "#c9d1d9", "actorLineColor": "#30363d", "signalColor": "#8b949e", "signalTextColor": "#c9d1d9", "noteBkgColor": "#161b22", "noteBorderColor": "#30363d", "noteTextColor": "#c9d1d9", "labelBoxBkgColor": "#21262d", "labelBoxBorderColor": "#30363d", "labelTextColor": "#c9d1d9", "loopTextColor": "#c9d1d9", "activationBkgColor": "#21262d", "activationBorderColor": "#30363d"}}}%%
 sequenceDiagram
-    participant Host as Host Editor / Orchestrator
-    participant CLI as jinx.py / cli.py
+    participant Host as Host editor
+    participant CLI as cli.py
     participant Runner as runner.py
-    participant State as Active session JINX.yaml
-    participant IPC as Session IPC files
+    participant State as JINX.yaml
+    participant IPC as Session IPC
 
-    Host->>CLI: /jinx "[task]" — start a new session
+    Host->>CLI: Start /jinx with a task
     CLI->>Runner: run(task, min_override)
-    Runner->>State: read manifest; _init_new_session(task)
-    Runner->>IPC: write llm_generate request + run_state (rnd=1, tool_depth=0)
-    Runner-->>Host: [JINX_WAITING], exit 0
+    Runner->>State: Read state and initialize task
+    Runner->>IPC: Write initial llm_generate request and run state
+    Runner-->>Host: [JINX_WAITING]
 
-    Note over Host,IPC: Host dispatches llm_generate to the model, tool_calls to editor tools, or a team handoff; it writes the result to jinx_response.yaml before resuming JINX.
-
-    loop Host repeats the printed resume command for this session
-        Host->>CLI: printed resume command (with --session SID when needed) — no task
+    loop Each resume invocation
+        Host->>CLI: Run /jinx without a task
         CLI->>Runner: run(None, ...)
-        Runner->>IPC: read run_state (rnd, tool_depth, history, waiting_for)
+        Runner->>IPC: Read run state and waiting_for
 
-        alt jinx_response.yaml is absent
-            Runner->>Runner: _is_run_state_stale()?
-            alt Still within the wait window
-                Runner-->>Host: exit 1 — still awaiting the host response
-            else Stale request
-                alt waiting_for = tool_calls and calls can be recovered
-                    Runner->>IPC: reissue tool_calls with retry=true
-                else waiting_for = llm_generate / team, or calls unavailable
-                    Runner->>IPC: reissue request with retry=true (force team handoff when applicable)
-                end
-                Runner-->>Host: [JINX_WAITING], exit 0
+        alt Response file is missing
+            Runner->>Runner: Check whether the request is stale
+            alt Request is stale
+                Runner->>IPC: Retry or reconstruct the pending request
+            else Request is still within timeout
+                Runner-->>Host: Exit 1 (waiting for response)
             end
-        else Response is present
-            Runner->>IPC: read and unlink jinx_response.yaml
+        else Response file exists
+            Runner->>IPC: Read and remove response file
             alt waiting_for = llm_generate
-                Runner->>Runner: split text / tool_use blocks; validate tool calls
-                alt Valid tool_use calls exist
-                    Runner->>IPC: write tool_calls request; tool_depth += 1
-                    Runner-->>Host: [JINX_WAITING], exit 0
+                Runner->>Runner: Parse text and tool_use blocks
+                alt Valid tool calls are present
+                    Runner->>IPC: Write tool_calls request
                 else No valid tool calls
-                    Runner->>Runner: parse state block; validate / merge; close round
-                    opt A state update was supplied
-                        Runner->>State: persist active manifest (accepted state or unchanged state after rejection)
-                    end
-                    alt State update was accepted
-                        Runner->>Runner: _round_verdict(): evaluate verified exit / eligible deadlock
-                        alt Verified exit
-                            alt No child session holds the exit
-                                Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
-                            else Child session holds parent exit
-                                Runner->>Runner: keep parent active; continue the run
-                            end
-                        else No verified exit
-                            alt New deadlock is eligible
-                                Runner->>Runner: clear deadlock flag; schedule recovery
-                            else No new deadlock
-                                Runner->>Runner: continue normally
-                            end
+                    Runner->>State: Validate and merge state block if present
+                    alt Exit is verified and no child holds completion
+                        Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
+                    else Run must continue
+                        opt Deadlock or no-progress recovery is needed
+                            Runner->>Runner: Schedule recovery; keep run active
                         end
-                    else No state update accepted
-                        Runner->>Runner: skip state-based exit / deadlock verdict
-                    end
-                    opt No-progress threshold is reached
-                        Runner->>Runner: schedule no-progress recovery; keep run active
-                    end
-                    Runner->>Runner: enforce immutable terminal cap
-                    alt Terminal cap reached
-                        Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
-                    else Run continues
-                        Runner->>IPC: write next request (llm_generate or team handoff)
-                        Runner-->>Host: [JINX_WAITING], exit 0
+                        alt Terminal cap is reached
+                            Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
+                        else Terminal cap is not reached
+                            Runner->>IPC: Write next llm_generate request
+                        end
                     end
                 end
-            else waiting_for = tool_calls
-                Runner->>Runner: process tool results; update result caches and round ledger
-                alt tool_depth >= TOOL_DEPTH_CAP
-                    Runner->>IPC: write llm_generate request with tools=[]
-                else Below tool-depth cap
-                    Runner->>IPC: write next request (llm_generate or team handoff)
+            else waiting_for is not llm_generate
+                alt waiting_for = tool_calls
+                    alt Tool depth cap is reached
+                        Runner->>IPC: Write final llm_generate request with tools=[]
+                    else Tool depth is below cap
+                        Runner->>IPC: Write next llm_generate request
+                    end
+                else waiting_for = team
+                    Runner->>Runner: Collect team status and host summary
+                    Runner->>IPC: Write next llm_generate request
                 end
-                Runner-->>Host: [JINX_WAITING], exit 0
-            else waiting_for = team
-                Runner->>Runner: collect sessions.split_status() and optional host summary
-                Runner->>IPC: write next request (llm_generate or another team handoff)
-                Runner-->>Host: [JINX_WAITING], exit 0
             end
         end
     end
@@ -838,6 +822,8 @@ The JINX runtime is comprised of the following Python components located in `.ag
   The lifecycle of a session as the runtime enforces it (§1.3, *Runs inside runs*), using `mail.py`, PyYAML and the shared `filelock` wrapper. `state_of` reads a card as open, lost, closed or gone; `resolve_parent` and `find_parent_by_batch` decide which run a launch is inside, and `admit` refuses only exact repetition of an ancestor task (to stop infinite self-spawning); child count, nesting depth and project-wide session count are unlimited; legacy `protocol.scope` and card limit fields are ignored; `step_lock` is the per-session call lock and `admission` serializes launch-card publication without a numeric capacity check; `close_tree` closes a session and the runs inside it, once, deepest first, and records how and by whom; `orphan_close` ends a run at its next call when a run above it has been closed; `reap` closes the children that nobody drives any more; `hold_note` is the one line the model reads when an exit is held back; `shared_refusal` applies the same rule to `JINX_SESSIONS=0`; and `close_main` answers `--close`. Non-critical I/O failures are logged; critical state transitions are refused when the lock cannot be acquired. Its locks protect session state only; they do not restrict access to project files.
 * **`reasoning.py`** (Reasoning Notes from the Score History):
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `_round_verdict` remain the only code paths that authorize ending a run.
+* **`cognition.py`** (Evidence-Grounded Cognitive Context):
+  Compiles a bounded per-round view of the current goal DAG, task-local facts/open items/debt, declared host-tool capabilities and recent prediction calibration. All cognitive limits come from `config.py`, and all model-facing wording/templates come from `prompts.py`; session-local `config.yaml` / `prompts.yaml` remain task profiles, not engine settings or built-in prompt sources. It makes no writes and owns no task queue; `state.phases`, `protocol.split`, the knowledge store and the runner remain canonical.
 * **`yamlutil.py`** (Protocol YAML Boundary):
   Central strict loader for new protocol documents. It rejects duplicate mapping keys and non-empty flow-style collections, while explicitly selected legacy readers can opt into compatibility parsing. Empty `{}` and `[]` remain valid YAML values. New structured writes and IPC documents are block-style YAML.
 * **`locking.py`** (Cross-Process Lock Wrapper):
@@ -884,6 +870,12 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_KNOWLEDGE_GRAPH_DEPTH` | `2` | both | Maximum relation-graph expansion depth (0–2) |
 | `JINX_KNOWLEDGE_LINE_CHARS` | `320` | both | Maximum rendered characters per knowledge-record line |
 | `JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT` | `8` | both | Maximum near/exact vocabulary matches retained per query token during search expansion |
+| `JINX_COGNITIVE_CONTEXT_CHARS` | `3600` | both | Maximum rendered cognitive-context characters (512–12,000) |
+| `JINX_COGNITIVE_MAX_ITEMS` | `5` | both | Maximum evidence items in each cognitive summary (1–20) |
+| `JINX_COGNITIVE_ITEM_CHARS` | `220` | both | Maximum characters in one cognitive evidence item (40–1,000) |
+| `JINX_COGNITIVE_TASK_CHARS` | `420` | both | Maximum characters in the cognitive task summary (80–2,000) |
+| `JINX_COGNITIVE_SCORE_WINDOW` | `8` | both | Recent score records considered for prediction calibration (1–64) |
+| `JINX_COGNITIVE_TOOL_LIMIT` | `12` | both | Maximum host tool names shown in the cognitive self-model (1–64) |
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | Seconds before an unanswered run is considered stale |
 | `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | Default `--wait` timeout in seconds; `0` waits indefinitely unless overridden on the command line |
 | `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | Default interval in seconds between `--wait` mailbox checks; `--poll` / `--interval` overrides it |

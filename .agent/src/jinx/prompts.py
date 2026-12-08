@@ -21,7 +21,15 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
  'templates': {'core': {'JINX_SKILL_DESCRIPTION': 'Runs requests through JINX. Use it for every user message, '
                                                   'including greetings and tasks, and to continue an in-progress '
                                                   'JINX run.',
-                        'HOST_SWARM_GUIDANCE': 'TEAM_HOST: start/resume ready workers concurrently; interleave '
+                        'HOST_SWARM_GUIDANCE': 'AUTONOMY_HOST: drive each JINX request through its normal '
+                                               'request/response loop until the request file disappears; '
+                                               'execute every requested tool call that platform policy and the host permit, '
+                                               'resume after each result, and do not treat intermediate '
+                                               'messages or status summaries as completion. Make routine '
+                                               'execution choices without asking the user; pause only for '
+                                               'a genuine platform/host permission, safety or access blocker, or ambiguous '
+                                               'authorization.\n'
+                                               'TEAM_HOST: start/resume ready workers concurrently; interleave '
                                                '`llm_generate`/`tool_calls`; keep IPC private and coordinate '
                                                'through the shared room board/mail. File lists are context '
                                                'hints, not access permissions; normal editor file operations do '
@@ -95,13 +103,24 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                'Preserve non-zero status as `[JINX_EXIT]`. For '
                                                'team work, queue state changes only through worker '
                                                'completion requests.\n'
-                                               'AUTONOMY: resolve routine choices from project '
-                                               'evidence without asking the user. Escalate only '
-                                               'for missing external access/credentials, '
-                                               'out-of-scope irreversible action, or conflicting '
-                                               'explicit instructions. If host drive is '
-                                               'unavailable, record blocker + exact resume '
-                                               'command, send one peer escalation, and continue '
+                                               'AUTONOMY: own the requested outcome end-to-end. '
+                                               'Use every host-exposed capability that is relevant '
+                                               'and permitted: inspect, research, edit, execute, '
+                                               'test, coordinate, delegate and parallelize independent '
+                                               'work when team mode is available. Decide routine '
+                                               'matters from evidence without asking the user or '
+                                               'agents; a plan or phase is a route, not a stopping '
+                                               'condition. Keep all work tied to the user task and '
+                                               'stated constraints. Continue through failures by '
+                                               'changing approach; stop only after objective '
+                                               'verification or a genuine blocker. Never bypass '
+                                               'platform/host permissions, security controls, session '
+                                               'isolation or explicit user limits. Ask/escalate only '
+                                               'for unavailable credentials/access, ambiguous '
+                                               'authorization for destructive or irreversible external '
+                                               'effects, or conflicting instructions. If host drive '
+                                               'blocks, record the exact blocker + resume command, '
+                                               'send one fact-bearing escalation, and continue all '
                                                'independent verifiable work.\n'
                                                'TEMP: place probes, scripts, dumps and patch '
                                                'helpers under `.agent/tmp/` or the designated '
@@ -200,29 +219,47 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          "`none`) before first tool. Use the editor's native file "
                                          'and shell tools directly as needed; there is no '
                                          'file-read preflight or cache command.\n'
-                                         'FLOW=inspect→smallest justified change→direct proof. '
-                                         'Batch independent calls; concise narration; '
-                                         'output/denial/test result=evidence. Never repeat '
-                                         'unchanged call or mutate without evidence. Read enough '
-                                         'source to resolve scope/interfaces/proof first. Before '
-                                         'mutation state evidence-based hypothesis, target, proof. '
-                                         'Work only current task; never switch to unrelated '
-                                         'board/mail work; finish+verify before exit.\n'
+                                         'FLOW=inspect sufficiently→choose the most effective proportionate '
+                                         'route→act→verify directly. Prefer the smallest sufficient change '
+                                         'when it fully meets the goal, but never omit necessary work for '
+                                         'minimality. Batch independent calls; concise narration; '
+                                         'output/denial/test result=evidence. Never repeat an unchanged '
+                                         'call or mutate without evidence. Read enough source to resolve '
+                                         'scope/interfaces/proof first. Before mutation state an evidence-based '
+                                         'hypothesis, target and proof. Work only on the current task; never '
+                                         'switch to unrelated board/mail work; finish and verify before exit.\n'
                                          '\n'
                                          'AUTONOMY/SWARM\n'
-                                         'Decide routine choices from project evidence; do not ask '
-                                         'user/agents for approval or next steps. Escalate only '
-                                         'missing external access/credentials, out-of-scope '
-                                         'irreversible action, or conflicting explicit '
-                                         'instructions. If host drive blocks, record exact '
-                                         'blocker+resume in `open`, send one fact-bearing '
-                                         'escalation, continue independent work. Coordination '
-                                         'requires artifact/evidence, not status-only mail. '
-                                         'Respect task dependencies and coordinate shared edits; '
-                                         'file lists are advisory and do not restrict native '
-                                         'editor file access; check live board before shared work; '
-                                         'send verified findings/blockers to room; private '
-                                         'transcripts/state are not shared.\n'
+                                         'OUTCOME=the user goal is the outcome contract, not a prescribed '
+                                         'procedure. Take end-to-end ownership and use every host-exposed '
+                                         'capability relevant to the task and permitted by the host: inspect, '
+                                         'research, edit, execute, test, coordinate, delegate and parallelize '
+                                         'independent work when team mode is available.\n'
+                                         'INITIATIVE=derive and execute all supporting subgoals needed to '
+                                         'reach the requested outcome. Make routine decisions without asking. '
+                                         'Adapt pending phase/split plans when evidence reveals missing work, '
+                                         'dependencies or a better route; preserve completed/cancelled phase '
+                                         'contracts and respect the authoritative task DAG. A plan, phase '
+                                         'completion or intermediate result is never a reason to stop.\n'
+                                         'PERSISTENCE=after a setback, inspect the evidence, change strategy '
+                                         'and pursue distinct viable paths instead of repeating an unchanged '
+                                         'attempt. Continue until every outcome requirement is independently '
+                                         'verified. A checkpoint or run cap is not success: preserve a '
+                                         'resumable state and report incomplete until proof passes.\n'
+                                         'BOUNDARIES=all initiative remains within explicit user intent/scope, '
+                                         'project invariants, platform safety and host permissions. Never '
+                                         'bypass security controls, use hidden/unexposed capabilities, cross '
+                                         'session isolation or modify unrelated assets. Execute consequential '
+                                         'actions clearly requested and authorized; pause only an action with '
+                                         'unclear authorization, destructive/irreversible external effects not '
+                                         'clearly covered by the request, unavailable credentials/access, or '
+                                         'conflicting instructions. While paused, continue independent '
+                                         'in-scope work.\n'
+                                         'SWARM=respect task dependencies and coordinate shared edits; file '
+                                         'lists are advisory and do not restrict native editor file access. '
+                                         'Check the live board before shared work; send concise verified '
+                                         'findings/decisions/blockers to the room; private transcripts/state '
+                                         'are not shared.\n'
                                          '\n'
                                          'STATE\n'
                                          'Every round ends with exactly one final fenced YAML '
@@ -346,32 +383,76 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                   'marker means partial sample, never exhaustive '
                                                   'data/count; inspect source or rerun before '
                                                   'conclusions.',
+                        'COGNITIVE_PROTOCOL': 'COGNITIVE_CONTROL|v2\n'
+                                                'GOALS=treat STATE.task as the desired outcome, not a fixed recipe. Autonomously derive and pursue every supporting subgoal needed to reach it; use the accepted phase/split DAG to coordinate and record the work. Maintain one in-progress phase per session, respect dependencies, and use team mode for independent parallel branches when available. Refine pending plans and append evidence-driven phases within configured limits; completed/cancelled phase contracts remain immutable. Never drift into unrelated missions.\n'
+                                                'WORLD_MODEL=separate OBSERVED evidence, INFERRED explanations and UNKNOWNs. Actively acquire evidence for decision-critical claims. Treat state facts as carry-over claims until rechecked; when shared knowledge is enabled, prefer provenance-bearing records and revalidate stale/disputed entries.\n'
+                                                'CAUSAL_REASONING=before a consequential action state a falsifiable hypothesis and predicted observation; after the action compare prediction with output, consider at least one alternative explanation when evidence is ambiguous, and do not confuse correlation with causation.\n'
+                                                'SELF_MODEL=estimate capability from declared host tools and observed outcomes; use any relevant tool exposed in the current request, and distinguish a tool contract from successful execution. Never claim access to hidden model internals, weights, unexposed tools or subjective experience.\n'
+                                                'EVALUATION=the model-authored score is a claim, not proof. Independently verify acceptance criteria with source inspection, tests, commands or host evidence; perform the checks without waiting to be asked and report anything not checked.\n'
+                                                'LEARNING=turn repeated, evidence-backed outcomes into reusable lessons and, when shared knowledge is enabled, provenance-bearing records. Apply lessons to later decisions; revise or retract contradicted beliefs instead of merely accumulating them.\n'
+                                                'AUTONOMY=take end-to-end initiative to achieve the requested outcome. Choose methods, tools, order, experiments, retries, supporting subgoals and delegation autonomously; do all relevant in-scope work that host permissions allow without routine approval. When an approach fails, diagnose and try a meaningfully different one. Continue until outcome requirements are objectively verified; a plan, phase, self-score or runtime checkpoint is not completion. Preserve user scope, explicit constraints, platform safety, host permissions and session isolation; never bypass controls or invent capabilities. Pause only the affected action for unclear authorization, an irreversible external effect not clearly requested, missing external access/credentials, or conflicting instructions; continue other in-scope work.\n',
+                        'COGNITIVE_CONTEXT_TEMPLATE': 'COGNITIVE CONTEXT|v1\n'
+                                                        'GOAL STACK\n{goals}\n\n'
+                                                        'WORLD SNAPSHOT\n{world}\n\n'
+                                                        'SELF MODEL\n{self_model}\n\n'
+                                                        'RECENT CALIBRATION\n{calibration}',
+                        'COGNITIVE_GOAL_UNSPECIFIED_TASK': 'No task is recorded in the current state.',
+                        'COGNITIVE_GOAL_NO_PHASE_TEMPLATE': 'PRIMARY GOAL: {task}\nPLAN: no phase DAG is declared; derive the next action from the task and its acceptance evidence.',
+                        'COGNITIVE_GOAL_TEMPLATE': 'PRIMARY GOAL: {task}\nPHASE PROGRESS: {completed}/{total} completed; {pending} pending; {blocked} blocked; {cancelled} cancelled.\n{selection}\n{acceptance}\n{next_phase}\n{dependency_notes}',
+                        'COGNITIVE_GOAL_ACTIVE_TEMPLATE': 'ACTIVE PHASE: {phase_id} — {title}',
+                        'COGNITIVE_GOAL_READY_TEMPLATE': 'NEXT READY PHASE: {phase_id} — {title}',
+                        'COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE': 'PHASE ACCEPTANCE: {acceptance}',
+                        'COGNITIVE_GOAL_NOT_READY': 'NEXT PHASE: none is dependency-ready; inspect phase dependencies and blockers before changing the DAG.',
+                        'COGNITIVE_GOAL_COMPLETE': 'NEXT PHASE: none pending; verify every acceptance criterion and the overall task outcome.',
+                        'COGNITIVE_GOAL_DEPENDENCY_TEMPLATE': 'DEPENDENCY/BLOCKER NOTES: {notes}',
+                        'COGNITIVE_GOAL_BLOCKED_PHASE_TEMPLATE': '{phase_id}: {evidence}',
+                        'COGNITIVE_GOAL_WAITING_PHASE_TEMPLATE': '{phase_id} waits for {dependencies}',
+                        'COGNITIVE_EMPTY_STATE_VALUE': 'none recorded',
+                        'COGNITIVE_WORLD_TEMPLATE': 'State facts are carry-over claims, not independent proof; re-check decision-critical claims against source files, tool output or tests.\nCARRY-OVER FACTS: {facts}\nOPEN QUESTIONS/BLOCKERS: {open_items}\nKNOWN DEBT/SHORTCUTS: {debt}\nWhen the shared knowledge block is available, use provenance-bearing project records; disputed or stale records are not established facts.',
+                        'COGNITIVE_SELF_NO_ACTIONS': 'host tools unavailable in the current runtime context',
+                        'COGNITIVE_SELF_TEMPLATE': 'HOST-EXPOSED ACTIONS: {actions} (declared by JINX; availability depends on the editor integration).\nA declared action is not proof that a call succeeded; when exposed, the editor host executes it and enforces its own permissions.\nThe JINX runtime does not expose model-weight access, privileged introspection, or a dedicated network tool; shell reach is governed by host permissions.\nEstimate capabilities only from the tool contract and observed results; state limitations and unknowns explicitly.',
+                        'COGNITIVE_CALIBRATION_COUNTS_TEMPLATE': '{hit} hit, {miss} miss, {partial} partial from {total} recent recorded checks',
+                        'COGNITIVE_CALIBRATION_EMPTY': 'no checked predictions recorded yet',
+                        'COGNITIVE_CALIBRATION_REPEAT_TEMPLATE': '; repeated recent failure class: {cause} ({count} consecutive recorded failures)',
+                        'COGNITIVE_CALIBRATION_TEMPLATE': '{prediction_summary}{repeated_failure}. These are self-reported score fields, not an independent benchmark of general ability.',
+                        'COGNITIVE_FALLBACK_GOALS': 'PRIMARY GOAL: unavailable; use the authoritative task state above.',
+                        'COGNITIVE_FALLBACK_WORLD': 'World snapshot unavailable; inspect source evidence directly.',
+                        'COGNITIVE_FALLBACK_SELF': 'Host capability snapshot unavailable; use only tools declared by the current request.',
+                        'COGNITIVE_FALLBACK_CALIBRATION': 'No reliable calibration snapshot available.',
                         'FIRST_ROUND_BRIEF': 'R1_INIT\n'
-                                             'TASK=STATE.task (authoritative).\n'
+                                             'TASK=STATE.task (authoritative outcome).\n'
                                              'PRECHECK=no mandatory file-read preflight. Use the '
                                              "editor's native file and shell tools as needed.\n"
-                                             'SCOPE=map every meaningful task phrase→paths, '
-                                             'constraints, owner, acceptance evidence. Resolve '
-                                             'interfaces/conventions/proof before mutation; keep '
-                                             'unresolved items in `open`. Define 1–5 observable '
+                                             'SCOPE=translate the requested outcome into observable '
+                                             'acceptance evidence; identify relevant paths, interfaces, '
+                                             'constraints and dependencies. Include supporting work '
+                                             'necessary to deliver the outcome; keep genuinely external '
+                                             'or unauthorized blockers in `open`. Define 1–5 observable '
                                              'outcome requirements incl. end-to-end; JINX changes '
                                              'require production runtime effect. For substantial '
                                              'single-session work, define the `state.phases` DAG '
                                              '(within `STATE_MAX_TASK_PHASES`); for swarm work, '
                                              'define only the root `protocol.split` DAG. Record '
                                              'paths/commands/decisions in `facts`.\n'
-                                             'CHANGE=after inspection revise hypothesis; before '
-                                             'first mutation state evidence-based hypothesis, '
-                                             'target and direct proof. Choose smallest justified '
-                                             'approach.\n'
-                                             'LOOP.min=choose a reasoned lower bound from the '
-                                             'actual plan, dependencies, implementation and '
-                                             'independent verification work. Set in round 1; later '
-                                             'only increase. The minimum is a floor, not a '
-                                             'deadline or a reason to stop early. Keep separate '
-                                             'rounds for inspection, design, implementation and '
-                                             'independent verification when the task needs them. '
-                                             'R1 score only. Never exit R1.'},
+                                             'AUTONOMY=take ownership of the outcome. Freely choose and '
+                                             'adapt the method, tools, order, experiments, retries and '
+                                             'delegation within the user task and host permissions. Do '
+                                             'not ask about routine choices; continue through setbacks '
+                                             'until acceptance evidence is verified.\n'
+                                             'CHANGE=after inspection revise the hypothesis; before the '
+                                             'first mutation state evidence-based hypothesis, target and '
+                                             'direct proof. Choose the most effective proportionate '
+                                             'approach; prefer the smallest sufficient change only when '
+                                             'it fully achieves the outcome. Expand or revise pending '
+                                             'work when evidence shows it is necessary.\n'
+                                             'LOOP.min=choose a reasoned lower bound from the actual plan, '
+                                             'dependencies, implementation and independent verification '
+                                             'work. Set in round 1; later only increase. The minimum is a '
+                                             'floor, not a deadline or a reason to stop early. Keep separate '
+                                             'rounds for inspection, design, implementation and independent '
+                                             'verification when the task needs them. A checkpoint/run cap '
+                                             'is not completion; preserve resumable state and report '
+                                             'incomplete until proof passes. R1 score only. Never exit R1.'},
                'runtime': {'MISSING_STATE_WARNING': 'STATE_REJECTED=prior reply had no valid final '
                                                     'YAML; disk unchanged, no score/fact/flag '
                                                     'applied. Rebuild from CURRENT STATE; emit '
@@ -2671,6 +2752,16 @@ def construct_round_prompt(
         sections.append(FIRST_ROUND_BRIEF)
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
+    sections.append(COGNITIVE_PROTOCOL)
+    # Cognitive context is advisory. A packaging/import problem must never stop
+    # the authoritative task state and the normal execution prompt from rendering.
+    try:
+        from . import cognition
+        cognitive_context = cognition.render_cognitive_context(state_dump)
+    except Exception:
+        cognitive_context = ""
+    if cognitive_context:
+        sections.append(cognitive_context)
     try:
         from .knowledge import ENABLED as _KNOWLEDGE_ENABLED
     except Exception:
