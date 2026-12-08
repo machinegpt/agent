@@ -145,8 +145,8 @@ def rounds_of(d: Path) -> List[RoundInfo]:
     for p in names:
         record = mail.read_record(p.with_suffix(".yaml"))
         try:
-            n = int(record["round"] if record.get("round") is not None else p.name.split(".")[0])
-        except (KeyError, TypeError, ValueError):
+            n = mail._safe_int(record["round"] if record.get("round") is not None else p.name.split(".")[0])
+        except (KeyError, TypeError, ValueError, OverflowError):
             n = 0
         big = False
         try:
@@ -243,8 +243,10 @@ def state_word(card: Dict[str, Any], now: float) -> str:
         return prompts.TEAM_STATUS_UNKNOWN
     if card.get("state") == "done":
         return mail.closed_word(card)             # "finished", unless scope.py closed it from outside
-    age = now - float(card.get("hb") or 0)
-    if age <= float(card.get("lease_s") or mail.DEFAULT_LEASE_S):
+    heartbeat = mail._finite_float(card.get("hb") or 0)
+    lease = mail._finite_float(card.get("lease_s") or mail.DEFAULT_LEASE_S, float(mail.DEFAULT_LEASE_S))
+    age = now - heartbeat
+    if age <= max(0.0, lease):
         return prompts.TEAM_STATUS_WORKING
     return prompts.TEAM_STATUS_SILENT.format(age=_ago(age))
 
@@ -255,7 +257,7 @@ def _line(sid: str, card: Dict[str, Any], now: float, mine: Sequence[str] = ()) 
     word = state_word(card, now)
     age = ""
     if card.get("state") != "done" and word == prompts.TEAM_STATUS_WORKING:
-        age = prompts.TEAM_SESSION_AGE.format(age=_ago(now - float(card.get("hb") or now)))
+        age = prompts.TEAM_SESSION_AGE.format(age=_ago(now - mail._finite_float(card.get("hb") or now, now)))
     parent = prompts.TEAM_SESSION_PARENT.format(parent=card["parent"]) if card.get("parent") else ""
     return prompts.TEAM_SESSION_LINE.format(
         session=sid, state=word, age=age, parent=parent,
@@ -270,9 +272,10 @@ def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str
     cards = {sid: read_card(office.sessions_dir / sid) for sid in office.session_ids()}
     live = [s for s, c in cards.items() if c and c.get("state") != "done"]
     working = sorted((s for s in live if state_word(cards[s], now) == "working"), key=lambda s: (s,))
-    silent = sorted((s for s in live if state_word(cards[s], now) != "working"), key=lambda s: -float(cards[s].get("hb") or 0))
+    silent = sorted((s for s in live if state_word(cards[s], now) != "working"),
+                    key=lambda s: -mail._finite_float(cards[s].get("hb") or 0))
     done = sorted((s for s, c in cards.items() if c and c.get("state") == "done"),
-                  key=lambda s: -float(cards[s].get("hb") or 0))
+                  key=lambda s: -mail._finite_float(cards[s].get("hb") or 0))
     if not working and not silent and not done:
         return prompts.TEAM_BOARD_EMPTY
     waiting_host = [s for s in working
@@ -360,7 +363,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     if card.get("state") == "done" and by not in ("", "self"):
         word = prompts.TEAM_STATUS_CLOSED_BY.format(state=word, actor=by.replace(":", " "))              # cancelled by user, orphaned by parent s1 (scope.py)
     head = prompts.TEAM_STATUS_HEADER.format(
-        session=sid, state=word, round=int(card.get("round") or 0))
+        session=sid, state=word, round=mail._safe_int(card.get("round") or 0))
     if card.get("editor"):
         head += prompts.TEAM_STATUS_EDITOR.format(editor=mail._short(card["editor"], 16))
     if card.get("room") and card["room"] != sid:
@@ -911,7 +914,7 @@ def stalled_rows(
         safe_to_resume = driver_alive is not True
         rows.append({
             "id": sid,
-            "round": int(card.get("round") or 0),
+            "round": mail._safe_int(card.get("round") or 0),
             "waiting": str(card.get("waiting") or "-"),
             "request_type": request_type,
             "req_age_s": round(req_age, 1),

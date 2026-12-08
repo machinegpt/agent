@@ -105,14 +105,26 @@ def _coerce_kind(value: Any) -> str:
     return "rule"
 
 
+def counter_value(value: Any, default: int = 0) -> int:
+    """Return a non-negative ledger counter; damaged YAML values never crash a rebuild."""
+    try:
+        fallback = max(0, int(default))
+    except (TypeError, ValueError, OverflowError):
+        fallback = 0
+    if value is None or value == "" or isinstance(value, bool):
+        return fallback
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return max(0, number)
+
+
 def lesson_score(lesson: Dict[str, Any]) -> float:
     """Rank a lesson by observed usefulness across all lesson stores."""
-    try:
-        confirmed = int(lesson.get("confirmed", 0) or 0)
-        failed = int(lesson.get("failed", 0) or 0)
-        uses = int(lesson.get("uses", 0) or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    confirmed = counter_value(lesson.get("confirmed", 0))
+    failed = counter_value(lesson.get("failed", 0))
+    uses = counter_value(lesson.get("uses", 0))
     return confirmed - failed + min(uses, 3) * 0.25
 
 
@@ -138,9 +150,12 @@ def add_lessons(
             continue
         entry = dict(raw)
         entry["text"] = text
+        for field in ("seen", "uses", "confirmed", "failed"):
+            if field in entry:
+                entry[field] = counter_value(entry[field], 1 if field == "seen" else 0)
         key = lesson_key(text)
         if key in index:
-            index[key]["seen"] = int(index[key].get("seen", 1) or 1) + 1
+            index[key]["seen"] = counter_value(index[key].get("seen", 1), 1) + 1
             continue
         index[key] = entry
         out.append(entry)
@@ -158,7 +173,7 @@ def add_lessons(
         key = lesson_key(text)
         if key in index:
             target = index[key]
-            target["seen"] = int(target.get("seen", 1) or 1) + 1
+            target["seen"] = counter_value(target.get("seen", 1), 1) + 1
             continue
         entry: Dict[str, Any] = {
             "kind": kind,
@@ -210,11 +225,11 @@ def record_outcome(
             continue
         if lesson_key(lesson.get("text", "")) not in keys:
             continue
-        lesson["uses"] = int(lesson.get("uses", 0) or 0) + 1
+        lesson["uses"] = counter_value(lesson.get("uses", 0)) + 1
         if passed:
-            lesson["confirmed"] = int(lesson.get("confirmed", 0) or 0) + 1
+            lesson["confirmed"] = counter_value(lesson.get("confirmed", 0)) + 1
         else:
-            lesson["failed"] = int(lesson.get("failed", 0) or 0) + 1
+            lesson["failed"] = counter_value(lesson.get("failed", 0)) + 1
     return lessons or []
 
 

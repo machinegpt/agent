@@ -51,6 +51,7 @@ import email.utils
 import errno
 import hashlib
 import logging
+import math
 import os
 import re
 import secrets
@@ -102,6 +103,27 @@ class UnknownSession(MailError):
 
 class InvalidMail(MailError):
     """The YAML or its schema is wrong. The message is written for the agent that must fix it."""
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Parse optional on-disk integer metadata without leaking conversion errors."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    """Parse an on-disk numeric field without allowing NaN/Infinity into lifecycle decisions."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -742,7 +764,9 @@ class Office:
         if c.get("state") == "done":
             return False
         now = time.time() if now is None else now
-        return float(c.get("hb", 0)) + float(c.get("lease_s", DEFAULT_LEASE_S)) >= now
+        heartbeat = _finite_float(c.get("hb", 0))
+        lease = _finite_float(c.get("lease_s", DEFAULT_LEASE_S), float(DEFAULT_LEASE_S))
+        return heartbeat + max(0.0, lease) >= _finite_float(now, time.time())
 
     def peers(self, exclude: Optional[str] = None) -> List[Dict[str, Any]]:
         out = []
@@ -835,7 +859,7 @@ def _archive_stale(office: "Office", max_age_s: float, now: float) -> List[str]:
         base = office.sessions_dir / sid
         c = office.card(sid)
         try:
-            last = float(c.get("hb", 0) or 0) if c else base.stat().st_mtime
+            last = _finite_float(c.get("hb", 0) or 0) if c else base.stat().st_mtime
         except FileNotFoundError:
             continue
         finished = c.get("state") == "done" or not office.alive(sid, c, now)
@@ -885,10 +909,7 @@ def touched_of(card: Dict[str, Any]) -> Dict[str, int]:
     if isinstance(raw, dict):
         out: Dict[str, int] = {}
         for k, v in raw.items():
-            try:
-                out[str(k)] = int(v)
-            except (TypeError, ValueError):
-                out[str(k)] = 0
+            out[str(k)] = _safe_int(v)
         return out
     if isinstance(raw, list):
         return {str(k): 0 for k in raw}
@@ -910,7 +931,7 @@ def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", par
     mine = set(mine)
     touched = touched_of(p)
     both = sorted(set(touched) & mine)
-    head = prompts.MAIL_PEER_ROUND.format(round=int(p.get("round") or 0))
+    head = prompts.MAIL_PEER_ROUND.format(round=_safe_int(p.get("round") or 0))
     if reader and p.get("parent") == reader:
         head += prompts.MAIL_PEER_CHILD
     elif parent and p.get("id") == parent:
@@ -1496,7 +1517,7 @@ class Session:
         if not msgs and not peers and not prev and not awaiting and not reply_debt:
             return None
         card = self.card()
-        rnd = int(card.get("round") or 0)
+        rnd = _safe_int(card.get("round") or 0)
         mine: Set[str] = set()
         if peers and working is not None:
             try:
