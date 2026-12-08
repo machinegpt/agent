@@ -665,7 +665,7 @@ sequenceDiagram
                         Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
                     else Run must continue
                         opt Deadlock or no-progress recovery is needed
-                            Runner->>Runner: Schedule recovery; keep run active
+                            Runner->>Runner: Schedule recovery and keep run active
                         end
                         alt Terminal cap is reached
                             Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
