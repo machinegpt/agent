@@ -104,7 +104,7 @@ Three files make up the transport. By default, each session has its own copies u
 `stdout` carries run markers such as `[JINX_WAITING]`, `[JINX_COMPLETE]` and `[JINX_INCOMPLETE]`, plus session / launch markers such as `[JINX_SESSION]`, `[JINX_REFUSED]`, `[JINX_BUSY]` and `[JINX_CLOSED]`. Structured diagnostics from `jinx.cli` / `jinx.runner` go to `stderr`.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
     classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
     classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
@@ -480,7 +480,7 @@ python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --y
 The JINX runtime advances a persisted state machine. Each `/jinx` run/resume invocation performs one transition; the host handles the requested model, tool or team action and invokes the printed resume command to continue. Task state lives in the active session manifest `JINX.yaml`; IPC continuity (`rnd`, `tool_depth`, `history`, `waiting_for`) lives in `jinx_run_state.yaml`.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
@@ -571,7 +571,7 @@ This is an orchestration and prompting improvement, not a claim that JINX has co
 ### Cognitive Loop Control Flow
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;

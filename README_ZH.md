@@ -101,7 +101,7 @@ JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命�
 `stdout` 会输出运行标记，例如 `[JINX_WAITING]`、`[JINX_COMPLETE]` 和 `[JINX_INCOMPLETE]`，以及会话 / 启动标记，例如 `[JINX_SESSION]`、`[JINX_REFUSED]`、`[JINX_BUSY]` 和 `[JINX_CLOSED]`。`jinx.cli` / `jinx.runner` 的结构化诊断信息写入 `stderr`。
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
     classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
     classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
@@ -118,7 +118,7 @@ flowchart LR
         REQ["jinx_request.yaml<br/>由 JINX 写入"]:::yaml
         RSP["jinx_response.yaml<br/>由宿主写入"]:::yaml
         RUN["jinx_run_state.yaml<br/>rnd、tool_depth、history、waiting_for"]:::yaml
-        MANIFEST[("当前会话状态清单<br/>JINX.yaml；由 .agent/JINX.yaml 初始化") ]:::yaml
+        MANIFEST[("当前会话状态清单<br/>JINX.yaml；由 .agent/JINX.yaml 初始化")]:::yaml
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
@@ -459,7 +459,7 @@ python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --y
 JINX 运行时推进一个持久化状态机。每次用于启动或恢复的 `/jinx` 调用执行一次状态转移；宿主处理请求的模型、工具或团队操作后，再调用打印出的恢复命令。任务状态保存在当前会话的 `JINX.yaml` 清单中；IPC 连续性数据（`rnd`、`tool_depth`、`history`、`waiting_for`）保存在 `jinx_run_state.yaml` 中。
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
@@ -550,7 +550,7 @@ flowchart TD
 ### 认知循环控制流
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
     classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
