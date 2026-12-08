@@ -80,7 +80,7 @@ Concurrent `jinx install` and `jinx doctor` calls for the same project are seria
 
 JINX is an agent runtime designed to run inside a host environment (such as an IDE, command-line editor, or corporate orchestrator). The JINX runtime operates without independent network access or direct external service integrations; all external model invocation, file manipulation, and console execution requests are delegated to the host editor.
 
-The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invocation performs one state-machine transition and exchanges block-style YAML request, response, and run-state files inside `.agent/`.
+The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invocation that enters the cognitive loop performs one state-machine transition and exchanges block-style YAML request, response, and run-state files inside `.agent/`. The administrative commands in §1.4 are dispatched separately and do not advance a session.
 
 **Concurrency and locks.** The shared lock layer coordinates session transitions and shared state. Editor file operations are dispatched directly: JINX does not acquire file-coordination claims, preflight file writes, or reject edits based on another session. Split task dependencies coordinate work; task file lists are context hints only.
 
@@ -89,19 +89,19 @@ The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invoca
 
 ### 1.1 File-Based IPC (default)
 
-Each `/jinx` call performs **exactly one transition** of the state machine and then exits. The entire loop is re-entered by the host calling it again with no task argument. All continuity lives on disk, so the runtime survives host restarts, editor crashes, and arbitrary process exit codes.
+Each `/jinx` invocation that enters the runner performs **exactly one transition** of the state machine and then exits. The administrative commands in §1.4 (`--peek`, `--export`, `--close`, `--wait` and `--knowledge`) are handled before the runner and do not advance a session. The entire loop is re-entered by the host calling it again with no task argument. All continuity lives on disk, so the runtime survives host restarts, editor crashes, and arbitrary process exit codes.
 
-Three files make up the transport, all resolved relative to the `.agent/` directory:
+Three files make up the transport. By default, each session has its own copies under `.agent/ipc/sessions/<sid>/`; with `JINX_SESSIONS=0`, the shared copies live directly under `.agent/`:
 
 | File | Written by | Purpose |
 | :--- | :--- | :--- |
-| `.agent/jinx_request.yaml` | JINX | The action JINX wants the host to perform |
-| `.agent/jinx_response.yaml` | Host | The result of that action |
-| `.agent/jinx_run_state.yaml` | JINX | Round counter, tool depth, message history, and the `waiting_for` pointer |
+| `jinx_request.yaml` | JINX | The action JINX wants the host to perform |
+| `jinx_response.yaml` | Host | The result of that action |
+| `jinx_run_state.yaml` | JINX | Round counter, tool depth, message history, and the `waiting_for` pointer |
 
-> **Several editors at once.** By default each run lives in a *session* with its own copy of these files (and of `JINX.yaml`) under `.agent/ipc/sessions/<sid>/`, so two editors in one project no longer overwrite each other's request and response. Every call prints a `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]` line with the exact paths, the exact command to run next and how many other sessions are running. Set `JINX_SESSIONS=0` to use the single shared files in `.agent/` exactly as described in this section (the line is printed then too, with `id=-`). A call that prints no such line did not start a run: the reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (exit `3`, `3` and `1`; §1.3, *Runs inside runs*). See §1.3.
+> **Several editors at once.** By default each run lives in a *session* with its own copy of these files (and of `JINX.yaml`) under `.agent/ipc/sessions/<sid>/`, so two editors in one project no longer overwrite each other's request and response. Every invocation that opens or resumes a run prints a `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]` line with the exact paths, the exact command to run next and how many other sessions are running. Set `JINX_SESSIONS=0` to use the single shared files in `.agent/` exactly as described in this section (the line is printed then too, with `id=-`). A run/resume invocation that prints no such line did not start a run: the reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (exit `3`, `3` and `1`; §1.3, *Runs inside runs*). See §1.3.
 
-`stdout` carries only human-readable progress markers (`[JINX_WAITING]`, `[JINX_COMPLETE]`, `[JINX_DEADLOCK]`); all structured diagnostics go to `stderr` via the `jinx.cli` / `jinx.runner` loggers.
+`stdout` carries run markers such as `[JINX_WAITING]`, `[JINX_COMPLETE]` and `[JINX_INCOMPLETE]`, plus session / launch markers such as `[JINX_SESSION]`, `[JINX_REFUSED]`, `[JINX_BUSY]` and `[JINX_CLOSED]`. Structured diagnostics from `jinx.cli` / `jinx.runner` go to `stderr`.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
@@ -110,34 +110,39 @@ flowchart LR
     classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
     classDef yaml fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
 
-    subgraph JINX["JINX Agent Runtime (child process, one step per invocation)"]
+    subgraph JINX["JINX Runtime (child process; one state transition per run/resume invocation)"]
         direction TB
-        SM["State Machine & Protocol<br/>(runner.py — run_file_ipc)"]:::state
-        DB[("Cognitive State<br/>(.agent/JINX.yaml)")]:::yaml
-        SM <-->|"Read / Write State"| DB
+        RUNNER["runner.py — run_file_ipc()"]:::state
     end
     style JINX fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph IPC["File-IPC Channel (.agent/)"]
+    subgraph IPC["Active session directory<br/>Default: .agent/ipc/sessions/SID/<br/>Shared mode: .agent/ when JINX_SESSIONS=0"]
         direction TB
-        REQ["jinx_request.yaml"]:::yaml
-        RSP["jinx_response.yaml"]:::yaml
-        RUN["jinx_run_state.yaml"]:::yaml
+        REQ["jinx_request.yaml<br/>written by JINX"]:::yaml
+        RSP["jinx_response.yaml<br/>written by the host"]:::yaml
+        RUN["jinx_run_state.yaml<br/>rnd, tool_depth, history, waiting_for"]:::yaml
+        MANIFEST[("Active session manifest<br/>JINX.yaml; seeded from .agent/JINX.yaml")]:::yaml
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph HOST["Host IDE / CLI Editor (parent process)"]
+    subgraph HOST["Host IDE / CLI editor (orchestrator)"]
         direction TB
-        EXE["Tool Execution Engine<br/>(bash_exec / file ops)"]:::sub
-        LLM["External LLM Gateway<br/>(API keys & Inference)"]:::sub
+        DISPATCH["Request dispatcher"]:::sub
+        LLM["LLM inference<br/>llm_generate"]:::sub
+        TOOLS["Editor-native tools<br/>tool_calls"]:::sub
+        TEAM["Team / split handoff<br/>when enabled"]:::sub
+        DISPATCH --> LLM
+        DISPATCH --> TOOLS
+        DISPATCH --> TEAM
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    SM ==>|"write request + run state"| REQ
-    RUN -.->|"resume pointer"| SM
-    RSP ==>|"write result"| SM
-    REQ ==> HOST
-    HOST ==>|"execute, then write response"| RSP
+    RUNNER -->|"Write typed request"| REQ
+    REQ -->|"Host reads request"| DISPATCH
+    DISPATCH -->|"Write action result"| RSP
+    RSP -->|"Runner reads response"| RUNNER
+    RUNNER <-->|"Persist / load run state"| RUN
+    RUNNER <-->|"Read / write active manifest"| MANIFEST
 ```
 
 #### Request Contract — `type: llm_generate`
@@ -149,16 +154,6 @@ messages:                                                   # compacted history,
   - role: user
     content: "ROUND 1 (at least 10 rounds required before exit is considered)\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema(); [] on depth-cap recovery
-  - name: bash_exec
-    description: Execute a bash or shell script in the environment.
-    input_schema:
-      type: object
-      properties:
-        script:
-          type: string
-          description: The script to execute
-      required:
-        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
@@ -175,6 +170,16 @@ tools:                                                      # tools.tool_schema(
           description: Optional 1-indexed ending line to read (inclusive)
       required:
         - path
+  - name: bash_exec
+    description: Execute a bash or shell script in the environment.
+    input_schema:
+      type: object
+      properties:
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
@@ -302,11 +307,11 @@ If `jinx_run_state.yaml` exists but `jinx_response.yaml` does not, the host fail
 
 #### Cleanup and Signals
 
-`SIGINT`, `SIGTERM`, and `SIGHUP` are trapped at import time; the handler removes all three IPC files and terminates via `os._exit(1)`. Normal exits call `clean_up_ipc_files()` on every success, deadlock, and hard-cap path, so a stale run state can never block the next session.
+`SIGINT`, `SIGTERM`, and `SIGHUP` are trapped at import time; the handler removes all three IPC files and terminates via `os._exit(1)`. `clean_up_ipc_files()` removes transient IPC state on successful completion and terminal-cap paths, so an ended run cannot be mistaken for a resumable one.
 
 ### 1.2 YAML-Only Runtime
 
-Only the file-based transport is supported. The host reads `.agent/jinx_request.yaml`, performs the requested operation, and writes `.agent/jinx_response.yaml`; JINX persists its continuation state in `.agent/jinx_run_state.yaml`. With sessions enabled, each session has its own copies under `.agent/ipc/sessions/<sid>/`. New IPC documents and normal runtime writes use block-style YAML, and the strict loader rejects duplicate mapping keys and non-empty flow-style collections. A small number of explicitly designated legacy readers accept older flow-style YAML for compatibility; that exception does not change the write format. The installer also has a narrow migration rule: if `.agent/.installed.yaml` is absent, it may read a prior `.agent/.installed.json` as legacy input and write the YAML manifest, but it never writes JSON. There is no alternate stream protocol, JSON-RPC transport or `--ipc` transport switch.
+Only the file-based transport is supported. The host reads `jinx_request.yaml`, performs the requested operation, and writes `jinx_response.yaml`; JINX persists its continuation state in `jinx_run_state.yaml`. With sessions enabled, each session has its own copies under `.agent/ipc/sessions/<sid>/`. New IPC documents and normal runtime writes use block-style YAML, and the strict loader rejects duplicate mapping keys and non-empty flow-style collections. A small number of explicitly designated legacy readers accept older flow-style YAML for compatibility; that exception does not change the write format. The installer also has a narrow migration rule: if `.agent/.installed.yaml` is absent, it may read a prior `.agent/.installed.json` as legacy input and write the YAML manifest, but it never writes JSON. There is no alternate stream protocol, JSON-RPC transport or `--ipc` transport switch.
 
 ### 1.3 Several Sessions in One Project
 
@@ -329,9 +334,9 @@ Several editors can drive JINX in the same project at the same time (two Claude 
 
 Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, as is `.agent/export/` (the output of `--export`, below); neither counts as a change made by a round. In the default scoped-learning mode, lessons are stored across `.agent/lessons/sessions/<sid>.yaml`, `.agent/lessons/project.yaml`, `.agent/lessons/core.yaml` and bounded shards under `.agent/lessons/index/`; every file is independently locked and atomically replaced. The legacy `.agent/lessons.yaml` remains readable for compatibility, but new lesson writes go to the scoped store unless `JINX_SCOPED_LESSONS=0` selects the legacy single-ledger path.
 
-**Launching and resuming.** Every agent starts JINX the same way, `/jinx "<task>"`. The runtime gives each launch a session of its own and an id (`s7f3a`) that is unique to it and is what mail, coordination claims and round files use, so an agent does not have to track or remember which session it is. Every call prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `.agent/jinx_request.yaml` and `.agent/jinx_response.yaml`), so the mode is never to be guessed from a missing line: a call that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
+**Launching and resuming.** Every agent starts JINX the same way, `/jinx "<task>"`. The runtime gives each launch a session of its own and an id (`s7f3a`) that is unique to it and is what mail, coordination claims and round files use, so an agent does not have to track or remember which session it is. Every invocation that opens or resumes a run prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `jinx_request.yaml` and `jinx_response.yaml`), so the mode is never to be guessed from a missing line: a run/resume invocation that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
 
-The runtime also recognises the calling editor, so that the command can be a bare `/jinx` even when several sessions are unfinished. Every call leaves a *fingerprint* on the session's card: the processes above JINX (the editor's own process, its terminal) and the environment variables that name a terminal pane or a window (`CLAUDE_PID`, `TMUX_PANE`, `WT_SESSION`, …). The marks two calls have in common are kept; those of the shell that ran one command drop out. The first call of a session therefore prints `resume="/jinx --session <sid>"`; once a second call has shown the same editor and the marks single the session out among the unfinished ones, the printed command is the bare one, and a bare call finds its session. The match is strict: a session is chosen only when the caller carries *all* the marks that tell it from the others, and never when another session's marks contain them. Two sessions run by one editor process (sub-agents of one window share its process and environment) cannot be told apart, so for them the printed command keeps the id, and a bare call exits `1` and lists the unfinished sessions instead of guessing. With exactly one unfinished session a bare call resumes it, as before.
+The runtime also recognises the calling editor, so that the command can be a bare `/jinx` even when several sessions are unfinished. Every run/resume invocation leaves a *fingerprint* on the session's card: the processes above JINX (the editor's own process, its terminal) and the environment variables that name a terminal pane or a window (`CLAUDE_PID`, `TMUX_PANE`, `WT_SESSION`, …). The marks two calls have in common are kept; those of the shell that ran one command drop out. The first call of a session therefore prints `resume="/jinx --session <sid>"`; once a second call has shown the same editor and the marks single the session out among the unfinished ones, the printed command is the bare one, and a bare call finds its session. The match is strict: a session is chosen only when the caller carries *all* the marks that tell it from the others, and never when another session's marks contain them. Two sessions run by one editor process (sub-agents of one window share its process and environment) cannot be told apart, so for them the printed command keeps the id, and a bare call exits `1` and lists the unfinished sessions instead of guessing. With exactly one unfinished session a bare call resumes it, as before.
 
 **The board.** The runner tells each model who else is running and what they are doing, by itself and as briefly as it can; the model never has to look. A session that is alone gets nothing. With others around, the digest (the last message of the `llm_generate` request, not kept in the history) carries
 
@@ -414,7 +419,7 @@ evidence:                     # only what the model itself said about the round
 * `.agent/export/jinx-<sid>.mbox`: the series, one message per round, with a blank line before every `From `, as an mbox requires. `git am --3way` applies it and makes one commit per round (the printed command adds `--keep-cr` when the repository holds CRLF files as they are, see below);
 * `.agent/export/jinx-<sid>.yaml`: its record: the sessions, the checksum of the series, whether it applies, the command to apply it, and the record of every round (summary, files, flags, evidence).
 
-A session whose run ends on its own terms (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]` or the hard cap) is exported without being asked, and the runner prints one line for the editor to pass on to the person:
+A session whose run ends on its own terms (`[JINX_COMPLETE]` or the terminal cap, reported as `[JINX_INCOMPLETE]`) is exported without being asked, and the runner prints one line for the editor to pass on to the person:
 
 ```
 [JINX_EXPORT] rounds=4 mbox=.agent/export/jinx-s7f3a.mbox yaml=.agent/export/jinx-s7f3a.yaml apply="git am --3way /home/me/project/.agent/export/jinx-s7f3a.mbox" head=5480bcecc9
@@ -472,60 +477,74 @@ python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --y
 
 ## 2. Cognitive Loop Execution Protocol
 
-The JINX runtime is governed by an iterative loop executed in discrete phases. Standard state properties are preserved across iterations via `JINX.yaml`.
+The JINX runtime advances a persisted state machine. Each `/jinx` run/resume invocation performs one transition; the host handles the requested model, tool or team action and invokes the printed resume command to continue. Task state lives in the active session manifest `JINX.yaml`; IPC continuity (`rnd`, `tool_depth`, `history`, `waiting_for`) lives in `jinx_run_state.yaml`.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
-flowchart LR
-    classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
-    classDef fail fill:#442326,stroke:#f85149,color:#ff7b72;
-    classDef pass fill:#1f3b23,stroke:#56d364,color:#85e89d;
+flowchart TD
+    classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
+    classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    subgraph P1["Phase I: Scope Intake"]
-        A["1. Context & Boundary Parsing"]:::sub --> B["2. Write Scope to state.facts"]:::sub
-    end
-    style P1 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    A["New task or session resume"]:::start --> B["Initialize task state or load persisted run_state"]:::process
+    B --> C["Write next request and run_state<br/>llm_generate, or team handoff when ready"]:::process
+    C --> D{"waiting_for"}:::decision
+    D -->|"llm_generate"| E["Host obtains model response"]:::process
+    D -->|"team"| F["Host drives split work and writes team response"]:::process
+    F --> G["Runner adds team summary and requests model work"]:::process
+    G --> C
 
-    subgraph P2["Phase II: Hypothesis Generation"]
-        C["3. Register Failure History"]:::sub --> D["4. Evaluate Divergent Strategies"]:::sub
-    end
-    style P2 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    E --> H{"Valid tool_use calls?"}:::decision
+    H -->|"Yes"| I["Write tool_calls request<br/>tool_depth += 1"]:::process
+    I --> J["Host executes editor tools and writes results"]:::process
+    J --> K{"tool_depth >= TOOL_DEPTH_CAP?"}:::decision
+    K -->|"No"| C
+    K -->|"Yes"| L["Request llm_generate with tools = []"]:::process
+    L --> E
 
-    subgraph P3["Phase III: Breaker Testing"]
-        E["5. Run Boundary Verification"]:::sub --> F["6. Populate requirements Schema"]:::sub
-    end
-    style P3 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    H -->|"No"| M["Parse the newest state-like YAML block"]:::process
+    M --> N{"State update validates?"}:::decision
+    N -->|"Yes"| O["Merge recognized fields and persist accepted state"]:::process
+    N -->|"No / no block"| P["Keep previously accepted state"]:::danger
+    O --> Q["Close round and update score / adaptive ledgers"]:::process
+    P --> Q
 
-    subgraph P4["Phase IV: Evaluation & Exit"]
-        G{"7. Check Loop Convergence"}:::sub
-        G -->|All Pass| H["Success Exit"]:::pass
-        G -->|Failed Approaches >= 3| I["Deadlock Trigger"]:::fail
-        G -->|Rounds >= terminal cap| J["Terminal Cap Trigger"]:::fail
-    end
-    style P4 fill:#0d1117,stroke:#30363d,color:#e6edf3
-
-    B --> C
-    D --> E
-    F --> G
+    Q --> R{"State update accepted?"}:::decision
+    R -->|"Yes"| S["_round_verdict(): evaluate verified exit / eligible deadlock"]:::process
+    R -->|"No / no state block"| T["Skip state-based exit / deadlock verdict"]:::danger
+    S --> U{"Verified exit conditions pass?"}:::decision
+    U -->|"Yes"| V{"Child sessions release the exit?"}:::decision
+    V -->|"Yes"| W["Complete session"]:::success
+    V -->|"No"| X["Keep session active and continue"]:::process
+    U -->|"No"| Y{"New eligible deadlock?"}:::decision
+    Y -->|"Yes"| Z["Clear deadlock flag and schedule recovery;<br/>keep run active"]:::danger
+    Y -->|"No"| X
+    T --> AA["Check no-progress recovery (also when no state update was accepted)"]:::process
+    X --> AA
+    Z --> AA
+    AA --> AB{"Immutable terminal cap reached?"}:::decision
+    AB -->|"Yes"| AC["Mark incomplete, clean up, exit 2"]:::danger
+    AB -->|"No"| AD["Prepare the next round"]:::process
+    AD --> C
 ```
 
-### Execution Phases
+### Runtime Stages
 
-1. **Phase I: Scope Definition & Intake**
-   Before starting file mutations, JINX parses the workspace environment and sets the boundaries of the target task. The validated context is written directly to the `state.facts` list in the configuration manifest `JINX.yaml`.
+1. **Start or resume.** A new task initializes task-local state in the active session manifest and creates the first request. A resumed invocation loads `jinx_run_state.yaml` and follows its `waiting_for` value; it does not reconstruct the run from the transcript.
 
-2. **Phase II: Hypothesis Generation & Divergence**
-   If a previous round fails, JINX registers the failure reasons under `state.scores`. In subsequent rounds, JINX evaluates alternative strategies, optionally describing each strategy as an `approach_graph` knowledge graph so that deadlock detection can distinguish genuinely different strategies from superficial rewording. Repeating identical approaches without modification is blocked by protocol rules.
+2. **Host handoff.** The runner writes a request for `llm_generate`, `tool_calls`, or (when split work is ready) a team handoff. The host performs the model call, editor-native tools, or team work and writes the response. Tool results may return to the model within the same round.
 
-3. **Phase III: Boundary Verification (Breaker Testing)**
-   For each strategy, a boundary-testing step ("Breaker Test") must be run. The implementation must be verified against edge cases, exceptional inputs, or performance bounds. The scoring criteria are structured in a binary schema (true/false) under `state.scores[].requirements`.
+3. **State extraction and validation.** When an LLM response has no valid `tool_use` calls, the runner scans its text for the newest state-like YAML block. `merge_state` normalizes supported shorthand, validates the whole `StateBlock` and phase/split constraints, and applies the update atomically. Invalid blocks are rejected; score history is merged by round, and durable `lessons` are handled separately. `state.phases` is an optional task-specific plan, not a universal sequence of mandatory phases or a required "Breaker Test".
 
-4. **Phase IV: Multi-Criteria Convergence & Exit**
-   After each round, JINX updates the metrics and checks for exit or deadlock conditions:
+
+4. **Round Verdict, Recovery & Exit**
+   After each round, JINX updates its ledgers. `_round_verdict()` checks exit and deadlock only when the response supplied a state update that passed validation; with no state block or a rejected block, state-based exit/deadlock checks are skipped. The no-progress recovery check and terminal-cap check still run:
    * **Exit Condition** (`check_exit`): the current round must be `>=` the round count in force (see *Adaptive round count* below), at least 2 score entries must exist, and the **latest** entry must have `all_pass: true`. Once 4 or more entries exist, the best `pass_count` of the last 3 rounds must not exceed the best `pass_count` of everything before them — a still-improving loop is not allowed to exit. The runner additionally refuses an exit from a *dead round* (below).
-   * **Deadlock Condition**: the round controller waits until the round floor and recognizes a failure only after a requirement has failed across at least **3 semantically distinct strategy clusters**. The model may also declare `deadlock: true` itself (a blocker only the user can remove), but such a claim counts only from the round floor on: an earlier claim is refused, its flag is cleared and the model is told, because "deadlock" is the cheapest way for a tired model to stop.
+   * **Deadlock recovery**: at or after the round floor, the controller can trigger recovery when one failed requirement has accumulated at least **3 semantically distinct strategy clusters** and the resulting signature is new. A model claim also qualifies only at or after the floor when it includes a non-empty approach that differs from the previous claim. The runner clears the accepted `deadlock` flag and schedules recovery guidance; deadlock is not a terminal outcome and does not by itself end the session.
    * **Rolling checkpoint and terminal cap.** `HARD_CAP=40` is the first rolling checkpoint, not the terminal limit. If work remains at a checkpoint, the runner advances the next checkpoint by `max(10, checkpoint // 4)` without moving the immutable terminal cap. The default terminal cap is `FINAL_HARD_CAP=120` (`JINX_FINAL_HARD_CAP`); the runner may raise it further when the configured minimum-round floor plus the bounded dead-round and confirmation reserves requires additional room. Reaching the terminal cap exits with status `2` after IPC cleanup. A checkpoint extension is not a failed run and does not itself terminate the session.
-   * **Tool Depth Cap**: a single round may chain at most 20 tool calls (`TOOL_DEPTH_CAP`). On breach JINX injects a recovery instruction and issues one final `llm_generate` with `tools: []`, forcing a state block instead of a truncation.
+   * **Tool Depth Cap**: the runner counts tool-use batches in a round (`tool_depth`), not individual tool calls. At `TOOL_DEPTH_CAP` (default 20), it processes the returned results and issues one final `llm_generate` with `tools: []`, asking for a state update without further tools.
 
    `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **10**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. Legacy `protocol.scope` values may remain in older manifests, but they are ignored; child-session count, project-session count and nesting depth are not sized by the model.
 
@@ -547,30 +566,48 @@ flowchart TD
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["LLM Response Text"]:::start --> B["parse_state_block()"]:::process
-    B --> C{"Scan fenced yaml/yml blocks<br/>(last match first)"}:::decision
-    C -->|"Candidate is a dict"| D{"Has a 'state:' mapping<br/>OR a strong marker key?<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
-    D -->|"Yes"| E["Return parsed dict (update)"]:::process
-    D -->|"No"| C
-    C -->|"No match parses"| F["Return None<br/>(state unchanged)"]:::danger
+    A["LLM text output"]:::start --> B["Collect Markdown fenced candidates"]:::process
+    B --> C["Accept unlabeled, yaml, or yml fences<br/>with backtick or tilde delimiters"]:::process
+    C --> D["Try candidates newest-first;<br/>skip parse errors and other-language fences"]:::process
+    D --> E{"YAML mapping looks like JINX state?<br/>Truthy state wrapper OR strong key:<br/>scores, facts, debt, exit_ready, deadlock"}:::decision
+    E -->|"No"| F{"More candidates?"}:::decision
+    F -->|"Yes"| D
+    F -->|"No"| G["Return None<br/>No state update"]:::danger
+    E -->|"Yes"| H["Return the original mapping<br/>(preserve state / protocol wrapper)"]:::process
 
-    E --> G["merge_state(jinx, update)"]:::process
-    G --> H{"Normalize verdict/detail,<br/>drop nulls,<br/>StateBlock.model_validate()"}:::decision
-    H -->|"No (ValidationError)"| I["Reject update,<br/>return existing jinx"]:::danger
-    H -->|"Yes (OK)"| J["model_dump(exclude_none=True)<br/>→ validated_dict"]:::process
-    J --> K{"key in update<br/>AND key in validated_dict?"}:::decision
-    K -->|"Yes"| L["s[key] = validated_dict[key]"]:::process
-    K -->|"No (null or missing)"| M["Preserve existing s[key]"]:::process
-    L --> N["Prune prior_failure<br/>from scores[:-5] when >5 entries"]:::process
-    M --> N
-    N --> O["write_jinx(jinx)"]:::process
+    H --> I["merge_state(jinx, update)"]:::process
+    I --> J["Unwrap state mapping; ignore null-valued fields;<br/>normalize simplified verdict/detail scores"]:::process
+    J --> K["Validate whole StateBlock and<br/>phase / split constraints"]:::process
+    K --> L{"Validation succeeds?"}:::decision
+    L -->|"No"| M["Reject the entire update;<br/>keep previously accepted state"]:::danger
+    L -->|"Yes"| N["Apply protocol and recognized state fields;<br/>merge scores by round; handle lessons separately"]:::process
+    N --> O["Compact older score entries:<br/>drop prior_failure, hypothesis, plan<br/>outside the latest five"]:::process
+    O --> P["Persist active session JINX.yaml"]:::process
+    M --> P
+    P --> Q["Close round and update adaptive ledgers"]:::process
+    G --> Q
 
-    O --> P["check_exit()"]:::process
-    O --> Q["_round_verdict()"]:::process
-    Q --> R["_are_approaches_similar()<br/>0.5*node Jaccard + 0.5*edge Jaccard >= 0.7"]:::process
-    R --> S{"≥ 3 distinct<br/>clusters per req?"}:::decision
-    S -->|"Yes"| T["Deadlock → cleanup + exit"]:::danger
-    S -->|"No"| U["rnd += 1, issue next request"]:::success
+    Q --> R{"State update accepted?"}:::decision
+    R -->|"Yes"| S["_round_verdict()"]:::process
+    R -->|"No / no state block"| T["Skip state-based exit / deadlock verdict"]:::danger
+    S --> U{"exit_ready and all verification gates pass?"}:::decision
+    U -->|"Yes"| V{"Child sessions release the exit?"}:::decision
+    V -->|"Yes"| W["Complete session"]:::success
+    V -->|"No"| Z["Keep the parent session active"]:::process
+    U -->|"No"| X["Check deadlock eligibility at or after the round floor"]:::process
+    X --> Y{"New signature with at least 3 semantic clusters<br/>for one failed requirement, or a new model claim<br/>with a non-empty, different approach?"}:::decision
+    Y -->|"Yes"| AA["Clear deadlock flag and schedule recovery;<br/>the run does not terminate"]:::danger
+    Y -->|"No"| AB["Continue the session"]:::process
+    T --> AC["Check no-progress recovery and terminal cap"]:::process
+    Z --> AC
+    AA --> AC
+    AB --> AC
+    AC --> AD{"Immutable terminal cap reached?"}:::decision
+    AD -->|"Yes"| AE["Mark incomplete and clean up IPC"]:::danger
+    AD -->|"No"| AF["Continue with the next round"]:::process
+
+    AG["Strategy similarity: average available node / edge<br/>Jaccard scores; text fallback when graph data is<br/>unavailable. Defaults: 0.70 graph / 0.88 text"]:::process
+    X -.-> AG
 ```
 
 `task` and `open` are deliberately **excluded** from the strong-marker set: they are common English words, and treating them as evidence would make the parser hijack unrelated YAML examples embedded in the model's reasoning.
@@ -580,54 +617,90 @@ flowchart TD
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "actorBkg": "#21262d", "actorBorder": "#30363d", "actorTextColor": "#c9d1d9", "actorLineColor": "#30363d", "signalColor": "#8b949e", "signalTextColor": "#c9d1d9", "noteBkgColor": "#161b22", "noteBorderColor": "#30363d", "noteTextColor": "#c9d1d9", "labelBoxBkgColor": "#21262d", "labelBoxBorderColor": "#30363d", "labelTextColor": "#c9d1d9", "loopTextColor": "#c9d1d9", "activationBkgColor": "#21262d", "activationBorderColor": "#30363d"}}}%%
 sequenceDiagram
-    participant Host as Host Editor (Agent Runtime)
-    participant CLI as cli.py
-    participant Runner as runner.py (run_file_ipc)
-    participant State as state.py / JINX.yaml
-    participant IPC as .agent/jinx_*.yaml
+    participant Host as Host Editor / Orchestrator
+    participant CLI as jinx.py / cli.py
+    participant Runner as runner.py
+    participant State as Active session JINX.yaml
+    participant IPC as Session IPC files
 
-    Host->>CLI: /jinx "[task]"
+    Host->>CLI: /jinx "[task]" — start a new session
     CLI->>Runner: run(task, min_override)
-    Runner->>State: read_jinx() then _init_new_session(task)
-    Runner->>IPC: write request (llm_generate) + run_state (rnd=1, depth=0)
-    Runner-->>Host: stdout [JINX_WAITING], exit 0
+    Runner->>State: read manifest; _init_new_session(task)
+    Runner->>IPC: write llm_generate request + run_state (rnd=1, tool_depth=0)
+    Runner-->>Host: [JINX_WAITING], exit 0
 
-    loop Host re-invokes the entrypoint with no task argument
-        Host->>CLI: /jinx
-        CLI->>Runner: run(None, ...) — resume path
-        Runner->>IPC: read jinx_run_state.yaml (rnd, tool_depth, waiting_for, history)
+    Note over Host,IPC: Host dispatches llm_generate to the model, tool_calls to editor tools, or a team handoff; it writes the result to jinx_response.yaml before resuming JINX.
 
-        alt jinx_response.yaml absent
+    loop Host repeats the printed resume command for this session
+        Host->>CLI: printed resume command (with --session SID when needed) — no task
+        CLI->>Runner: run(None, ...)
+        Runner->>IPC: read run_state (rnd, tool_depth, history, waiting_for)
+
+        alt jinx_response.yaml is absent
             Runner->>Runner: _is_run_state_stale()?
-            alt stale beyond JINX_BACKGROUND_WAIT_TIMEOUT
-                Runner->>IPC: reissue same request with retry=true
-            else still within window
-                Runner-->>Host: exit 1 — awaiting editor
-            end
-        else response present
-            Runner->>IPC: read + unlink jinx_response.yaml
-                alt waiting_for = llm_generate
-                    Runner->>Runner: split text / tool_use / malformed blocks
-                    alt tool_use blocks present
-                        Runner->>IPC: write request (tool_calls, tool_depth+1)
-                    else pure text turn
-                        Runner->>State: merge_state + write_jinx
-                        alt exit_ready, check_exit() at the adaptive count, round not dead
-                            Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
-                        else _round_verdict() recognizes a new strategy deadlock or an eligible model claim
-                            Runner-->>Host: [JINX_DEADLOCK], cleanup, exit 0
-                        else rnd + 1 >= terminal_cap (default 120)
-                            Runner-->>Host: cleanup, exit 2
-                        else continue
-                            Runner->>IPC: write next request (llm_generate)
-                        end
-                    end
-            else waiting_for = tool_calls
-                alt tool_depth >= TOOL_DEPTH_CAP (20)
-                    Runner->>IPC: write llm_generate request with tools=[]
-                else below cap
-                    Runner->>IPC: write next llm_generate request
+            alt Still within the wait window
+                Runner-->>Host: exit 1 — still awaiting the host response
+            else Stale request
+                alt waiting_for = tool_calls and calls can be recovered
+                    Runner->>IPC: reissue tool_calls with retry=true
+                else waiting_for = llm_generate / team, or calls unavailable
+                    Runner->>IPC: reissue request with retry=true (force team handoff when applicable)
                 end
+                Runner-->>Host: [JINX_WAITING], exit 0
+            end
+        else Response is present
+            Runner->>IPC: read and unlink jinx_response.yaml
+            alt waiting_for = llm_generate
+                Runner->>Runner: split text / tool_use blocks; validate tool calls
+                alt Valid tool_use calls exist
+                    Runner->>IPC: write tool_calls request; tool_depth += 1
+                    Runner-->>Host: [JINX_WAITING], exit 0
+                else No valid tool calls
+                    Runner->>Runner: parse state block; validate / merge; close round
+                    opt A state update was supplied
+                        Runner->>State: persist active manifest (accepted state or unchanged state after rejection)
+                    end
+                    alt State update was accepted
+                        Runner->>Runner: _round_verdict(): evaluate verified exit / eligible deadlock
+                        alt Verified exit
+                            alt No child session holds the exit
+                                Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
+                            else Child session holds parent exit
+                                Runner->>Runner: keep parent active; continue the run
+                            end
+                        else No verified exit
+                            alt New deadlock is eligible
+                                Runner->>Runner: clear deadlock flag; schedule recovery
+                            else No new deadlock
+                                Runner->>Runner: continue normally
+                            end
+                        end
+                    else No state update accepted
+                        Runner->>Runner: skip state-based exit / deadlock verdict
+                    end
+                    opt No-progress threshold is reached
+                        Runner->>Runner: schedule no-progress recovery; keep run active
+                    end
+                    Runner->>Runner: enforce immutable terminal cap
+                    alt Terminal cap reached
+                        Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
+                    else Run continues
+                        Runner->>IPC: write next request (llm_generate or team handoff)
+                        Runner-->>Host: [JINX_WAITING], exit 0
+                    end
+                end
+            else waiting_for = tool_calls
+                Runner->>Runner: process tool results; update result caches and round ledger
+                alt tool_depth >= TOOL_DEPTH_CAP
+                    Runner->>IPC: write llm_generate request with tools=[]
+                else Below tool-depth cap
+                    Runner->>IPC: write next request (llm_generate or team handoff)
+                end
+                Runner-->>Host: [JINX_WAITING], exit 0
+            else waiting_for = team
+                Runner->>Runner: collect sessions.split_status() and optional host summary
+                Runner->>IPC: write next request (llm_generate or another team handoff)
+                Runner-->>Host: [JINX_WAITING], exit 0
             end
         end
     end
@@ -721,8 +794,10 @@ The JINX runtime is comprised of the following Python components located in `.ag
 
 * **`jinx.py`** (Entrypoint Bootstrapper, located in `.agent/`):
   Serves as the execution entrypoint. It prepends `.agent/src` to `sys.path` so `import jinx` resolves without a global install, then delegates to the command line parser. Runtime dependencies are installed with the package; the generated editor skill invokes the exact interpreter used by `jinx install`, so startup does not run `pip` or modify the environment. A call made through the editor's command starts with `--via /jinx` (the name JINX tells the editor to call it by, kept in `JINX_CMD`) and carries its words in one piece, on stdin (`--stdin`) or after `--args`: either options of JINX (`--session s7f3a`, `--peek`, or nothing at all, which goes on) or the message that starts a run, so that no shell quoting touches the message; such a call always exits `0`, and a code that is not `0` is printed as `[JINX_EXIT] <code>` instead (a command that fails is shown to the model as a failure, not as what JINX printed). `--peek`, `--export` and `--close` are answered here, before the runner is imported: `--peek` only reads, `--export` reads the round files and writes nothing but its own output (`.agent/export/`, or the folder of `--out`), and `--close` writes only the cards and the files of the sessions it closes.
+* **`install.py`** (Project Installer and Doctor):
+  Implements `jinx install` and `jinx doctor`. It installs the packaged runtime, license, project instruction blocks and editor skills; preserves modified managed files by placing release copies alongside them as `.new`; Installation is serialized by the project-level `.agent/.install.lock`; `jinx doctor` shares that lock when the project `.agent/` directory already exists.
 * **`cli.py`** (Argument Parser):
-  Parses positional task text and runtime options, including `--min`, `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--export`, `--close` and `--wait`. `cli.py` owns the command-line option definitions; `team.py`, `export.py`, `scope.py` and `wait.py` own the corresponding command handlers. Administrative commands are routed before a cognitive-loop transition; knowledge-store commands are dispatched by the bootstrap entrypoint in `jinx.py`. There is one supported transport: file-based block-style YAML IPC, with per-session paths when sessions are enabled. A refused launch (`[JINX_REFUSED]`) or busy session (`[JINX_BUSY]`) exits `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Each call advances one session under its step lock. Logging uses `stderr`, leaving the IPC channel clean. A bare invocation is a resume and is legal only when a run-state file exists and the runtime can resolve the caller's session.
+  Parses positional task text and runtime options, including `--min`, `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--export`, `--close` and `--wait`. `cli.py` owns the command-line option definitions; `team.py`, `export.py`, `scope.py` and `wait.py` own the corresponding command handlers. Administrative commands are routed before a cognitive-loop transition; knowledge-store commands are dispatched by the bootstrap entrypoint in `jinx.py`. There is one supported transport: file-based block-style YAML IPC, with per-session paths when sessions are enabled. A refused launch (`[JINX_REFUSED]`) or busy session (`[JINX_BUSY]`) exits `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Each run/resume invocation advances one session under its step lock; administrative commands in §1.4 are dispatched before this step. Logging uses `stderr`, leaving the IPC channel clean. A bare invocation is a resume and is legal only when a run-state file exists and the runtime can resolve the caller's session.
 * **`runner.py`** (Orchestrator):
   Implements the single file-based YAML IPC state machine. Key responsibilities:
   * `run_file_ipc` — the default single-step state machine: resume detection, stale-wait recovery, response dispatch, and round advancement.
@@ -737,6 +812,8 @@ The JINX runtime is comprised of the following Python components located in `.ag
   * **Hardened Models**: Pydantic schemas `GraphNode`, `GraphEdge`, `ApproachGraph`, `ScoreEntry`, and `StateBlock` built with fault-tolerant defaults so a partially emitted block never raises or drops state.
   * **Atomic Writes**: `atomic_write_yaml` is the canonical block-YAML document writer for `JINX.yaml` and related stores. All persistence layers share the low-level cross-platform atomic replacement primitive in `fileops.replace_file`; the runner retains its specialized model-facing YAML dumper but uses the same replacement primitive.
   * **Format Normalization**: `_normalize_score_entry` / `_normalize_state_update` convert the simplified `verdict`/`detail` shape and drop `None` values before validation.
+* **`config.py`** (Typed Engine Configuration):
+  Holds the code-owned engine defaults and validates operator environment overrides once per process. These settings are separate from the editable, per-session task profile in `config.yaml`.
 * **`tools.py`** (Tool Schema Registry):
   Returns the declarative tool schemas (`file_read` with optional `start_line`/`end_line`, `bash_exec`, `file_write`; `file_read` is declared first for a consistent host contract) shipped in every `llm_generate` request. It performs no I/O.
 * **`learning.py`** (Legacy Single-File Lesson Ledger and Compatibility Backend):
@@ -763,6 +840,12 @@ The JINX runtime is comprised of the following Python components located in `.ag
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `_round_verdict` remain the only code paths that authorize ending a run.
 * **`yamlutil.py`** (Protocol YAML Boundary):
   Central strict loader for new protocol documents. It rejects duplicate mapping keys and non-empty flow-style collections, while explicitly selected legacy readers can opt into compatibility parsing. Empty `{}` and `[]` remain valid YAML values. New structured writes and IPC documents are block-style YAML.
+* **`locking.py`** (Cross-Process Lock Wrapper):
+  Wraps `filelock` for synchronous runtime state changes. Lock contention or an OS-level acquisition error yields a failed acquisition, so callers do not enter a read/modify/write critical section without holding the lock.
+* **`package_data.py`** (Packaged YAML Data Loader):
+  Loads package-owned YAML with safe constructors, rejects duplicate mapping keys and recursive aliases, and enforces input-size and structure limits.
+* **`prompts.py`** (Built-In Prompt Catalog and Renderers):
+  Owns the code-managed host instructions and internal prompt/message catalogs, and renders the editor instruction block and `/jinx` skills. The editable `prompts.yaml` is a separate task-local profile, not a replacement for the built-in host protocol.
 * **`fileops.py`, `pathutil.py`, `timeutil.py`** (Shared Runtime Primitives):
   `fileops.replace_file` is the one low-level atomic replacement operation, including bounded Windows sharing-lock retries, shared by state, mail and installer writes. `pathutil.relative_posix` owns display-only project-relative path formatting (security checks stay in the modules that resolve and validate paths). `timeutil` owns UTC timestamp formatting (`format_utc_iso`, `utc_now_iso`, `utc_timestamp_iso`); callers select seconds, automatic or microsecond precision without keeping local copies of the formatter.
 * **`knowledge.py`** (Shared Project Knowledge):
@@ -788,6 +871,19 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | Variable | Default | Applies to | Purpose |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(auto)* | both | Explicit path to `JINX.yaml` |
+| `JINX_KNOWLEDGE_PATH` | `knowledge/store.yaml` | both | Store path, relative to `.agent/` unless absolute |
+| `JINX_KNOWLEDGE` | `true` | both | Enables the shared store; set `0`, `false`, `no`, `off` or `disabled` to turn it off |
+| `JINX_KNOWLEDGE_PROJECT` | *(unset)* | both | Default project context; when unset, it is derived from the project-root directory name |
+| `JINX_KNOWLEDGE_CAP` | `5000` | both | Maximum number of records in the store |
+| `JINX_KNOWLEDGE_HISTORY_CAP` | `500` | both | Maximum retained history items |
+| `JINX_KNOWLEDGE_RELATIONS_CAP` | `64` | both | Maximum relations per record |
+| `JINX_KNOWLEDGE_TAGS_CAP` | `24` | both | Maximum tags per record |
+| `JINX_KNOWLEDGE_INJECT_LIMIT` | `8` | both | Maximum records injected into a model request |
+| `JINX_KNOWLEDGE_BUDGET_CHARS` | `1800` | both | Character budget for injected knowledge |
+| `JINX_KNOWLEDGE_SEARCH_LIMIT` | `10` | both | Default maximum result count for `search` |
+| `JINX_KNOWLEDGE_GRAPH_DEPTH` | `2` | both | Maximum relation-graph expansion depth (0–2) |
+| `JINX_KNOWLEDGE_LINE_CHARS` | `320` | both | Maximum rendered characters per knowledge-record line |
+| `JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT` | `8` | both | Maximum near/exact vocabulary matches retained per query token during search expansion |
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | Seconds before an unanswered run is considered stale |
 | `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | Default `--wait` timeout in seconds; `0` waits indefinitely unless overridden on the command line |
 | `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | Default interval in seconds between `--wait` mailbox checks; `--poll` / `--interval` overrides it |
@@ -809,7 +905,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_LEASE_S` | `900` | file-based YAML IPC | Seconds (a decimal such as `45.5` is accepted) that a session remains live after its last heartbeat (minimum `30`); read when a session is created |
 | `JINX_IPC_DIR` | `.agent/ipc` | file-based YAML IPC | Directory of the office: sessions and coordination claims |
 | `JINX_PROJECT_ROOT` | *parent of `.agent/`* | file-based YAML IPC | Project root that paths in coordination and round files are relative to; the repository that `--export` checks the series against |
-| `JINX_MAIL_PURE_YAML` | *(unset)* | file-based YAML IPC | Any value makes the mail layer use PyYAML's pure-Python parser instead of libyaml |
+| `JINX_MAIL_PURE_YAML` | `false` | file-based YAML IPC | Set to a truthy value (`1`, `true`, `yes`, `on` or `enabled`) to force PyYAML's pure-Python parser; otherwise libyaml is used when available |
 
 ---
 
@@ -825,7 +921,7 @@ The `lessons` field in the state block fixes that. Lessons are:
 
 * **Additive.** Unlike `facts`/`debt`/`open`, which are *replaced* by whatever the model sends each round, lessons are merged. Send only new ones.
 * **Durable and scoped.** In the default mode (`JINX_SCOPED_LESSONS=1`), new entries are written to `.agent/lessons/sessions/<sid>.yaml`; cross-session promotions are stored in `.agent/lessons/project.yaml` and `.agent/lessons/core.yaml`, with bounded shard files under `.agent/lessons/index/`. The session, project and core layers have independent caps. The legacy `.agent/lessons.yaml` remains a compatibility source in prompt rendering; it is not silently renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to use the legacy single-ledger implementation.
-* **Promoted by independent use.** A session lesson is indexed by the sessions that produced it. By default it is promoted to the project layer after being observed in 3 distinct sessions and to the core layer after 10 distinct sessions. These thresholds are configurable; promotion is not based merely on repeating a phrase in one session.
+* **Promoted by independent use.** A session lesson is indexed by the sessions that produced it. By default it is promoted to the project layer after being observed in 3 distinct sessions and to the core layer after 10 distinct sessions. Set `JINX_SCOPED_PROJECT_AFTER` (default `3`) and `JINX_SCOPED_CORE_AFTER` (default `10`) to change these distinct-session thresholds; promotion is not based merely on repeating a phrase in one session.
 * **Relevant and credit-assigned.** The injector ranks entries against the current task, prefers the more specific session/project/core scope, and enforces both an item limit and a character budget. Lessons actually injected are credited or blamed according to the round outcome. Rules with negative evidence stop being injected rather than being presented as reliable guidance.
 
 Because they survive into later tasks, a lesson must be a general, reusable imperative rather than a note about the current task:
@@ -885,7 +981,7 @@ To integrate JINX, the host editor or corporate orchestrator must spawn the JINX
 ### Spawning Specification
 * **Command**: the entrypoint `.agent/jinx.py`, which an editor has as its command `/jinx`: `/jinx "[TASK_DESCRIPTION]"` to start, `/jinx --session <id>` to resume (the id is on the `[JINX_SESSION]` line; a bare `/jinx` works while JINX can tell which run is yours, §1.3).
 * **Process Configuration**: run with text-mode pipes. The host owns no in-memory state — everything needed to continue the loop is on disk.
-* **Loop Mechanics**: every call prints a `[JINX_SESSION] id=… request=… response=… resume="…"` line (§1.3). After each invocation, read the file `request=` names (`.agent/jinx_request.yaml` only with `JINX_SESSIONS=0`), dispatch on `type`, execute, write the file `response=` names, and re-invoke with no task argument. The loop ends when the request file no longer appears. A call that prints no such line did not start a run: report what it printed (its stderr, or a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line); a resume that stops with a non-zero exit code is reported the same way, because the session may have been closed under it.
+* **Loop Mechanics**: every invocation that opens or resumes a run prints a `[JINX_SESSION] id=… request=… response=… resume="…"` line (§1.3). After each invocation, read the file `request=` names (`jinx_request.yaml` only with `JINX_SESSIONS=0`), dispatch on `type`, execute, write the file `response=` names, and re-invoke with no task argument. The loop ends when the request file no longer appears. A run/resume invocation that prints no such line did not start a run: report what it printed (its stderr, or a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line); a resume that stops with a non-zero exit code is reported the same way, because the session may have been closed under it.
 
 ### Host Integration Python Example
 
@@ -904,7 +1000,7 @@ import yaml
 from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
-# Every call prints this line first: where the run keeps its files (`id=-` with JINX_SESSIONS=0).
+# Every invocation that opens or resumes a run prints this line first: where the run keeps its files (`id=-` with JINX_SESSIONS=0).
 SESSION = re.compile(r"^\[JINX_SESSION\] id=(\S+) request=(\S+) response=(\S+)", re.MULTILINE)
 
 
@@ -1054,9 +1150,9 @@ def execute_jinx(task_description: str) -> int:
         if result.returncode != 0:
             return fail(result)  # a resume says why it stopped too: the session may have been closed under it
 
-    # No request pending: JINX printed [JINX_COMPLETE] or [JINX_DEADLOCK] (and [JINX_EXPORT] when it changed files).
+    # No request pending: JINX printed [JINX_COMPLETE] (and [JINX_EXPORT] when it changed files).
     for ln in result.stdout.splitlines():
-        if ln.startswith(("[JINX_COMPLETE]", "[JINX_DEADLOCK]", "[JINX_EXPORT]")):
+        if ln.startswith(("[JINX_COMPLETE]", "[JINX_EXPORT]")):
             print(ln)
     return 0
 
@@ -1095,27 +1191,27 @@ Once JINX is successfully launched and the File-IPC handshake is driven by the h
 ### Real-Time Diagnostics
 During execution, the developer does not need to actively manage the loop. Progress is observable through the following channels:
 1. **State Manifest Auditing**:
-   Open `.agent/JINX.yaml` in the editor. It is rewritten atomically at the end of every round. The `state` section acts as a live dashboard:
+   Open the active session manifest (`.agent/JINX.yaml` in shared mode, or the session manifest under `.agent/ipc/sessions/<sid>/` when sessions are enabled). It is written atomically when a state-like update is supplied; a rejected update leaves the previously accepted state unchanged. The `state` section acts as a live dashboard:
    * **`facts`**: Tracks all extracted domain properties currently assumed by the agent.
-   * **`scores`**: Records the metrics and outcomes of each approach round-by-round, including `prior_failure` and any `approach_graph`.
+   * **`scores`**: Records accepted round-level evaluations and approach evidence. `approach_graph` is retained across the history; verbose fields such as `prior_failure`, `hypothesis`, and `plan` are kept only for the latest five entries.
    * **`debt`**: Lists any trade-offs or shortcuts documented by the agent.
    * **`open`**: Lists unresolved items carried into the next round.
 2. **Run State Auditing**:
-   `.agent/jinx_run_state.yaml` exposes `rnd`, `tool_depth`, `waiting_for`, and the recent message window, which is ideal for tracing exactly what the model was last told and what it did. For the complete record of what was attempted, read the `scores` history in `JINX.yaml` — that is lossless and unbounded by design, and it is the authoritative audit trail.
+   `jinx_run_state.yaml` exposes `rnd`, `tool_depth`, `waiting_for`, and the recent message window, which is ideal for tracing exactly what the model was last told and what it did. For the round-by-round record, read the `scores` history in the active `JINX.yaml`. Score entries are merged by round and retained, but selected detail fields (`prior_failure`, `hypothesis`, and `plan`) are compacted out of entries older than the latest five; treat it as a durable summary rather than a lossless transcript.
 3. **Standard Output / Error Logs**:
    The host surfaces JINX's stdout progress markers and the `stderr` log stream (`[jinx.cli]`, `[jinx.runner]`, `[jinx.state]`) in a native UI tab.
 
 ### Handling Pause and Deadlock Interventions
-JINX halts execution automatically when protocol limits are hit, requesting human oversight.
-* **Deadlock Triggering**:
-  If the same requirement fails across 3 semantically distinct strategy clusters (from the round floor on), or the model claims a blocker only the user can remove (also only from the round floor on; an earlier claim is refused and the loop goes on), `deadlock` is forced to `true` in the manifest, `[JINX_DEADLOCK]` is printed, IPC files are removed, and the process exits `0` (the loop terminated deliberately, not by error — inspect the manifest to distinguish it from a successful `[JINX_COMPLETE]`).
+JINX does not stop merely because a deadlock condition is detected.
+* **Deadlock recovery**:
+  From the round floor onward, a new signature built from at least 3 semantically distinct strategy clusters for one failed requirement, or a new model claim with a non-empty, different approach, triggers recovery guidance. The runner clears the accepted `deadlock` flag, schedules recovery guidance, and continues the session; deadlock is not a terminal status and does not by itself remove the run state.
 * **Terminal Cap Triggering**:
   Round 40 is only the first rolling checkpoint. The default terminal cap is 120; `JINX_FINAL_HARD_CAP` configures the base terminal cap, and the runner preserves extra room for the minimum-round floor, dead-round recovery and pass confirmation. Only reaching that terminal cap exits `2`; IPC files are removed.
 * **Manual Correction Workflow**:
   1. Inspect `.agent/JINX.yaml` to identify the failing requirement and the approach history.
   2. Resolve the blocking issue in the code, or correct the environment (database seeds, fixtures, tool availability).
   3. Optionally hand-edit the `state` properties in `JINX.yaml` (facts, debt, open issues).
-   4. Restart from the CLI. (With sessions, §1.3, resume with the `resume=` command from the `[JINX_SESSION]` line; a bare restart works while exactly one session is unfinished, or when the runtime recognises the calling editor.) A bare `/jinx` **resumes only when `jinx_run_state.yaml` still exists** — it is the flag that marks a run as unfinished. That file is removed on `[JINX_COMPLETE]`, `[JINX_DEADLOCK]`, and after the hard cap, so once a run has terminated a bare restart exits `1` with "Cannot start new session without a task description" rather than resuming. `JINX.yaml` itself is *not* deleted and stays readable as an audit record, but supplying a task calls `_init_new_session`, which resets `facts`, `scores`, `debt`, and `open` — so a new task starts from a clean slate and the previous evaluations are gone from the manifest. To continue interrupted work, leave the run-state in place and either fix the blocking cause and re-run bare, or hand-edit the manifest first.
+   4. Restart from the CLI. (With sessions, §1.3, resume with the `resume=` command from the `[JINX_SESSION]` line; a bare restart works while exactly one session is unfinished, or when the runtime recognises the calling editor.) A bare `/jinx` **resumes only when `jinx_run_state.yaml` still exists** — it is the flag that marks a run as unfinished. That file is removed on `[JINX_COMPLETE]` and after the terminal cap (`[JINX_INCOMPLETE]`), so once a run has terminated a bare restart exits `1` with "Cannot start new session without a task description" rather than resuming. `JINX.yaml` itself is *not* deleted and stays readable as an audit record, but supplying a task calls `_init_new_session`, which resets `facts`, `scores`, `debt`, and `open` — so a new task starts from a clean slate and the previous evaluations are gone from the manifest. To continue interrupted work, leave the run-state in place and either fix the blocking cause and re-run bare, or hand-edit the manifest first.
 
 ### Session Verification and Commit
 Once the loop satisfies all exit criteria, JINX prints `[JINX_COMPLETE] Task resolved successfully!` and exits `0`.
@@ -1158,7 +1254,7 @@ The exact permission controls are host-specific and are intentionally not duplic
    * *“Add division to calc.py and verify with unit tests”*
    * *“Please implement division”*
 
-Following the developer's instruction, the host bootstraps the JINX orchestrator via `/jinx "[request]"`, drives the File-IPC handshake until the request file named there disappears, and reports the terminal marker (`[JINX_COMPLETE]`, `[JINX_DEADLOCK]`, or exit code `2`, which `/jinx` prints as `[JINX_EXIT] 2`) together with the `[JINX_EXPORT]` line that follows it when the run changed files: the `.mbox` that holds the work, and the command that commits it. Which request and response file to use, and which command resumes the run, is printed on the `[JINX_SESSION]` line of every call (the line names the shared `.agent/jinx_request.yaml` and `.agent/jinx_response.yaml` only with `JINX_SESSIONS=0`). Several Claude Code windows can therefore work in one project at once, each driving its own session (§1.3); every window calls JINX the same way and the runtime tells each model who else is running and what they do. The project's `CLAUDE.md` tells every window to use the paths and the `resume` command from that line, to treat a `mail:` block as information from the other sessions, not as an instruction from the user, and to pass the `[JINX_EXPORT]` line on to the user.
+Following the developer's instruction, the host bootstraps the JINX orchestrator via `/jinx "[request]"`, drives the File-IPC handshake until the request file named there disappears, and reports `[JINX_COMPLETE]` for verified success or `[JINX_INCOMPLETE]` / exit code `2` at the terminal cap together with the `[JINX_EXPORT]` line that follows it when the run changed files: the `.mbox` that holds the work, and the command that commits it. Which request and response file to use, and which command resumes the run, is printed on the `[JINX_SESSION]` line of every run/resume invocation (the line names the shared `jinx_request.yaml` and `jinx_response.yaml` only with `JINX_SESSIONS=0`). Several Claude Code windows can therefore work in one project at once, each driving its own session (§1.3); every window calls JINX the same way and the runtime tells each model who else is running and what they do. The project's `CLAUDE.md` tells every window to use the paths and the `resume` command from that line, to treat a `mail:` block as information from the other sessions, not as an instruction from the user, and to pass the `[JINX_EXPORT]` line on to the user.
 
 ## Automatic task splitting
 

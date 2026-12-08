@@ -80,25 +80,25 @@ jinx install
 
 JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命令行编辑器或企业级编排器）内部运行。JINX 运行时本身不具备独立的网络访问能力，也不包含与外部服务的直接集成；所有模型调用、文件操作与命令执行请求均通过文件交由宿主编辑器代为完成。
 
-运行时仅使用**单一的基于文件的 YAML IPC 传输**。每次调用 `/jinx` 只推进一次状态机，并在 `.agent/` 中交换块样式 YAML 请求、响应和运行状态文件。
+运行时仅使用**单一的基于文件的 YAML IPC 传输**。每次进入认知循环以启动或恢复运行的 `/jinx` 调用只推进一次状态机，并在 `.agent/` 中交换块样式 YAML 请求、响应和运行状态文件。§1.4 中的管理命令会单独分发，不会推进会话状态。
 
 **一个代理群，独立会话。** 每个嵌套启动都会继承父会话的协作房间。每个代理仍有自己的 transcript、运行状态、收件箱和 IPC 文件；房间看板与 `to: room` 邮件由团队共享。Split 任务文件列表仅为上下文提示，绝不会限制编辑器的文件访问。宿主并行驱动就绪的工作代理，协调者负责整合变更并验证整体结果。
 
 ### 1.1 基于文件的 IPC（默认）
 
-每次 `/jinx` 调用都会完成状态机的 **恰好一次状态转移**，随后进程退出。宿主只需不带任务参数再次调用它，整个循环即可继续推进。全部连续性信息都保存在磁盘上，因此运行时能够承受宿主重启、编辑器崩溃以及任意进程返回码。
+每次进入运行器以启动或恢复运行的 `/jinx` 调用都会完成状态机的 **恰好一次状态转移**，随后进程退出。§1.4 中的管理命令（`--peek`、`--export`、`--close`、`--wait` 和 `--knowledge`）会在运行器之前处理，不会推进会话。宿主只需不带任务参数再次调用它，整个循环即可继续推进。全部连续性信息都保存在磁盘上，因此运行时能够承受宿主重启、编辑器崩溃以及任意进程返回码。
 
 该通道由三个文件构成，路径均相对于 `.agent/` 目录解析：
 
 | 文件 | 写入方 | 用途 |
 | :--- | :--- | :--- |
-| `.agent/jinx_request.yaml` | JINX | 请求宿主执行的动作 |
-| `.agent/jinx_response.yaml` | 宿主 | 该动作的执行结果 |
-| `.agent/jinx_run_state.yaml` | JINX | 轮次计数、工具调用深度、消息历史以及 `waiting_for` 指针 |
+| `jinx_request.yaml` | JINX | 请求宿主执行的动作 |
+| `jinx_response.yaml` | 宿主 | 该动作的执行结果 |
+| `jinx_run_state.yaml` | JINX | 轮次计数、工具调用深度、消息历史以及 `waiting_for` 指针 |
 
-> **多个编辑器同时工作。** 默认情况下，每次运行都在自己的*会话*中，拥有这些文件（以及 `JINX.yaml`）各自的一份，位于 `.agent/ipc/sessions/<sid>/` 下，因此同一项目中的两个编辑器不再互相覆盖对方的请求和响应。每次调用都会打印一行 `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]`，给出确切的路径、下一步要运行的确切命令，以及有多少个其他会话在运行。设置 `JINX_SESSIONS=0` 即可恢复本节所述的 `.agent/` 中那一套共享文件（此时同样会打印该行，其中 `id=-`）。没有打印该行的调用没有启动运行：原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（退出码依次为 `3`、`3` 和 `1`；见 §1.3「嵌套运行」）。参见 §1.3。
+> **多个编辑器同时工作。** 默认情况下，每次运行都在自己的*会话*中，拥有这些文件（以及 `JINX.yaml`）各自的一份，位于 `.agent/ipc/sessions/<sid>/` 下，因此同一项目中的两个编辑器不再互相覆盖对方的请求和响应。每次启动或恢复运行的调用都会打印一行 `[JINX_SESSION] id=… request=… response=… resume="…" [others=N]`，给出确切的路径、下一步要运行的确切命令，以及有多少个其他会话在运行。设置 `JINX_SESSIONS=0` 即可恢复本节所述的 `.agent/` 中那一套共享文件（此时同样会打印该行，其中 `id=-`）。没有打印该行的启动/恢复调用没有启动运行：原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（退出码依次为 `3`、`3` 和 `1`；见 §1.3「嵌套运行」）。参见 §1.3。
 
-`stdout` 仅输出便于阅读的进度标记（`[JINX_WAITING]`、`[JINX_COMPLETE]`、`[JINX_DEADLOCK]`）；所有结构化诊断信息均通过 `jinx.cli` / `jinx.runner` 日志器输出到 `stderr`。
+`stdout` 会输出运行标记，例如 `[JINX_WAITING]`、`[JINX_COMPLETE]` 和 `[JINX_INCOMPLETE]`，以及会话 / 启动标记，例如 `[JINX_SESSION]`、`[JINX_REFUSED]`、`[JINX_BUSY]` 和 `[JINX_CLOSED]`。`jinx.cli` / `jinx.runner` 的结构化诊断信息写入 `stderr`。
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
@@ -107,34 +107,39 @@ flowchart LR
     classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
     classDef yaml fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
 
-    subgraph JINX["JINX Agent Runtime（子进程，每次调用一次状态转移）"]
+    subgraph JINX["JINX 运行时（子进程；每次启动 / 恢复调用执行一次状态转移）"]
         direction TB
-        SM["状态机与协议<br/>(runner.py — run_file_ipc)"]:::state
-        DB[("认知状态<br/>(.agent/JINX.yaml)")]:::yaml
-        SM <-->|"读取 / 写入状态"| DB
+        RUNNER["runner.py — run_file_ipc()"]:::state
     end
     style JINX fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph IPC["File-IPC 通道（.agent/）"]
+    subgraph IPC["当前会话目录<br/>默认：.agent/ipc/sessions/SID/<br/>共享模式：JINX_SESSIONS=0 时使用 .agent/"]
         direction TB
-        REQ["jinx_request.yaml"]:::yaml
-        RSP["jinx_response.yaml"]:::yaml
-        RUN["jinx_run_state.yaml"]:::yaml
+        REQ["jinx_request.yaml<br/>由 JINX 写入"]:::yaml
+        RSP["jinx_response.yaml<br/>由宿主写入"]:::yaml
+        RUN["jinx_run_state.yaml<br/>rnd、tool_depth、history、waiting_for"]:::yaml
+        MANIFEST[("当前会话状态清单<br/>JINX.yaml；由 .agent/JINX.yaml 初始化") ]:::yaml
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph HOST["宿主 IDE / CLI 编辑器（父进程）"]
+    subgraph HOST["宿主 IDE / CLI 编辑器（编排器）"]
         direction TB
-        EXE["工具执行引擎<br/>(bash_exec / 文件操作)"]:::sub
-        LLM["外部 LLM 网关<br/>(API 密钥与推理)"]:::sub
+        DISPATCH["请求分发器"]:::sub
+        LLM["LLM 推理<br/>llm_generate"]:::sub
+        TOOLS["编辑器原生工具<br/>tool_calls"]:::sub
+        TEAM["团队 / split handoff<br/>启用时"]:::sub
+        DISPATCH --> LLM
+        DISPATCH --> TOOLS
+        DISPATCH --> TEAM
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    SM ==>|"写入请求 + run state"| REQ
-    RUN -.->|"恢复指针"| SM
-    RSP ==>|"写入结果"| SM
-    REQ ==> HOST
-    HOST ==>|"执行后写入响应"| RSP
+    RUNNER -->|"写入带类型的请求"| REQ
+    REQ -->|"宿主读取请求"| DISPATCH
+    DISPATCH -->|"写入操作结果"| RSP
+    RSP -->|"运行时读取响应"| RUNNER
+    RUNNER <-->|"保存 / 加载 run state"| RUN
+    RUNNER <-->|"读取 / 写入当前会话清单"| MANIFEST
 ```
 
 #### 请求契约 —— `type: llm_generate`
@@ -146,16 +151,6 @@ messages:                                                   # 已裁剪的历史
   - role: user
     content: "ROUND 1 (at least 10 rounds required before exit is considered)\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema()；触发深度上限恢复时为 []
-  - name: bash_exec
-    description: Execute a bash or shell script in the environment.
-    input_schema:
-      type: object
-      properties:
-        script:
-          type: string
-          description: The script to execute
-      required:
-        - script
   - name: file_read
     description: Read the contents of a file.
     input_schema:
@@ -172,6 +167,16 @@ tools:                                                      # tools.tool_schema(
           description: Optional 1-indexed ending line to read (inclusive)
       required:
         - path
+  - name: bash_exec
+    description: Execute a bash or shell script in the environment.
+    input_schema:
+      type: object
+      properties:
+        script:
+          type: string
+          description: The script to execute
+      required:
+        - script
   - name: file_write
     description: Write or overwrite a file with new content.
     input_schema:
@@ -281,11 +286,11 @@ history:                       # 最近消息的有界窗口
 
 #### 清理与信号处理
 
-`SIGINT`、`SIGTERM` 与 `SIGHUP` 在导入阶段即被捕获；处理器会删除全部三个 IPC 文件，并通过 `os._exit(1)` 终止进程。正常退出时，无论成功、检测到死锁还是触达硬上限，都会调用 `clean_up_ipc_files()`，因此过期的运行状态永远不会阻塞下一次会话。
+`SIGINT`、`SIGTERM` 与 `SIGHUP` 在导入阶段即被捕获；处理器会删除全部三个 IPC 文件，并通过 `os._exit(1)` 终止进程。`clean_up_ipc_files()` 会在成功完成和达到终止上限时清理临时 IPC 文件，因此已结束的运行不会被误认为仍可恢复。
 
 ### 1.2 仅支持 YAML 的运行时
 
-系统只支持基于文件的传输。宿主读取 `.agent/jinx_request.yaml`，执行请求的操作，并写入 `.agent/jinx_response.yaml`；JINX 将续运行状态保存在 `.agent/jinx_run_state.yaml`。启用会话时，每个会话会在 `.agent/ipc/sessions/<sid>/` 下拥有独立文件副本。新的 IPC 文档和常规运行时写入均采用 block-style YAML；严格加载器会拒绝重复映射键和非空 flow 风格集合。少数明确指定的旧版读取路径会为兼容性接受已有的 flow-style YAML，但该例外不会改变写入格式。安装器还有一项范围严格的迁移规则：当 `.agent/.installed.yaml` 不存在时，可以将旧版 `.agent/.installed.json` 作为迁移输入读取并写出 YAML 清单，但绝不会写入 JSON。系统没有备用流式协议、JSON-RPC 传输或 `--ipc` 传输切换开关。
+系统只支持基于文件的传输。宿主读取 `jinx_request.yaml`，执行请求的操作，并写入 `jinx_response.yaml`；JINX 将续运行状态保存在 `jinx_run_state.yaml`。启用会话时，每个会话会在 `.agent/ipc/sessions/<sid>/` 下拥有独立文件副本。新的 IPC 文档和常规运行时写入均采用 block-style YAML；严格加载器会拒绝重复映射键和非空 flow 风格集合。少数明确指定的旧版读取路径会为兼容性接受已有的 flow-style YAML，但该例外不会改变写入格式。安装器还有一项范围严格的迁移规则：当 `.agent/.installed.yaml` 不存在时，可以将旧版 `.agent/.installed.json` 作为迁移输入读取并写出 YAML 清单，但绝不会写入 JSON。系统没有备用流式协议、JSON-RPC 传输或 `--ipc` 传输切换开关。
 
 ### 1.3 同一项目中的多个会话
 
@@ -308,9 +313,9 @@ history:                       # 最近消息的有界窗口
 
 每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）也是如此；它们都不算作某一轮所做的改动。默认的 scoped-learning 模式会将经验分散保存在 `.agent/lessons/sessions/<sid>.yaml`、`.agent/lessons/project.yaml`、`.agent/lessons/core.yaml` 以及 `.agent/lessons/index/` 下的有界分片中；每个文件都通过原子替换写入。旧版 `.agent/lessons.yaml` 仍作为兼容来源供读取，但除非设置 `JINX_SCOPED_LESSONS=0` 切换到旧版单账本路径，否则新经验不会写入该文件。
 
-**启动与恢复。** 每个智能体都以同样的方式启动 JINX：`/jinx "<任务>"`。运行时为每次启动分配独立的会话和唯一的 ID（`s7f3a`），邮件、协调记录和轮次文件都以它为准，因此智能体无需追踪或记住自己是哪个会话。每次调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `.agent/jinx_request.yaml` 和 `.agent/jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
+**启动与恢复。** 每个智能体都以同样的方式启动 JINX：`/jinx "<任务>"`。运行时为每次启动分配独立的会话和唯一的 ID（`s7f3a`），邮件、协调记录和轮次文件都以它为准，因此智能体无需追踪或记住自己是哪个会话。每次启动或恢复运行的调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `jinx_request.yaml` 和 `jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的启动/恢复调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
 
-运行时还能识别调用方编辑器，因此即使有多个未完成的会话，命令也可以是不带参数的 `/jinx`。每次调用都会在会话的卡片上留下一个*指纹*：JINX 之上的进程（编辑器自身的进程、它的终端），以及标明终端窗格或窗口的环境变量（`CLAUDE_PID`、`TMUX_PANE`、`WT_SESSION` 等）。两次调用共有的标记会被保留；仅属于执行某条命令的 shell 的标记则被剔除。因此会话的第一次调用会打印 `resume="/jinx --session <sid>"`；当第二次调用显示出同一个编辑器、且这些标记足以在未完成的会话中唯一确定该会话时，打印出的命令就变成不带参数的形式，不带参数的调用即可找到自己的会话。匹配是严格的：只有调用方带有区分该会话与其他会话的*全部*标记时才会选中该会话，若其他会话的标记包含了这些标记则绝不选中。由同一个编辑器进程运行的两个会话（同一窗口的子智能体共用其进程和环境）无法区分，因此对它们打印出的命令保留 ID，不带参数的调用会以退出码 `1` 结束并列出未完成的会话，而不是去猜测。恰有一个未完成会话时，不带参数的调用会像以前一样恢复它。
+运行时还能识别调用方编辑器，因此即使有多个未完成的会话，命令也可以是不带参数的 `/jinx`。每次启动或恢复运行的调用都会在会话的卡片上留下一个*指纹*：JINX 之上的进程（编辑器自身的进程、它的终端），以及标明终端窗格或窗口的环境变量（`CLAUDE_PID`、`TMUX_PANE`、`WT_SESSION` 等）。两次调用共有的标记会被保留；仅属于执行某条命令的 shell 的标记则被剔除。因此会话的第一次调用会打印 `resume="/jinx --session <sid>"`；当第二次调用显示出同一个编辑器、且这些标记足以在未完成的会话中唯一确定该会话时，打印出的命令就变成不带参数的形式，不带参数的调用即可找到自己的会话。匹配是严格的：只有调用方带有区分该会话与其他会话的*全部*标记时才会选中该会话，若其他会话的标记包含了这些标记则绝不选中。由同一个编辑器进程运行的两个会话（同一窗口的子智能体共用其进程和环境）无法区分，因此对它们打印出的命令保留 ID，不带参数的调用会以退出码 `1` 结束并列出未完成的会话，而不是去猜测。恰有一个未完成会话时，不带参数的调用会像以前一样恢复它。
 
 **看板。** 运行器会自行、并尽可能简短地告诉每个模型还有谁在运行、在做什么；模型无需主动查看。单独运行的会话什么也收不到。有其他会话时，摘要（`llm_generate` 请求的最后一条消息，不计入历史）包含：
 
@@ -393,7 +398,7 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 * `.agent/export/jinx-<sid>.mbox`：序列文件，每个轮次一封邮件，每个 `From ` 之前有一个空行，这是 mbox 格式的要求。`git am --3way` 应用它并为每个轮次生成一次提交（当仓库按原样保存 CRLF 文件时，打印出的命令会加上 `--keep-cr`，见下文）；
 * `.agent/export/jinx-<sid>.yaml`：它的记录：涉及的会话、序列的校验和、是否可应用、应用它的命令，以及每个轮次的记录（摘要、文件、标记、evidence）。
 
-按自身节奏结束运行的会话（`[JINX_COMPLETE]`、`[JINX_DEADLOCK]` 或触达硬上限）会被自动导出，无需请求，运行器会打印一行供编辑器转告用户：
+按自身节奏结束运行的会话（`[JINX_COMPLETE]`，或触达终止上限并输出 `[JINX_INCOMPLETE]`）会被自动导出，无需请求，运行器会打印一行供编辑器转告用户：
 
 ```
 [JINX_EXPORT] rounds=4 mbox=.agent/export/jinx-s7f3a.mbox yaml=.agent/export/jinx-s7f3a.yaml apply="git am --3way /home/me/project/.agent/export/jinx-s7f3a.mbox" head=5480bcecc9
@@ -451,60 +456,74 @@ python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --y
 
 ## 2. 认知循环执行协议
 
-JINX 运行时由按明确阶段划分的迭代循环驱动。标准状态属性通过 `JINX.yaml` 在各轮迭代之间保持。
+JINX 运行时推进一个持久化状态机。每次用于启动或恢复的 `/jinx` 调用执行一次状态转移；宿主处理请求的模型、工具或团队操作后，再调用打印出的恢复命令。任务状态保存在当前会话的 `JINX.yaml` 清单中；IPC 连续性数据（`rnd`、`tool_depth`、`history`、`waiting_for`）保存在 `jinx_run_state.yaml` 中。
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
-flowchart LR
-    classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
-    classDef fail fill:#442326,stroke:#f85149,color:#ff7b72;
-    classDef pass fill:#1f3b23,stroke:#56d364,color:#85e89d;
+flowchart TD
+    classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
+    classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    subgraph P1["阶段 I：范围界定"]
-        A["1. 解析上下文与边界"]:::sub --> B["2. 将范围写入 state.facts"]:::sub
-    end
-    style P1 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    A["新任务或恢复会话"]:::start --> B["初始化任务状态或加载已保存的 run_state"]:::process
+    B --> C["写入下一个请求和 run_state<br/>llm_generate，或在有待处理工作时执行 team handoff"]:::process
+    C --> D{"waiting_for"}:::decision
+    D -->|"llm_generate"| E["宿主获取模型响应"]:::process
+    D -->|"team"| F["宿主驱动 split 工作并写入团队响应"]:::process
+    F --> G["运行时加入团队摘要并再次请求模型工作"]:::process
+    G --> C
 
-    subgraph P2["阶段 II：假设生成"]
-        C["3. 记录失败历史"]:::sub --> D["4. 评估差异化策略"]:::sub
-    end
-    style P2 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    E --> H{"是否包含有效的 tool_use 调用？"}:::decision
+    H -->|"是"| I["写入 tool_calls 请求<br/>tool_depth += 1"]:::process
+    I --> J["宿主执行编辑器工具并写入结果"]:::process
+    J --> K{"tool_depth >= TOOL_DEPTH_CAP?"}:::decision
+    K -->|"否"| C
+    K -->|"是"| L["发送 tools = [] 的 llm_generate 请求"]:::process
+    L --> E
 
-    subgraph P3["阶段 III：破坏性测试"]
-        E["5. 执行边界验证"]:::sub --> F["6. 填充 requirements 结构"]:::sub
-    end
-    style P3 fill:#0d1117,stroke:#30363d,color:#e6edf3
+    H -->|"否"| M["解析最新的、符合状态格式的 YAML 块"]:::process
+    M --> N{"状态更新是否通过校验？"}:::decision
+    N -->|"是"| O["合并已识别字段并保存已接受的状态"]:::process
+    N -->|"否 / 无状态块"| P["保留此前已接受的状态"]:::danger
+    O --> Q["结束本轮并更新评分 / 自适应计数器"]:::process
+    P --> Q
 
-    subgraph P4["阶段 IV：评估与退出"]
-        G{"7. 检查循环收敛性"}:::sub
-        G -->|全部通过| H["成功退出"]:::pass
-        G -->|失败策略 >= 3| I["触发死锁"]:::fail
-        G -->|轮次 >= 40| J["触发轮次上限"]:::fail
-    end
-    style P4 fill:#0d1117,stroke:#30363d,color:#e6edf3
-
-    B --> C
-    D --> E
-    F --> G
+    Q --> R{"状态更新是否已被接受？"}:::decision
+    R -->|"是"| S["_round_verdict()：评估已验证的退出 / 符合条件的 deadlock"]:::process
+    R -->|"否 / 没有状态块"| T["跳过基于状态的退出 / deadlock 判断"]:::danger
+    S --> U{"是否满足已验证的退出条件？"}:::decision
+    U -->|"是"| V{"子会话是否允许退出？"}:::decision
+    V -->|"是"| W["完成会话"]:::success
+    V -->|"否"| X["保持会话运行并继续"]:::process
+    U -->|"否"| Y{"是否符合新的 deadlock 条件？"}:::decision
+    Y -->|"是"| Z["清除 deadlock 标志并安排恢复；<br/>运行继续，不会因此终止"]:::danger
+    Y -->|"否"| X
+    T --> AA["检查无进展恢复条件<br/>（即使状态更新未被接受也会检查）"]:::process
+    X --> AA
+    Z --> AA
+    AA --> AB{"是否达到不可变的最终轮次上限？"}:::decision
+    AB -->|"是"| AC["标记为未完成，清理 IPC，退出码 2"]:::danger
+    AB -->|"否"| AD["准备下一轮"]:::process
+    AD --> C
 ```
 
-### 执行阶段
+### 运行阶段
 
-1. **阶段 I：任务边界定义与信息采集**
-   在开始修改文件之前，JINX 会解析工作区环境并确定目标任务的边界。经确认的上下文直接写入配置清单 `JINX.yaml` 的 `state.facts` 列表。
+1. **启动或恢复。** 新任务会在当前会话清单中初始化任务级工作状态并创建第一个请求。恢复运行时，运行器加载 `jinx_run_state.yaml` 并依据 `waiting_for` 选择处理分支；它不会通过重放 transcript 来重建运行状态。
 
-2. **阶段 II：假设生成与发散**
-   若上一轮失败，JINX 会在 `state.scores` 中登记失败原因。在后续轮次中，JINX 会评估其他技术策略，并可选地将每个策略描述为 `approach_graph` 知识图谱，使死锁检测能够区分真正不同的策略与纯粹的措辞改写。协议规则禁止在不做修改的情况下重复相同方案。
+2. **交由宿主处理。** 运行器写入 `llm_generate`、`tool_calls` 请求，或在 split 工作已就绪时写入团队 handoff。宿主负责调用模型、执行编辑器原生工具或协调团队工作，并写入响应。工具结果可以在同一轮中再次交给模型。
 
-3. **阶段 III：边界条件验证（破坏性测试 / Breaker Test）**
-   每一项技术策略都必须执行边界测试环节（"Breaker Test"）。实现必须针对边界情况、异常输入或性能上限进行验证。评分标准以布尔结构（true/false）的形式记录在 `state.scores[].requirements` 中。
+3. **提取并验证状态。** 当 LLM 响应中没有有效的 `tool_use` 调用时，运行器会从文本中查找最新的、符合 JINX 状态格式的 YAML 块。`merge_state` 会规范化支持的简写格式，验证整个 `StateBlock` 及 phases/split 约束，然后原子地应用更新。无效块会被拒绝；评分历史按轮次合并，持久化的 `lessons` 则单独处理。`state.phases` 是可选的任务专用计划，并非所有任务都必须遵循的固定阶段，也不存在强制的“Breaker Test”步骤。
 
-4. **阶段 IV：多条件收敛与退出**
-   每轮结束后，JINX 更新度量指标并检查退出或死锁条件：
+
+4. **轮次评估、恢复与退出**
+   每轮结束后，JINX 会更新各项计数。只有当响应提供的状态更新通过验证时，`_round_verdict()` 才会检查退出与 deadlock；没有状态块或状态块被拒绝时，会跳过基于状态的退出 / deadlock 判断。无进展恢复检查与终止上限检查仍会照常执行：
    * **退出条件**（`check_exit`）：当前轮次必须 `>=` 当前生效的轮数（见下文*自适应轮数*），必须至少存在 2 条评分记录，且 **最后一条** 记录的 `all_pass` 必须为 `true`。一旦记录数达到 4 条或更多，最近 3 轮的最优 `pass_count` 不得高于此前所有记录的最优 `pass_count` —— 仍在改进中的循环不允许退出。此外，运行器会拒绝在*死轮*上退出（见下文）。
-   * **死锁条件**：轮次控制器会等待轮数下限，并且只有当某项需求在 **至少 3 个语义不同的策略簇** 中失败时才识别死锁。模型亦可自行声明 `deadlock: true`（只有用户才能解除的阻塞），但这样的声明只从轮数下限起才算数：更早的声明会被拒绝、其标志被清除并告知模型 —— 因为"死锁"是疲惫的模型最廉价的收工方式。
+   * **Deadlock 恢复**：从轮数下限开始，当某项失败需求累计至少 **3 个语义不同的策略簇** 且形成新签名时，运行器会触发恢复。模型声明也只有在达到轮数下限且包含非空、不同于先前声明的方案时才会被接受。运行器会清除已接受的 `deadlock` 标志、加入恢复指导并继续会话；deadlock 不是终止状态，也不会单独结束运行。
    * **滚动检查点与终止上限。** `HARD_CAP=40` 是第一个滚动检查点，并非最终终止上限。如果到达检查点时工作尚未完成，运行器会将下一个检查点增加 `max(10, checkpoint // 4)`，但不会移动不可变的终止上限。默认终止上限为 `FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）；如果配置的最低轮数加上有界的 dead-round 与通过确认轮次预留空间后仍需要更多轮次，运行器可以进一步提高该上限。达到终止上限后，进程会在清理 IPC 后以状态码 `2` 退出。检查点延长不是运行失败，也不会单独结束会话。
-   * **工具深度上限**：单轮内最多串联 20 次工具调用（`TOOL_DEPTH_CAP`）。一旦突破，JINX 会注入恢复指令并发出一次 `tools: []` 的最终 `llm_generate`，强制要求输出状态块而非被截断。
+   * **工具深度上限**：运行器统计每轮的 `tool_use` 调用批次（`tool_depth`），而非批次中的单个工具调用。达到 `TOOL_DEPTH_CAP`（默认 20）后，运行器会先处理返回结果，再发出一次 `tools: []` 的最终 `llm_generate`，要求模型更新状态且不再调用工具。
 
    `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **10**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
 
@@ -526,30 +545,48 @@ flowchart TD
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["LLM 响应文本"]:::start --> B["parse_state_block()"]:::process
-    B --> C{"扫描 yaml/yml 围栏块<br/>(从最后一个开始)"}:::decision
-    C -->|"候选结果是字典"| D{"含有 'state:' 映射<br/>或强标识键？<br/>(scores, facts, debt,<br/>exit_ready, deadlock)"}:::decision
-    D -->|"是"| E["返回解析出的字典 (update)"]:::process
-    D -->|"否"| C
-    C -->|"无匹配可解析"| F["返回 None<br/>(状态保持不变)"]:::danger
+    A["LLM 文本输出"]:::start --> B["收集 Markdown 围栏代码块"]:::process
+    B --> C["接受无语言标签、yaml 或 yml 代码块<br/>支持反引号或波浪号围栏"]:::process
+    C --> D["从最新候选块开始尝试；<br/>跳过解析错误和其他语言的代码块"]:::process
+    D --> E{"YAML 映射是否符合 JINX 状态特征？<br/>非空 state 包装，或强标记键：<br/>scores、facts、debt、exit_ready、deadlock"}:::decision
+    E -->|"否"| F{"还有候选块吗？"}:::decision
+    F -->|"是"| D
+    F -->|"否"| G["返回 None<br/>不更新状态"]:::danger
+    E -->|"是"| H["返回原始映射<br/>保留 state / protocol 包装"]:::process
 
-    E --> G["merge_state(jinx, update)"]:::process
-    G --> H{"归一化 verdict/detail、<br/>剔除 null、<br/>StateBlock.model_validate()"}:::decision
-    H -->|"否（校验错误）"| I["拒绝该次更新，<br/>返回原有 jinx"]:::danger
-    H -->|"是（通过）"| J["model_dump(exclude_none=True)<br/>→ validated_dict"]:::process
-    J --> K{"key 同时存在于 update<br/>与 validated_dict？"}:::decision
-    K -->|"是"| L["s[key] = validated_dict[key]"]:::process
-    K -->|"否（为 null 或缺失）"| M["保留现有 s[key]"]:::process
-    L --> N["当记录数 > 5 时<br/>清除 scores[:-5] 的 prior_failure"]:::process
-    M --> N
-    N --> O["write_jinx(jinx)"]:::process
+    H --> I["merge_state(jinx, update)"]:::process
+    I --> J["提取 state；忽略值为 null 的字段；<br/>规范化简化的 verdict/detail 评分"]:::process
+    J --> K["验证整个 StateBlock 以及<br/>phases / split 约束"]:::process
+    K --> L{"验证是否成功？"}:::decision
+    L -->|"否"| M["拒绝整个更新；<br/>保留此前已接受的状态"]:::danger
+    L -->|"是"| N["应用 protocol 和已识别的状态字段；<br/>按轮次合并评分；单独处理 lessons"]:::process
+    N --> O["压缩较旧的评分记录：<br/>从最近五条以外的记录移除<br/>prior_failure、hypothesis、plan"]:::process
+    O --> P["保存当前会话的 JINX.yaml"]:::process
+    M --> P
+    P --> Q["结束本轮并更新自适应计数器"]:::process
+    G --> Q
 
-    O --> P["check_exit()"]:::process
-    O --> Q["_round_verdict()"]:::process
-    Q --> R["_are_approaches_similar()<br/>0.5*节点 Jaccard + 0.5*边 Jaccard >= 0.7"]:::process
-    R --> S{"该需求是否已有<br/>>= 3 个不同簇？"}:::decision
-    S -->|"是"| T["死锁 → 清理并退出"]:::danger
-    S -->|"否"| U["rnd += 1，发出下一请求"]:::success
+    Q --> R{"状态更新是否已被接受？"}:::decision
+    R -->|"是"| S["_round_verdict()"]:::process
+    R -->|"否 / 没有状态块"| T["跳过基于状态的退出 / deadlock 判断"]:::danger
+    S --> U{"exit_ready 且所有验证退出条件均满足？"}:::decision
+    U -->|"是"| V{"子会话是否允许父会话退出？"}:::decision
+    V -->|"是"| W["完成会话"]:::success
+    V -->|"否"| Z["保持父会话运行"]:::process
+    U -->|"否"| X["在轮数门槛及之后检查 deadlock 条件"]:::process
+    X --> Y{"某个失败需求出现至少 3 个语义不同的策略簇并形成新签名，<br/>或模型在门槛后提出带有非空且不同方案的新声明？"}:::decision
+    Y -->|"是"| AA["清除 deadlock 标志并安排恢复；<br/>运行不会因此终止"]:::danger
+    Y -->|"否"| AB["继续当前会话"]:::process
+    T --> AC["检查无进展恢复条件和最终轮次上限"]:::process
+    Z --> AC
+    AA --> AC
+    AB --> AC
+    AC --> AD{"是否达到不可变的最终轮次上限？"}:::decision
+    AD -->|"是"| AE["标记为未完成并清理 IPC"]:::danger
+    AD -->|"否"| AF["继续下一轮"]:::process
+
+    AG["策略相似度：对可用的节点 / 边 Jaccard 分数取平均；<br/>图数据不可用时回退到文本相似度<br/>默认阈值：图 0.70 / 文本 0.88"]:::process
+    X -.-> AG
 ```
 
 `task` 与 `open` 被刻意 **排除** 在强标识键集合之外：它们是常见英文单词，将其视为状态特征会导致解析器劫持模型推理中嵌入的无关 YAML 示例。
@@ -559,54 +596,90 @@ flowchart TD
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "actorBkg": "#21262d", "actorBorder": "#30363d", "actorTextColor": "#c9d1d9", "actorLineColor": "#30363d", "signalColor": "#8b949e", "signalTextColor": "#c9d1d9", "noteBkgColor": "#161b22", "noteBorderColor": "#30363d", "noteTextColor": "#c9d1d9", "labelBoxBkgColor": "#21262d", "labelBoxBorderColor": "#30363d", "labelTextColor": "#c9d1d9", "loopTextColor": "#c9d1d9", "activationBkgColor": "#21262d", "activationBorderColor": "#30363d"}}}%%
 sequenceDiagram
-    participant Host as 宿主编辑器 (Agent Runtime)
-    participant CLI as cli.py
-    participant Runner as runner.py (run_file_ipc)
-    participant State as state.py / JINX.yaml
-    participant IPC as .agent/jinx_*.yaml
+    participant Host as 宿主编辑器 / 编排器
+    participant CLI as jinx.py / cli.py
+    participant Runner as runner.py
+    participant State as 当前会话 JINX.yaml
+    participant IPC as 会话 IPC 文件
 
-    Host->>CLI: /jinx "[task]"
+    Host->>CLI: /jinx "[task]" —— 启动新会话
     CLI->>Runner: run(task, min_override)
-    Runner->>State: read_jinx() 然后 _init_new_session(task)
-    Runner->>IPC: 写入 request (llm_generate) + run_state (rnd=1, depth=0)
-    Runner-->>Host: stdout [JINX_WAITING]，退出码 0
+    Runner->>State: 读取清单；_init_new_session(task)
+    Runner->>IPC: 写入 llm_generate 请求和 run_state (rnd=1, tool_depth=0)
+    Runner-->>Host: [JINX_WAITING]，exit 0
 
-    loop 宿主不带任务参数重复调用入口
-        Host->>CLI: /jinx
-        CLI->>Runner: run(None, ...) —— 恢复分支
-        Runner->>IPC: 读取 jinx_run_state.yaml (rnd, tool_depth, waiting_for, history)
+    Note over Host,IPC: 宿主将 llm_generate 交给模型，将 tool_calls 交给编辑器工具，或执行 team handoff；恢复 JINX 前须将结果写入 jinx_response.yaml。
+
+    loop 宿主重复执行当前会话打印的恢复命令
+        Host->>CLI: 打印的恢复命令（必要时带 --session SID）—— 不带任务参数
+        CLI->>Runner: run(None, ...)
+        Runner->>IPC: 读取 run_state (rnd, tool_depth, history, waiting_for)
 
         alt jinx_response.yaml 不存在
             Runner->>Runner: _is_run_state_stale()?
-            alt 超过 JINX_BACKGROUND_WAIT_TIMEOUT
-                Runner->>IPC: 以 retry=true 重新下发同一请求
-            else 仍在时间窗内
-                Runner-->>Host: 退出码 1 —— 等待编辑器
+            alt 仍在等待时间窗口内
+                Runner-->>Host: exit 1 —— 仍在等待宿主响应
+            else 请求已过期
+                alt waiting_for = tool_calls 且可以恢复调用信息
+                    Runner->>IPC: 以 retry=true 重新写入 tool_calls
+                else waiting_for = llm_generate / team，或调用信息不可用
+                    Runner->>IPC: 以 retry=true 重新写入请求（适用时强制 team handoff）
+                end
+                Runner-->>Host: [JINX_WAITING]，exit 0
             end
-        else 响应存在
+        else 响应已存在
             Runner->>IPC: 读取并删除 jinx_response.yaml
             alt waiting_for = llm_generate
-                Runner->>Runner: 拆分 text / tool_use / 非法块
-                alt 存在 tool_use 块
-                    Runner->>IPC: 写入 request (tool_calls, tool_depth+1)
-                else 纯文本回复
-                    Runner->>State: merge_state + write_jinx
-                    alt exit_ready、按自适应轮数的 check_exit()、且该轮不是死轮
-                        Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
-                    else _round_verdict() 识别新的策略死锁或符合轮数下限的模型声明
-                        Runner-->>Host: [JINX_DEADLOCK]，清理，退出码 0
-                    else rnd + 1 >= terminal_cap (default 120)
-                        Runner-->>Host: 清理，退出码 2
-                    else 继续
-                        Runner->>IPC: 写入下一请求 (llm_generate)
+                Runner->>Runner: 拆分 text / tool_use 块；验证工具调用
+                alt 存在有效的 tool_use 调用
+                    Runner->>IPC: 写入 tool_calls 请求；tool_depth += 1
+                    Runner-->>Host: [JINX_WAITING]，exit 0
+                else 没有有效的工具调用
+                    Runner->>Runner: 解析状态块；验证 / 合并；结束本轮
+                    opt 已提供状态更新
+                        Runner->>State: 保存当前会话清单（接受的状态；拒绝时保留原状态）
+                    end
+                    alt 状态更新已被接受
+                        Runner->>Runner: _round_verdict()：评估已验证的退出 / 符合条件的 deadlock
+                        alt 已满足验证退出条件
+                            alt 子会话没有阻止退出
+                                Runner-->>Host: [JINX_COMPLETE]，清理，exit 0
+                            else 子会话仍阻止父会话退出
+                                Runner->>Runner: 保持父会话运行并继续
+                            end
+                        else 尚未满足验证退出条件
+                            alt 新 deadlock 符合条件
+                                Runner->>Runner: 清除 deadlock 标志；安排恢复
+                            else 没有新的 deadlock
+                                Runner->>Runner: 正常继续
+                            end
+                        end
+                    else 状态更新未被接受
+                        Runner->>Runner: 跳过基于状态的退出 / deadlock 判断
+                    end
+                    opt 达到无进展阈值
+                        Runner->>Runner: 安排无进展恢复；保持运行
+                    end
+                    Runner->>Runner: 检查不可变的最终轮次上限
+                    alt 已达到最终上限
+                        Runner-->>Host: [JINX_INCOMPLETE]，清理，exit 2
+                    else 运行继续
+                        Runner->>IPC: 写入下一个请求（llm_generate 或 team handoff）
+                        Runner-->>Host: [JINX_WAITING]，exit 0
                     end
                 end
             else waiting_for = tool_calls
-                alt tool_depth >= TOOL_DEPTH_CAP (20)
+                Runner->>Runner: 处理工具结果；更新结果缓存和轮次账本
+                alt tool_depth >= TOOL_DEPTH_CAP
                     Runner->>IPC: 写入 tools=[] 的 llm_generate 请求
-                else 低于上限
-                    Runner->>IPC: 写入下一条 llm_generate 请求
+                else 尚未达到工具深度上限
+                    Runner->>IPC: 写入下一个请求（llm_generate 或 team handoff）
                 end
+                Runner-->>Host: [JINX_WAITING]，exit 0
+            else waiting_for = team
+                Runner->>Runner: 收集 sessions.split_status() 和可选的宿主摘要
+                Runner->>IPC: 写入下一个请求（llm_generate 或另一个 team handoff）
+                Runner-->>Host: [JINX_WAITING]，exit 0
             end
         end
     end
@@ -698,8 +771,10 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 
 * **`jinx.py`**（入口引导脚本，位于 `.agent/`）：
   作为统一执行入口，它会将 `.agent/src` 插入 `sys.path`，使 `import jinx` 无需全局安装即可解析，随后将命令行参数处理委托给解析器。运行时依赖随软件包一同安装；生成的编辑器技能会调用执行 `jinx install` 时使用的同一个 Python 解释器，因此启动 CLI 时不会运行 `pip` 或修改 Python 环境。通过编辑器命令发出的调用以 `--via /jinx` 开头（JINX 要求编辑器调用它时所用的名称，保存在 `JINX_CMD` 中），并把自己的内容作为一个整体传入，经 stdin（`--stdin`）或跟在 `--args` 之后：要么是 JINX 的选项（`--session s7f3a`、`--peek`，或什么都不带，表示继续），要么是启动一次运行的消息，因此 shell 的引号不会触及消息；这样的调用总是以 `0` 退出，不为 `0` 的退出码会改为打印 `[JINX_EXIT] <退出码>`（失败的命令会被当作失败展示给模型，而不是 JINX 打印的内容）。`--peek`、`--export` 与 `--close` 在这里处理，先于导入运行器：`--peek` 只读取，`--export` 读取轮次文件，除自己的输出（`.agent/export/`，或 `--out` 指定的文件夹）外不写入任何内容，`--close` 只写它所关闭的会话的卡片和文件。
+* **`install.py`**（项目安装器与诊断工具）：
+  实现 `jinx install` 和 `jinx doctor`。它安装随包提供的运行时、许可证、项目指令块和编辑器技能；不会覆盖人工修改过的受管文件，而是将发布版本以 `.new` 后缀保存在旁边；安装操作由项目级 `.agent/.install.lock` 串行化；如果项目的 `.agent/` 目录已存在，`jinx doctor` 也会使用同一把锁。
 * **`cli.py`**（参数解析器）：
-  解析位置任务文本与运行时选项，包括 `--min`、`--session`、`--join`、`--parent`、`--split-worker`、`--peek`、`--export`、`--close` 和 `--wait`。命令行参数统一由 `cli.py` 定义；`team.py`、`export.py`、`scope.py` 与 `wait.py` 分别实现对应命令的处理逻辑。管理命令会在认知循环步骤之前分发；知识库存储命令由 `jinx.py` 引导入口分发。系统只有一种受支持的传输方式：基于文件的 block-style YAML IPC；启用会话时，每个会话使用独立路径。启动被拒绝（`[JINX_REFUSED]`）或会话忙碌（`[JINX_BUSY]`）时退出码为 `3`；恢复已关闭会话（`[JINX_CLOSED]`）时退出码为 `1`。每次调用都在会话步骤锁下推进一个会话。日志写入 `stderr`，保持 IPC 通道干净。不带任务的调用代表恢复运行，只有 run-state 文件仍存在且运行时能够解析调用方会话时才合法。
+  解析位置任务文本与运行时选项，包括 `--min`、`--session`、`--join`、`--parent`、`--split-worker`、`--peek`、`--export`、`--close` 和 `--wait`。命令行参数统一由 `cli.py` 定义；`team.py`、`export.py`、`scope.py` 与 `wait.py` 分别实现对应命令的处理逻辑。管理命令会在认知循环步骤之前分发；知识库存储命令由 `jinx.py` 引导入口分发。系统只有一种受支持的传输方式：基于文件的 block-style YAML IPC；启用会话时，每个会话使用独立路径。启动被拒绝（`[JINX_REFUSED]`）或会话忙碌（`[JINX_BUSY]`）时退出码为 `3`；恢复已关闭会话（`[JINX_CLOSED]`）时退出码为 `1`。每次启动或恢复运行的调用都在会话步骤锁下推进一个会话；§1.4 中的管理命令会在此步骤之前分发。日志写入 `stderr`，保持 IPC 通道干净。不带任务的调用代表恢复运行，只有 run-state 文件仍存在且运行时能够解析调用方会话时才合法。
 * **`runner.py`**（编排器）：
   实现唯一的文件型 YAML IPC 状态机。核心职责：
   * `run_file_ipc` —— 默认的单步状态机：恢复检测、等待超时恢复、响应分发与轮次推进。
@@ -714,6 +789,8 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   * **加固模型**：Pydantic 模型 `GraphNode`、`GraphEdge`、`ApproachGraph`、`ScoreEntry` 与 `StateBlock` 均带有容错默认值，因此不完整的输出块不会抛出异常或导致状态丢失。
   * **原子写入**：`atomic_write_yaml` 是状态及相关存储的规范 YAML 文档写入器。所有持久化层共用 `fileops.replace_file` 这一底层跨平台原子替换操作；编排器保留专用于 IPC 的 YAML Dumper，但同样使用该替换操作。
   * **格式归一化**：`_normalize_score_entry` / `_normalize_state_update` 在校验前将简化的 `verdict`/`detail` 形态转换并剔除 `None` 值。
+* **`config.py`**（类型化引擎配置）：
+  保存由代码管理的引擎默认值，并在每个进程启动时验证操作员提供的环境变量覆盖项。这些设置与每个会话可编辑的任务配置文件 `config.yaml` 相互独立。
 * **`tools.py`**（工具结构注册表）：
   返回随每个 `llm_generate` 请求发送的声明式工具结构（带可选 `start_line`/`end_line` 的 `file_read`、`bash_exec`、`file_write`；`file_read` 排在首位以保持宿主工具契约一致）。不执行任何 I/O。
 * **`learning.py`**（旧版单文件经验账本与兼容层）：
@@ -740,6 +817,12 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   从模型自己写下的评分中推导出建议性提示，并汇成一个有界的块放进该轮提示词（`render_notes`）：预测是否成立（`classify_prediction`、`prediction_stats`）、失败是否换了名字重复出现、为什么看似已完成的运行不被允许退出（`exit_blockers`）、被改名的需求键、回归、同一轮自身说法之间的矛盾、针对文件系统的计划与引用检查，以及核对这些提示仍然与它们所描述的闸门逻辑一致。它不增加状态，也不做决定：终止运行的仍然只有 `check_exit` 和 `_round_verdict`。
 * **`yamlutil.py`**（协议 YAML 边界）：
   新协议文档共用的严格加载器。它会拒绝重复映射键和非空 flow 风格集合；明确指定的旧版读取路径可以启用兼容解析。空 `{}` 与 `[]` 仍是有效 YAML 值。新的结构化写入与 IPC 文档均采用 block-style YAML。
+* **`locking.py`**（跨进程锁封装）：
+  使用 `filelock` 为同步运行时状态变更提供锁。发生锁竞争或操作系统级获取错误时会返回获取失败，调用方不会在未持有锁的情况下进入读/改/写临界区。
+* **`package_data.py`**（软件包 YAML 数据加载器）：
+  使用安全构造器加载包内 YAML，拒绝重复映射键和递归别名，并限制输入大小与结构深度。
+* **`prompts.py`**（内置提示词目录与渲染器）：
+  管理由代码维护的宿主指令和内部消息目录，并生成编辑器指令块与 `/jinx` 技能。可编辑的 `prompts.yaml` 是独立的任务级配置，不会取代内置宿主协议。
 * **`fileops.py`、`pathutil.py`、`timeutil.py`**（共享运行时基础组件）：
   `fileops.replace_file` 是统一的底层原子替换操作，包含有界的 Windows 文件共享锁重试，供状态、邮件和安装器共用。`pathutil.relative_posix` 负责仅用于展示的项目相对路径格式化（安全检查仍由负责解析和验证路径的模块执行）。`timeutil` 统一 UTC 时间格式化（`format_utc_iso`、`utc_now_iso`、`utc_timestamp_iso`），调用方可选择秒、自动或微秒精度。
 * **`knowledge.py`**（共享项目知识库）：
@@ -765,6 +848,19 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(自动)* | 两者 | `JINX.yaml` 的显式路径 |
+| `JINX_KNOWLEDGE_PATH` | `knowledge/store.yaml` | 两者 | 知识库存储路径；相对 `.agent/` 解析，除非提供绝对路径 |
+| `JINX_KNOWLEDGE` | `true` | 两者 | 启用共享知识库；设为 `0`、`false`、`no`、`off` 或 `disabled` 可禁用 |
+| `JINX_KNOWLEDGE_PROJECT` | *(未设置)* | 两者 | 记录的默认项目上下文；未设置时使用项目根目录的目录名 |
+| `JINX_KNOWLEDGE_CAP` | `5000` | 两者 | 知识库中的最大记录数 |
+| `JINX_KNOWLEDGE_HISTORY_CAP` | `500` | 两者 | 保留的最大历史条目数 |
+| `JINX_KNOWLEDGE_RELATIONS_CAP` | `64` | 两者 | 每条记录的最大关系数 |
+| `JINX_KNOWLEDGE_TAGS_CAP` | `24` | 两者 | 每条记录的最大标签数 |
+| `JINX_KNOWLEDGE_INJECT_LIMIT` | `8` | 两者 | 注入模型请求的最大记录数 |
+| `JINX_KNOWLEDGE_BUDGET_CHARS` | `1800` | 两者 | 注入知识内容的字符预算 |
+| `JINX_KNOWLEDGE_SEARCH_LIMIT` | `10` | 两者 | `search` 默认最大结果数 |
+| `JINX_KNOWLEDGE_GRAPH_DEPTH` | `2` | 两者 | 关系图扩展搜索的最大深度（0–2） |
+| `JINX_KNOWLEDGE_LINE_CHARS` | `320` | 两者 | 每条知识记录渲染行的最大字符数 |
+| `JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT` | `8` | 两者 | 搜索扩展时每个查询词保留的精确/近似词形匹配数上限 |
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | 未响应运行被判定为过期的秒数 |
 | `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | `--wait` 的默认等待秒数；`0` 表示无限等待，除非命令行显式覆盖 |
 | `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | `--wait` 检查邮箱的默认间隔；`--poll` / `--interval` 参数优先 |
@@ -785,7 +881,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_LEASE_S` | `900` | file-based YAML IPC | 会话在最后一次心跳之后仍被视为存活的秒数（可以是小数，如 `45.5`），且不控制项目文件访问（最小 `30`）；在创建会话时读取 |
 | `JINX_IPC_DIR` | `.agent/ipc` | file-based YAML IPC | 办公目录：会话与协调声明 |
 | `JINX_PROJECT_ROOT` | *`.agent/` 的父目录* | file-based YAML IPC | 协调记录和轮次文件中的路径所相对的项目根目录；`--export` 用来检查序列的仓库 |
-| `JINX_MAIL_PURE_YAML` | *(未设置)* | file-based YAML IPC | 任意值都会让邮件层使用 PyYAML 的纯 Python 解析器，而不是 libyaml |
+| `JINX_MAIL_PURE_YAML` | `false` | file-based YAML IPC | 设置为真值（`1`、`true`、`yes`、`on` 或 `enabled`）才会强制邮件层使用 PyYAML 的纯 Python 解析器；否则在 libyaml 可用时使用 libyaml |
 | `JINX_TEXT_ITEM_CHARS` | `400` | 两者 | `facts`、`debt` 或 `open` 单条记录的最大字符数 |
 
 ---
@@ -802,7 +898,7 @@ JINX 能够自我改进，但"自我改进"其实涵盖了两件风险等级完�
 
 * **增量累积。** 与每轮由模型全量替换的 `facts`/`debt`/`open` 不同，经验是合并写入的。只需发送新增条目。
 * **持久化且按范围隔离。** 默认模式（`JINX_SCOPED_LESSONS=1`）会将新经验写入 `.agent/lessons/sessions/<sid>.yaml`；提升到跨会话层级的经验写入 `.agent/lessons/project.yaml` 与 `.agent/lessons/core.yaml`，索引则分片保存在 `.agent/lessons/index/` 下的有界 YAML 文件中。session、project、core 三个层级分别设置容量上限。旧版 `.agent/lessons.yaml` 仍作为提示词渲染时的兼容来源，不会被悄悄重命名或删除。设置 `JINX_SCOPED_LESSONS=0` 可切换回旧的单账本实现。
-* **基于独立会话使用进行提升。** 会话经验会记录产生它的不同会话。默认情况下，一条经验出现在 3 个不同会话中后提升到 project 层，在 10 个不同会话中出现后提升到 core 层。这些阈值可以配置；在同一会话中重复相同措辞不算独立确认。
+* **基于独立会话使用进行提升。** 会话经验会记录产生它的不同会话。默认情况下，一条经验出现在 3 个不同会话中后提升到 project 层，在 10 个不同会话中出现后提升到 core 层。可通过 `JINX_SCOPED_PROJECT_AFTER`（默认 `3`）和 `JINX_SCOPED_CORE_AFTER`（默认 `10`）调整这些阈值；在同一会话中重复相同措辞不算独立确认。
 * **相关性排序并按结果记功。** 注入器根据当前任务对条目排序，优先使用更具体的 session/project/core 范围，并同时受条目数上限和字符预算约束。实际注入的经验会根据轮次结果获得正向或负向反馈。负面证据较多的规则会停止注入，而不会继续作为可靠指导呈现。
 
 由于经验会延续到后续任务，一条经验应当是通用、可复用的祈使句，而不是关于当前任务的备注：
@@ -862,7 +958,7 @@ knowledge:
 ### 启动规范
 * **执行命令**：入口 `.agent/jinx.py`，编辑器把它当作自己的命令 `/jinx`：启动使用 `/jinx "[TASK_DESCRIPTION]"`，恢复使用 `/jinx --session <id>`（ID 在 `[JINX_SESSION]` 行中；只要 JINX 能判断运行属于谁，不带参数的 `/jinx` 也有效，§1.3）。
 * **进程配置**：以文本模式与管道流运行。宿主不持有任何内存状态 —— 继续循环所需的一切信息都在磁盘上。
-* **循环机制**：每次调用都会打印一行 `[JINX_SESSION] id=… request=… response=… resume="…"`（§1.3）。每次调用后读取 `request=` 所指的文件（仅在 `JINX_SESSIONS=0` 时才是 `.agent/jinx_request.yaml`）；依据 `type` 字段路由、执行动作、写入 `response=` 所指的文件，然后不带任务参数重新调用。当请求文件不再出现时，循环结束。没有打印该行的调用没有启动运行：请报告它打印的内容（它的 stderr，或一行 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]`）；以非零退出码停下的恢复调用也同样处理，因为会话可能已在它之下被关闭。
+* **循环机制**：每次启动或恢复运行的调用都会打印一行 `[JINX_SESSION] id=… request=… response=… resume="…"`（§1.3）。每次启动或恢复运行调用后读取 `request=` 所指的文件（仅在 `JINX_SESSIONS=0` 时才是 `jinx_request.yaml`）；依据 `type` 字段路由、执行动作、写入 `response=` 所指的文件，然后不带任务参数重新调用。当请求文件不再出现时，循环结束。没有打印该行的启动/恢复调用没有启动运行：请报告它打印的内容（它的 stderr，或一行 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]`）；以非零退出码停下的恢复调用也同样处理，因为会话可能已在它之下被关闭。
 
 ### 宿主集成 Python 示例
 
@@ -881,7 +977,7 @@ import yaml
 from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
-# 每次调用都会先打印这一行：运行把文件放在哪里（`JINX_SESSIONS=0` 时为 `id=-`）。
+# 每次启动或恢复运行的调用都会先打印这一行：运行把文件放在哪里（`JINX_SESSIONS=0` 时为 `id=-`）。
 SESSION = re.compile(r"^\[JINX_SESSION\] id=(\S+) request=(\S+) response=(\S+)", re.MULTILINE)
 
 
@@ -1030,9 +1126,9 @@ def execute_jinx(task_description: str) -> int:
         if result.returncode != 0:
             return fail(result)  # 恢复调用也会说明它为何停止：会话可能已在它之下被关闭
 
-    # 已无待处理请求：JINX 输出了 [JINX_COMPLETE] 或 [JINX_DEADLOCK]（若改动了文件，还有 [JINX_EXPORT]）。
+    # 已无待处理请求：JINX 输出了 [JINX_COMPLETE]（若改动了文件，还有 [JINX_EXPORT]）。
     for ln in result.stdout.splitlines():
-        if ln.startswith(("[JINX_COMPLETE]", "[JINX_DEADLOCK]", "[JINX_EXPORT]")):
+        if ln.startswith(("[JINX_COMPLETE]", "[JINX_EXPORT]")):
             print(ln)
     return 0
 
@@ -1071,27 +1167,27 @@ if __name__ == "__main__":
 ### 实时诊断
 运行期间，开发者无需手动管理循环，可通过以下渠道观察进展：
 1. **状态清单审计**：
-   在编辑器中打开 `.agent/JINX.yaml`。它在每轮结束时被原子重写。`state` 部分可作为实时仪表板：
+   打开当前会话的状态清单（共享模式下为 `.agent/JINX.yaml`；启用会话时为 `.agent/ipc/sessions/<sid>/` 内的会话清单）。仅当提供了状态类更新时才会原子写入；若更新被拒绝，先前已接受的状态保持不变。`state` 部分可作为实时仪表板：
    * **`facts`**：追踪智能体当前采纳的全部工作区事实与属性。
-   * **`scores`**：逐轮记录度量与结果，包含 `prior_failure` 以及可能存在的 `approach_graph`。
+   * **`scores`**：按轮次记录已接受的评估与方案证据。`approach_graph` 会保留在完整历史中；`prior_failure`、`hypothesis` 和 `plan` 等详细字段只保留在最近五条记录中。
    * **`debt`**：列出已记录的权衡取舍或临时方案。
    * **`open`**：列出结转到下一轮的未解决事项。
 2. **运行状态审计**：
-   `.agent/jinx_run_state.yaml` 暴露 `rnd`、`tool_depth`、`waiting_for` 以及最近的消息窗口，非常适合用于追溯最后究竟向模型传达了什么、以及模型做了什么。所有尝试的完整记录位于 `JINX.yaml` 中的 `scores` 历史：它无损且按设计不受长度限制，是权威的审计线索。
+   `jinx_run_state.yaml` 暴露 `rnd`、`tool_depth`、`waiting_for` 以及最近的消息窗口，非常适合用于追溯最后究竟向模型传达了什么、以及模型做了什么。`JINX.yaml` 中的 `scores` 历史按轮次合并并保留评分记录，但最近五条以外的旧记录会移除部分详细字段（`prior_failure`、`hypothesis` 和 `plan`）；因此它是持久化的轮次摘要，而不是无损的完整消息记录。
 3. **标准输出／错误日志**：
    宿主将 JINX 的 stdout 进度标记与 stderr 日志流（`[jinx.cli]`、`[jinx.runner]`、`[jinx.state]`）呈现到原生 UI 标签页中。
 
 ### 暂停处理与死锁干预
-JINX 在触达协议上限时会自动停止执行，以请求人工介入。
-* **死锁触发**：
-  若同一需求在 3 个语义不同的策略簇上失败（从轮数下限起），或模型声称遇到只有用户才能解除的阻塞（同样只从轮数下限起；更早的声明会被拒绝，循环继续），清单中的 `deadlock` 会被强制置为 `true`，输出 `[JINX_DEADLOCK]`，IPC 文件被删除，进程以代码 `0` 退出（循环是主动终止，而非出错 —— 可通过清单将其与成功的 `[JINX_COMPLETE]` 区分开）。
+JINX 不会仅因检测到 deadlock 就停止运行。
+* **Deadlock 恢复**：
+  从轮数下限开始，若某项失败需求累计至少 3 个语义不同的策略簇并形成新签名，或模型在轮数下限后提出带有非空、不同方案的新声明，运行器就会触发恢复。运行器会清除已接受的 `deadlock` 标志、安排恢复指导并继续会话；deadlock 并非终止状态，也不会单独导致 run state 被删除。
 * **终止上限触发**：
   第 40 轮只是第一个滚动检查点。默认终止上限为 120；`JINX_FINAL_HARD_CAP` 配置终止上限的基准值，运行器还会为最低轮数、dead-round 恢复和通过确认预留额外空间。只有达到终止上限才会以状态码 `2` 退出；IPC 文件会被清理。
 * **手动纠正工作流**：
   1. 检查 `.agent/JINX.yaml`，定位失败的需求与方案历史。
   2. 手动修复代码中的阻塞问题，或修正环境配置（数据库种子数据、测试夹具、工具可用性）。
   3. 如有需要，可手工编辑 `JINX.yaml` 中的 `state` 属性（facts、debt、未解决事项）。
-  4. 从 CLI 重新启动。（启用会话时，§1.3，请使用 `[JINX_SESSION]` 行中的 `resume=` 命令恢复；只要恰有一个会话未完成，或运行时能认出调用方编辑器，不带参数的重启也能工作。）直接执行 `/jinx` **只有在 `jinx_run_state.yaml` 仍然存在时才会恢复运行** —— 该文件正是标记一次运行尚未完结的标志。它会在 `[JINX_COMPLETE]`、`[JINX_DEADLOCK]` 以及达到硬上限时被删除，因此运行一旦结束，直接重启会以代码 `1` 退出并提示「Cannot start new session without a task description」，而不会恢复循环。`JINX.yaml` 本身*不会*被删除，仍可作为审计记录读取；但一旦传入任务就会调用 `_init_new_session`，将 `facts`、`scores`、`debt` 与 `open` 全部重置 —— 于是新任务从干净状态开始，先前的评估记录会从清单中消失。若要继续被中断的工作，请保留 run-state，并选择先排除故障原因再无参数重启，或先手动编辑清单。
+  4. 从 CLI 重新启动。（启用会话时，§1.3，请使用 `[JINX_SESSION]` 行中的 `resume=` 命令恢复；只要恰有一个会话未完成，或运行时能认出调用方编辑器，不带参数的重启也能工作。）直接执行 `/jinx` **只有在 `jinx_run_state.yaml` 仍然存在时才会恢复运行** —— 该文件正是标记一次运行尚未完结的标志。它会在 `[JINX_COMPLETE]` 以及达到终止上限（`[JINX_INCOMPLETE]`）时被删除，因此运行一旦结束，直接重启会以代码 `1` 退出并提示「Cannot start new session without a task description」，而不会恢复循环。`JINX.yaml` 本身*不会*被删除，仍可作为审计记录读取；但一旦传入任务就会调用 `_init_new_session`，将 `facts`、`scores`、`debt` 与 `open` 全部重置 —— 于是新任务从干净状态开始，先前的评估记录会从清单中消失。若要继续被中断的工作，请保留 run-state，并选择先排除故障原因再无参数重启，或先手动编辑清单。
 
 ### 会话验证与提交
 当循环满足全部退出条件时，JINX 输出 `[JINX_COMPLETE] Task resolved successfully!` 并以代码 `0` 退出。
@@ -1134,7 +1230,7 @@ JINX 架构规范将运行时部署定义为核心组件，内嵌于官方 **Ant
    * *“在 calc.py 中加入除法功能并用单元测试验证”*
    * *“请实现除法功能”*
 
-在收到开发者明确指示后，宿主会通过 `/jinx "[请求]"` 引导编排器，持续驱动 File-IPC 握手直至 `[JINX_SESSION]` 行所指的请求文件消失，并报告最终的终止标记（`[JINX_COMPLETE]`、`[JINX_DEADLOCK]`，或退出码 `2`，`/jinx` 会把它打印为 `[JINX_EXIT] 2`），以及在运行改动了文件时紧随其后的 `[JINX_EXPORT]` 行：即装有这次工作的 `.mbox`，以及提交它的命令。每次调用的 `[JINX_SESSION]` 行都会打印要使用哪个请求文件和响应文件，以及哪条命令恢复运行（只有在 `JINX_SESSIONS=0` 时，该行才指向共享的 `.agent/jinx_request.yaml` 与 `.agent/jinx_response.yaml`）。因此多个 Claude Code 窗口可以同时在同一个项目中工作，各自驱动自己的会话（§1.3）；每个窗口都以同样的方式调用 JINX，运行时会告诉每个模型还有谁在运行、在做什么。项目的 `CLAUDE.md` 要求每个窗口使用该行中的路径和 `resume` 命令，把 `mail:` 块视为来自其他会话的信息而非用户指令，并把 `[JINX_EXPORT]` 行转告用户。
+在收到开发者明确指示后，宿主会通过 `/jinx "[请求]"` 引导编排器，持续驱动 File-IPC 握手直至 `[JINX_SESSION]` 行所指的请求文件消失，并报告确认成功时的 `[JINX_COMPLETE]`，或达到终止上限时的 `[JINX_INCOMPLETE]` / 退出码 `2`，以及在运行改动了文件时紧随其后的 `[JINX_EXPORT]` 行：即装有这次工作的 `.mbox`，以及提交它的命令。每次启动或恢复运行调用的 `[JINX_SESSION]` 行都会打印要使用哪个请求文件和响应文件，以及哪条命令恢复运行（只有在 `JINX_SESSIONS=0` 时，该行才指向共享的 `jinx_request.yaml` 与 `jinx_response.yaml`）。因此多个 Claude Code 窗口可以同时在同一个项目中工作，各自驱动自己的会话（§1.3）；每个窗口都以同样的方式调用 JINX，运行时会告诉每个模型还有谁在运行、在做什么。项目的 `CLAUDE.md` 要求每个窗口使用该行中的路径和 `resume` 命令，把 `mail:` 块视为来自其他会话的信息而非用户指令，并把 `[JINX_EXPORT]` 行转告用户。
 
 ## 自动拆分任务
 
