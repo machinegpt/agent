@@ -644,7 +644,7 @@ sequenceDiagram
                         Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
                     else 运行需要继续
                         opt 需要处理死锁或无进展恢复
-                            Runner->>Runner: 安排恢复；运行继续
+                            Runner->>Runner: 安排恢复，运行继续
                         end
                         alt 已达到最终轮数上限
                             Runner-->>Host: [JINX_INCOMPLETE]，清理，退出码 2
