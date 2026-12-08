@@ -332,7 +332,7 @@ Several editors can drive JINX in the same project at the same time (two Claude 
 | `claims/<key>/NNNNNNNN.yaml` | Short-lived coordination claims used for queue and handoff updates, not project-file access |
 | `archive/<sid>-<time>/` | A finished session (or one silent for a long time) is moved here seven days after its last heartbeat, when a later session starts; its round files stay readable |
 
-Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, as is `.agent/export/` (the output of `--export`, below); neither counts as a change made by a round. In the default scoped-learning mode, lessons are stored across `.agent/lessons/sessions/<sid>.yaml`, `.agent/lessons/project.yaml`, `.agent/lessons/core.yaml` and bounded shards under `.agent/lessons/index/`; every file is independently locked and atomically replaced. The legacy `.agent/lessons.yaml` remains readable for compatibility, but new lesson writes go to the scoped store unless `JINX_SCOPED_LESSONS=0` selects the legacy single-ledger path.
+Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, as is `.agent/export/` (the output of `--export`, below); neither counts as a change made by a round. When legacy JINX lesson storage is enabled (`JINX_NATIVE_MEMORY=0`), scoped lessons are stored across `.agent/lessons/sessions/<sid>.yaml`, `.agent/lessons/project.yaml`, `.agent/lessons/core.yaml` and bounded shards under `.agent/lessons/index/`; every file is independently locked and atomically replaced. The legacy `.agent/lessons.yaml` remains readable for compatibility, but new lesson writes go to the scoped store unless `JINX_SCOPED_LESSONS=0` selects the legacy single-ledger path.
 
 **Launching and resuming.** Every agent starts JINX the same way, `/jinx "<task>"`. The runtime gives each launch a session of its own and an id (`s7f3a`) that is unique to it and is what mail, coordination claims and round files use, so an agent does not have to track or remember which session it is. Every invocation that opens or resumes a run prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `jinx_request.yaml` and `jinx_response.yaml`), so the mode is never to be guessed from a missing line: a run/resume invocation that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
 
@@ -460,7 +460,7 @@ The editor-facing `/jinx` skill is a launch adapter; the commands below are the 
 
 For `--wait`, `--ack` consumes the matched message and clears the corresponding await entry; `--no-ack` leaves it unread. `--remind` enables bounded reminders to live recipients. `--close-finished` may terminalize an await when its target session has ended, but a terminal no-reply is explicitly **not** approval. `--wait` is unavailable with `JINX_SESSIONS=0`.
 
-The shared knowledge commands are separate from a normal run and persist to `.agent/knowledge/store.yaml` by default:
+The explicit legacy shared-knowledge commands are separate from a normal run and persist to `.agent/knowledge/store.yaml` by default:
 
 ```bash
 python .agent/jinx.py --knowledge path
@@ -564,7 +564,7 @@ Every round now receives a bounded cognitive snapshot compiled by `cognition.py`
 * **Runtime self-model:** derives the exposed action names from `tools.py` and states the boundary clearly: the editor host executes tools and enforces permissions; a declared capability is not proof of successful execution or universal access.
 * **Prediction calibration:** summarizes `prediction_check` values from at most the latest eight score entries and consecutive repeated failure labels. These are model-authored observations, not an independent benchmark of general ability.
 
-The companion `COGNITIVE_PROTOCOL` asks the model to separate observed evidence, inference and unknowns; state falsifiable hypotheses and predictions before consequential actions; compare predictions with actual tool output; consider alternative explanations; and verify acceptance criteria independently. Durable project beliefs still belong in the provenance-aware knowledge graph, while reusable behavioural lessons remain in scoped learning.
+The companion `COGNITIVE_PROTOCOL` asks the model to separate observed evidence, inference and unknowns; state falsifiable hypotheses and predictions before consequential actions; compare predictions with actual tool output; consider alternative explanations; and verify acceptance criteria independently. When `JINX_NATIVE_MEMORY=0`, durable project beliefs can use the provenance-aware knowledge graph and reusable behavioural lessons can use scoped learning; the default native-memory mode skips both automatic stores.
 
 This is an orchestration and prompting improvement, not a claim that JINX has consciousness, subjective experience, a causal simulator, or the ability to train its underlying model weights. The cognitive snapshot is derived, bounded and advisory; validated state, the knowledge store, host permissions and runner exit checks remain authoritative.
 
@@ -728,20 +728,18 @@ state:
             relation: tests
   debt: []
   open: []
-  lessons:                    # optional durable rules; default writes go to .agent/lessons/ (legacy path: JINX_SCOPED_LESSONS=0)
-    - text: "verify the parse before writing a state block"
-      kind: rule
-      evidence: "an unquoted ':' silently discarded a whole round"
+  lessons: []                 # legacy only; automatic persistence requires JINX_NATIVE_MEMORY=0
   exit_ready: false
   deadlock: false
 ```
 
 `lessons` is the only field here that is **not** stored in `JINX.yaml`. It is
-routed to the lesson subsystem described in §4a.1. In the default scoped mode,
-new entries are stored under `.agent/lessons/`; the older
-`.agent/lessons.yaml` is still read for compatibility, but it is not silently
-migrated, renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to select the legacy
-single-ledger write path.
+routed to the legacy lesson subsystem described in §4a.1 only when
+`JINX_NATIVE_MEMORY=0`; in the default native-memory mode it is ignored and
+should remain empty. With legacy storage enabled, the default scoped backend
+writes under `.agent/lessons/`; the older `.agent/lessons.yaml` remains a
+compatibility source and is not silently migrated, renamed or deleted. Set
+`JINX_SCOPED_LESSONS=0` to select the legacy single-ledger backend.
 
 ### Path Resolution
 
@@ -801,7 +799,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`tools.py`** (Tool Schema Registry):
   Returns the declarative tool schemas (`file_read` with optional `start_line`/`end_line`, `bash_exec`, `file_write`; `file_read` is declared first for a consistent host contract) shipped in every `llm_generate` request. It performs no I/O.
 * **`learning.py`** (Legacy Single-File Lesson Ledger and Compatibility Backend):
-  Implements the legacy single-file lesson ledger and its compatibility helpers. `facts`/`debt`/`open` are per-run working memory and are deliberately bounded, while durable lessons survive task boundaries. In the default `JINX_SCOPED_LESSONS=1` mode, the `memory.py` facade delegates new writes and outcome feedback to `scoped_learning.py`; existing `.agent/lessons.yaml` entries remain a compatibility source for prompt rendering. Setting `JINX_SCOPED_LESSONS=0` selects this module's original single-ledger write path (`JINX_LESSONS_PATH`). Key responsibilities:
+  Implements the legacy single-file lesson ledger and its compatibility helpers. `facts`/`debt`/`open` are per-run working memory and are deliberately bounded. Durable lessons survive task boundaries only in legacy mode (`JINX_NATIVE_MEMORY=0`). When that mode is enabled, the default `JINX_SCOPED_LESSONS=1` backend delegates writes and outcome feedback to `scoped_learning.py`; existing `.agent/lessons.yaml` entries remain a compatibility source for prompt rendering. Setting `JINX_SCOPED_LESSONS=0` selects this module's original single-ledger write path (`JINX_LESSONS_PATH`). Key responsibilities:
   * `add_lessons` — additive and deduplicating: a re-stated rule increments a `seen` counter instead of appending a copy, so a model that restates its rules every round cannot grow the file. Bounded by `JINX_LESSONS_CAP`.
   * `render_lessons` — injects a bounded `LEARNED RULES` block. Bounded by **both** a count (`JINX_LESSONS_INJECT_LIMIT`) and a character budget (`JINX_LESSONS_BUDGET_CHARS`), because characters are what actually cost tokens. Returns the keys of the lessons shown, which is what makes credit assignment possible.
   * `record_outcome` — each round credits or blames the lessons it was actually shown, by whether that round passed. A rule that keeps failing sinks and stops being injected, so the store self-prunes instead of growing. Without this the ledger would be a write-only log.
@@ -857,6 +855,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | Variable | Default | Applies to | Purpose |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(auto)* | both | Explicit path to `JINX.yaml` |
+| `JINX_NATIVE_MEMORY` | `1` | both | Use the active editor CLI session archive/native memory by default; set `0` to re-enable legacy JINX lesson and YAML knowledge injection/writes |
 | `JINX_KNOWLEDGE_PATH` | `knowledge/store.yaml` | both | Store path, relative to `.agent/` unless absolute |
 | `JINX_KNOWLEDGE` | `true` | both | Enables the shared store; set `0`, `false`, `no`, `off` or `disabled` to turn it off |
 | `JINX_KNOWLEDGE_PROJECT` | *(unset)* | both | Default project context; when unset, it is derived from the project-root directory name |
@@ -903,16 +902,18 @@ The JINX runtime is comprised of the following Python components located in `.ag
 
 ## 4a. Self-Improvement: Two Distinct Capabilities
 
+**Compatibility note:** the file-backed lessons described below are a legacy mechanism. With the default `JINX_NATIVE_MEMORY=1`, JINX does not automatically read or update them; see §4c for the default memory design.
+
 JINX can improve itself, but "self-improvement" covers two very different things with very different risk profiles. Conflating them is the main design mistake available here, so they are kept separate.
 
 ### 4a.1 Durable Lessons — bounded, scoped behavioural memory
 
-The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** and deliberately bounded to keep per-round cost predictable — `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds. Those fields are reset for a new task; they are not the project's persistent memory. Scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.
+The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** and deliberately bounded to keep per-round cost predictable — `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds. Those fields are reset for a new task; they are not the project's persistent memory. When legacy memory is enabled (`JINX_NATIVE_MEMORY=0`), scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.
 
-The `lessons` field in the state block fixes that. Lessons are:
+In legacy mode (`JINX_NATIVE_MEMORY=0`), the `lessons` field in the state block stores durable lessons. Leave it empty in native-memory mode and use the editor session archive instead. Legacy lessons are:
 
 * **Additive.** Unlike `facts`/`debt`/`open`, which are *replaced* by whatever the model sends each round, lessons are merged. Send only new ones.
-* **Durable and scoped.** In the default mode (`JINX_SCOPED_LESSONS=1`), new entries are written to `.agent/lessons/sessions/<sid>.yaml`; cross-session promotions are stored in `.agent/lessons/project.yaml` and `.agent/lessons/core.yaml`, with bounded shard files under `.agent/lessons/index/`. The session, project and core layers have independent caps. The legacy `.agent/lessons.yaml` remains a compatibility source in prompt rendering; it is not silently renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to use the legacy single-ledger implementation.
+* **Durable and scoped.** When legacy memory is enabled (`JINX_NATIVE_MEMORY=0`), its default scoped backend (`JINX_SCOPED_LESSONS=1`) writes new entries to `.agent/lessons/sessions/<sid>.yaml`; cross-session promotions are stored in `.agent/lessons/project.yaml` and `.agent/lessons/core.yaml`, with bounded shard files under `.agent/lessons/index/`. The session, project and core layers have independent caps. The legacy `.agent/lessons.yaml` remains a compatibility source in prompt rendering; it is not silently renamed or deleted. Set `JINX_SCOPED_LESSONS=0` to use the legacy single-ledger implementation.
 * **Promoted by independent use.** A session lesson is indexed by the sessions that produced it. By default it is promoted to the project layer after being observed in 3 distinct sessions and to the core layer after 10 distinct sessions. Set `JINX_SCOPED_PROJECT_AFTER` (default `3`) and `JINX_SCOPED_CORE_AFTER` (default `10`) to change these distinct-session thresholds; promotion is not based merely on repeating a phrase in one session.
 * **Relevant and credit-assigned.** The injector ranks entries against the current task, prefers the more specific session/project/core scope, and enforces both an item limit and a character budget. Lessons actually injected are credited or blamed according to the round outcome. Rules with negative evidence stop being injected rather than being presented as reliable guidance.
 
@@ -931,7 +932,9 @@ For a full reset, first back up the data, then remove the `.agent/lessons/` scop
 
 ## 4b. Shared Project Knowledge Store
 
-The knowledge store is a third, independent memory layer. It is not a replacement for the current task's `JINX.yaml` state and it is not the behavioural playbook maintained by the lessons subsystem. Its default path is `.agent/knowledge/store.yaml`; it is shared by all sessions in the project and remains outside per-session IPC directories.
+**Compatibility note:** the YAML store remains available through explicit `--knowledge` commands, but it is not used as automatic long-term memory while `JINX_NATIVE_MEMORY=1`; see §4c.
+
+The legacy knowledge store is an optional, independent memory layer. It is not a replacement for the current task's `JINX.yaml` state and it is not the behavioural playbook maintained by the lessons subsystem. Its default path is `.agent/knowledge/store.yaml`; it is shared by all sessions in the project and remains outside per-session IPC directories.
 
 A record describes a typed assertion or project artifact. The compact form is `subject` + `relation` + `object`; `body` carries detail that does not fit a concise triple. `context` can scope a record to a `project`, `component` or other named context. `provenance` records the source and supporting evidence. `state` records trust and lifecycle information: `status`, `confidence`, `confirmations`, validators and whether the record has become stale. Canonical record types include `technical_fact`, `decision`, `hypothesis`, `pattern`, `research`, `project_map`, `incident`, `preference`, `agent_experience` and `note`.
 
@@ -963,6 +966,31 @@ Search uses field-weighted BM25-style lexical ranking and can expand the result 
 All changes are validated and written under a cross-process file lock using an atomic replacement. Invalid operations are reported individually; a corrupt or unreadable existing store is not silently treated as an empty database and overwritten. The store is YAML-only for normal reads and writes. The environment variable `JINX_KNOWLEDGE=0` disables the layer; `JINX_KNOWLEDGE_PATH` changes its location. The remaining `JINX_KNOWLEDGE_*` controls and their defaults are listed in the environment table above.
 
 Use the knowledge store for durable, sourced project information and decisions that should be discoverable across tasks. Use scoped lessons for reusable agent behaviour, and keep transient hypotheses, open questions and round evidence in the current `JINX.yaml` state. Keeping these responsibilities separate prevents a project fact from being mistaken for a behavioural rule and prevents temporary task state from becoming permanent institutional knowledge.
+
+---
+
+## 4c. Native Editor CLI Memory (default mode)
+
+By default, JINX no longer maintains a second long-term memory in project files. `JINX_NATIVE_MEMORY=1` (the default) disables automatic reads and updates of `.agent/lessons/`, `.agent/lessons.yaml`, and `.agent/knowledge/store.yaml`. Existing data is left untouched; nothing is deleted or migrated. The current `JINX.yaml` is still persisted as bounded working state and active-task crash recovery. That is IPC state, not an archive of everything the agent learns.
+
+Instead of adding another store, JINX relies on the **active editor's native session archive**. Most supported CLIs automatically save conversations, tool calls, and results. When an old fact is needed, the editor should use its built-in session search/list, reopen the relevant conversation, and read only the required turns. This keeps detailed history available without copying it into `knowledge.yaml`, `lessons.yaml`, `MEMORY.md`, or another project file.
+
+Native capabilities differ by CLI:
+
+| Editor | Retrieve older context | Long-term memory |
+| :--- | :--- | :--- |
+| Claude Code | `/resume` searches/browses and resumes sessions | Auto Memory; keep `MEMORY.md` as a short index and place details in topic files loaded on demand. Only the first 200 lines or 25 KB of the index load automatically. |
+| Codex CLI | `codex resume` or `/resume` browses and resumes prior chats | `/memories` lets the user choose whether Codex may use existing local memory and generate new memories; do not change this setting on the user's behalf. |
+| OpenCode | Session list; the `session.find` keybinding (when enabled) searches within the selected session | No universal separate memory layer is assumed; saved sessions are the detailed archive. |
+| Gemini CLI | `/resume` opens a searchable session browser; `gemini --list-sessions` lists sessions | `/memory show`; experimental Auto Memory drafts changes for approval in `/memory inbox`. Auto Memory is off by default. |
+| Grok Build | `grok sessions search "<terms>"`, `/resume`, `grok -c` | When native memory is configured, use `/memory` and `/remember`; `/flush` deliberately commits a session summary. |
+| Kimi Code CLI | `/sessions`, `kimi --continue`, or `kimi --session <id>` | Use saved session history; do not export it into another file unless needed. |
+
+**Keeping history for as long as possible.** JINX imposes no session-count cap in this mode. Actual retention depends on the editor, its cleanup settings, and available disk space. For example, Gemini CLI deletes sessions older than 30 days by default; a user can disable `general.sessionRetention.enabled` in Gemini settings to stop automatic cleanup. Do not change global editor settings without explicit user approval. No model has an infinite context window: older content stays in the archive and is retrieved on demand.
+
+Use native long-term memory only for reusable preferences, stable project discoveries, and repeated corrections. Do not save every step, plan, intermediate hypothesis, command output, or full transcript. Verify old technical facts against the current source before relying on them. Never store secrets.
+
+`JINX_NATIVE_MEMORY=0` restores the previous JINX lesson injection/writes and shared YAML knowledge store. This is retained only for compatibility; new installations should keep the default `1`.
 
 ---
 

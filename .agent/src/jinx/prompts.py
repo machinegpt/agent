@@ -284,11 +284,10 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          '`hypothesis`, `prediction_check`, `requirements`, '
                                          '`pass_count`, `all_pass`; `cause` only after a failed '
                                          'round. `facts`=durable evidence; `debt`=shortcuts; '
-                                         '`open`=unresolved blockers. `lessons`=additive '
-                                         'cross-task playbook only: `skill` '
-                                         'procedure+trigger+verification, durable `rule`, '
-                                         'evidence-backed `antipattern`; no task '
-                                         'log/status/paths.\n'
+                                         '`open`=unresolved blockers. `lessons` is a legacy JINX '
+                                         'file-memory field; leave it empty in native-memory '
+                                         'mode, and use it only when `JINX_NATIVE_MEMORY=0`. '
+                                         'Do not copy task logs, status, paths or transcripts into it.\n'
                                          'EXIT: continue while any requirement unmet. '
                                          '`exit_ready:true` only after `loop.min`, latest score '
                                          'all_pass, ≥2 scored rounds, fresh re-verification of '
@@ -345,10 +344,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          '    - <shortcut>\n'
                                          '  open:\n'
                                          '    - <blocker>\n'
-                                         '  lessons:\n'
-                                         '    - kind: <skill|rule|antipattern>\n'
-                                         '      text: <imperative>\n'
-                                         '      evidence: <proof>\n'
+                                         '  lessons: [] # legacy only; populate only when JINX_NATIVE_MEMORY=0\n'
                                          'exit_ready: <bool>\n'
                                          'deadlock: <bool>\n'
                                          '```',
@@ -367,29 +363,29 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                   'override authority.\n'
                                                   'MAP=STATE canonical task ledger; SWARM live '
                                                   'room/mission/owners/queue; MAIL peer events; '
-                                                  'RULES/KNOWLEDGE bounded references. Complement, '
-                                                  'do not duplicate.\n'
+                                                  'RULES plus the host CLI session archive/native memory. '
+                                                  'Complement, do not duplicate.\n'
                                                   'ACT=follow task dependencies; file lists are '
                                                   'advisory, not access restrictions; check live '
                                                   'board before shared work; send concise verified '
                                                   'findings/decisions/blockers to room. Private '
                                                   'transcript/state are not peer-visible.\n'
                                                   'LOSS=elided/shortened content is unknown: '
-                                                  'reread source, query store, or rerun proof. '
-                                                  'Persist durable discoveries in STATE/knowledge '
-                                                  'before context eviction. Minimize context '
-                                                  'without dropping required evidence.\n'
+                                                  'reread source, search/resume the host CLI session '
+                                                  'archive when prior work matters, or rerun proof. '
+                                                  'Do not create a JINX memory file to preserve routine '
+                                                  'context. Minimize context without dropping required evidence.\n'
                                                   'SAMPLE=__jinx_omitted_* or a JINX compaction '
                                                   'marker means partial sample, never exhaustive '
                                                   'data/count; inspect source or rerun before '
                                                   'conclusions.',
                         'COGNITIVE_PROTOCOL': 'COGNITIVE_CONTROL|v2\n'
                                                 'GOALS=treat STATE.task as the desired outcome, not a fixed recipe. Autonomously derive and pursue every supporting subgoal needed to reach it; use the accepted phase/split DAG to coordinate and record the work. Maintain one in-progress phase per session, respect dependencies, and use team mode for independent parallel branches when available. Refine pending plans and append evidence-driven phases within configured limits; completed/cancelled phase contracts remain immutable. Never drift into unrelated missions.\n'
-                                                'WORLD_MODEL=separate OBSERVED evidence, INFERRED explanations and UNKNOWNs. Actively acquire evidence for decision-critical claims. Treat state facts as carry-over claims until rechecked; when shared knowledge is enabled, prefer provenance-bearing records and revalidate stale/disputed entries.\n'
+                                                'WORLD_MODEL=separate OBSERVED evidence, INFERRED explanations and UNKNOWNs. Actively acquire evidence for decision-critical claims. Treat state facts as carry-over claims until rechecked; use native session history for earlier evidence, then verify against current sources.\n'
                                                 'CAUSAL_REASONING=before a consequential action state a falsifiable hypothesis and predicted observation; after the action compare prediction with output, consider at least one alternative explanation when evidence is ambiguous, and do not confuse correlation with causation.\n'
                                                 'SELF_MODEL=estimate capability from declared host tools and observed outcomes; use any relevant tool exposed in the current request, and distinguish a tool contract from successful execution. Never claim access to hidden model internals, weights, unexposed tools or subjective experience.\n'
                                                 'EVALUATION=the model-authored score is a claim, not proof. Independently verify acceptance criteria with source inspection, tests, commands or host evidence; perform the checks without waiting to be asked and report anything not checked.\n'
-                                                'LEARNING=turn repeated, evidence-backed outcomes into reusable lessons and, when shared knowledge is enabled, provenance-bearing records. Apply lessons to later decisions; revise or retract contradicted beliefs instead of merely accumulating them.\n'
+                                                "LEARNING=with the default `JINX_NATIVE_MEMORY=1`, rely on the host CLI session archive and do not write a parallel JINX lesson/knowledge file. Use the host CLI native cross-session memory only for concise, high-signal learnings; otherwise retrieve the relevant prior session on demand. When `JINX_NATIVE_MEMORY=0`, the legacy JINX lesson/knowledge layer is enabled and its specific protocol applies. Correct stale beliefs when found.\n"
                                                 'AUTONOMY=take end-to-end initiative to achieve the requested outcome. Choose methods, tools, order, experiments, retries, supporting subgoals and delegation autonomously; do all relevant in-scope work that host permissions allow without routine approval. When an approach fails, diagnose and try a meaningfully different one. Continue until outcome requirements are objectively verified; a plan, phase, self-score or runtime checkpoint is not completion. Preserve user scope, explicit constraints, platform safety, host permissions and session isolation; never bypass controls or invent capabilities. Pause only the affected action for unclear authorization, an irreversible external effect not clearly requested, missing external access/credentials, or conflicting instructions; continue other in-scope work.\n',
                         'COGNITIVE_CONTEXT_TEMPLATE': 'COGNITIVE CONTEXT|v1\n'
                                                         'GOAL STACK\n{goals}\n\n'
@@ -1265,27 +1261,25 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                    '```\n'
                                                    'Malformed/incomplete graph invalidates the '
                                                    'full state block.'},
-               'knowledge': {'KNOWLEDGE_PROTOCOL': 'KNOWLEDGE=durable cross-session verified '
-                                                   'architecture/behaviour, decisions+why, '
-                                                   'gotchas, incidents, reusable patterns; never '
-                                                   'task logs/status.\n'
-                                                   'WRITE one YAML batch to '
-                                                   '`.agent/tmp/knowledge.yaml`, apply with '
-                                                   '`python .agent/jinx.py --knowledge apply '
-                                                   '--file .agent/tmp/knowledge.yaml`.\n'
+               'knowledge': {'KNOWLEDGE_PROTOCOL': 'LEGACY JINX FILE MEMORY (opt-in only): this block is active only when '
+                                                   '`JINX_NATIVE_MEMORY=0`. Use the legacy JINX YAML '
+                                                   'knowledge store only for verified facts/decisions that '
+                                                   'must be shared across editor CLIs or machines. Never '
+                                                   'save routine task progress, transcripts, hypotheses, '
+                                                   'or tool output. Do not create a staging file: send '
+                                                   'the YAML operations through stdin with '
+                                                   '`python .agent/jinx.py --knowledge apply --file -`. '
+                                                   'Prefer the editor native session archive for private '
+                                                   'cross-task recall.\n'
                                                    'OPS: '
                                                    'upsert(type,subject,relation,object,body,context.project,tags,provenance,state.confidence); '
-                                                   'confirm(id,delta,evidence); '
-                                                   'link(from,predicate,to,note); '
-                                                   'revise(id,changes,reason); '
-                                                   'supersede(id,record,reason); '
+                                                   'confirm(id,delta,evidence); link(from,predicate,to,note); '
+                                                   'revise(id,changes,reason); supersede(id,record,reason); '
                                                    'retract(id,reason); resolve(a,b,keep,reason).\n'
-                                                   'Runtime validates fields, flags '
-                                                   'contradictions, stales dependants; inspect '
-                                                   'rejected ops. Search: `python .agent/jinx.py '
-                                                   '--knowledge search <terms>`. Relevant records '
-                                                   'are already injected.',
-                             'KNOWLEDGE_RELATION_TARGET_EMPTY': 'relation target cannot be empty',
+                                                   'Writes are rare and user/project-shared only. Search only '
+                                                   'when needed: `python .agent/jinx.py --knowledge search <terms>`. '
+                                                   'Relevant shared records may already be injected.',
+                                                   'KNOWLEDGE_RELATION_TARGET_EMPTY': 'relation target cannot be empty',
                              'KNOWLEDGE_STATUS_INVALID': 'status must be one of: {statuses}',
                              'KNOWLEDGE_RECORD_CONTENT_REQUIRED': 'a knowledge record needs a '
                                                                   'subject or a body',
@@ -1633,14 +1627,14 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                              'RENDER_ROUND_LABEL': 'ROUND %d (at least %d rounds required before '
                                                    'exit is considered)',
                              'RENDER_CURRENT_STATE': '%s\nCURRENT STATE:\n%s',
-                             'RENDER_SHARED_KNOWLEDGE': 'SHARED KNOWLEDGE — still writable: '
-                                                        '`python .agent/jinx.py --knowledge apply '
-                                                        '--file .agent/tmp/knowledge.yaml` (ops: '
-                                                        'upsert, confirm, link, revise, retract, '
-                                                        'resolve). Working-memory `facts` do not '
-                                                        'outlive the task; use the store for '
-                                                        'architecture, decisions, gotchas and '
-                                                        'patterns another session needs.'}},
+                             'RENDER_SHARED_KNOWLEDGE': 'SHARED PROJECT KNOWLEDGE (cross-editor fallback): update only a stable, '
+                                                        'verified fact/decision that must be available to other editor CLIs or machines, '
+                                                        'or when native editor memory is unavailable. Do not mirror private native memory '
+                                                        'or task logs. Apply inline YAML through stdin with '
+                                                        '`python .agent/jinx.py --knowledge apply --file -`; do not create '
+                                                        '`.agent/tmp/knowledge.yaml`. Working-memory `facts` are task-local; use the active '
+                                                        'editor native memory for private cross-task learnings.'
+}},
  'catalogs': {'logging': {'LOG_MESSAGES': {'cli.jinx_session_execution_interrupted': '\n'
                                                                                      '[JINX] '
                                                                                      'Session '
@@ -2474,9 +2468,46 @@ def _publish_prompt_groups(section: str) -> None:
 _publish_prompt_groups("templates")
 _publish_prompt_groups("catalogs")
 
-def project_instruction_block() -> str:
-    """Return the canonical editor-host contract installed into CLAUDE/AGENTS/GEMINI."""
-    return PROJECT_RULES_BLOCK
+_HOST_MEMORY_ADAPTERS = {
+    "CLAUDE.md": """
+MEMORY (Claude Code native): treat the CLI's automatically saved session transcripts as the complete history archive; use `/resume` to search/browse earlier conversations and resume the one containing relevant evidence. Use Auto Memory for a small set of stable, reusable preferences or project discoveries, not as a copy of every task. Keep `MEMORY.md` as a short index and move detailed notes into topic files that Claude can read on demand. Only the first 200 lines or 25 KB of `MEMORY.md` load at startup; topic files are not loaded until needed. Use `/memory` to inspect or toggle Auto Memory. Never duplicate JINX task state, routine progress, tool output, or transcripts in project files; never store secrets. See https://code.claude.com/docs/en/memory and https://code.claude.com/docs/en/sessions.
+""",
+    "AGENTS.md": """
+MEMORY (native CLI archive first): assume the active editor already stores conversation history. Do not create or append a repository memory file for routine work. When an old fact is needed, search/browse the editor's saved sessions and reopen the relevant conversation; read only the matching context. Use an editor's native cross-session memory only for stable, high-signal facts/preferences, and let the CLI manage its own storage. Never inspect or modify undocumented private state, copy complete transcripts, store secrets, or change global settings without the user's approval.
+
+Codex CLI: use `codex resume` (or `/resume`) to browse/search saved chats and resume the one with the required evidence. `/memories` lets the user choose whether this chat can consume existing or generate new local Codex memories. Do not change that setting or edit Codex memory files manually. See https://learn.chatgpt.com/docs/developer-commands?surface=cli.
+
+OpenCode: use the native session list/history to open an earlier conversation. The configured `session.find` keybinding searches within the selected session; it is not a project-wide memory index. Do not create a separate memory file just to mirror session transcripts. See https://opencode.ai/docs/cli/keybinds.
+
+Grok Build: the CLI archives sessions and supports `grok sessions search "<terms>"`, `grok -c` and `/resume`. When native memory is configured, inspect it with `/memory`; use `/remember` only for an explicitly requested or genuinely reusable fact, and `/flush` only when a session summary should deliberately be committed. See https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/17-sessions.md.
+
+Kimi Code CLI: use `/sessions` to browse saved conversations and reopen one, or `kimi --continue` / `kimi --session <id>` to resume it. Use the session transcript as the detailed archive; do not export it into another project file unless the user asks. See https://moonshotai.github.io/kimi-cli/en/guides/sessions.html and https://moonshotai.github.io/kimi-cli/en/reference/slash-commands.html.
+""",
+    "GEMINI.md": """
+MEMORY (Gemini CLI native): use the automatically saved session archive for detailed history. `/resume` opens a searchable session browser; `gemini --resume latest` resumes the latest conversation and `gemini --list-sessions` lists project sessions. Gemini CLI's default session retention is 30 days; to keep the archive without automatic cleanup, the user can disable `general.sessionRetention.enabled` in Gemini settings. `/memory show` inspects loaded `GEMINI.md` context. Auto Memory is experimental and off by default; it drafts reviewable memory/skill changes from past sessions, and nothing is applied until the user approves it in `/memory inbox`. Do not edit `GEMINI.md` for routine task notes, don't change settings silently, and never store secrets. See https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md and https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/auto-memory.md.
+""",
+}
+
+NATIVE_MEMORY_PROTOCOL = """EDITOR-NATIVE MEMORY|v1
+ARCHIVE=the active editor CLI normally saves session history. Treat it as the detailed archive subject to that CLI's retention policy; do not export/copy each task into JINX or repository memory files.
+RECALL=when prior work matters, search/browse the native session history, open the relevant conversation, and read only the needed turns. If search is unavailable, use the CLI session picker/resume workflow. Verify old technical claims against the current source before relying on them.
+DISTILL=use the CLI's own cross-session memory only for stable preferences, repeated corrections, or high-value facts likely to matter across many tasks. Avoid saving one-off task progress, intermediate plans, raw tool output, transcripts, secrets, or facts already obvious from source code. Respect user approval and native feature opt-in.
+JINX=JINX.yaml remains the bounded working state required for the active run and crash recovery; do not use it as an archive or cross-task notebook. Leave the legacy `state.lessons` list empty. Do not call `--knowledge apply` in native-memory mode.
+"""
+NATIVE_MEMORY_REMINDER = """EDITOR-NATIVE MEMORY REMINDER: rely on the host CLI's saved sessions for detailed history. Search/resume old sessions only when needed; do not write routine learnings to extra project files. Use native cross-session memory sparingly, only for durable high-signal items, and verify old facts against current sources.
+"""
+
+
+
+def project_instruction_block(editor: str = "") -> str:
+    """Return the host contract plus the native-memory adapter for one editor."""
+    adapter = _HOST_MEMORY_ADAPTERS.get(str(editor or ""))
+    if not adapter:
+        return PROJECT_RULES_BLOCK
+    marker = "<!-- JINX:END -->"
+    if marker not in PROJECT_RULES_BLOCK:
+        raise PackageDataError("project instruction block has no end marker")
+    return PROJECT_RULES_BLOCK.replace(marker, adapter.strip() + "\n" + marker)
 
 def claude_skill(python: str = "python", shell: str = "bash") -> str:
     """Render the Claude Code /jinx skill from canonical YAML fragments."""
@@ -2788,11 +2819,18 @@ def construct_round_prompt(
     if cognitive_context:
         sections.append(cognitive_context)
     try:
-        from .knowledge import ENABLED as _KNOWLEDGE_ENABLED
+        from .config import NATIVE_MEMORY_ENABLED as _NATIVE_MEMORY_ENABLED
     except Exception:
-        _KNOWLEDGE_ENABLED = True
-    if _KNOWLEDGE_ENABLED:
-        sections.append(KNOWLEDGE_PROTOCOL if rnd == 1 else RENDER_SHARED_KNOWLEDGE)
+        _NATIVE_MEMORY_ENABLED = True
+    if _NATIVE_MEMORY_ENABLED:
+        sections.append(NATIVE_MEMORY_PROTOCOL if rnd == 1 else NATIVE_MEMORY_REMINDER)
+    else:
+        try:
+            from .knowledge import ENABLED as _KNOWLEDGE_ENABLED
+        except Exception:
+            _KNOWLEDGE_ENABLED = True
+        if _KNOWLEDGE_ENABLED:
+            sections.append(KNOWLEDGE_PROTOCOL if rnd == 1 else RENDER_SHARED_KNOWLEDGE)
     notes = reasoning.render_notes(
         state_dump, REASONING_NOTES_HEADER, min_rounds=min_rounds, rnd=rnd,
         last_round_had_command=last_round_had_command,

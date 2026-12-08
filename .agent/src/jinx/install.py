@@ -570,7 +570,6 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
         return 1
     try:
         kit = find_kit()
-        rules = prompts.project_instruction_block()
         ignore = _block(kit.ignore, _IGNORE, ".gitignore lines")
     except InstallError as e:
         out(prompts.ERROR_MESSAGES["install.error_prefix"].format(error=e))
@@ -612,7 +611,8 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 out(prompts.INSTALL_TEXT["kept_runtime"].format(
                     agent=AGENT_DIR, rel=rel, new_name=rel + ".new",
                     force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
-        wanted = [(name, rules, _RULES, "rules") for name, _editor in INSTRUCTION_FILES]
+        wanted = [(name, prompts.project_instruction_block(name), _RULES, "rules")
+                  for name, _editor in INSTRUCTION_FILES]
         wanted.append((".gitignore", ignore, _IGNORE, ".gitignore lines"))
         created: List[str] = []
         for name, block, pattern, what in wanted:
@@ -812,7 +812,6 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
 
 def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> List[Check]:
     """Check editor instruction blocks and the matching /jinx entrypoint."""
-    current: Optional[str] = prompts.project_instruction_block() if kit else None
     states = [(name, editor, _rules_state(root / name)) for name, editor in INSTRUCTION_FILES]
     told = any(state != "none" for _name, _editor, state in states)
     out: List[Check] = []
@@ -821,7 +820,8 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
         shared = target is None
         if state == "ok":
             block = _RULES.search((root / name).read_text(encoding="utf-8").replace("\r\n", "\n"))
-            if current is not None and block is not None and block.group(0) != current:
+            expected = prompts.project_instruction_block(name) if kit else None
+            if expected is not None and block is not None and block.group(0) != expected:
                 path = f"{AGENT_DIR}/{_new_name(name)}"
                 fix = (_doctor("rules.outdated.shared", name=name, note=note, path=path) if shared
                        else _doctor("rules.outdated.local", path=path))
