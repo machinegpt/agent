@@ -311,7 +311,7 @@ history:                       # 最近消息的有界窗口
 | `claims/<key>/NNNNNNNN.yaml` | 任务队列和交接用的短期协调声明；不控制项目文件访问 |
 | `archive/<sid>-<time>/` | 已结束（或长期无响应）的会话，在其最后一次心跳七天后、后续会话启动时被移到这里；其轮次文件仍可读取 |
 
-每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）也是如此；它们都不算作某一轮所做的改动。默认的 scoped-learning 模式会将经验分散保存在 `.agent/lessons/sessions/<sid>.yaml`、`.agent/lessons/project.yaml`、`.agent/lessons/core.yaml` 以及 `.agent/lessons/index/` 下的有界分片中；每个文件都通过原子替换写入。旧版 `.agent/lessons.yaml` 仍作为兼容来源供读取，但除非设置 `JINX_SCOPED_LESSONS=0` 切换到旧版单账本路径，否则新经验不会写入该文件。
+每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）也是如此；它们都不算作某一轮所做的改动。启用 JINX 旧版经验存储（`JINX_NATIVE_MEMORY=0`）时，scoped 经验会分散保存在 `.agent/lessons/sessions/<sid>.yaml`、`.agent/lessons/project.yaml`、`.agent/lessons/core.yaml` 以及 `.agent/lessons/index/` 下的有界分片中；每个文件都通过原子替换写入。旧版 `.agent/lessons.yaml` 仍作为兼容来源供读取，但除非设置 `JINX_SCOPED_LESSONS=0` 切换到旧版单账本路径，否则新经验不会写入该文件。
 
 **启动与恢复。** 每个智能体都以同样的方式启动 JINX：`/jinx "<任务>"`。运行时为每次启动分配独立的会话和唯一的 ID（`s7f3a`），邮件、协调记录和轮次文件都以它为准，因此智能体无需追踪或记住自己是哪个会话。每次启动或恢复运行的调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `jinx_request.yaml` 和 `jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的启动/恢复调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
 
@@ -543,7 +543,7 @@ flowchart TD
 * **运行时自我模型：**从 `tools.py` 获取当前暴露的操作名称，并明确边界：工具由编辑器宿主执行，权限也由宿主控制；工具已声明并不代表调用成功或拥有无限访问权限。
 * **预测校准：**只汇总最近八条评分记录中的 `prediction_check` 值和连续重复的失败类别。这些是模型自行填写的记录，并非对其一般能力的独立基准测试。
 
-配套的 `COGNITIVE_PROTOCOL` 要求模型区分观测证据、推断和未知事项；在重要操作前提出可证伪的假设和预测；操作后将预测与实际工具输出进行比较；考虑其他可能解释，并独立验证验收标准。持久化项目知识仍存放在带来源信息的知识图中，可复用的行为经验仍由 scoped learning 管理。
+配套的 `COGNITIVE_PROTOCOL` 要求模型区分观测证据、推断和未知事项；在重要操作前提出可证伪的假设和预测；操作后将预测与实际工具输出进行比较；考虑其他可能解释，并独立验证验收标准。只有在 `JINX_NATIVE_MEMORY=0` 时，持久项目知识才使用带来源信息的知识图，可复用的行为经验才使用 scoped learning；默认原生记忆模式会跳过这两个自动存储。
 
 这是一项编排和提示词改进，并不意味着 JINX 拥有意识、主观体验、因果模拟器，或能够训练底层模型权重。认知快照由现有数据派生、具有大小限制且仅供参考；经过验证的状态、知识库、宿主权限和 runner 的退出检查仍然具有权威性。
 
@@ -707,18 +707,17 @@ state:
             relation: tests
   debt: []
   open: []
-  lessons:                    # 可选的持久规则；默认写入 .agent/lessons/（旧版路径：JINX_SCOPED_LESSONS=0）
-    - text: "在写入状态块前先验证解析结果"
-      kind: rule
-      evidence: "一个未加引号的 ':' 曾静默丢弃整整一轮"
+  lessons: []                 # 仅旧版模式；自动保存需要 JINX_NATIVE_MEMORY=0
   exit_ready: false
   deadlock: false
 ```
 
-`lessons` 是此处唯一**不**存储在 `JINX.yaml` 中的字段。它会被送往 §4a.1
-描述的经验子系统。默认 scoped 模式会将新条目写入 `.agent/lessons/`；旧版
-`.agent/lessons.yaml` 仍会作为兼容来源读取，但不会被自动迁移、重命名或删除。
-设置 `JINX_SCOPED_LESSONS=0` 可切换到旧版单账本写入路径。
+`lessons` 是此处唯一**不**存储在 `JINX.yaml` 中的字段。只有在
+`JINX_NATIVE_MEMORY=0` 时，它才会送往 §4a.1 所述的旧版经验子系统；
+默认原生记忆模式会忽略该字段，并要求其保持为空。启用旧版存储后，
+默认 scoped backend 会写入 `.agent/lessons/`；旧版 `.agent/lessons.yaml`
+仍作为兼容来源保留，不会自动迁移、重命名或删除。设置
+`JINX_SCOPED_LESSONS=0` 可切换到旧版单账本 backend。
 
 ### 路径解析
 
@@ -778,7 +777,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 * **`tools.py`**（工具结构注册表）：
   返回随每个 `llm_generate` 请求发送的声明式工具结构（带可选 `start_line`/`end_line` 的 `file_read`、`bash_exec`、`file_write`；`file_read` 排在首位以保持宿主工具契约一致）。不执行任何 I/O。
 * **`learning.py`**（旧版单文件经验账本与兼容层）：
-  实现旧版单文件经验账本及其兼容辅助函数。`facts`/`debt`/`open` 是有界的单次运行工作记忆，而持久经验会跨越任务边界。在默认 `JINX_SCOPED_LESSONS=1` 模式下，`memory.py` 门面会将新经验写入和结果反馈委托给 `scoped_learning.py`；现有 `.agent/lessons.yaml` 条目仍作为提示词渲染时的兼容来源。设置 `JINX_SCOPED_LESSONS=0` 会启用本模块原有的单账本写入路径（`JINX_LESSONS_PATH`）。核心职责：
+  实现旧版单文件经验账本及其兼容辅助函数。`facts`/`debt`/`open` 是有界的单次运行工作记忆。只有在旧版模式（`JINX_NATIVE_MEMORY=0`）中，持久经验才会跨越任务边界。在该模式启用时，默认 `JINX_SCOPED_LESSONS=1` backend 会将新经验写入和结果反馈委托给 `scoped_learning.py`；现有 `.agent/lessons.yaml` 条目仍作为提示词渲染时的兼容来源。设置 `JINX_SCOPED_LESSONS=0` 会启用本模块原有的单账本写入路径（`JINX_LESSONS_PATH`）。核心职责：
   * `add_lessons` — 增量且去重：重复表述的规则会累加 `seen` 计数，而不是追加副本，因此每轮都复述自身规则的模型无法撑大该文件。上限为 `JINX_LESSONS_CAP`。
   * `render_lessons` — 注入有界的 `LEARNED RULES` 块。同时受**数量**（`JINX_LESSONS_INJECT_LIMIT`）和**字符预算**（`JINX_LESSONS_BUDGET_CHARS`）限制，因为真正消耗 token 的正是字符。它还会返回已展示经验的键，这正是记功机制得以成立的前提。
   * `record_outcome` — 每一轮根据该轮结果，为实际展示过的经验记功或记过。被验证有效的经验上浮；反复失效的经验不再展示，因此该存储会自我修剪而不是持续增长。缺少这一步，账本就只是一份只写的日志。
@@ -834,6 +833,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | 变量 | 默认值 | 适用通道 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `JINX_PATH` | *(自动)* | 两者 | `JINX.yaml` 的显式路径 |
+| `JINX_NATIVE_MEMORY` | `1` | 两者 | 默认使用编辑器 CLI 会话档案/原生记忆；设为 `0` 可恢复旧版 JINX lessons 与 YAML 知识库的自动读写 |
 | `JINX_KNOWLEDGE_PATH` | `knowledge/store.yaml` | 两者 | 知识库存储路径；相对 `.agent/` 解析，除非提供绝对路径 |
 | `JINX_KNOWLEDGE` | `true` | 两者 | 启用共享知识库；设为 `0`、`false`、`no`、`off` 或 `disabled` 可禁用 |
 | `JINX_KNOWLEDGE_PROJECT` | *(未设置)* | 两者 | 记录的默认项目上下文；未设置时使用项目根目录的目录名 |
@@ -880,16 +880,18 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 
 ## 4a. 自我改进：两种不同的能力
 
+**兼容性说明：** 下文介绍的文件型 lessons 属于旧机制。默认 `JINX_NATIVE_MEMORY=1` 时，JINX 不会自动读取或更新它们；默认记忆设计见 §4c。
+
 JINX 能够自我改进，但"自我改进"其实涵盖了两件风险等级完全不同的事情。把二者混为一谈是这里最容易犯的设计错误，因此我们有意将它们分开。
 
 ### 4a.1 持久经验——有界、分层的行为记忆
 
-`prior_failure`、`approach_graph` 和 `facts`/`debt`/`open` 中的工作证据都属于**单次运行状态**，并被有意设定上限以保持每轮成本可预测——`facts` 最多 60 条，`prior_failure` 只保留最近 5 轮。新任务启动时会重置这些字段；它们并不是项目级持久记忆。Scoped lessons 与共享知识库是另外两个持久层，详见下文与 §4b。
+`prior_failure`、`approach_graph` 和 `facts`/`debt`/`open` 中的工作证据都属于**单次运行状态**，并被有意设定上限以保持每轮成本可预测——`facts` 最多 60 条，`prior_failure` 只保留最近 5 轮。新任务启动时会重置这些字段；它们并不是项目级持久记忆。只有启用旧版记忆（`JINX_NATIVE_MEMORY=0`）时，scoped lessons 与共享知识库才作为持久层使用，详见下文与 §4b。
 
-状态块中的 `lessons` 字段解决了这个问题。经验具有以下特性：
+在旧版模式（`JINX_NATIVE_MEMORY=0`）中，状态块的 `lessons` 字段用于保存持久经验。默认原生记忆模式下请将其留空，并使用编辑器的会话档案。旧版经验具有以下特性：
 
 * **增量累积。** 与每轮由模型全量替换的 `facts`/`debt`/`open` 不同，经验是合并写入的。只需发送新增条目。
-* **持久化且按范围隔离。** 默认模式（`JINX_SCOPED_LESSONS=1`）会将新经验写入 `.agent/lessons/sessions/<sid>.yaml`；提升到跨会话层级的经验写入 `.agent/lessons/project.yaml` 与 `.agent/lessons/core.yaml`，索引则分片保存在 `.agent/lessons/index/` 下的有界 YAML 文件中。session、project、core 三个层级分别设置容量上限。旧版 `.agent/lessons.yaml` 仍作为提示词渲染时的兼容来源，不会被悄悄重命名或删除。设置 `JINX_SCOPED_LESSONS=0` 可切换回旧的单账本实现。
+* **持久化且按范围隔离。** 启用旧版记忆（`JINX_NATIVE_MEMORY=0`）时，其默认 scoped backend（`JINX_SCOPED_LESSONS=1`）会将新经验写入 `.agent/lessons/sessions/<sid>.yaml`；提升到跨会话层级的经验写入 `.agent/lessons/project.yaml` 与 `.agent/lessons/core.yaml`，索引则分片保存在 `.agent/lessons/index/` 下的有界 YAML 文件中。session、project、core 三个层级分别设置容量上限。旧版 `.agent/lessons.yaml` 仍作为提示词渲染时的兼容来源，不会被悄悄重命名或删除。设置 `JINX_SCOPED_LESSONS=0` 可切换回旧的单账本实现。
 * **基于独立会话使用进行提升。** 会话经验会记录产生它的不同会话。默认情况下，一条经验出现在 3 个不同会话中后提升到 project 层，在 10 个不同会话中出现后提升到 core 层。可通过 `JINX_SCOPED_PROJECT_AFTER`（默认 `3`）和 `JINX_SCOPED_CORE_AFTER`（默认 `10`）调整这些阈值；在同一会话中重复相同措辞不算独立确认。
 * **相关性排序并按结果记功。** 注入器根据当前任务对条目排序，优先使用更具体的 session/project/core 范围，并同时受条目数上限和字符预算约束。实际注入的经验会根据轮次结果获得正向或负向反馈。负面证据较多的规则会停止注入，而不会继续作为可靠指导呈现。
 
@@ -908,7 +910,9 @@ lessons:
 
 ## 4b. 共享项目知识库
 
-知识库是第三个独立的记忆层。它既不替代当前任务的 `JINX.yaml` 状态，也不是经验子系统维护的 Agent 行为手册。默认路径为 `.agent/knowledge/store.yaml`，由项目中的所有会话共享，并且位于各会话 IPC 目录之外。
+**兼容性说明：** YAML 知识库仍可通过显式 `--knowledge` 命令使用，但在 `JINX_NATIVE_MEMORY=1` 时不会作为自动长期记忆；见 §4c。
+
+旧版知识库是一个独立的可选记忆层。它既不替代当前任务的 `JINX.yaml` 状态，也不是经验子系统维护的 Agent 行为手册。默认路径为 `.agent/knowledge/store.yaml`，由项目中的所有会话共享，并且位于各会话 IPC 目录之外。
 
 一条记录描述一个带类型的断言或项目资料。紧凑形式由 `subject` + `relation` + `object` 组成；无法放入简短三元组的细节写入 `body`。`context` 可将记录限定到 `project`、`component` 或其他命名上下文。`provenance` 记录来源与支持证据。`state` 记录可信度和生命周期信息，包括 `status`、`confidence`、`confirmations`、验证者以及记录是否已经过时。规范记录类型包括 `technical_fact`、`decision`、`hypothesis`、`pattern`、`research`、`project_map`、`incident`、`preference`、`agent_experience` 和 `note`。
 
@@ -940,6 +944,31 @@ knowledge:
 所有更改都会经过验证，在跨进程文件锁保护下以原子替换方式写入。无效操作会逐项报告；已有存储若损坏或不可读取，不会被静默视为空数据库后覆盖。常规读取和写入只使用 YAML。`JINX_KNOWLEDGE=0` 可禁用此层，`JINX_KNOWLEDGE_PATH` 可更改存储位置。其余 `JINX_KNOWLEDGE_*` 参数及默认值见上方环境变量表。
 
 知识库适合保存跨任务可检索、带来源的项目事实与决策。Scoped lessons 用于可复用的 Agent 行为规则；临时假设、未解决问题和当前轮次证据则保留在当前 `JINX.yaml` 状态中。将这些职责分开，可以避免把项目事实误当成行为规则，也避免将临时任务状态永久化为组织知识。
+
+---
+
+## 4c. 编辑器 CLI 原生记忆（默认模式）
+
+默认情况下，JINX 不再在项目文件中维护第二套长期记忆。`JINX_NATIVE_MEMORY=1`（默认值）会停止自动读取和更新 `.agent/lessons/`、`.agent/lessons.yaml` 与 `.agent/knowledge/store.yaml`。已有数据会原样保留，不会自动删除或迁移。当前任务的有界工作状态和崩溃恢复仍保存在 `JINX.yaml` 中；这是 IPC 状态，不是完整知识档案。
+
+JINX 改为使用**当前编辑器 CLI 自带的会话档案**。多数受支持的 CLI 会自动保存对话、工具调用及其结果。需要旧信息时，编辑器应使用内置会话搜索/列表，重新打开相关对话，并只读取必要的消息。这样无需把历史复制到 `knowledge.yaml`、`lessons.yaml`、`MEMORY.md` 或其他项目文件。
+
+不同 CLI 的原生功能有所差异：
+
+| 编辑器 | 检索旧上下文 | 长期记忆 |
+| :--- | :--- | :--- |
+| Claude Code | `/resume` 搜索/浏览并恢复会话 | Auto Memory；`MEMORY.md` 保持为简短索引，详细内容放入按需读取的主题文件。启动时只自动加载索引的前 200 行或 25 KB。 |
+| Codex CLI | `codex resume` 或 `/resume` 浏览并恢复历史聊天 | `/memories` 由用户选择是否允许 Codex 使用现有本地记忆并生成新记忆；不要代替用户更改设置。 |
+| OpenCode | 会话列表；配置的 `session.find` 快捷键（启用时）可在当前会话内搜索 | 不假定存在统一的独立记忆层；保存的会话就是详细档案。 |
+| Gemini CLI | `/resume` 打开可搜索的会话浏览器；`gemini --list-sessions` 列出会话 | `/memory show`；实验性 Auto Memory 生成待审核的修改建议，通过 `/memory inbox` 审核。默认关闭。 |
+| Grok Build | `grok sessions search "<关键词>"`、`/resume`、`grok -c` | 配置原生记忆后可使用 `/memory` 与 `/remember`；`/flush` 会有意提交会话摘要。 |
+| Kimi Code CLI | `/sessions`、`kimi --continue` 或 `kimi --session <id>` | 使用已保存的会话历史；除非确有需要，否则不要再导出到其他文件。 |
+
+**尽可能长期保留历史。** 在此模式下，JINX 不限制会话数量。实际保留时间取决于编辑器、清理设置和磁盘空间。例如，Gemini CLI 默认会清理 30 天前的会话；用户可在 Gemini 设置中关闭 `general.sessionRetention.enabled` 以停止自动清理。未经用户明确同意，不要修改编辑器全局设置。模型上下文并非无限：旧内容保留在档案中，需要时再检索。
+
+原生长期记忆只用于可复用的偏好、稳定的项目发现和反复出现的修正。不要保存每一步操作、计划、中间假设、命令输出或完整 transcript。使用旧技术事实前，先对照当前源码重新验证。不要保存密钥或秘密。
+
+`JINX_NATIVE_MEMORY=0` 会恢复旧版 JINX lesson 注入/写入以及共享 YAML 知识库。此选项仅为兼容旧行为保留；新安装建议保持默认值 `1`。
 
 ---
 

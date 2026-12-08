@@ -45,7 +45,7 @@ from .config import (
     RUN_HISTORY_RESULT_CHARS as JINX_HISTORY_RESULT_CHARS,
     RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
     APPROACH_GRAPH_SIMILARITY_THRESHOLD, APPROACH_TEXT_SIMILARITY_THRESHOLD,
-    GATE_ACTIVE_TTL_S, EVIDENCE_CHARS, EVIDENCE_FAILED,
+    GATE_ACTIVE_TTL_S, EVIDENCE_CHARS, EVIDENCE_FAILED, NATIVE_MEMORY_ENABLED,
 )
 
 logger = logging.getLogger("jinx.runner")
@@ -1664,12 +1664,19 @@ def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
 
 
 def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """Renders bounded LEARNED RULES plus SHARED KNOWLEDGE for the next prompt.
+    """Render legacy JINX memories only when native editor memory is disabled.
 
-    Knowledge injection reads the project's own store. The lesson ledger keeps
-    its scoped core+project+session rule; the knowledge store is already
-    project-level, so every session sees the same records.
+    In the default mode, the host CLI owns the durable session archive and its
+    native memory layer. Avoid reading or rewriting JINX lesson/knowledge files
+    on every round; the current task state remains in JINX.yaml for IPC recovery.
     """
+    if NATIVE_MEMORY_ENABLED:
+        run_state["applied_lessons"] = []
+        run_state["applied_knowledge"] = []
+        run_state["memory_omitted"] = 0
+        run_state["knowledge_omitted"] = 0
+        return "", []
+
     task = ""
     try:
         jinx = read_jinx()
@@ -2780,6 +2787,15 @@ def _handle_llm_response(
 
     # No tool calls — parse state block
     update = parse_state_block(full_text)
+    if NATIVE_MEMORY_ENABLED and isinstance(update, dict):
+        # In native-memory mode, durable lessons belong in the host editor's
+        # own session/memory facilities, not in JINX's YAML state or legacy
+        # ledger. Strip them before merge_state can expose them as an outcome.
+        state_update = update.get("state")
+        if isinstance(state_update, dict):
+            state_update.pop("lessons", None)
+        else:
+            update.pop("lessons", None)
     jinx = read_jinx()
     diagnostics: List[str] = []
     force_recovery_handoff = False
@@ -2811,7 +2827,7 @@ def _handle_llm_response(
             # the credit for the lessons this round was actually shown. Both are
             # best-effort: the learning store must never fail a round.
             incoming = outcome.get("lessons") or []
-            if incoming:
+            if incoming and not NATIVE_MEMORY_ENABLED:
                 try:
                     memory.add_lessons_for_run(incoming)
                 except Exception as e:
