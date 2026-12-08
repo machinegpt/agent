@@ -125,9 +125,10 @@ def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
 def _num(value: Any, default: float = 0.0) -> float:
     """``value`` as a number; ``default`` for what a card should never hold (a hand-edited or damaged card)."""
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _alive(office: mail.Office, sid: str, card: Dict[str, Any], now: Optional[float] = None) -> bool:

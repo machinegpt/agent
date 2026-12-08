@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.1--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.2--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -534,6 +534,19 @@ flowchart TD
    * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。措辞随连续次数升级，并且只要求*换一种*做法；没有任何提示会给出停止的出路。
    * 提示属于建议，轮次限制由运行器强制执行。Dead-round 与通过确认预留轮次可能提高终止下限，而滚动检查点使长任务仍可观测。即使模型忽略所有提示，最终仍会到达不可变的终止上限。
 
+### 基于证据的认知上下文
+
+现在每一轮都会收到一个有界的认知快照。`cognition.py` 根据规范的持久化任务状态和规范的宿主工具契约生成该快照；它不会创建第二个事实来源或第二条任务队列：
+
+* **目标栈：**展示主要任务、当前执行阶段或第一个依赖已满足的阶段、该阶段的验收标准、阶段进度以及尚未解决的阶段依赖。`state.phases` DAG 仍然是可选的；启用 swarm 拆分时，`protocol.split` 仍是唯一的工作队列。
+* **世界快照：**展示任务级 `facts`、未解决的 `open` 阻塞项和 `debt` 技术债，同时明确指出：延续下来的事实只是待核验的主张，在用于关键决策前必须重新检查。带有来源信息的项目知识仍由 `knowledge.py` 提供。
+* **运行时自我模型：**从 `tools.py` 获取当前暴露的操作名称，并明确边界：工具由编辑器宿主执行，权限也由宿主控制；工具已声明并不代表调用成功或拥有无限访问权限。
+* **预测校准：**只汇总最近八条评分记录中的 `prediction_check` 值和连续重复的失败类别。这些是模型自行填写的记录，并非对其一般能力的独立基准测试。
+
+配套的 `COGNITIVE_PROTOCOL` 要求模型区分观测证据、推断和未知事项；在重要操作前提出可证伪的假设和预测；操作后将预测与实际工具输出进行比较；考虑其他可能解释，并独立验证验收标准。持久化项目知识仍存放在带来源信息的知识图中，可复用的行为经验仍由 scoped learning 管理。
+
+这是一项编排和提示词改进，并不意味着 JINX 拥有意识、主观体验、因果模拟器，或能够训练底层模型权重。认知快照由现有数据派生、具有大小限制且仅供参考；经过验证的状态、知识库、宿主权限和 runner 的退出检查仍然具有权威性。
+
 ### 认知循环控制流
 
 ```mermaid
@@ -594,92 +607,63 @@ flowchart TD
 ### 认知过程时序图
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {"darkMode": true, "background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "actorBkg": "#21262d", "actorBorder": "#30363d", "actorTextColor": "#c9d1d9", "actorLineColor": "#30363d", "signalColor": "#8b949e", "signalTextColor": "#c9d1d9", "noteBkgColor": "#161b22", "noteBorderColor": "#30363d", "noteTextColor": "#c9d1d9", "labelBoxBkgColor": "#21262d", "labelBoxBorderColor": "#30363d", "labelTextColor": "#c9d1d9", "loopTextColor": "#c9d1d9", "activationBkgColor": "#21262d", "activationBorderColor": "#30363d"}}}%%
 sequenceDiagram
-    participant Host as 宿主编辑器 / 编排器
-    participant CLI as jinx.py / cli.py
+    participant Host as 宿主编辑器
+    participant CLI as cli.py
     participant Runner as runner.py
-    participant State as 当前会话 JINX.yaml
+    participant State as JINX.yaml
     participant IPC as 会话 IPC 文件
 
-    Host->>CLI: /jinx "[task]" —— 启动新会话
+    Host->>CLI: 使用任务启动 /jinx
     CLI->>Runner: run(task, min_override)
-    Runner->>State: 读取清单；_init_new_session(task)
-    Runner->>IPC: 写入 llm_generate 请求和 run_state (rnd=1, tool_depth=0)
-    Runner-->>Host: [JINX_WAITING]，exit 0
+    Runner->>State: 读取状态并初始化任务
+    Runner->>IPC: 写入初始 llm_generate 请求和运行状态
+    Runner-->>Host: [JINX_WAITING]
 
-    Note over Host,IPC: 宿主将 llm_generate 交给模型，将 tool_calls 交给编辑器工具，或执行 team handoff；恢复 JINX 前须将结果写入 jinx_response.yaml。
-
-    loop 宿主重复执行当前会话打印的恢复命令
-        Host->>CLI: 打印的恢复命令（必要时带 --session SID）—— 不带任务参数
+    loop 每次恢复调用
+        Host->>CLI: 不带任务参数运行 /jinx
         CLI->>Runner: run(None, ...)
-        Runner->>IPC: 读取 run_state (rnd, tool_depth, history, waiting_for)
+        Runner->>IPC: 读取运行状态和 waiting_for
 
-        alt jinx_response.yaml 不存在
-            Runner->>Runner: _is_run_state_stale()?
-            alt 仍在等待时间窗口内
-                Runner-->>Host: exit 1 —— 仍在等待宿主响应
-            else 请求已过期
-                alt waiting_for = tool_calls 且可以恢复调用信息
-                    Runner->>IPC: 以 retry=true 重新写入 tool_calls
-                else waiting_for = llm_generate / team，或调用信息不可用
-                    Runner->>IPC: 以 retry=true 重新写入请求（适用时强制 team handoff）
-                end
-                Runner-->>Host: [JINX_WAITING]，exit 0
+        alt 响应文件不存在
+            Runner->>Runner: 检查请求是否已过期
+            alt 请求已过期
+                Runner->>IPC: 重试或重建待处理请求
+            else 尚未超过等待超时
+                Runner-->>Host: 退出码 1（等待响应）
             end
-        else 响应已存在
-            Runner->>IPC: 读取并删除 jinx_response.yaml
+        else 响应文件存在
+            Runner->>IPC: 读取并删除响应文件
             alt waiting_for = llm_generate
-                Runner->>Runner: 拆分 text / tool_use 块；验证工具调用
-                alt 存在有效的 tool_use 调用
-                    Runner->>IPC: 写入 tool_calls 请求；tool_depth += 1
-                    Runner-->>Host: [JINX_WAITING]，exit 0
-                else 没有有效的工具调用
-                    Runner->>Runner: 解析状态块；验证 / 合并；结束本轮
-                    opt 已提供状态更新
-                        Runner->>State: 保存当前会话清单（接受的状态；拒绝时保留原状态）
-                    end
-                    alt 状态更新已被接受
-                        Runner->>Runner: _round_verdict()：评估已验证的退出 / 符合条件的 deadlock
-                        alt 已满足验证退出条件
-                            alt 子会话没有阻止退出
-                                Runner-->>Host: [JINX_COMPLETE]，清理，exit 0
-                            else 子会话仍阻止父会话退出
-                                Runner->>Runner: 保持父会话运行并继续
-                            end
-                        else 尚未满足验证退出条件
-                            alt 新 deadlock 符合条件
-                                Runner->>Runner: 清除 deadlock 标志；安排恢复
-                            else 没有新的 deadlock
-                                Runner->>Runner: 正常继续
-                            end
+                Runner->>Runner: 解析 text 和 tool_use 块
+                alt 存在有效的工具调用
+                    Runner->>IPC: 写入 tool_calls 请求
+                else 不存在有效的工具调用
+                    Runner->>State: 验证并合并状态块（如果存在）
+                    alt 已验证可完成且没有子任务阻止退出
+                        Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
+                    else 运行需要继续
+                        opt 需要处理死锁或无进展恢复
+                            Runner->>Runner: 安排恢复；运行继续
                         end
-                    else 状态更新未被接受
-                        Runner->>Runner: 跳过基于状态的退出 / deadlock 判断
-                    end
-                    opt 达到无进展阈值
-                        Runner->>Runner: 安排无进展恢复；保持运行
-                    end
-                    Runner->>Runner: 检查不可变的最终轮次上限
-                    alt 已达到最终上限
-                        Runner-->>Host: [JINX_INCOMPLETE]，清理，exit 2
-                    else 运行继续
-                        Runner->>IPC: 写入下一个请求（llm_generate 或 team handoff）
-                        Runner-->>Host: [JINX_WAITING]，exit 0
+                        alt 已达到最终轮数上限
+                            Runner-->>Host: [JINX_INCOMPLETE]，清理，退出码 2
+                        else 尚未达到最终轮数上限
+                            Runner->>IPC: 写入下一个 llm_generate 请求
+                        end
                     end
                 end
-            else waiting_for = tool_calls
-                Runner->>Runner: 处理工具结果；更新结果缓存和轮次账本
-                alt tool_depth >= TOOL_DEPTH_CAP
-                    Runner->>IPC: 写入 tools=[] 的 llm_generate 请求
-                else 尚未达到工具深度上限
-                    Runner->>IPC: 写入下一个请求（llm_generate 或 team handoff）
+            else waiting_for 不等于 llm_generate
+                alt waiting_for = tool_calls
+                    alt 已达到工具调用深度上限
+                        Runner->>IPC: 写入 tools=[] 的最终 llm_generate 请求
+                    else 尚未达到工具调用深度上限
+                        Runner->>IPC: 写入下一个 llm_generate 请求
+                    end
+                else waiting_for = team
+                    Runner->>Runner: 收集团队状态和宿主摘要
+                    Runner->>IPC: 写入下一个 llm_generate 请求
                 end
-                Runner-->>Host: [JINX_WAITING]，exit 0
-            else waiting_for = team
-                Runner->>Runner: 收集 sessions.split_status() 和可选的宿主摘要
-                Runner->>IPC: 写入下一个请求（llm_generate 或另一个 team handoff）
-                Runner-->>Host: [JINX_WAITING]，exit 0
             end
         end
     end
@@ -815,6 +799,8 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   运行时所强制执行的会话生命周期（§1.3「嵌套运行」），使用 `mail.py`、PyYAML 和共享 `filelock` 包装器。`state_of` 把卡片读作打开、失联、已关闭或已消失；`resolve_parent` 与 `find_parent_by_batch` 判断一次启动位于哪个运行之内，`admit` 只拒绝与某个祖先任务完全相同的任务，以避免无限自我派生；子运行数量、嵌套深度与项目会话总数均没有数值上限，旧版 `protocol.scope` 字段会被忽略；`step_lock` 是每个会话的调用锁，`admission` 是串行发布新会话卡片所用的锁，不承担数值容量限制；`close_tree` 把会话及其内部的运行各关闭一次，最深的先关，并记录如何、由谁关闭；`orphan_close` 在上层运行已关闭时，于某个运行的下一次调用处结束它；`reap` 关闭再无人驱动的子运行；`hold_note` 是退出被延后时模型读到的那一行；`shared_refusal` 把同样的规则用于 `JINX_SESSIONS=0`；`close_main` 处理 `--close`。与 `sessions.py` 一样，它在自己的 I/O 失败时会记录日志并继续。这些锁只协调会话状态与生命周期，不限制项目文件访问。
 * **`reasoning.py`**（基于评分历史的推理提示）：
   从模型自己写下的评分中推导出建议性提示，并汇成一个有界的块放进该轮提示词（`render_notes`）：预测是否成立（`classify_prediction`、`prediction_stats`）、失败是否换了名字重复出现、为什么看似已完成的运行不被允许退出（`exit_blockers`）、被改名的需求键、回归、同一轮自身说法之间的矛盾、针对文件系统的计划与引用检查，以及核对这些提示仍然与它们所描述的闸门逻辑一致。它不增加状态，也不做决定：终止运行的仍然只有 `check_exit` 和 `_round_verdict`。
+* **`cognition.py`**（基于证据的认知上下文）：
+  为每轮生成有界视图，包含当前目标 DAG、任务级事实／未解决事项／技术债、已声明的宿主工具能力以及近期预测校准。所有认知上下文限制均来自 `config.py`，所有面向模型的文案与模板均来自 `prompts.py`；会话级 `config.yaml` / `prompts.yaml` 仍然只是任务配置文件，不是引擎设置或内置提示词来源。它不写入数据，也不拥有任务队列；规范来源仍是 `state.phases`、`protocol.split`、知识库和 runner。
 * **`yamlutil.py`**（协议 YAML 边界）：
   新协议文档共用的严格加载器。它会拒绝重复映射键和非空 flow 风格集合；明确指定的旧版读取路径可以启用兼容解析。空 `{}` 与 `[]` 仍是有效 YAML 值。新的结构化写入与 IPC 文档均采用 block-style YAML。
 * **`locking.py`**（跨进程锁封装）：
@@ -861,6 +847,12 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_KNOWLEDGE_GRAPH_DEPTH` | `2` | 两者 | 关系图扩展搜索的最大深度（0–2） |
 | `JINX_KNOWLEDGE_LINE_CHARS` | `320` | 两者 | 每条知识记录渲染行的最大字符数 |
 | `JINX_KNOWLEDGE_TOKEN_MATCH_LIMIT` | `8` | 两者 | 搜索扩展时每个查询词保留的精确/近似词形匹配数上限 |
+| `JINX_COGNITIVE_CONTEXT_CHARS` | `3600` | 两者 | 认知上下文的最大字符数（512–12,000） |
+| `JINX_COGNITIVE_MAX_ITEMS` | `5` | 两者 | 每个认知摘要中的证据条目上限（1–20） |
+| `JINX_COGNITIVE_ITEM_CHARS` | `220` | 两者 | 单条认知证据的最大字符数（40–1,000） |
+| `JINX_COGNITIVE_TASK_CHARS` | `420` | 两者 | 任务摘要的最大字符数（80–2,000） |
+| `JINX_COGNITIVE_SCORE_WINDOW` | `8` | 两者 | 用于预测校准的最近评分记录数量（1–64） |
+| `JINX_COGNITIVE_TOOL_LIMIT` | `12` | 两者 | 认知自我模型中显示的宿主工具名称上限（1–64） |
 | `JINX_BACKGROUND_WAIT_TIMEOUT` | `30` | file-based YAML IPC | 未响应运行被判定为过期的秒数 |
 | `JINX_AWAIT_TIMEOUT_S` | `0` | file-based YAML IPC | `--wait` 的默认等待秒数；`0` 表示无限等待，除非命令行显式覆盖 |
 | `JINX_AWAIT_POLL_S` | `2` | file-based YAML IPC | `--wait` 检查邮箱的默认间隔；`--poll` / `--interval` 参数优先 |

@@ -13,6 +13,8 @@ Injected text omits timestamps/metadata; only actionable rule/skill/antipattern 
 """
 
 import copy
+import math
+
 import os
 import time
 from datetime import datetime
@@ -36,12 +38,14 @@ VALID_STATES = ("core", "signal", "candidate", "archived")
 def _timestamp(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
-        return datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+        else:
+            stamp = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
         return None
+    return stamp if math.isfinite(stamp) else None
 
 
 def _iso(ts: Optional[float]) -> Optional[str]:
@@ -89,7 +93,7 @@ def _with_lifecycle(raw: Dict[str, Any], now: float) -> Dict[str, Any]:
 def _merge(target: Dict[str, Any], source: Dict[str, Any]) -> None:
     for field in ("sources", "confirmed_by"):
         target[field] = list(dict.fromkeys(_as_list(target.get(field)) + _as_list(source.get(field))))
-    target["seen"] = int(target.get("seen", 1) or 1) + 1
+    target["seen"] = learning.counter_value(target.get("seen", 1), 1) + 1
     incoming = _timestamp(source.get("last_seen")) or 0
     current = _timestamp(target.get("last_seen")) or 0
     target["last_seen"] = source.get("last_seen") if incoming > current else _iso(time.time())
@@ -114,6 +118,9 @@ def _compact_full(
 
     delta: List[str] = []
     for entry in unique:
+        for field in ("seen", "uses", "confirmed", "failed"):
+            if field in entry:
+                entry[field] = learning.counter_value(entry[field], 1 if field == "seen" else 0)
         state = _state(entry.get("state"))
         label = str(entry.get("topic") or entry["text"])[:48]
         if state == "signal" and (_timestamp(entry.get("expires_at")) or 0) <= stamp:
@@ -129,14 +136,14 @@ def _compact_full(
             continue
         if state == "candidate" and not _as_list(entry.get("sources")) and not _as_list(entry.get("confirmed_by")):
             try:
-                uses = int(entry.get("uses", 0) or 0)
+                uses = learning.counter_value(entry.get("uses", 0))
             except (TypeError, ValueError):
                 uses = 0
             if uses >= 5 and learning.lesson_score(entry) >= 3:
                 entry["state"] = "core"
                 delta.append(prompts.RUNTIME_NOTICES["memory.seeded"].format(label=label))
                 continue
-        if state in ("core", "candidate") and int(entry.get("failed", 0) or 0) > int(entry.get("confirmed", 0) or 0):
+        if state in ("core", "candidate") and learning.counter_value(entry.get("failed", 0)) > learning.counter_value(entry.get("confirmed", 0)):
             last = _timestamp(entry.get("last_seen")) or stamp
             if stamp - last >= ARCHIVE_AFTER_S:
                 entry["state"] = "archived"
@@ -255,7 +262,7 @@ def render_for_run(run_state: Dict[str, Any], task: str = "") -> Dict[str, Any]:
                 legacy = []
             res = _scoped.render(legacy, sid=sid, task=task or "")
             # ensure compact injected text: no timestamps/metadata/delta noise
-            return {"text": str(res.get("text") or ""), "applied": list(res.get("applied") or []), "omitted": int(res.get("omitted") or 0)}
+            return {"text": str(res.get("text") or ""), "applied": list(res.get("applied") or []), "omitted": learning.counter_value(res.get("omitted") or 0)}
         except Exception:
             pass
     lessons, delta = rebuild_ledger(force=bool(run_state.get("force_lesson_rebuild")))

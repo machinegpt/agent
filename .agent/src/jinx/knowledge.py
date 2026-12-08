@@ -1,3 +1,10 @@
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+#
+# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
+# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
+# a project where JINX is installed. It is free for personal, educational and non-commercial use,
+# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
+# ================================================================================
 """Shared, cross-session knowledge store for JINX.
 
 Why this layer exists
@@ -242,19 +249,27 @@ class KnowledgeState(BaseModel):
     @field_validator("confidence", mode="before")
     @classmethod
     def _confidence(cls, value: Any) -> float:
+        if value is None or value == "":
+            return 0.6
         try:
             number = float(value)
-        except (TypeError, ValueError):
-            number = 0.6
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("confidence must be a finite number") from exc
+        if not math.isfinite(number):
+            raise ValueError("confidence must be a finite number")
         return max(0.0, min(1.0, number))
 
     @field_validator("confirmations", mode="before")
     @classmethod
     def _confirmations(cls, value: Any) -> int:
+        if value is None or value == "":
+            return 0
+        if isinstance(value, bool):
+            raise ValueError("confirmations must be a non-negative integer")
         try:
             return max(0, int(value))
-        except (TypeError, ValueError):
-            return 0
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("confirmations must be a non-negative integer") from exc
 
     @field_validator("validators", mode="before")
     @classmethod
@@ -293,6 +308,21 @@ class KnowledgeRecord(BaseModel):
     superseded_by: str = ""
     revision_of: str = ""
     schema_version: int = 1
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _record_schema_version(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("unsupported knowledge record schema version")
+        try:
+            version = int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("unsupported knowledge record schema version") from exc
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("unsupported knowledge record schema version")
+        if version != 1:
+            raise ValueError("unsupported knowledge record schema version %r" % value)
+        return version
 
     @model_validator(mode="before")
     @classmethod
@@ -446,6 +476,21 @@ class StoreData(BaseModel):
     history: List[Dict[str, Any]] = Field(default_factory=list)
     updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
 
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _store_schema_version(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("unsupported knowledge store schema version")
+        try:
+            version = int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("unsupported knowledge store schema version") from exc
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("unsupported knowledge store schema version")
+        if version != 1:
+            raise ValueError("unsupported knowledge store schema version %r" % value)
+        return version
+
 
 def _clean_id(value: Any) -> str:
     text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(value or "").strip()).strip("_")
@@ -497,8 +542,15 @@ def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _unwritable_empty_store() -> StoreData:
+    """Return an empty read fallback that cannot later be saved over corrupt data."""
+    data = StoreData()
+    setattr(data, "_load_skipped", 1)
+    return data
+
+
 def _load(path: Path, *, strict: bool = False) -> StoreData:
-    """Read the store; a corrupt file is reported, never silently replaced."""
+    """Read the store; malformed or unsupported data is never silently rewritten."""
     try:
         if not path.exists():
             return StoreData()
@@ -509,7 +561,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
         if strict:
             raise KnowledgeError(prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)) from e
         logger.error(prompts.KNOWLEDGE_LOG_READ_FAILED, path, e)
-        return StoreData()
+        return _unwritable_empty_store()
     if raw is None:
         return StoreData()
     if not isinstance(raw, dict):
@@ -517,12 +569,90 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
         if strict:
             raise KnowledgeError(message)
         logger.error(message)
-        return StoreData()
+        return _unwritable_empty_store()
+
+    # Only schema 1 is understood by this runtime. In particular, do not load a
+    # future schema as if it were current and then overwrite fields we do not know.
+    schema_raw = raw.get("schema_version", raw.get("schema", 1))
+    try:
+        if isinstance(schema_raw, bool):
+            raise ValueError("boolean schema version")
+        schema_version = int(schema_raw)
+        if isinstance(schema_raw, float) and not schema_raw.is_integer():
+            raise ValueError("fractional schema version")
+        if "schema" in raw and "schema_version" in raw:
+            alias_raw = raw.get("schema")
+            if isinstance(alias_raw, bool):
+                raise ValueError("boolean legacy schema version")
+            alias_version = int(alias_raw)
+            if isinstance(alias_raw, float) and not alias_raw.is_integer():
+                raise ValueError("fractional legacy schema version")
+            if alias_version != schema_version:
+                raise ValueError("conflicting schema and schema_version values")
+        if schema_version != 1:
+            raise ValueError("unsupported schema version %r (supported: 1)" % schema_raw)
+    except (TypeError, ValueError, OverflowError) as e:
+        message = prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)
+        if strict:
+            raise KnowledgeError(message) from e
+        logger.error(message)
+        return _unwritable_empty_store()
+
+    records_raw = raw.get("records", [])
+    if records_raw is None:
+        records_raw = []
+    if not isinstance(records_raw, list):
+        message = prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=1)
+        if strict:
+            raise KnowledgeError(message + "; records must be a list")
+        logger.error("%s; records must be a list", message)
+        return _unwritable_empty_store()
 
     records: List[KnowledgeRecord] = []
     by_id: Dict[str, KnowledgeRecord] = {}
-    skipped = 0
-    for item in raw.get("records") or []:
+    # Schema 1 has a closed top-level and record shape. Pydantic intentionally
+    # ignores extra fields in several models for normal input compatibility;
+    # the durable store must nevertheless refuse a later rewrite that would
+    # erase fields this runtime does not understand.
+    root_fields = {"schema", "schema_version", "records", "history", "updated_at"}
+    skipped = len(set(raw) - root_fields)
+    record_fields = set(KnowledgeRecord.model_fields) | {
+        "status", "confidence", "confirmations", "created_by", "session",
+        "source", "evidence", "created_at", "updated_at", "project",
+        "component", "scope",
+    }
+    state_fields = set(KnowledgeState.model_fields)
+    provenance_fields = set(Provenance.model_fields)
+    relation_fields = set(Relation.model_fields)
+    for item in records_raw:
+        if isinstance(item, dict):
+            extra = set(item) - record_fields
+            nested_state = item.get("state")
+            nested_provenance = item.get("provenance")
+            nested_context = item.get("context")
+            if isinstance(nested_state, dict):
+                extra.update("state." + str(key) for key in set(nested_state) - state_fields)
+            elif "state" in item and nested_state is not None and not isinstance(nested_state, str):
+                extra.add("state")
+            if "context" in item and nested_context is not None and not isinstance(nested_context, dict):
+                extra.add("context")
+            if isinstance(nested_provenance, dict):
+                extra.update("provenance." + str(key) for key in set(nested_provenance) - provenance_fields)
+            elif "provenance" in item and nested_provenance is not None:
+                extra.add("provenance")
+            nested_relations = item.get("relations")
+            if isinstance(nested_relations, dict):
+                nested_relations = [nested_relations]
+            if isinstance(nested_relations, list):
+                for edge in nested_relations:
+                    if isinstance(edge, dict):
+                        extra.update("relations." + str(key) for key in set(edge) - relation_fields)
+            if extra:
+                skipped += 1
+                logger.warning(
+                    "knowledge record at %s contains unsupported fields: %s",
+                    path, ", ".join(sorted(str(key) for key in extra)),
+                )
         try:
             record = KnowledgeRecord.model_validate(item)
         except Exception as e:
@@ -530,19 +660,31 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
             logger.warning(prompts.KNOWLEDGE_LOG_INVALID_RECORD, path, e)
             continue
         if record.id in by_id:
-            # A duplicate key is just as unsafe for a write as a malformed
-            # record: the in-memory mapping would otherwise silently discard
-            # one durable fact before the next atomic save.  Non-strict reads
-            # keep the last copy for diagnostics, but strict mutation loads
-            # must refuse the store.
+            # A duplicate key is unsafe for a write: the mapping would discard a
+            # durable fact before the next atomic save.
             skipped += 1
             logger.warning(prompts.KNOWLEDGE_LOG_DUPLICATE_ID, record.id, path)
         by_id[record.id] = record
     records = list(by_id.values())
 
-    # A partially-parsed store is read-only: rewriting it would drop the skipped
-    # records permanently. Mirror the lessons ledger stance — refuse the write
-    # path rather than silently shrink the project's durable memory.
+    history_raw = raw.get("history", [])
+    history_skipped = 0
+    if history_raw is None:
+        history_raw = []
+    if not isinstance(history_raw, list):
+        history_skipped = 1
+        history: List[Dict[str, Any]] = []
+    else:
+        history = []
+        for entry in history_raw:
+            if isinstance(entry, dict):
+                history.append(entry)
+            else:
+                history_skipped += 1
+
+    skipped += history_skipped
+    # A partially parsed store is read-only. This includes malformed history: it
+    # is part of the provenance/audit trail and must not disappear on a later write.
     if skipped and strict:
         raise KnowledgeError(
             prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=skipped)
@@ -550,13 +692,10 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     if skipped:
         logger.error(prompts.KNOWLEDGE_LOG_INVALID_SKIPPED, path, skipped)
 
-    history = raw.get("history")
-    if not isinstance(history, list):
-        history = []
     data = StoreData(
-        schema_version=int(raw.get("schema_version") or raw.get("schema") or 1),
+        schema_version=schema_version,
         records=records,
-        history=[h for h in history if isinstance(h, dict)][-MAX_HISTORY:],
+        history=history[-MAX_HISTORY:],
         updated_at=_iso_or_now(raw.get("updated_at")),
     )
     setattr(data, "_load_skipped", skipped)
@@ -564,6 +703,23 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
 
 
 def _save(path: Path, data: StoreData) -> None:
+    if not isinstance(data, StoreData):
+        raise KnowledgeError("refusing to write an unvalidated knowledge store")
+    if getattr(data, "_load_skipped", 0):
+        raise KnowledgeError(prompts.KNOWLEDGE_WRITE_INVALID_RECORDS)
+    try:
+        # Pydantic models are mutable. Revalidate at the persistence boundary so
+        # post-construction mutations cannot serialize invalid values.
+        data = StoreData.model_validate(data.model_dump(mode="python"))
+    except Exception as exc:
+        raise KnowledgeError("refusing to write invalid knowledge data: %s" % exc) from exc
+    if type(data.schema_version) is not int or data.schema_version != 1:
+        raise KnowledgeError("refusing to write an unsupported knowledge store schema")
+    record_ids = [record.id for record in data.records]
+    if len(record_ids) != len(set(record_ids)):
+        raise KnowledgeError("refusing to write duplicate knowledge record IDs")
+    if any(record.schema_version != 1 for record in data.records):
+        raise KnowledgeError("refusing to write an unsupported knowledge record schema")
     if len(data.records) > MAX_RECORDS:
         # Keep the records a reader is most likely to need: live knowledge first,
         # then the most recently touched. Archived/retracted history is valuable
@@ -1385,10 +1541,15 @@ class KnowledgeStore:
         record = _find(data, str(raw.get("id") or ""))
         if record is None:
             raise ValueError(prompts.KNOWLEDGE_CONFIRM_UNKNOWN.format(id=raw.get("id")))
+        delta_raw = raw.get("confidence_delta", raw.get("delta", 0.05))
+        if isinstance(delta_raw, bool):
+            raise ValueError("confidence delta must be a finite number")
         try:
-            delta = float(raw.get("confidence_delta", raw.get("delta", 0.05)))
-        except (TypeError, ValueError):
-            delta = 0.05
+            delta = float(delta_raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("confidence delta must be a finite number") from exc
+        if not math.isfinite(delta):
+            raise ValueError("confidence delta must be a finite number")
         record.state.confidence = max(0.0, min(1.0, record.state.confidence + delta))
         record.state.confirmations += 1
         validator = _clip(raw.get("by") or self.actor or self.session, 160)

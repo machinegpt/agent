@@ -1,3 +1,10 @@
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+#
+# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
+# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
+# a project where JINX is installed. It is free for personal, educational and non-commercial use,
+# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
+# ================================================================================
 import hashlib
 import logging
 import re
@@ -121,8 +128,8 @@ def _entry(raw: Any, scope: str) -> Optional[Dict[str, Any]]:
             entry["evidence"] = evidence
         for field in ("seen", "uses", "confirmed", "failed"):
             try:
-                entry[field] = int(raw.get(field, entry[field]) or 0)
-            except (TypeError, ValueError):
+                entry[field] = learning.counter_value(raw.get(field, entry[field]), entry[field])
+            except (TypeError, ValueError, OverflowError):
                 pass
     return entry
 
@@ -141,14 +148,19 @@ def _merge(existing: Iterable[Dict[str, Any]], incoming: Iterable[Dict[str, Any]
             current = dict(raw)
             current["text"] = learning.normalize_lesson_text(raw.get("text")) or str(raw.get("text"))
             current["scope"] = str(raw.get("scope") or "session")
+            for field in ("seen", "uses", "confirmed", "failed"):
+                current[field] = learning.counter_value(current.get(field), 1 if field == "seen" else 0)
             index[key] = current
             out.append(current)
             continue
-        current["seen"] = int(current.get("seen", 1) or 1) + 1
+        current["seen"] = learning.counter_value(current.get("seen", 1), 1) + 1
         for field in ("uses", "confirmed", "failed"):
             try:
-                current[field] = max(int(current.get(field, 0) or 0), int(raw.get(field, 0) or 0))
-            except (TypeError, ValueError):
+                current[field] = max(
+                    learning.counter_value(current.get(field, 0)),
+                    learning.counter_value(raw.get(field, 0)),
+                )
+            except (TypeError, ValueError, OverflowError):
                 pass
         if SCOPE_PRIORITY.get(str(raw.get("scope") or ""), 0) > SCOPE_PRIORITY.get(str(current.get("scope") or ""), 0):
             current["scope"] = raw["scope"]
@@ -303,11 +315,11 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 for entry in rows:
                     if learning.lesson_key(str(entry.get("text") or "")) not in keys:
                         continue
-                    entry["uses"] = int(entry.get("uses", 0) or 0) + 1
+                    entry["uses"] = learning.counter_value(entry.get("uses", 0)) + 1
                     if passed:
-                        entry["confirmed"] = int(entry.get("confirmed", 0) or 0) + 1
+                        entry["confirmed"] = learning.counter_value(entry.get("confirmed", 0)) + 1
                     else:
-                        entry["failed"] = int(entry.get("failed", 0) or 0) + 1
+                        entry["failed"] = learning.counter_value(entry.get("failed", 0)) + 1
                     changed = True
                 if changed:
                     _write(path, rows)
