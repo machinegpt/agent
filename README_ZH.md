@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.2--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.3--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -149,7 +149,7 @@ type: llm_generate
 system: "You are JINX, a single-agent cognitive loop..."   # prompts.SYSTEM_PROMPT
 messages:                                                   # 已裁剪的历史记录，详见下文
   - role: user
-    content: "ROUND 1 (at least 10 rounds required before exit is considered)\nCURRENT STATE:\n..."
+    content: "ROUND 1 (at least 2 rounds required before exit is considered)\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema()；触发深度上限恢复时为 []
   - name: file_read
     description: Read the contents of a file.
@@ -520,18 +520,18 @@ flowchart TD
 
 4. **轮次评估、恢复与退出**
    每轮结束后，JINX 会更新各项计数。只有当响应提供的状态更新通过验证时，`_round_verdict()` 才会检查退出与 deadlock；没有状态块或状态块被拒绝时，会跳过基于状态的退出 / deadlock 判断。无进展恢复检查与终止上限检查仍会照常执行：
-   * **退出条件**（`check_exit`）：当前轮次必须 `>=` 当前生效的轮数（见下文*自适应轮数*），必须至少存在 2 条评分记录，且 **最后一条** 记录的 `all_pass` 必须为 `true`。一旦记录数达到 4 条或更多，最近 3 轮的最优 `pass_count` 不得高于此前所有记录的最优 `pass_count` —— 仍在改进中的循环不允许退出。此外，运行器会拒绝在*死轮*上退出（见下文）。
+   * **退出条件**（`check_exit`）：当前轮次必须达到任务设定的最低轮数（默认 **2 个已评分轮次**），至少存在 2 条评分记录；最新记录必须属于当前轮次，包含非空需求映射、准确的 `pass_count`、`all_pass: true`，且所有需求都为真。失败或文件修改后的通过必须在后续无写入的 shell 检查中重新验证。分数继续上升或可选的润色不会延迟已验证的结果。运行器还要求所有阶段均为终态、`open` 中没有未解决阻塞项，并且没有仍在运行的子会话。
    * **Deadlock 恢复**：从轮数下限开始，当某项失败需求累计至少 **3 个语义不同的策略簇** 且形成新签名时，运行器会触发恢复。模型声明也只有在达到轮数下限且包含非空、不同于先前声明的方案时才会被接受。运行器会清除已接受的 `deadlock` 标志、加入恢复指导并继续会话；deadlock 不是终止状态，也不会单独结束运行。
    * **滚动检查点与终止上限。** `HARD_CAP=40` 是第一个滚动检查点，并非最终终止上限。如果到达检查点时工作尚未完成，运行器会将下一个检查点增加 `max(10, checkpoint // 4)`，但不会移动不可变的终止上限。默认终止上限为 `FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）；如果配置的最低轮数加上有界的 dead-round 与通过确认轮次预留空间后仍需要更多轮次，运行器可以进一步提高该上限。达到终止上限后，进程会在清理 IPC 后以状态码 `2` 退出。检查点延长不是运行失败，也不会单独结束会话。
    * **工具深度上限**：运行器统计每轮的 `tool_use` 调用批次（`tool_depth`），而非批次中的单个工具调用。达到 `TOOL_DEPTH_CAP`（默认 20）后，运行器会先处理返回结果，再发出一次 `tools: []` 的最终 `llm_generate`，要求模型更新状态且不再调用工具。
 
-   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **10**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
+   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **2**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
 
-   **自适应轮数。** 循环要求多少轮，会在每一轮之后根据模型自己的估算以及运行器亲自观察到的情况重新计算，并且**只升不降**：疲惫或赶时间的模型没有任何办法把循环变短，而偷懒恰恰只在这个方向上划算。每个轮次提示的标签（`ROUND n (at least m rounds ...)`）都会显示当前生效的轮数。
-   * **估算。** 模型通过 `protocol.loop.min` 估算循环长度。在它估算之前，默认值（**10**)生效。它在第 1 或第 2 轮发送的第一个值会按原样采纳（一句话的问题不需要十轮）；此后，新值只能抬高轮数，而晚于第 2 轮才发送的第一个值不能低于已配置或默认的轮数。数值会被限制在 `[2, HARD_CAP - 1]` 内。`--min N` 把估算固定为恰好 `N`；下面的规则仍然叠加其上。
+   **自适应轮数。** 默认采用较小的轮数下限；运行器只会因无进展轮次、写入/失败后的强制确认，或首两轮中明确选择的多阶段任务下限而增加轮数。每个轮次提示的标签（`ROUND n (at least m rounds ...)`）都会显示当前生效的轮数。
+   * **估算。** 默认需要 **2 个已评分轮次**：第一轮用于任务框定和执行，下一轮用于完成与验证。只有真正独立的执行阶段需要分轮时才选择 3–5 轮；范围较广但有边界的任务可选 6 轮；只有异常大型的多阶段项目才选 8–10 轮。第 1 或第 2 轮提交的第一个值会被采纳，之后模型不能降低它。数值限制在 `[2, HARD_CAP - 1]`。`--min N` 将下限固定为 `N`；运行时验证规则仍然适用。
    * **死轮。** 当本该做的工作没有做时，该轮为*死轮*：在失败轮之后，没有运行、编辑或读取任何新内容（相同命令返回相同结果视为什么都没做）；在失败之后的通过轮里，一条命令也没有运行。死轮会让轮数加一（最多 `DEAD_ROUND_CAP` = 4 次），且不能结束运行；超过上限后则予以容忍，使无事可做的任务仍能完成。
-   * **确认轮。** 紧接在失败轮之后的通过，必须再经一轮重新验证（`CONFIRM_ROUNDS` = 1）才能结束运行。它只作用于退出，绝不作用于死锁下限：持续失败的运行不应该有能力把死锁推到遥不可及的地方。
-   * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。措辞随连续次数升级，并且只要求*换一种*做法；没有任何提示会给出停止的出路。
+   * **确认轮。** 失败轮或任何文件修改之后的通过，都必须在后续无写入轮次中运行相关 shell 检查并重新验证（失败确认轮数 `CONFIRM_ROUNDS` = 1），才能结束运行。它只作用于退出，绝不作用于死锁下限：持续失败的运行不应该有能力把死锁推到遥不可及的地方。
+   * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。这些提示仅在仍有未满足需求时适用；一旦结果已验证完成，应优先遵循运行时退出条件，而不是继续尝试。
    * 提示属于建议，轮次限制由运行器强制执行。Dead-round 与通过确认预留轮次可能提高终止下限，而滚动检查点使长任务仍可观测。即使模型忽略所有提示，最终仍会到达不可变的终止上限。
 
 ### 基于证据的认知上下文
