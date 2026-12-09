@@ -247,6 +247,15 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'requested outcome and its necessary acceptance checks are verified. Speed '
                                          'never overrides correctness, required verification, safety, permissions or '
                                          'explicit user constraints; state clearly which checks were not run.\n'
+                                         'FINALIZE=when every user-requested outcome is directly verified, the latest '
+                                         'score is for the current round, `loop.min` and the 2-score floor are met, and it has '
+                                         'a non-empty requirements map with exact `pass_count`, `all_pass: true` and '
+                                         'every requirement true; all required phases are terminal, `open` contains no '
+                                         'unresolved blocker, and no post-write/failure confirmation or child worker '
+                                         'is pending: set `exit_ready: true`, `deadlock: false`, and stop immediately. '
+                                         'Do not continue for optional polish, hypothetical improvements, score inflation, '
+                                         'or because more tools/rounds are available. Remove resolved/stale items from '
+                                         '`open`; keep only genuine unresolved blockers.\n'
                                          '\n'
                                          'AUTONOMY/SWARM\n'
                                          'OUTCOME=the user goal is the outcome contract, not a prescribed '
@@ -263,7 +272,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'Adapt pending phase/split plans when evidence reveals missing work, '
                                          'dependencies or a better route; preserve completed/cancelled phase '
                                          'contracts and respect the authoritative task DAG. A plan, phase '
-                                         'completion or intermediate result is never a reason to stop.\n'
+                                         'completion or intermediate result is not sufficient by itself; once every requested '
+                                         'outcome and runtime exit gate is verified, finalize immediately.\n'
                                          'PERSISTENCE=after a setback, inspect the evidence, change strategy '
                                          'and pursue distinct viable paths instead of repeating an unchanged '
                                          'attempt. Continue until every outcome requirement is independently '
@@ -311,10 +321,18 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'file-memory field; leave it empty in native-memory '
                                          'mode, and use it only when `JINX_NATIVE_MEMORY=0`. '
                                          'Do not copy task logs, status, paths or transcripts into it.\n'
-                                         'EXIT: continue while any requirement unmet. '
-                                         '`exit_ready:true` only after `loop.min`, latest score '
-                                         'all_pass, ≥2 scored rounds, fresh re-verification of '
-                                         'pass after any failure,. `deadlock:true` only after 3 '
+                                         'EXIT: continue while any requirement is unmet. The '
+                                         'default floor is 2 scored rounds; choose a higher '
+                                         '`loop.min` only when the actual task has independent stages '
+                                         'that cannot fit in two rounds, never as a generic safety buffer. '
+                                         '`exit_ready:true` only after `loop.min` and at least 2 scored '
+                                         'rounds, a latest score for the current round, a non-empty requirements map, '
+                                         'exact `pass_count`, `all_pass: true`, every requirement true, no unresolved '
+                                         '`open` blockers, terminal required phases, and any runtime-required '
+                                         'post-write/failure check. '
+                                         'The runner handles that confirmation; do not add rounds for a '
+                                         'rising score or cosmetic polish. Once every gate passes, exit immediately. '
+                                         '`deadlock:true` only after 3 '
                                          'structurally distinct failed approaches for one '
                                          'requirement or an external blocker only user can remove; '
                                          'document in `open`. On ordinary blocker try a '
@@ -408,6 +426,12 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                 'CAUSAL_REASONING=before a consequential action state a falsifiable hypothesis and predicted observation; after the action compare prediction with output, consider at least one alternative explanation when evidence is ambiguous, and do not confuse correlation with causation.\n'
                                                 'SELF_MODEL=estimate capability from declared host tools and observed outcomes; use any relevant tool exposed in the current request, and distinguish a tool contract from successful execution. Never claim access to hidden model internals, weights, unexposed tools or subjective experience.\n'
                                                 'EVALUATION=the model-authored score is a claim, not proof. Independently verify acceptance criteria with source inspection, tests, commands or host evidence; perform the checks without waiting to be asked and report anything not checked.\n'
+                                                'STOP=once loop.min and the 2-score floor are met, the latest score belongs to the '
+                                                'current round, its non-empty requirement map is all true, pass_count is exact '
+                                                'and all_pass is true, post-write/failure verification is satisfied, required '
+                                                'phases are terminal and open blockers are cleared, set exit_ready true and stop. '
+                                                'Do not continue for optional polish, speculative subgoals or a higher score '
+                                                'after all required outcomes pass.\n'
                                                 "LEARNING=with the default `JINX_NATIVE_MEMORY=1`, rely on the host CLI session archive and do not write a parallel JINX lesson/knowledge file. Use the host CLI native cross-session memory only for concise, high-signal learnings; otherwise retrieve the relevant prior session on demand. When `JINX_NATIVE_MEMORY=0`, the legacy JINX lesson/knowledge layer is enabled and its specific protocol applies. Correct stale beliefs when found.\n"
                                                 'AUTONOMY=take end-to-end initiative to achieve the requested outcome. Choose methods, tools, order, experiments, retries, supporting subgoals and delegation autonomously; do all relevant in-scope work that host permissions allow without routine approval. When an approach fails, diagnose and try a meaningfully different one. Continue until outcome requirements are objectively verified; a plan, phase, self-score or runtime checkpoint is not completion. Preserve user scope, explicit constraints, platform safety, host permissions and session isolation; never bypass controls or invent capabilities. Pause only the affected action for unclear authorization, an irreversible external effect not clearly requested, missing external access/credentials, or conflicting instructions; continue other in-scope work.\n',
                         'COGNITIVE_CONTEXT_TEMPLATE': 'COGNITIVE CONTEXT|v1\n'
@@ -489,14 +513,16 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                              'approach; prefer the smallest sufficient change only when '
                                              'it fully achieves the outcome. Expand or revise pending '
                                              'work when evidence shows it is necessary.\n'
-                                             'LOOP.min=choose a reasoned lower bound from the actual plan, '
-                                             'dependencies, implementation and independent verification '
-                                             'work. Set in round 1; later only increase. The minimum is a '
-                                             'floor, not a deadline or a reason to stop early. Keep separate '
-                                             'rounds for inspection, design, implementation and independent '
-                                             'verification when the task needs them. A checkpoint/run cap '
-                                             'is not completion; preserve resumable state and report '
-                                             'incomplete until proof passes. R1 score only. Never exit R1.'},
+                                             'LOOP.min=default to 2 scored rounds. Choose a higher '
+                                             'lower bound only when the actual task contains independent '
+                                             'execution stages that genuinely require separate rounds; do not '
+                                             'equate phase count with round count or add a generic safety '
+                                             'buffer. Set in round 1; later only increase when new evidence '
+                                             'adds a necessary stage. The runtime already requires a later '
+                                             'write-free shell check after file changes and a fresh check after '
+                                             'a failed pass. Do not reserve extra rounds for those checks. '
+                                             'R1 is for framing/work; use the next round to finish and verify '
+                                             'when possible. Never exit R1.'},
                'runtime': {'MISSING_STATE_WARNING': 'STATE_REJECTED=prior reply had no valid final '
                                                     'YAML; disk unchanged, no score/fact/flag '
                                                     'applied. Rebuild from CURRENT STATE; emit '
@@ -635,16 +661,10 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                               'user-only blocker record `open`, retry at eligible '
                                               'round. Continue autonomously with next verifiable '
                                               'operation.',
-                          'EXIT_NOOP_HOLD': 'EXIT_HELD=no-op score (%(marker)s). Execute remaining '
-                                            'check, put raw output in `facts`, rescore; only then '
-                                            'exit_ready can be honored.',
-                          'CONFIRMATION_COMMAND_REQUIRED': 'EXIT_HELD=round %(pass_round)s was '
-                                                           'first pass after '
-                                                           'failure@%(failed_round)s; not yet '
-                                                           'confirmed. Later round must run fresh '
-                                                           'command/check and evaluate output. '
-                                                           'Rewording score/facts/debt is not '
-                                                           'proof; keep exit_ready=false.',
+                          'CONFIRMATION_COMMAND_REQUIRED': 'EXIT_HELD=round %(pass_round)s passed its score but still needs a later '
+                                                           'write-free verification round after a failure or file mutation. Run a '
+                                                           'fresh relevant test/check, evaluate its output and record the result. '
+                                                           'Rewording score/facts/debt is not proof; keep exit_ready=false.',
                           'NO_PROGRESS_RECOVERY': '[JINX_RECOVERY] stall@r%(rnd)d; '
                                                   'no_progress=%(streak)d; attempt=%(attempt)d. '
                                                   'NOT success/termination. No status-only reply '
@@ -1529,8 +1549,14 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                              'RENDER_EXIT_BLOCKER_EVIDENCE': 'exit needs 2 scored rounds in total '
                                                              'and only %d is on record before this '
                                                              'round',
-                             'RENDER_EXIT_BLOCKER_NOT_ALL_PASS': 'the latest recorded round is not '
-                                                                 'all_pass',
+                             'RENDER_EXIT_BLOCKER_CURRENT_ROUND': 'the latest score is for round %s, '
+                                                                  'not this round %d; record a fresh '
+                                                                  'score after evaluating the latest '
+                                                                  'verification result',
+                             'RENDER_EXIT_BLOCKER_NOT_ALL_PASS': 'the latest score must contain a '
+                                                                 'non-empty requirements map, an exact '
+                                                                 '`pass_count`, and `all_pass: true` '
+                                                                 'with every requirement true',
                              'RENDER_EXIT_BLOCKER_CONFIRMATION_COMMAND': 'the latest passing round '
                                                                          'followed a failure but '
                                                                          'ran no confirmation '
@@ -1547,10 +1573,6 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                                          'command/check in a later '
                                                                          'round and record its '
                                                                          'actual result',
-                             'RENDER_EXIT_BLOCKER_PLATEAU': 'pass_count is still rising (%d in the '
-                                                            'last three recorded rounds against a '
-                                                            'best of %d before them) and exit '
-                                                            'waits for it to plateau',
                              'RENDER_NOTE_EXIT': 'EXIT CHECK (before this round): `exit_ready` '
                                                  'would not stop because %s. Clear the first '
                                                  'blocker that remains after this score; resending '
@@ -1641,12 +1663,14 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                                're-verified with a fresh command',
                              'RENDER_NOTE_ROUND_COUNT': 'ROUND COUNT RAISED: %d → %d (%s). It only '
                                                         'rises.',
-                             'RENDER_NOTE_UNSIZED': 'LOOP NOT SIZED: fallback is %d. Choose a '
-                                                    'task-sized count now; do not inherit the '
-                                                    'fallback by omission. Use 2 for a question or '
-                                                    'one-step change, 3-5 for bounded code '
-                                                    'changes, 6 for broad-but-bounded work, and '
-                                                    '8-10 only for genuinely multi-phase projects. '
+                             'RENDER_NOTE_UNSIZED': 'LOOP NOT SIZED: fallback is %d. The default '
+                                                    'two scored rounds are enough for ordinary work '
+                                                    'when the second round can verify the result. '
+                                                    'Choose 3-5 only for genuinely separate execution '
+                                                    'stages, 6 for broad-but-bounded work, and 8-10 '
+                                                    'only for unusually large multi-phase projects. '
+                                                    'Do not add rounds as a safety buffer; runtime '
+                                                    'adds required post-write/failure confirmation. '
                                                     'Through round 2 the chosen count is accepted, '
                                                     'then it can only rise.',
                              'RENDER_ROUND_LABEL': 'ROUND %d (at least %d rounds required before '
@@ -2637,6 +2661,11 @@ def exit_blocker_evidence(count: int) -> str:
     """Describe a missing scored round."""
     return RENDER_EXIT_BLOCKER_EVIDENCE % count
 
+
+def exit_blocker_current_round(current: int, latest: Any) -> str:
+    """Describe why a previously passing score cannot authorize the current round's exit."""
+    return RENDER_EXIT_BLOCKER_CURRENT_ROUND % (latest, current)
+
 def exit_blocker_not_all_pass() -> str:
     """Describe a latest round that did not pass all requirements."""
     return RENDER_EXIT_BLOCKER_NOT_ALL_PASS
@@ -2650,10 +2679,6 @@ def exit_blocker_confirmation_pending(failed_round: int, pass_round: int) -> str
     return RENDER_EXIT_BLOCKER_CONFIRMATION_PENDING % (pass_round, failed_round)
 
 
-
-def exit_blocker_plateau(last3: int, prior_best: int) -> str:
-    """Describe a rising pass count that has not plateaued."""
-    return RENDER_EXIT_BLOCKER_PLATEAU % (last3, prior_best)
 
 def note_exit(blockers: List[str]) -> str:
     """Render reasons why an apparently finished run cannot exit."""

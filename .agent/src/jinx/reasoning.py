@@ -18,9 +18,9 @@ state as it stands:
 * Did the previous round fail the same way as the one before it? A model can
   rename its approach while repeating the identical mistake, and a name is the
   one thing the deadlock check is least able to see.
-* Why is a run that looks finished not being allowed to stop? ``check_exit`` has
-  a plateau rule that appears in no prompt, so a refused ``exit_ready`` is silent
-  and the model spends its remaining rounds guessing.
+* Why is a run that looks finished not being allowed to stop? The protected exit
+  gates and the advisory blocker note must agree, or the model can be left guessing
+  about a stale score, an invalid requirement map, or a required confirmation.
 * Which requirement keys changed? Scoring and deadlock clustering both match keys
   literally, so a renamed requirement leaves both without anything noticing.
 * Did the change break something an earlier round had already fixed? Nothing
@@ -145,21 +145,9 @@ PLAN_NEW_FILE_PHRASES = (
 
 CITATION_PATTERN = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+)")
 
-# The fallback window is centrally configured; the runtime probe derives the
-# active plateau window from protected check_exit logic whenever possible.
-
-# Score histories whose verdict depends on the plateau window, used to derive that
-# window from the runtime. Each row is (pass counts, round numbers, min
-# rounds). The histories are shaped so that together they rule out every window
-# size but three: the 4-entry case rules out 1, 2 and 4, the 5-entry case rules out
-# 1, 2 and 5, the 6-entry case rules out 1, 2 and 6. A window larger than the
-# longest case is out of every case's reach, so this cannot distinguish 3 from 7 -
-# it is a bound on what can be observed, not a proof.
-PLATEAU_WINDOW_CASES: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], int], ...] = (
-    ((0, 1, 0, 0), (1, 2, 3, 4), 0),
-    ((0, 0, 1, 0, 0), (1, 2, 3, 4, 5), 0),
-    ((0, 0, 0, 1, 0, 0), (1, 2, 3, 4, 5, 6), 0),
-)
+# Score contradiction notes use this configured rolling history window. Exit
+# readiness is independent of score improvement: a newly verified result is not
+# held back merely because its pass_count is still rising.
 
 
 def _val(entry: Any, key: str, default: Any = None) -> Any:
@@ -589,8 +577,9 @@ def render_repeat_note(scores: List[Any]) -> str:
     What is observable without either is the history itself: the same approach, no
     more requirements passing than before, round after round.
 
-    The note escalates with the length of the streak (see the prompt module) and
-    only ever asks for a different attempt: it never offers a way to stop.
+    The note escalates with the length of the streak (see the prompt module).
+    It applies only while some outcome requirement remains unmet; verified completion
+    is governed by the exit gates, not by repeated-attempt guidance.
     """
     streak = repeat_streak(scores)
     if not streak:
@@ -766,10 +755,10 @@ def exit_blockers(
 ) -> List[str]:
     """Every condition runner.check_exit applies, phrased as what is missing.
 
-    Advisory only: ``check_exit`` is protected brake logic and stays the only
-    thing consulted. This exists because the plateau rule appears in no prompt, so
-    a run that is refused for improving keeps being refused with no explanation.
-    The mirror is asserted to agree with the original rather than trusted.
+    Advisory only: ``check_exit`` is protected exit logic and stays the only
+    thing consulted. This mirror explains the exact gates that block exit, so an
+    invalid or stale score does not leave the model guessing. The mirror is
+    asserted to agree with the protected rule rather than trusted.
 
     Each condition is named here and phrased in the prompt module, so the rule
     stays reviewable in one place. If that module cannot be reached the list comes
@@ -789,8 +778,28 @@ def exit_blockers(
         ))
     if not scores or len(scores) < 2:
         blockers.append(text.exit_blocker_evidence(len(scores or [])))
+    elif _val(scores[-1], "round", None) != rnd:
+        blockers.append(text.exit_blocker_current_round(rnd, _val(scores[-1], "round", None)))
     if scores:
-        if not _val(scores[-1], "all_pass", False):
+        latest = scores[-1]
+        reqs = _val(latest, "requirements", None)
+        pass_count = _val(latest, "pass_count", None)
+        valid_requirements = (
+            isinstance(reqs, dict)
+            and bool(reqs)
+            and all(isinstance(key, str) and key.strip() for key in reqs)
+        )
+        passed = (sum(value is True for value in reqs.values())
+                  if valid_requirements else 0)
+        valid_score = (
+            valid_requirements
+            and all(value is True for value in reqs.values())
+            and _val(latest, "all_pass", False) is True
+            and isinstance(pass_count, int)
+            and not isinstance(pass_count, bool)
+            and pass_count == passed
+        )
+        if not valid_score:
             blockers.append(text.exit_blocker_not_all_pass())
         elif (
             not confirmation_pending and last_round_had_command is False
@@ -798,13 +807,6 @@ def exit_blockers(
             and not bool(_val(scores[-2], "all_pass", False))
         ):
             blockers.append(text.exit_blocker_confirmation_command())
-        if len(scores) >= 4:
-            last3 = max(_pass_count(s) for s in scores[-3:])
-            prior = scores[:-3]
-            if prior:
-                prior_best = max(_pass_count(s) for s in prior)
-                if last3 > prior_best:
-                    blockers.append(text.exit_blocker_plateau(last3, prior_best))
     return blockers
 
 
@@ -1128,15 +1130,13 @@ def _contradictions(entry: Any) -> List[str]:
     """Ways one score entry disagrees with itself. Empty when it is consistent.
 
     Three claims live in an entry - the requirements map, ``pass_count`` and
-    ``all_pass`` - and the two protected brakes read them separately:
-    ``check_exit`` takes ``all_pass`` on its own to decide whether the run looks
-    finished and ``pass_count`` on its own to compute its plateau rule, while
-    ``_round_verdict`` reads the map. Nothing in the package cross-checks them,
-    and no validator can: each field is individually well typed, so a pydantic
-    model accepts an entry whose three claims cannot all be true.
+    ``all_pass``. The protected exit check now validates them together, but this
+    note still helps the model repair an internally inconsistent score before it
+    tries to finish. Each field can be individually well typed while the combined
+    claim is false.
 
-    An empty map is consistent with both scalars by construction, which is what
-    keeps this silent on the synthetic entries the mirror tables are built from.
+    An empty map is not valid completion evidence; the exit blocker explains that
+    contract directly, so this note focuses on contradictions within non-empty maps.
     """
     reqs = _val(entry, "requirements")
     if not isinstance(reqs, dict) or not reqs:
@@ -1165,28 +1165,19 @@ def _contradictions(entry: Any) -> List[str]:
 
 
 def contradiction_window(probe: Any = None) -> int:
-    """How many recent entries the self-contradiction check reads.
+    """Return the configured score-history window for contradiction notes.
 
-    The window is the one ``check_exit`` takes its plateau rule from, so an entry
-    outside it cannot change a brake decision and a contradiction in it is history
-    rather than a hazard. That is a claim about the runtime, so when the
-    code can be loaded the window is derived from it - asking ``check_exit`` for
-    each verdict and keeping the window size that would reproduce it - and the
-    constant is only the fallback for a probe that cannot answer. Passing a probe
-    explicitly is how the derivation is tested against a controlled one.
+    ``probe`` remains accepted for compatibility with callers that used to pass
+    the runner while the window was coupled to a score-progress exit gate.
     """
-    if probe is None:
-        probe = _runner()
-    observed = _observed_plateau_window(probe)
-    return observed if observed is not None else SCORE_CONTRADICTION_WINDOW
+    return max(1, SCORE_CONTRADICTION_WINDOW)
 
 
 def render_score_contradiction_note(scores: List[Any], probe: Any = None) -> str:
-    """Reports score entries that contradict themselves, over the plateau window.
+    """Reports score entries that contradict themselves, over the configured window.
 
-    The window is derived from ``check_exit`` rather than trusted to a constant, so
-    this keeps its meaning if the protected plateau clause ever moves; see
-    ``contradiction_window``.
+    The window is a separate diagnostic setting; score improvement no longer
+    participates in the protected exit decision.
 
     This sits high in the block because it is a data-integrity failure rather
     than a pattern: the regression note and the repeated-cause note both read
@@ -1237,74 +1228,31 @@ def _prompts() -> Any:
         return None
 
 
-def _window_blocked(counts: List[int], window: int) -> bool:
-    """The plateau rule for one window size, over bare pass counts.
-
-    The smallest reimplementation of ``check_exit``'s plateau clause that can be
-    evaluated at any window, which is what makes it possible to ask the protected
-    code which window it uses instead of trusting a constant in this file.
-    """
-    if len(counts) < window:
-        return False
-    return bool(counts[:-window]) and max(counts[-window:]) > max(counts[:-window])
-
-
-def _observed_plateau_window(probe: Any) -> Optional[int]:
-    """The plateau window the check_exit implementation uses, or None.
-
-    Each case in ``PLATEAU_WINDOW_CASES`` is built so that the verdict
-    rules out every window size but one. Asking the protected function for the
-    verdict, then keeping the window sizes that agree with it, derives the window
-    from behaviour: if the protected window ever moves, this follows it, and
-    nothing in this file has to be edited to keep the note's bound correct.
-
-    None means the cases did not pin a single size, which is the case where this
-    must not be trusted to claim anything.
-    """
-    if probe is None:
-        return None
-    possible: Optional[Set[int]] = None
-    for counts, rounds, minimum in PLATEAU_WINDOW_CASES:
-        scores = [{"round": number, "requirements": {"a": True}, "all_pass": True,
-                   "pass_count": count} for number, count in zip(rounds, counts)]
-        try:
-            can_exit = bool(probe.check_exit(scores, minimum, rounds[-1]))
-        except Exception:
-            return None
-        agrees = {size for size in range(1, len(counts) + 1)
-                  if _window_blocked(counts, size) != can_exit}
-        possible = agrees if possible is None else (possible & agrees)
-    if not possible or len(possible) != 1:
-        return None
-    return possible.pop()
-
-
 def _exit_probe() -> List[Tuple[List[Dict[str, Any]], int, int]]:
-    """Score histories that cover every branch of check_exit.
-
-    The table carries no expected answers: it exists to make the protected rule
-    and the advisory mirror disagree if they ever do, not to re-state what either
-    one is supposed to decide. The histories span the min_rounds floor, the
-    two-round evidence requirement, plateau refusal and release, and latest all_pass.
-    """
+    """Score histories covering the protected exit gates and score integrity."""
     def one(passed: bool, count: int, rnd: int) -> Dict[str, Any]:
         return {"round": rnd, "all_pass": passed, "pass_count": count,
                 "requirements": {"a": passed}}
 
     def many(rounds: Any, counts: Any) -> List[Dict[str, Any]]:
         return [{"round": r, "all_pass": True, "pass_count": c,
-                 "requirements": {"a": True}} for r, c in zip(rounds, counts)]
+                 "requirements": {f"req{i}": True for i in range(c)}}
+                for r, c in zip(rounds, counts)]
 
-    probes = [
-        ([], 10, 2),
-        ([one(True, 1, 1)], 10, 2),
+    return [
+        ([], 2, 2),
+        ([one(True, 1, 1)], 2, 2),
         ([one(True, 1, 1), one(True, 1, 2)], 2, 2),
+        # Rising scores are not an exit blocker once the latest result is verified.
         (many((1, 2, 3, 4, 5), (1, 2, 3, 4, 5)), 2, 5),
         (many((1, 2, 3, 4), (3, 3, 3, 3)), 2, 4),
         ([one(False, 0, 2)], 2, 2),
+        # A stale score must not authorize exit in a newer round.
+        ([one(True, 1, 1), one(True, 1, 1)], 2, 2),
+        # Empty and internally inconsistent requirement contracts must be rejected.
+        ([{"round": 2, "all_pass": True, "pass_count": 0, "requirements": {}}], 2, 2),
+        ([{"round": 2, "all_pass": True, "pass_count": 0, "requirements": {"a": True}}], 2, 2),
     ]
-    return probes
-
 
 def _confirmation_probe() -> List[Tuple[List[Dict[str, Any]], int, int, bool]]:
     """A pass after a failure must distinguish a real check from state-only edits."""

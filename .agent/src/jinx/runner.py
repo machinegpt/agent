@@ -63,8 +63,8 @@ logger = logging.getLogger("jinx.runner")
 #     ``SIZING_ROUNDS`` and ratcheted afterwards, so it can be raised but not lowered;
 #   * ``DEAD_ROUND_CAP`` at most extra rounds, one per round that ran nothing new
 #     while work was due (such a round does not count and cannot end the run);
-#   * one confirming round (``CONFIRM_ROUNDS``) after the last failed round, so a
-#     pass that arrives right after a fix has to be re-verified before it counts.
+#   * one write-free confirming round after a passing score follows a failure or
+#     any file mutation, so the final state is checked after the last change.
 #
 # ``--min`` pins the sizing to an exact value and wins over the model; the other
 # two still apply on top of it, because "at least N" is what the flag promises.
@@ -304,6 +304,8 @@ def check_exit(
         return False
     if not scores or len(scores) < 2:
         return False
+    if _get_val(scores[-1], "round") != rnd:
+        return False
 
     has_scores, latest_all_pass = _latest_scores(scores)
     if not has_scores or not latest_all_pass:
@@ -316,14 +318,6 @@ def check_exit(
         and not bool(_get_val(scores[-2], "all_pass", False))
     ):
         return False
-
-    if len(scores) >= 4:
-        last3_best = max(_get_val(s, "pass_count", 0) for s in scores[-3:])
-        prior_history = scores[:-3]
-        if prior_history:
-            prior_best = max((_get_val(s, "pass_count", 0) for s in prior_history), default=0)
-            if last3_best > prior_best:
-                return False
 
     return True
 
@@ -505,14 +499,29 @@ def _deadlock_signature(scores: List[Any]) -> str:
 
 
 def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
-    """(has_scores, latest_all_pass)."""
+    """Return whether a score exists and whether its full requirement contract passes.
+
+    A bare ``all_pass: true`` is not sufficient: the latest score must name at
+    least one requirement, every value must be the literal boolean ``True``,
+    and ``pass_count`` must equal the number of passed requirements. This keeps
+    an empty or internally inconsistent score from authorizing termination.
+    """
     if not scores:
         return False, False
     latest = scores[-1]
     reqs = _get_val(latest, "requirements")
-    all_pass = bool(_get_val(latest, "all_pass", False))
-    if isinstance(reqs, dict) and reqs:
-        all_pass = all_pass and all(bool(v) for v in reqs.values())
+    if not isinstance(reqs, dict) or not reqs:
+        return True, False
+    if any(not isinstance(key, str) or not key.strip() for key in reqs):
+        return True, False
+    passed = sum(value is True for value in reqs.values())
+    pass_count = _get_val(latest, "pass_count")
+    all_pass = (
+        _get_val(latest, "all_pass", False) is True
+        and passed == len(reqs)
+        and is_count(pass_count)
+        and pass_count == passed
+    )
     return True, all_pass
 
 def _no_progress_stalled(ledger: Dict[str, Any]) -> bool:
@@ -1277,9 +1286,10 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     """Close this round's tool tally and preserve any outstanding pass confirmation.
 
     A failed score makes the next round a fixing round: it is dead if no new tool
-    result was produced. Once a pass follows a failure, a *later* round must run
-    at least one real command/check. That confirmation remains pending across
-    further no-command rounds; reducing debt or rewriting state cannot discharge it.
+    result was produced. A pass after a failure or any file mutation needs a *later*
+    write-free round with at least one shell check. That confirmation remains
+    pending across further no-command rounds; reducing debt or rewriting state
+    cannot discharge it.
     """
     fixing = bool(prior_scores) and not _get_val(prior_scores[-1], "all_pass", False)
     pending_round = int(ledger.get("confirmation_pending_round", 0) or 0)
@@ -1323,7 +1333,7 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
 
 
 def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> None:
-    """Track failures and the first pass that follows each failure."""
+    """Track pass confirmation after failures and after any observed file mutation."""
     if not scores:
         return
     if not _get_val(scores[-1], "all_pass", False):
@@ -1349,8 +1359,9 @@ def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> N
         ledger["confirmation_pending_round"] = 0
         return
 
-    needs_confirmation = bool(last_fail) and (
-        confirmed_fail < last_fail or confirmed_write_count < file_write_count
+    needs_confirmation = (
+        (bool(last_fail) and confirmed_fail < last_fail)
+        or confirmed_write_count < file_write_count
     )
     if needs_confirmation and rnd > last_fail:
         if not ledger.get("confirmation_pending_round"):
@@ -1413,8 +1424,10 @@ def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
 
     ``floor`` is the sized count plus one round per dead round, at most
     ``DEAD_ROUND_CAP`` of them. ``exit_floor`` also requires ``CONFIRM_ROUNDS`` more
-    rounds after the last failed one. It applies to an exit only: a deadlock is, by
-    definition, a run that is still failing, so a floor that moved with every failure
+    rounds after the last failed one. File-mutation confirmation is tracked
+    separately in ``confirmation_pending_round``. These gates apply to exit only:
+    a deadlock is, by definition, a run that is still failing, so a floor that moved
+    with every failure
     would put it forever out of reach.
 
     Confirmation is never clamped to the original checkpoint: when a failure
@@ -1543,27 +1556,6 @@ def _close_round(
         "hard_cap": ledger.get("hard_cap", HARD_CAP),
     }
 
-NOOP_MARKERS: Tuple[str, ...] = (
-    "no-op", "noop", "_noop", "echo ok", "echo_ok", "no new evidence", "no new command",
-    "nothing new left to run",
-)
-# A marker counts as a whole word. "no change to config, but added a test" is real work, and a plain
-# substring search called it a no-op, held the exit back and pushed the run towards the hard cap.
-_NOOP_RE = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(re.escape(m) for m in NOOP_MARKERS))
-
-
-def _noop_marker(score: Any) -> str:
-    """The marker that makes a score read as a no-op claim, or "" for an ordinary one."""
-    if not isinstance(score, dict):
-        return ""
-    text = " ".join(str(score.get(k) or "") for k in ("approach", "plan", "prediction_check", "hypothesis", "cause")).lower()
-    found = _NOOP_RE.search(text)
-    return found.group(0) if found else ""
-
-
-def _is_noop_score(score: Any) -> bool:
-    """True for scores that claim completion without new verifiable work."""
-    return bool(_noop_marker(score))
 def _round_verdict(
     jinx: Dict[str, Any], scores: List[Any], ledger: Dict[str, Any], dead: bool,
     floor: int, exit_floor: int, rnd: int, diagnostics: List[str],
@@ -1572,21 +1564,13 @@ def _round_verdict(
     flags = jinx.setdefault("state", {})
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
-    latest_noop = bool(scores) and _is_noop_score(scores[-1])
     if flags.get("exit_ready") and confirmation_pending:
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
             "failed_round": ledger.get("last_fail", "?"),
             "pass_round": ledger.get("confirmation_pending_round", "?"),
         })
-    if flags.get("exit_ready") and latest_noop and check_exit(
-        scores, exit_floor, rnd,
-        last_round_had_command=bool(ledger.get("last_round_checks", 0)),
-        confirmation_pending=confirmation_pending,
-    ):
-        diagnostics.append(prompts.EXIT_NOOP_HOLD % {"marker": _noop_marker(scores[-1]) or "no-op"})
-
     if (
-        flags.get("exit_ready") and not counted_dead and not latest_noop
+        flags.get("exit_ready") and not counted_dead
         and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
     ):
         return "exit"
