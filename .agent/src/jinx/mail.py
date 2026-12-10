@@ -81,6 +81,7 @@ from .config import (
 from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
 from .locking import process_lock
 from .fileops import replace_file
+from .pathutil import is_link_or_reparse_point
 from .timeutil import utc_timestamp_iso
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -131,7 +132,18 @@ _SID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}$")
 _MSGID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}-[0-9]{1,9}$")
 _CLAIM_FILE_RE = re.compile(r"^[0-9]{8}\.yaml$")
 _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
-SESSION_STEP_LOCK_NAME = ".step.lock"  # shared with scope.py; archiving must not race a live transition
+SESSION_STEP_LOCK_NAME = ".step.lock"  # legacy path retained for session layout validation
+
+
+def session_step_lock_path(sessions_dir: Path, sid: str) -> Path:
+    """A stable per-session lock outside the directory that archival renames.
+
+    Keeping the lock beside the session directories is required on Windows: an
+    open lock file inside a directory prevents that directory from being renamed.
+    """
+    if not isinstance(sid, str) or not _SID_RE.fullmatch(sid):
+        raise ValueError("invalid session id")
+    return Path(sessions_dir) / f".{sid}.step.lock"
 
 
 def utc_iso(t: Optional[float] = None) -> str:
@@ -715,7 +727,12 @@ class Office:
         self.cmd = cmd or jinx_command()
         self.sessions_dir = self.root / "sessions"
         self.claims_dir = self.root / "claims"
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        if is_link_or_reparse_point(self.root):
+            raise MailError("IPC office root must not be a symlink or reparse point")
+        self.root.mkdir(parents=True, exist_ok=True)
+        if is_link_or_reparse_point(self.root):
+            raise MailError("IPC office root must be a real directory")
+        self.sessions_dir.mkdir(exist_ok=True)
         self.claims_dir.mkdir(exist_ok=True)
 
     # -- sessions -----------------------------------------------------------------
@@ -725,11 +742,20 @@ class Office:
             return None
         directory = self.sessions_dir / sid
         try:
-            if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
+            if (
+                is_link_or_reparse_point(self.root)
+                or is_link_or_reparse_point(self.sessions_dir)
+                or not self.root.is_dir()
+                or not self.sessions_dir.is_dir()
+            ):
                 return None
-            if directory.is_symlink() or not directory.is_dir():
+            if is_link_or_reparse_point(directory) or not directory.is_dir():
                 return None
             directory.resolve(strict=True).relative_to(self.sessions_dir.resolve(strict=True))
+            # The stable lock lives beside session directories and must not be
+            # redirected independently of the session it protects.
+            if is_link_or_reparse_point(session_step_lock_path(self.sessions_dir, sid)):
+                return None
             # Session operations use these fixed children for reads, atomic writes,
             # locks and mail delivery. A symlink in any of them can redirect an
             # otherwise valid session outside the IPC tree.
@@ -741,7 +767,7 @@ class Office:
                 "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
                 ".card.lock", SESSION_STEP_LOCK_NAME,
             )
-            if any((directory / child).is_symlink() for child in children):
+            if any(is_link_or_reparse_point(directory / child) for child in children):
                 return None
         except (OSError, RuntimeError, ValueError):
             return None
@@ -754,8 +780,13 @@ class Office:
         ``who`` is the fingerprint of the editor that starts it (see identity.py). ``extra`` are more fields of
         its first card (the lineage of a run that was started inside another one, see scope.py): they are there
         from the first moment the session exists, never added later."""
-        if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
-            raise MailError("IPC sessions directory must be a real directory")
+        if (
+            is_link_or_reparse_point(self.root)
+            or is_link_or_reparse_point(self.sessions_dir)
+            or not self.root.is_dir()
+            or not self.sessions_dir.is_dir()
+        ):
+            raise MailError("IPC root and sessions directory must be real directories")
         while True:
             cand = sid or "s" + secrets.token_hex(12)  # 96 random bits; starts with a letter and remains YAML-safe
             if not _SID_RE.match(cand):
@@ -780,7 +811,12 @@ class Office:
 
     def session_ids(self) -> List[str]:
         try:
-            if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
+            if (
+                is_link_or_reparse_point(self.root)
+                or is_link_or_reparse_point(self.sessions_dir)
+                or not self.root.is_dir()
+                or not self.sessions_dir.is_dir()
+            ):
                 return []
             return sorted(
                 e.name for e in os.scandir(self.sessions_dir)
@@ -918,7 +954,15 @@ def _archive_stale(office: "Office", max_age_s: float, now: float) -> List[str]:
         # directory while its runner owns the same lock used by scope.step_lock().
         # Re-read the card under that lock: the snapshot from session_ids() may be stale.
         try:
-            with process_lock(base / SESSION_STEP_LOCK_NAME, timeout=0.0, create_parent=False) as held:
+            lock_path = session_step_lock_path(office.sessions_dir, sid)
+            if (
+                is_link_or_reparse_point(office.root)
+                or is_link_or_reparse_point(office.sessions_dir)
+                or is_link_or_reparse_point(lock_path)
+                or not office.sessions_dir.is_dir()
+            ):
+                continue
+            with process_lock(lock_path, timeout=0.0, create_parent=False) as held:
                 if not held or office._session_dir(sid) is None:
                     continue
                 c = office.card(sid)
@@ -928,8 +972,17 @@ def _archive_stale(office: "Office", max_age_s: float, now: float) -> List[str]:
                     continue
                 finished = c.get("state") == "done" or not office.alive(sid, c, now)
                 if finished and now - last > max_age_s:
+                    if is_link_or_reparse_point(office.root) or is_link_or_reparse_point(archive):
+                        continue
                     archive.mkdir(exist_ok=True)
-                    os.rename(base, archive / f"{sid}-{int(now)}")
+                    if is_link_or_reparse_point(archive):
+                        continue
+                    # The lock file is a sibling of ``base``, not a child, so an
+                    # open FileLock handle does not prevent directory rename on Windows.
+                    destination = archive / f"{sid}-{int(now)}"
+                    if destination.exists() or is_link_or_reparse_point(destination):
+                        continue
+                    os.rename(base, destination)
                     out.append(sid)
         except OSError:
             continue
