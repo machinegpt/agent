@@ -63,7 +63,7 @@ from .yamlutil import load_yaml_document
 from . import mail, prompts
 from .config import LEASE_S, SESSIONS_ENABLED, SCOPE_REAP_AFTER_S as REAP_AFTER_S, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP
 from .locking import process_lock
-from .pathutil import relative_posix
+from .pathutil import is_link_or_reparse_point, relative_posix
 
 logger = logging.getLogger("jinx.scope")
 
@@ -71,7 +71,7 @@ logger = logging.getLogger("jinx.scope")
 # parent and ancestor-task rules.
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
-LOCK_NAME = ".step.lock"
+LOCK_NAME = mail.SESSION_STEP_LOCK_NAME
 ADMIT_LOCK = ".admit.lock"
 
 OPEN, LOST, CLOSED, GONE = "open", "lost", "closed", "gone"
@@ -367,7 +367,48 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
 @contextlib.contextmanager
 def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     """Exclusively own one session transition, failing closed if locking is unavailable."""
-    with process_lock(path, timeout) as held:
+    is_session_lock = path.name == LOCK_NAME and bool(mail._SID_RE.fullmatch(path.parent.name))
+    if not is_session_lock:
+        with process_lock(path, timeout) as held:
+            if not held:
+                logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+            yield held
+        return
+
+    session_dir = path.parent
+    sessions_dir = session_dir.parent
+    office_root = sessions_dir.parent
+    sid = session_dir.name
+    card_path = session_dir / "card.yaml"
+    stable_lock_path = mail.session_step_lock_path(sessions_dir, sid)
+
+    def layout_is_safe() -> bool:
+        try:
+            if any(is_link_or_reparse_point(candidate) for candidate in (
+                office_root, sessions_dir, session_dir, path, card_path, stable_lock_path,
+            )):
+                return False
+            if not office_root.is_dir() or not sessions_dir.is_dir():
+                return False
+            if not session_dir.is_dir() or not card_path.is_file():
+                return False
+            session_dir.resolve(strict=True).relative_to(sessions_dir.resolve(strict=True))
+            return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    # Use a sibling lock file: Windows does not permit renaming a directory while
+    # an open file handle inside that directory is held by FileLock. The archiver
+    # uses this exact same path, serialising transitions without locking the folder
+    # that it needs to move.
+    if not layout_is_safe():
+        logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+        yield False
+        return
+
+    with process_lock(stable_lock_path, timeout, create_parent=False) as held:
+        if held and not layout_is_safe():
+            held = False
         if not held:
             logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
         yield held

@@ -36,7 +36,7 @@ import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, split
-from .pathutil import relative_posix
+from .pathutil import is_link_or_reparse_point, relative_posix
 from .config import (
     SWARM_CONTEXT_CHARS, TEAM_STALLED_MIN_AGE_S, TEAM_MAX_OUT_CHARS as MAX_OUT,
     TEAM_MAX_FULL_CHARS as MAX_FULL, TEAM_DIFF_LINES as DIFF_LINES,
@@ -57,12 +57,19 @@ def session_dir(office: mail.Office, sid: str) -> Optional[Path]:
     """The directory of a session, also when it has been archived (finished more than a week ago)."""
     if not mail._SID_RE.match(sid):
         return None
-    d = office.sessions_dir / sid
-    if d.is_dir():
+    d = office._session_dir(sid)
+    if d is not None:
         return d
+    archive_dir = office.root / "archive"
+    if is_link_or_reparse_point(office.root) or is_link_or_reparse_point(archive_dir):
+        return None
     try:
-        hits = sorted(p for p in (office.root / "archive").glob(f"{sid}-*") if p.is_dir())
-    except OSError:
+        archive_dir.resolve(strict=True).relative_to(office.root.resolve(strict=True))
+        hits = sorted(
+            p for p in archive_dir.glob(f"{sid}-*")
+            if p.is_dir() and not is_link_or_reparse_point(p)
+        )
+    except (OSError, RuntimeError, ValueError):
         hits = []
     return hits[-1] if hits else None
 
