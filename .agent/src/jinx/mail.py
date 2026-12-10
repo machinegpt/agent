@@ -131,6 +131,7 @@ _SID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}$")
 _MSGID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}-[0-9]{1,9}$")
 _CLAIM_FILE_RE = re.compile(r"^[0-9]{8}\.yaml$")
 _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
+SESSION_STEP_LOCK_NAME = ".step.lock"  # shared with scope.py; archiving must not race a live transition
 
 
 def utc_iso(t: Optional[float] = None) -> str:
@@ -146,11 +147,26 @@ def sha256_hex(data: bytes) -> str:
 
 
 def _signature_parts(*, to: Iterable[Any], kind: Any, summary: Any, needs: Any = "none",
-                     re: Any = None, thread: Any = None, body: Any = None) -> str:
+                     re: Any = None, thread: Any = None, body: Any = None,
+                     refs: Optional[Iterable[Any]] = None) -> str:
     try:
         body_text = dump_yaml(body)
     except Exception:
         body_text = str(body)
+    # Attachments are part of a message's meaning. Omitting refs made two patch
+    # mails with the same summary/body but different files or checksums collide,
+    # causing the newer patch to be suppressed by sender- and receiver-side
+    # deduplication. Ref instances are normalized to plain data so the draft and
+    # its serialized envelope produce the same signature.
+    normalized_refs = [
+        ref.model_dump(exclude_none=True, exclude_defaults=True)
+        if isinstance(ref, BaseModel) else ref
+        for ref in (refs or [])
+    ]
+    try:
+        refs_text = dump_yaml(normalized_refs)
+    except Exception:
+        refs_text = repr(normalized_refs)
     parts = [
         "|".join(sorted(str(x) for x in to)),
         str(kind),
@@ -159,6 +175,7 @@ def _signature_parts(*, to: Iterable[Any], kind: Any, summary: Any, needs: Any =
         str(re or ""),
         str(thread or ""),
         body_text,
+        refs_text,
     ]
     return "\x1e".join(parts)
 
@@ -168,11 +185,11 @@ def _content_signature(draft: "Draft") -> str:
 
     Two agents that independently write the same message must not flood the
     recipients' contexts with two copies. The volatile fields (``id``, ``sent``,
-    ``ttl``) are deliberately left out; the recipients, kind, message target and
-    normalized body are not.
+    ``ttl``) are deliberately left out; recipients, message content and attachment
+    references are included so a new patch cannot be mistaken for an old one.
     """
     raw = _signature_parts(to=draft.to, kind=draft.kind, summary=draft.summary, needs=draft.needs,
-                           re=draft.re, thread=draft.thread, body=draft.body)
+                           re=draft.re, thread=draft.thread, body=draft.body, refs=draft.refs)
     return sha256_hex(raw.encode("utf-8", "replace"))
 
 
@@ -187,7 +204,7 @@ def _envelope_signature(env: "Envelope") -> str:
     recipient never saw what that agent said.
     """
     raw = _signature_parts(to=env.to, kind=env.kind, summary=env.summary, needs=env.needs,
-                           re=env.re, thread=env.thread, body=env.body)
+                           re=env.re, thread=env.thread, body=env.body, refs=env.refs)
     raw = str(env.frm) + "\x1e" + raw
     return sha256_hex(raw.encode("utf-8", "replace"))
 
@@ -702,6 +719,34 @@ class Office:
         self.claims_dir.mkdir(exist_ok=True)
 
     # -- sessions -----------------------------------------------------------------
+    def _session_dir(self, sid: str) -> Optional[Path]:
+        """Return a session with a safe on-disk layout, never one redirected by symlinks."""
+        if not isinstance(sid, str) or not _SID_RE.fullmatch(sid):
+            return None
+        directory = self.sessions_dir / sid
+        try:
+            if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
+                return None
+            if directory.is_symlink() or not directory.is_dir():
+                return None
+            directory.resolve(strict=True).relative_to(self.sessions_dir.resolve(strict=True))
+            # Session operations use these fixed children for reads, atomic writes,
+            # locks and mail delivery. A symlink in any of them can redirect an
+            # otherwise valid session outside the IPC tree.
+            children = (
+                "inbox", "inbox/new", "inbox/cur", "inbox/bad", "inbox/tmp",
+                "outbox", "outbox/sent", "outbox/rejected", "outbox/duplicates", "outbox/.tmp",
+                "rounds",
+                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml",
+                "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
+                ".card.lock", SESSION_STEP_LOCK_NAME,
+            )
+            if any((directory / child).is_symlink() for child in children):
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return directory
+
     def new_session(self, task: str = "", *, sid: Optional[str] = None, editor: str = "",
                     lease_s: int = DEFAULT_LEASE_S, room: Optional[str] = None,
                     who: Optional[Sequence[str]] = None, extra: Optional[Dict[str, Any]] = None) -> "Session":
@@ -709,6 +754,8 @@ class Office:
         ``who`` is the fingerprint of the editor that starts it (see identity.py). ``extra`` are more fields of
         its first card (the lineage of a run that was started inside another one, see scope.py): they are there
         from the first moment the session exists, never added later."""
+        if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
+            raise MailError("IPC sessions directory must be a real directory")
         while True:
             cand = sid or "s" + secrets.token_hex(12)  # 96 random bits; starts with a letter and remains YAML-safe
             if not _SID_RE.match(cand):
@@ -727,18 +774,27 @@ class Office:
             return s
 
     def session(self, sid: str) -> "Session":
-        if not _SID_RE.match(sid) or not (self.sessions_dir / sid).is_dir():
+        if self._session_dir(sid) is None:
             raise UnknownSession(prompts.MAIL_SESSION_UNKNOWN.format(session_id=sid))
         return Session(self, sid)
 
     def session_ids(self) -> List[str]:
         try:
-            return sorted(e.name for e in os.scandir(self.sessions_dir) if e.is_dir() and _SID_RE.match(e.name))
+            if self.sessions_dir.is_symlink() or not self.sessions_dir.is_dir():
+                return []
+            return sorted(
+                e.name for e in os.scandir(self.sessions_dir)
+                if e.is_dir(follow_symlinks=False) and _SID_RE.fullmatch(e.name)
+                and self._session_dir(e.name) is not None
+            )
         except FileNotFoundError:
             return []
 
     def _read_card(self, sid: str) -> Dict[str, Any]:
-        path = self.sessions_dir / sid / "card.yaml"
+        directory = self._session_dir(sid)
+        if directory is None:
+            return {}
+        path = directory / "card.yaml"
         if not path.exists():
             return {}
         try:
@@ -857,19 +913,26 @@ def _archive_stale(office: "Office", max_age_s: float, now: float) -> List[str]:
     archive = office.root / "archive"
     for sid in office.session_ids():
         base = office.sessions_dir / sid
-        c = office.card(sid)
+        # A session step can be between its initial card read and heartbeat refresh
+        # while another process starts and sweeps the office. Never move a session
+        # directory while its runner owns the same lock used by scope.step_lock().
+        # Re-read the card under that lock: the snapshot from session_ids() may be stale.
         try:
-            last = _finite_float(c.get("hb", 0) or 0) if c else base.stat().st_mtime
-        except FileNotFoundError:
+            with process_lock(base / SESSION_STEP_LOCK_NAME, timeout=0.0, create_parent=False) as held:
+                if not held or office._session_dir(sid) is None:
+                    continue
+                c = office.card(sid)
+                try:
+                    last = _finite_float(c.get("hb", 0) or 0) if c else base.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                finished = c.get("state") == "done" or not office.alive(sid, c, now)
+                if finished and now - last > max_age_s:
+                    archive.mkdir(exist_ok=True)
+                    os.rename(base, archive / f"{sid}-{int(now)}")
+                    out.append(sid)
+        except OSError:
             continue
-        finished = c.get("state") == "done" or not office.alive(sid, c, now)
-        if finished and now - last > max_age_s:
-            try:
-                archive.mkdir(exist_ok=True)
-                os.rename(base, archive / f"{sid}-{int(now)}")
-                out.append(sid)
-            except OSError:
-                continue
     return out
 
 
@@ -1092,7 +1155,13 @@ class Session:
                 # A room is strictly the current team. Broadcast is an explicit '*' recipient.
                 out.extend(mates)
             else:
-                if not (self.office.sessions_dir / x / "inbox" / "new").is_dir():
+                recipient_dir = self.office._session_dir(x)
+                inbox_dir = recipient_dir / "inbox" if recipient_dir is not None else None
+                new_dir = inbox_dir / "new" if inbox_dir is not None else None
+                if (
+                    new_dir is None or inbox_dir.is_symlink() or new_dir.is_symlink()
+                    or not new_dir.is_dir()
+                ):
                     known = ", ".join(s for s in self.office.session_ids() if s != self.sid) or "none"
                     raise UnknownSession(prompts.MAIL_RECIPIENT_UNKNOWN.format(session=x, known=known))
                 if (self.office.card(x) or {}).get("state") == "done":

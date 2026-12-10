@@ -71,7 +71,7 @@ logger = logging.getLogger("jinx.scope")
 # parent and ancestor-task rules.
 TASK_KEY_MIN = 12
 TASK_KEY_LEN = 60
-LOCK_NAME = ".step.lock"
+LOCK_NAME = mail.SESSION_STEP_LOCK_NAME
 ADMIT_LOCK = ".admit.lock"
 
 OPEN, LOST, CLOSED, GONE = "open", "lost", "closed", "gone"
@@ -367,7 +367,26 @@ def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link
 @contextlib.contextmanager
 def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     """Exclusively own one session transition, failing closed if locking is unavailable."""
-    with process_lock(path, timeout) as held:
+    is_session_lock = path.name == LOCK_NAME and bool(mail._SID_RE.fullmatch(path.parent.name))
+    # Avoid letting process_lock create a missing session directory after the
+    # archiver has moved it. Recheck after acquisition as the directory can move
+    # between this test and opening the lock file.
+    card_path = path.parent / "card.yaml"
+    if is_session_lock and (
+        path.parent.parent.is_symlink() or not path.parent.parent.is_dir()
+        or path.parent.is_symlink() or path.is_symlink()
+        or card_path.is_symlink() or not card_path.is_file()
+    ):
+        logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+        yield False
+        return
+    with process_lock(path, timeout, create_parent=not is_session_lock) as held:
+        if is_session_lock and (
+            path.parent.parent.is_symlink() or not path.parent.parent.is_dir()
+            or path.parent.is_symlink() or path.is_symlink()
+            or card_path.is_symlink() or not card_path.is_file()
+        ):
+            held = False
         if not held:
             logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
         yield held

@@ -57,11 +57,14 @@ def session_dir(office: mail.Office, sid: str) -> Optional[Path]:
     """The directory of a session, also when it has been archived (finished more than a week ago)."""
     if not mail._SID_RE.match(sid):
         return None
-    d = office.sessions_dir / sid
-    if d.is_dir():
+    d = office._session_dir(sid)
+    if d is not None:
         return d
     try:
-        hits = sorted(p for p in (office.root / "archive").glob(f"{sid}-*") if p.is_dir())
+        hits = sorted(
+            p for p in (office.root / "archive").glob(f"{sid}-*")
+            if p.is_dir() and not p.is_symlink()
+        )
     except OSError:
         hits = []
     return hits[-1] if hits else None
