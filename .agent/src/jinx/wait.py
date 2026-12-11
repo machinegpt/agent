@@ -8,6 +8,7 @@
 """Wait for JINX mail replies with one command instead of hand-written polling scripts."""
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -275,7 +276,11 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     interval = args.interval if args.interval is not None else AWAIT_POLL_S
     # timeout<=0 means wait forever (no human babysitting)
     timeout = float(timeout)
-    interval = min(30.0, max(0.2, float(interval)))
+    interval = float(interval)
+    if not math.isfinite(timeout) or not math.isfinite(interval):
+        print(prompts.CLI_REFUSED_PREFIX + "timeout and interval must be finite numbers", file=sys.stderr)
+        return 2
+    interval = min(30.0, max(0.2, interval))
 
     try:
         office = _office(Path(agent_dir))

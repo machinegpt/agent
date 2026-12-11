@@ -220,6 +220,21 @@ def _envelope_signature(env: "Envelope") -> str:
     raw = str(env.frm) + "\x1e" + raw
     return sha256_hex(raw.encode("utf-8", "replace"))
 
+def _message_payload_signature(message: Any, recipients: Optional[Iterable[str]] = None) -> str:
+    """Fingerprint a draft or stored envelope for same-id retry comparisons.
+
+    ``recipients`` overrides the stored recipient list when comparing an older
+    envelope whose broadcast audience was resolved at send time. A sender-side
+    id record always fingerprints the original draft selectors and TTL.
+    """
+    raw = _signature_parts(
+        to=message.to if recipients is None else recipients,
+        kind=message.kind, summary=message.summary, needs=message.needs,
+        re=message.re, thread=message.thread, body=message.body, refs=message.refs,
+    )
+    raw += "\x1e" + str(message.ttl)
+    return sha256_hex(raw.encode("utf-8", "replace"))
+
 
 def check_relpath(p: Any) -> str:
     """Normalise a project-relative path and refuse anything that could leave the project."""
@@ -523,7 +538,9 @@ class Draft(BaseModel):
     @field_validator("summary", mode="before")
     @classmethod
     def _one_line_summary(cls, v: Any) -> Any:
-        return " ".join(str(v).split()) if v is not None else v
+        if v is not None and not isinstance(v, str):
+            raise ValueError("summary must be a string")
+        return " ".join(v.split()) if v is not None else v
 
     @field_validator("re", "thread")
     @classmethod
@@ -541,14 +558,14 @@ class Envelope(BaseModel):
     jinx: int = PROTOCOL
     id: str
     frm: str = Field(alias="from")
-    to: List[str]
-    kind: str
-    needs: str = "none"
+    to: List[str] = Field(min_length=1)
+    kind: Literal["tell", "ask", "reply", "patch", "conflict", "ack", "nack"]
+    needs: Literal["none", "ack", "reply"] = "none"
     re: Optional[str] = None
     thread: Optional[str] = None
     sent: str
-    ttl: int = DEFAULT_TTL_S
-    summary: str
+    ttl: int = Field(default=DEFAULT_TTL_S, ge=10, le=7 * 86400)
+    summary: str = Field(min_length=1, max_length=MAX_SUMMARY)
     body: Any = None
     refs: List[Ref] = Field(default_factory=list)
 
@@ -560,9 +577,47 @@ class Envelope(BaseModel):
     @field_validator("id")
     @classmethod
     def _id_ok(cls, v: str) -> str:
-        if not _MSGID_RE.match(v):
+        if not _MSGID_RE.fullmatch(v):
             raise ValueError(prompts.MAIL_BAD_MESSAGE_ID.format(message_id=v))
         return v
+
+    @field_validator("frm")
+    @classmethod
+    def _sender_ok(cls, v: str) -> str:
+        if not _SID_RE.fullmatch(v):
+            raise ValueError(prompts.MAIL_BAD_SESSION_ID.format(session_id=v))
+        return v
+
+    @field_validator("to")
+    @classmethod
+    def _recipients_ok(cls, v: List[str]) -> List[str]:
+        if any(not isinstance(item, str) or not _SID_RE.fullmatch(item) for item in v):
+            raise ValueError(prompts.MAIL_RECIPIENT_LIST_REQUIRED)
+        if len(set(v)) != len(v):
+            raise ValueError("stored message recipients must be unique")
+        return v
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_ok(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("summary must not be empty")
+        return v
+
+    @field_validator("sent")
+    @classmethod
+    def _sent_valid(cls, v: str) -> str:
+        try:
+            parse_iso(v)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("sent must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format") from None
+        return v
+
+    @model_validator(mode="after")
+    def _sender_stamp_matches(self) -> "Envelope":
+        if not self.id.startswith(self.frm + "-"):
+            raise ValueError("message id must be stamped with the sender session id")
+        return self
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {"jinx": self.jinx, "id": self.id, "from": self.frm, "to": list(self.to), "kind": self.kind}
@@ -1243,31 +1298,130 @@ class Session:
         chose the id itself, but has not sent the message before, passes ``retry=False`` and
         saves the look into every recipient's folders.
         """
+        # Caller-supplied ids are used by outbox retries and may be sent by overlapping
+        # runner processes. Serialize preflight + publish for this session so two payloads
+        # cannot both claim the same id after independently observing an empty inbox.
+        lock_path = self.office.sessions_dir / f".{self.sid}.mail-send.lock"
+        with process_lock(lock_path) as held:
+            if not held:
+                # A temporary lock timeout must leave an outbox draft retryable.
+                raise TimeoutError("could not acquire the session mail-send lock")
+            return self._deliver_locked(draft, id=id, retry=retry)
+
+    def _check_message_id_record(self, msg_id: str, draft: Draft) -> Optional[Path]:
+        """Check the session-local immutable record for an explicitly supplied id.
+
+        The record lets retries detect id reuse even when a changed explicit
+        recipient list has no overlap with the original audience.
+        """
+        if (not isinstance(msg_id, str) or not _MSGID_RE.fullmatch(msg_id)
+                or not msg_id.startswith(self.sid + "-")):
+            raise InvalidMail(prompts.MAIL_BAD_MESSAGE_ID.format(message_id=msg_id))
+        records = self.dir / ".mail-ids"
+        try:
+            records.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise InvalidMail(f"cannot prepare message-id records: {exc}") from None
+        if is_link_or_reparse_point(records) or not records.is_dir():
+            raise InvalidMail("message-id record directory is unsafe")
+        path = records / f"{msg_id}.yaml"
+        if is_link_or_reparse_point(path):
+            raise InvalidMail(f"message-id record for {msg_id!r} is unsafe")
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return path
+        try:
+            record = load_yaml(raw)
+        except Exception as exc:
+            raise InvalidMail(f"message-id record for {msg_id!r} cannot be verified: {exc}") from None
+        if (not isinstance(record, dict) or record.get("id") != msg_id
+                or record.get("signature") != _message_payload_signature(draft)):
+            raise InvalidMail(f"message id {msg_id!r} is already used for different content or recipients")
+        return None
+
+    def _reserve_message_id(self, path: Path, msg_id: str, draft: Draft) -> None:
+        """Persist a new id before publishing mail, so a crash can safely retry it."""
+        record = {"id": msg_id, "signature": _message_payload_signature(draft)}
+        try:
+            _write_new(path, dump_yaml(record).encode("utf-8"), self.office.fsync)
+        except FileExistsError:
+            # The per-session send lock normally makes this impossible, but fail
+            # closed if another process or older code created the record anyway.
+            self._check_message_id_record(msg_id, draft)
+        except OSError as exc:
+            raise InvalidMail(f"cannot reserve message id {msg_id!r}: {exc}") from None
+
+    def _deliver_locked(self, draft: Draft, id: Optional[str] = None,
+                        retry: Optional[bool] = None) -> Receipt:
         targets = self._resolve(draft.to)
         retry = (id is not None) if retry is None else retry
-        msg_id = id or f"{self.sid}-{self._next_seq()}"
+        msg_id = id if id is not None else f"{self.sid}-{self._next_seq()}"
+        id_record = self._check_message_id_record(msg_id, draft) if id is not None else None
+        # An explicit broadcast can legitimately resolve to no peers (for
+        # example, ``*`` in a one-session office). Preserve the empty receipt
+        # behavior without constructing an invalid stored envelope.
+        if not targets:
+            if id_record is not None:
+                self._reserve_message_id(id_record, msg_id, draft)
+            return Receipt(id=msg_id)
         env = Envelope(id=msg_id, frm=self.sid, to=targets, kind=draft.kind, needs=draft.needs, re=draft.re,
                        thread=draft.thread, sent=utc_iso(), ttl=draft.ttl, summary=draft.summary,
                        body=draft.body, refs=draft.refs)
         data = env.to_yaml().encode("utf-8")
         if len(data) > MAX_YAML_BYTES:
             raise InvalidMail(prompts.MAIL_MESSAGE_TOO_LARGE.format(size=len(data), limit=MAX_YAML_BYTES))
+        dynamic_audience = any(target in ("room", "*") for target in draft.to)
+        signature_recipients = () if dynamic_audience else targets
+        payload_signature = _message_payload_signature(draft, signature_recipients)
+        retry_targets: Set[str] = set()
+        # Preflight every recipient before writing to any inbox. Reusing an id
+        # for different content must not produce a partly delivered message.
+        for recipient in targets:
+            inbox = self.office.sessions_dir / recipient / "inbox"
+            existing = (
+                _messages_with_id(inbox / "new", msg_id)
+                + _messages_with_id(inbox / "cur", msg_id)
+            )
+            if not existing:
+                continue
+            if not retry:
+                raise InvalidMail(f"message id {msg_id!r} already exists; retry was not requested")
+            if any(_message_payload_signature(env, () if dynamic_audience else env.to) != payload_signature
+                   for env in existing):
+                raise InvalidMail(f"message id {msg_id!r} is already used for different content")
+            retry_targets.add(recipient)
+
+        if id_record is not None:
+            self._reserve_message_id(id_record, msg_id, draft)
+
         receipt = Receipt(id=msg_id)
         staging = self.outbox / ".tmp" / _tmp_name()
         _write_new(staging, data, self.office.fsync)
         try:
             for r in targets:
-                inbox = self.office.sessions_dir / r / "inbox"
-                if retry and (_has_id(inbox / "new", msg_id) or _has_id(inbox / "cur", msg_id)):
+                if r in retry_targets:
                     receipt.delivered.append(r)
                     continue
+                inbox = self.office.sessions_dir / r / "inbox"
                 if self.office.max_unread is not None and _count_capped(
                     inbox / "new", self.office.max_unread
                 ) >= self.office.max_unread:
                     receipt.full.append(r)
                     continue
                 name = f"{self._stamp():019d}-{msg_id}.yaml"
-                link_new(staging, inbox / "new" / name, exclusive=False)
+                linked = link_new(staging, inbox / "new" / name, exclusive=False)
+                if not linked:
+                    # Another sender process may have won the same-id race
+                    # after preflight. Accept only an identical idempotent retry.
+                    raced = (
+                        _messages_with_id(inbox / "new", msg_id)
+                        + _messages_with_id(inbox / "cur", msg_id)
+                    )
+                    if (not retry or not raced
+                            or any(_message_payload_signature(env, () if dynamic_audience else env.to) != payload_signature
+                                   for env in raced)):
+                        raise InvalidMail(f"message id {msg_id!r} is already used for different content")
                 receipt.delivered.append(r)
                 if not self._recipient_alive(r):
                     receipt.stale.append(r)
@@ -1919,12 +2073,28 @@ class Session:
         return out
 
 
-def _has_id(d: Path, msg_id: str) -> bool:
+def _messages_with_id(d: Path, msg_id: str) -> List[Envelope]:
+    """Read existing copies of one message id from an inbox folder."""
     suffix = f"-{msg_id}.yaml"
     try:
-        return any(e.name.endswith(suffix) for e in os.scandir(d))
+        entries = list(os.scandir(d))
     except FileNotFoundError:
-        return False
+        return []
+    found: List[Envelope] = []
+    for entry in entries:
+        if not entry.name.endswith(suffix):
+            continue
+        path = d / entry.name
+        if is_link_or_reparse_point(path):
+            raise InvalidMail(f"message id {msg_id!r} points to an unsafe inbox entry")
+        try:
+            env = parse_envelope(path.read_bytes())
+        except Exception as exc:
+            raise InvalidMail(f"existing message id {msg_id!r} cannot be verified: {exc}") from None
+        if env.id != msg_id:
+            raise InvalidMail(f"existing inbox entry does not match message id {msg_id!r}")
+        found.append(env)
+    return found
 
 
 # --------------------------------------------------------------------------- git helpers

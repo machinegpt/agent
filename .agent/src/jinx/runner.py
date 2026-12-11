@@ -213,12 +213,12 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     """Extract the latest valid JINX state update from Markdown YAML fences."""
     code_matches = _yaml_fenced_blocks(text)
 
-    state_keys = {"task", "facts", "scores", "debt", "open", "exit_ready", "deadlock"}
+    state_keys = {"task", "phases", "facts", "scores", "debt", "open", "lessons", "exit_ready", "deadlock"}
     # Strong markers — these rarely appear in prose so any one of them is a
     # reliable signal that the block is a real state update. We deliberately
     # exclude "task" and "open" from this set because they are common English
     # words and would cause false positives when LLMs embed explanatory YAML.
-    strong_marker_keys = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    strong_marker_keys = {"phases", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
 
     def _looks_like_state(d: Dict[str, Any]) -> bool:
         """Whether ``d`` reads as a state block: it has the ``state:`` wrapper or one of the strong marker keys."""
@@ -304,6 +304,16 @@ def check_exit(
         return False
     if not scores or len(scores) < 2:
         return False
+    # Count distinct, positive, integer round numbers rather than list entries:
+    # legacy round=0 defaults, duplicates, and malformed values are not proof
+    # that two scored rounds actually ran.
+    scored_rounds = set()
+    for entry in scores:
+        number = _get_val(entry, "round")
+        if is_count(number) and number > 0:
+            scored_rounds.add(number)
+    if len(scored_rounds) < 2:
+        return False
     if _get_val(scores[-1], "round") != rnd:
         return False
 
@@ -315,7 +325,7 @@ def check_exit(
     # the score without running the proof is not a confirmation.
     if (
         last_round_had_command is False and len(scores) >= 2
-        and not bool(_get_val(scores[-2], "all_pass", False))
+        and not _score_entry_passes(scores[-2])
     ):
         return False
 
@@ -498,31 +508,35 @@ def _deadlock_signature(scores: List[Any]) -> str:
     return _digest(yaml.safe_dump(sorted(signatures), allow_unicode=True, sort_keys=True, default_flow_style=False))
 
 
-def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
-    """Return whether a score exists and whether its full requirement contract passes.
-
-    A bare ``all_pass: true`` is not sufficient: the latest score must name at
-    least one requirement, every value must be the literal boolean ``True``,
-    and ``pass_count`` must equal the number of passed requirements. This keeps
-    an empty or internally inconsistent score from authorizing termination.
-    """
-    if not scores:
-        return False, False
-    latest = scores[-1]
-    reqs = _get_val(latest, "requirements")
+def _score_entry_passes(entry: Any) -> bool:
+    """Whether one score satisfies the full, non-coercing requirement contract."""
+    reqs = _get_val(entry, "requirements")
     if not isinstance(reqs, dict) or not reqs:
-        return True, False
+        return False
     if any(not isinstance(key, str) or not key.strip() for key in reqs):
-        return True, False
+        return False
     passed = sum(value is True for value in reqs.values())
-    pass_count = _get_val(latest, "pass_count")
-    all_pass = (
-        _get_val(latest, "all_pass", False) is True
+    pass_count = _get_val(entry, "pass_count")
+    return (
+        _get_val(entry, "all_pass", False) is True
         and passed == len(reqs)
         and is_count(pass_count)
         and pass_count == passed
     )
-    return True, all_pass
+
+
+def _latest_scores(scores: List[Any]) -> Tuple[bool, bool]:
+    """Return whether a score exists and whether its full requirement contract passes.
+
+    A bare ``all_pass: true`` is not sufficient: a score must name at least one
+    requirement, every value must be the literal boolean ``True``, and
+    ``pass_count`` must equal the number of passed requirements. Keep this check
+    shared with confirmation bookkeeping so an invalid earlier score cannot be
+    mistaken for a successful round.
+    """
+    if not scores:
+        return False, False
+    return True, _score_entry_passes(scores[-1])
 
 def _no_progress_stalled(ledger: Dict[str, Any]) -> bool:
     """Whether the controller should inject recovery instructions instead of repeating."""
@@ -1291,15 +1305,15 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     pending across further no-command rounds; reducing debt or rewriting state
     cannot discharge it.
     """
-    fixing = bool(prior_scores) and not _get_val(prior_scores[-1], "all_pass", False)
+    fixing = bool(prior_scores) and not _score_entry_passes(prior_scores[-1])
     pending_round = int(ledger.get("confirmation_pending_round", 0) or 0)
 
     # Reconstruct the pending marker for a run state created before this field was
     # introduced. Use the runner's prior round if the model omitted a valid round.
     if (
         not pending_round and len(prior_scores) >= 2
-        and _get_val(prior_scores[-1], "all_pass", False)
-        and not _get_val(prior_scores[-2], "all_pass", False)
+        and _score_entry_passes(prior_scores[-1])
+        and not _score_entry_passes(prior_scores[-2])
     ):
         score_round = _get_val(prior_scores[-1], "round", None)
         pending_round = score_round if is_count(score_round) and score_round > 0 else max(1, rnd - 1)
@@ -1336,7 +1350,7 @@ def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> N
     """Track pass confirmation after failures and after any observed file mutation."""
     if not scores:
         return
-    if not _get_val(scores[-1], "all_pass", False):
+    if not _score_entry_passes(scores[-1]):
         ledger["last_fail"] = rnd
         ledger["confirmation_pending_round"] = 0
         return
@@ -2006,7 +2020,7 @@ def _elide_state_echo_text(text: str) -> str:
     if not text or not ("```" in text or "~~~" in text):
         return text
 
-    _strong = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    _strong = {"phases", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
     applied_fence = None
     for match in _STATE_FENCE_RE.finditer(text):
         opening, body, closing = match.groups()
@@ -2816,10 +2830,7 @@ def _handle_llm_response(
                     memory.add_lessons_for_run(incoming)
                 except Exception as e:
                     logger.error(prompts.LOG_MESSAGES['runner.not_persist_lessons_s'], e, exc_info=True)
-            _close_lesson_bookkeeping(
-                run_state, bool(jinx["state"].get("scores", [{}])[-1].get("all_pass")
-                                if jinx["state"].get("scores") else False)
-            )
+            _close_lesson_bookkeeping(run_state, _latest_scores(scores)[1])
 
             verdict = _round_verdict(
                 jinx, scores, round_ledger, closed["dead"], floor, min_rounds, rnd,

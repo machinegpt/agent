@@ -126,12 +126,28 @@ class ScoreEntry(BaseModel):
 
     The simplified format is auto-normalized to the full format on load.
     """
-    round: int = 0
+    # Score rounds are protocol counters, not coercible labels: bool and numeric
+    # strings can otherwise masquerade as real prior rounds in check_exit().
+    round: int = Field(default=0, ge=0, strict=True)
     approach: str = "unspecified"
     prior_failure: Optional[str] = None
     requirements: Dict[str, bool] = Field(default_factory=dict)
+
+    @field_validator("requirements", mode="before")
+    @classmethod
+    def _requirements_literal_bools(cls, value: Any) -> Any:
+        """Keep score evidence literal; bool coercion would turn 1/"yes" into a pass."""
+        if isinstance(value, dict):
+            if any(not isinstance(key, str) for key in value):
+                raise ValueError("requirement names must be strings")
+            if any(type(result) is not bool for result in value.values()):
+                raise ValueError("requirement results must be literal booleans")
+        return value
+
     pass_count: int = 0
-    all_pass: bool = False
+    # This flag participates directly in the exit gate. Pydantic's normal bool
+    # coercion would accept 1 and "yes" as a successful verdict.
+    all_pass: bool = Field(default=False, strict=True)
     approach_graph: Optional[ApproachGraph] = None
     # Optional reasoning fields. The state keeps only pass/fail per requirement,
     # so a wrong belief and a wrong implementation look identical after the fact.
@@ -228,6 +244,22 @@ class StateBlock(BaseModel):
     exit_ready: bool = False
     deadlock: bool = False
 
+    @field_validator("exit_ready", "deadlock", mode="before")
+    @classmethod
+    def strict_control_flag(cls, value: Any) -> Any:
+        """Reject quoted or numeric flags instead of coercing them to True.
+
+        Pydantic's bool coercion accepts ``"yes"``, ``"on"`` and ``1``, so a typo
+        in a hand-written terminal block could mark a run ready to exit while the
+        rest of the block looked valid. These two flags alone decide termination;
+        an ambiguous value must invalidate the whole block and surface a diagnostic.
+        """
+        if value is None or isinstance(value, bool):
+            return value
+        raise ValueError(
+            prompts.ERROR_MESSAGES["state.control_flag_must_be_bool"]
+        )
+
     @model_validator(mode="after")
     def validate_phase_graph(self) -> "StateBlock":
         phases = self.phases
@@ -316,8 +348,19 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     if not isinstance(entry, dict):
         return entry
     entry = dict(entry)
-    # Already in full format with requirements
+    # Already in full format with requirements. Keep pass_count/all_pass truthful
+    # before validation: an entry that claims all requirements passed while one of
+    # them is false used to be stored verbatim, leaving contradictory state on disk
+    # even though ``check_exit`` would refuse to terminate on it. Recomputing the
+    # count and forcing ``all_pass`` down for a failed requirement makes the stored
+    # entry match the requirement map without ever upgrading a ``False`` to a pass
+    # (a model may still mark the round failed for work outside the named map).
     if entry.get("requirements") and isinstance(entry["requirements"], dict):
+        requirements = entry["requirements"]
+        passed = sum(value is True for value in requirements.values())
+        entry["pass_count"] = passed
+        if passed != len(requirements):
+            entry["all_pass"] = False
         return entry
 
     # Simplified verdict format
@@ -700,7 +743,13 @@ def merge_state(
     if protocol_update:
         _apply_protocol(jinx, protocol_update)
 
-    s: Dict[str, Any] = jinx.setdefault("state", {})
+    # A parsed manifest may contain a non-mapping state value. The incoming
+    # block is now fully validated, so recover the state container before
+    # applying it instead of letting setdefault return the malformed value.
+    s = jinx.get("state")
+    if not isinstance(s, dict):
+        s = {}
+        jinx["state"] = s
 
     # Lessons are durable and cross-run, so they are deliberately NOT written
     # into the state block: ``_init_new_session`` resets this dict when a new

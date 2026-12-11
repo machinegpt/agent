@@ -2225,6 +2225,12 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                                               'acceptance contract',
                                             'state.phase_new_not_pending': 'new phase {phase_id} '
                                                                            'must start as pending',
+                                            'state.control_flag_must_be_bool': 'exit_ready and '
+                                                                               'deadlock must be '
+                                                                               'literal YAML booleans '
+                                                                               '(true or false), '
+                                                                               'not quoted or numeric '
+                                                                               'values',
                                             'state.phase_split_conflict': 'a run must use either '
                                                                           'the root protocol.split '
                                                                           'queue or state.phases, '
