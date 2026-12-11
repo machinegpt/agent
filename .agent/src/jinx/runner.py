@@ -213,12 +213,12 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     """Extract the latest valid JINX state update from Markdown YAML fences."""
     code_matches = _yaml_fenced_blocks(text)
 
-    state_keys = {"task", "facts", "scores", "debt", "open", "exit_ready", "deadlock"}
+    state_keys = {"task", "phases", "facts", "scores", "debt", "open", "lessons", "exit_ready", "deadlock"}
     # Strong markers — these rarely appear in prose so any one of them is a
     # reliable signal that the block is a real state update. We deliberately
     # exclude "task" and "open" from this set because they are common English
     # words and would cause false positives when LLMs embed explanatory YAML.
-    strong_marker_keys = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    strong_marker_keys = {"phases", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
 
     def _looks_like_state(d: Dict[str, Any]) -> bool:
         """Whether ``d`` reads as a state block: it has the ``state:`` wrapper or one of the strong marker keys."""
@@ -303,6 +303,16 @@ def check_exit(
     if rnd < min_rounds or confirmation_pending:
         return False
     if not scores or len(scores) < 2:
+        return False
+    # Count distinct, positive, integer round numbers rather than list entries:
+    # legacy round=0 defaults, duplicates, and malformed values are not proof
+    # that two scored rounds actually ran.
+    scored_rounds = set()
+    for entry in scores:
+        number = _get_val(entry, "round")
+        if is_count(number) and number > 0:
+            scored_rounds.add(number)
+    if len(scored_rounds) < 2:
         return False
     if _get_val(scores[-1], "round") != rnd:
         return False
@@ -2010,7 +2020,7 @@ def _elide_state_echo_text(text: str) -> str:
     if not text or not ("```" in text or "~~~" in text):
         return text
 
-    _strong = {"scores", "facts", "debt", "exit_ready", "deadlock"}
+    _strong = {"phases", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
     applied_fence = None
     for match in _STATE_FENCE_RE.finditer(text):
         opening, body, closing = match.groups()
