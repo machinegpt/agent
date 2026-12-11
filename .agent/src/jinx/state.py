@@ -228,6 +228,22 @@ class StateBlock(BaseModel):
     exit_ready: bool = False
     deadlock: bool = False
 
+    @field_validator("exit_ready", "deadlock", mode="before")
+    @classmethod
+    def strict_control_flag(cls, value: Any) -> Any:
+        """Reject quoted or numeric flags instead of coercing them to True.
+
+        Pydantic's bool coercion accepts ``"yes"``, ``"on"`` and ``1``, so a typo
+        in a hand-written terminal block could mark a run ready to exit while the
+        rest of the block looked valid. These two flags alone decide termination;
+        an ambiguous value must invalidate the whole block and surface a diagnostic.
+        """
+        if value is None or isinstance(value, bool):
+            return value
+        raise ValueError(
+            prompts.ERROR_MESSAGES["state.control_flag_must_be_bool"]
+        )
+
     @model_validator(mode="after")
     def validate_phase_graph(self) -> "StateBlock":
         phases = self.phases
@@ -316,8 +332,19 @@ def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
     if not isinstance(entry, dict):
         return entry
     entry = dict(entry)
-    # Already in full format with requirements
+    # Already in full format with requirements. Keep pass_count/all_pass truthful
+    # before validation: an entry that claims all requirements passed while one of
+    # them is false used to be stored verbatim, leaving contradictory state on disk
+    # even though ``check_exit`` would refuse to terminate on it. Recomputing the
+    # count and forcing ``all_pass`` down for a failed requirement makes the stored
+    # entry match the requirement map without ever upgrading a ``False`` to a pass
+    # (a model may still mark the round failed for work outside the named map).
     if entry.get("requirements") and isinstance(entry["requirements"], dict):
+        requirements = entry["requirements"]
+        passed = sum(value is True for value in requirements.values())
+        entry["pass_count"] = passed
+        if passed != len(requirements):
+            entry["all_pass"] = False
         return entry
 
     # Simplified verdict format
