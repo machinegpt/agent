@@ -2273,19 +2273,64 @@ def _request_messages(
     return send_window
 
 
-def _runtime_system_prompt() -> str:
-    """Build the protected runtime envelope with this session's latest task profile."""
-    base = runtime_context.system_prompt(SYSTEM_PROMPT)
-    if _TASK_PROFILE_PATHS is None or _TASK_PROFILE_ROOT is None:
-        return base
-    from . import task_profiles
+def _patch_tracking_status() -> str:
+    """Describe whether this run can produce the automatic Git round patches."""
+    if SESSION is None:
+        return (
+            "PATCH_TRACKING=OFF: no isolated JINX session is active (for example, "
+            "JINX_SESSIONS=0). Do not claim that JINX will create a round `.mbox` patch."
+        )
+    try:
+        round_state = SESSION.round
+    except Exception as exc:
+        logger.debug("Could not inspect round patch tracking: %s", exc, exc_info=True)
+        return "PATCH_TRACKING=UNKNOWN: round tracking could not be inspected; do not claim an export exists."
 
-    profile = task_profiles.render_session_context(
-        _TASK_PROFILE_PATHS[0], _TASK_PROFILE_PATHS[1], project_root=_TASK_PROFILE_ROOT,
+    if not round_state.git:
+        return (
+            "PATCH_TRACKING=OFF: JINX_PROJECT_ROOT is not the top level of a Git working tree. "
+            "Session/IPC features still work, but JINX cannot create `.mbox` round patches. "
+            "Do not claim a patch was recorded; the project root must resolve to the repository top level."
+        )
+    if not round_state.watch:
+        captured = " Some changes may already be captured." if round_state.base else ""
+        return (
+            "PATCH_TRACKING=DEGRADED: the working-tree watcher was disabled after its scan budget "
+            "was exceeded; later file edits may not be attributed to this round." + captured +
+            " Do not claim the round patch is complete; inspect the Git diff and report the limitation."
+        )
+
+    warnings = []
+    notes = round_state.notes if isinstance(round_state.notes, dict) else {}
+    if notes.get("shell_unrecorded"):
+        warnings.append("a shell batch changed more files than the recorder can adopt")
+    if notes.get("shell_unattributed"):
+        warnings.append("some concurrent shell changes could not be attributed")
+    if notes.get("includes_unrecorded"):
+        warnings.append("some files had changes outside the observed batch")
+    suffix = (" WARNING: " + "; ".join(warnings) + ".") if warnings else ""
+    return (
+        "PATCH_TRACKING=AUTO: an active Git-root session snapshots completed editor file-write/shell "
+        "batches and records their net changes as a round `.mbox` when the round closes; the series "
+        "is exported at session end. No manual patch file is needed." + suffix +
+        " Never commit edits in the same shell command as the edits; that hides them from the post-command snapshot."
     )
-    # Put editable task data before the immutable runtime envelope so its rules and
-    # authority hierarchy remain the final, higher-priority instructions in the prompt.
-    return profile + "\n\n" + base
+
+
+def _runtime_system_prompt() -> str:
+    """Build the protected runtime envelope with this session's latest task profile and patch status."""
+    base = runtime_context.system_prompt(SYSTEM_PROMPT)
+    profile = ""
+    if _TASK_PROFILE_PATHS is not None and _TASK_PROFILE_ROOT is not None:
+        from . import task_profiles
+
+        profile = task_profiles.render_session_context(
+            _TASK_PROFILE_PATHS[0], _TASK_PROFILE_PATHS[1], project_root=_TASK_PROFILE_ROOT,
+        )
+    # Editable task data and live capability status precede the immutable runtime
+    # envelope, whose rules and authority hierarchy remain the final instructions.
+    parts = [part for part in (profile, _patch_tracking_status(), base) if part]
+    return "\n\n".join(parts)
 
 
 def _update_tool_result_cache(

@@ -43,7 +43,12 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bash_exec",
         "description": (
-            "Run a project shell command using the editor's native shell. Show concise output."
+            "Run a project shell command using the editor's native shell. Show concise output. "
+            "For focused edits to existing source files, prefer applying one complete unified diff "
+            "in a single command (`git apply --check` before `git apply`); do not assemble source "
+            "files from appended or partial code fragments. Inspect `git diff --check` and `git diff` "
+            "after the edit. Never combine edits and `git commit` in the same command: JINX records "
+            "the round patch from the post-command working tree."
         ),
         "input_schema": {
             "type": "object",
@@ -59,8 +64,13 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "file_write",
         "description": (
-            "Create or fully replace a file: `content` is the complete file, never fragments, "
-            "placeholders or line-number prefixes. For small edits in large files, use `bash_exec` and inspect the diff."
+            "Create a file or replace the ENTIRE contents of an existing file in one operation. "
+            "Before replacing an existing file, read it fully and preserve all unchanged sections. "
+            "`content` MUST be the complete final file from first line to last; never send a diff, "
+            "snippet, single function, changed lines, append-only fragment, ellipsis, placeholder "
+            "or line-number prefix. A partial payload erases the omitted contents. For a focused "
+            "edit in a large existing file, use one complete unified diff via `bash_exec` and inspect "
+            "the resulting diff instead of sending partial `file_write` calls."
         ),
         "input_schema": {
             "type": "object",
