@@ -26,7 +26,7 @@ from .yamlutil import load_yaml_document
 from . import prompts, context as runtime_context
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
-    AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, write_jinx,
+    AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
 from .tools import tool_schema
 from .pathutil import relative_posix
@@ -142,7 +142,7 @@ class Yaml:
         try:
             # Serialize using the canonical dump helper and clean blank lines.
             clean_yaml = Yaml.dump_to_string(data, width=width)
-            temp_path = path.with_suffix(path.suffix + ".tmp")
+            temp_path = staging_path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(temp_path, "w", encoding="utf-8", newline="\n") as f:      # newline: no CR added on Windows
                 f.write(clean_yaml)

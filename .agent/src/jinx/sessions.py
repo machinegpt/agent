@@ -1219,7 +1219,7 @@ def split_status(ctx: Context) -> str:
     try:
         state = split.read_plan(ctx.office, ctx.sid)
         tasks = state.get("tasks") if isinstance(state, dict) else {}
-        lines = [f"{task_id}: {item.get('status')} — {str(item.get('result') or '')[:500]}"
+        lines = [f"{task_id}: {item.get('status')} ->  {str(item.get('result') or '')[:500]}"
                  for task_id, item in (tasks or {}).items() if isinstance(item, dict)]
         return prompts.SESSION_SPLIT_RESULTS % ("\n".join(lines) if lines else prompts.SESSION_SPLIT_RESULTS_EMPTY)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:

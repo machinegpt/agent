@@ -36,6 +36,7 @@ import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import mail, prompts, split
+from .fileops import read_text as read_shared_text
 from .pathutil import is_link_or_reparse_point, relative_posix
 from .config import (
     SWARM_CONTEXT_CHARS, TEAM_STALLED_MIN_AGE_S, TEAM_MAX_OUT_CHARS as MAX_OUT,
@@ -77,7 +78,7 @@ def session_dir(office: mail.Office, sid: str) -> Optional[Path]:
 def _load(path: Path, limit: int = TEAM_METADATA_MAX_BYTES) -> Dict[str, Any]:
     """The mapping in a YAML file of a session; {} where the file cannot be read, is not valid or holds something else."""
     try:
-        data = mail.load_yaml(path.read_text("utf-8", errors="replace"), limit=limit)
+        data = mail.load_yaml(read_shared_text(path, "utf-8", errors="replace"), limit=limit)
     except (OSError, mail.InvalidMail):
         return {}
     return data if isinstance(data, dict) else {}
@@ -361,7 +362,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     d = session_dir(office, sid)
     if d is None:
         known = ", ".join(office.session_ids()) or "none"
-        raise KeyError(prompts.TEAM_STATUS_NO_SUCH_SESSION.format(session=repr(sid), known=known))
+        raise KeyError(prompts.TEAM_STATUS_NO_SUCH_SESSION.format(session=sid, known=known))
     now = time.time() if now is None else now
     card, st = read_card(d), read_state(d)
     cmd = cmd or office.cmd
