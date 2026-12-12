@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Literal, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
-from .fileops import replace_file
+from .fileops import replace_file, staging_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import prompts
@@ -71,7 +71,7 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
     The write goes to ``<path>.tmp`` and is then atomically replaced into place,
     so a reader never observes a half-written document.
     """
-    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path = staging_path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         import io
