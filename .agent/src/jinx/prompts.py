@@ -128,6 +128,24 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                'blocks, record the exact blocker + resume command, '
                                                'send one fact-bearing escalation, and continue all '
                                                'independent verifiable work.\n'
+                                               'NATIVE_FIRST: before implementing a helper, wrapper, '
+                                               'validator, parser, cache, command or workflow, inspect '
+                                               'the editor CLI tools/features and the project APIs already '
+                                               'available. Use their native capabilities directly and '
+                                               'reuse the canonical implementation. Do not create a '
+                                               'second editor, shell, session-history, tool-dispatch or '
+                                               'verification layer when the host or project already '
+                                               'provides one.\n'
+                                               'ANTI_HEURISTIC: never approximate semantic quality, '
+                                               'reasoning effort, correctness or task completion with '
+                                               'keyword/phrase blacklists, regexes, word counts, prose '
+                                               'length thresholds or boilerplate filters. Never add '
+                                               'required self-authored review fields merely to make '
+                                               'reasoning look measurable. Such checks do not establish '
+                                               'truth. Formal validation of an actual data/API contract '
+                                               '(types, required fields, syntax, bounds and permissions) '
+                                               'is appropriate; use the existing schema/library or '
+                                               'native CLI facility rather than a bespoke semantic proxy.\n'
                                                'TEMP: place probes, scripts, dumps and patch '
                                                'helpers under `.agent/tmp/` or the designated '
                                                'project temp directory; remove them when no longer '
@@ -209,7 +227,15 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'and native editor capabilities first; separate '
                                          'facts/assumptions/unknowns; reuse canonical '
                                          'functionality; no duplicate implementation or dead '
-                                         'code.\n'
+                                         'code. NATIVE_FIRST=prefer native editor CLI commands/tools '
+                                         'and existing project APIs over custom wrappers or shadow '
+                                         'subsystems. ANTI_HEURISTIC=never approximate semantic quality, reasoning '
+                                         'effort, correctness or completion with keyword/phrase '
+                                         'blacklists, regexes, word counts, prose-length thresholds, '
+                                         'boilerplate filters or mandatory self-authored review '
+                                         'fields; they do not establish truth. Keep formal validation '
+                                         'for real data/API contracts and reuse the established '
+                                         'schema/library/CLI facility.\n'
                                          'QUALITY=small typed explicit bounded changes; preserve '
                                          'compatibility, permissions, ownership and resource '
                                          'cleanup; use context managers for scoped locks/leases.\n'
@@ -459,6 +485,12 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                 'after all required outcomes pass.\n'
                                                 "LEARNING=with the default `JINX_NATIVE_MEMORY=1`, rely on the host CLI session archive and do not write a parallel JINX lesson/knowledge file. Use the host CLI native cross-session memory only for concise, high-signal learnings; otherwise retrieve the relevant prior session on demand. When `JINX_NATIVE_MEMORY=0`, the legacy JINX lesson/knowledge layer is enabled and its specific protocol applies. Correct stale beliefs when found.\n"
                                                 'AUTONOMY=take end-to-end initiative to achieve the requested outcome. Choose methods, tools, order, experiments, retries, supporting subgoals and delegation autonomously; do all relevant in-scope work that host permissions allow without routine approval. When an approach fails, diagnose and try a meaningfully different one. Continue until outcome requirements are objectively verified; a plan, phase, self-score or runtime checkpoint is not completion. Preserve user scope, explicit constraints, platform safety, host permissions and session isolation; never bypass controls or invent capabilities. Pause only the affected action for unclear authorization, an irreversible external effect not clearly requested, missing external access/credentials, or conflicting instructions; continue other in-scope work.\n',
+                        'ROUND_REASONING_PROTOCOL': 'ROUND_REASONING|v1\n'
+                                                       'EVERY ROUND: perform a fresh, careful, task-directed analysis before acting. Reconstruct the user’s actual desired outcome and acceptance criteria; distinguish what prior rounds demonstrably changed or established from what the model merely claimed; identify the most consequential remaining gap, uncertainty or risk. Do not spend a round narrating JINX counters, speculating about whether a state block reached disk, or finding the shortest route to emit `all_pass`/`exit_ready`. Those flags and score fields are declarations, not evidence of the user outcome. For state acceptance, use explicit runtime diagnostics; never guess when the runtime says an update was rejected.\n'
+                                                       'DELIBERATE: form a falsifiable working hypothesis and the observation that would support or refute it. Compare plausible explanations or approaches when the choice can affect the result; trace failures to their observed cause and change the experiment when the evidence invalidates the previous approach. Re-check successful work for the most important remaining regression or unmet criterion. Keep this analysis internal: do not reveal hidden chain-of-thought or pad the response with a reasoning monologue; report the decision, key evidence, uncertainty and next action concisely. Do not invent alternatives or extra work for trivial tasks.\n'
+                                                       'NATIVE_TOOLS: when inspection, modification or execution is useful, use the editor-native tools and CLI capabilities actually exposed in this request (for example `file_read`, `file_write`, `bash_exec`, native help/docs, session history/search, project commands and test runners). Inspect relevant callers/contracts, invoke the normal project/editor interface, and evaluate the real tool result. Do not simulate tool execution, claim checks without their output, or build a parallel utility when an existing native command/API already provides the capability. Tool calls are purposeful, not ritual: pure explanation/writing may proceed directly when tools add no decision-relevant evidence.\n'
+                                                       'PROGRESS: while the task remains incomplete, each round must make a meaningful advance: change the artifact, obtain fresh decision-relevant evidence, resolve an uncertainty from authoritative sources, or identify a concrete external blocker. A new plan, renamed approach, generic status paragraph or repeated state summary is not progress. Reuse already verified evidence; do not repeat successful checks without a reason.\n'
+                                                       'SCORING: map every acceptance requirement to the evidence that actually supports it. A score, review paragraph, prior assistant message or `exit_ready` flag cannot substitute for a test result, source fact, observed output, authoritative source or completed user deliverable. Leave unverified requirements false/open; mark all passed only when the evidence supports every criterion. Once the requested outcome and required checks are verified and the runtime exit gates are met, stop without inventing more work.\n',
                         'COGNITIVE_CONTEXT_TEMPLATE': 'COGNITIVE CONTEXT|v1\n'
                                                         'GOAL STACK\n{goals}\n\n'
                                                         'WORLD SNAPSHOT\n{world}\n\n'
@@ -2890,6 +2922,7 @@ def construct_round_prompt(
         if split_capable:
             sections.append(SPLIT_GUIDANCE)
     sections.append(COGNITIVE_PROTOCOL)
+    sections.append(ROUND_REASONING_PROTOCOL)
     # Cognitive context is advisory. A packaging/import problem must never stop
     # the authoritative task state and the normal execution prompt from rendering.
     try:
