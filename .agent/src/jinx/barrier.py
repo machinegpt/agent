@@ -59,7 +59,7 @@ def _has_live_helper(office: Any, card: Dict[str, Any]) -> bool:
     return bool(_live_helper(office, card))
 
 
-def _helper_command(office: Any, host: str, card: Dict[str, Any], helper_sid: str) -> str:
+def _helper_command(office: Any, card: Dict[str, Any], helper_sid: str) -> str:
     """Exact editor resume command for an existing or newly created helper."""
     stored = str(card.get(HELP_CMD_KEY) or "").strip()
     if stored and helper_sid and f"--session {helper_sid}" in stored:
@@ -149,7 +149,7 @@ def handoff(ctx: Any) -> Optional[str]:
                 # same host (that is how a swarm request balloons into many idle
                 # sessions).
                 helper_sid = existing
-                command = _helper_command(office, host, host_card, helper_sid)
+                command = _helper_command(office, host_card, helper_sid)
                 try:
                     owner.beat(**{HELP_KEY: helper_sid, HELP_CMD_KEY: command})
                 except Exception:

@@ -233,7 +233,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
     }
 
 
-def _promote(path: Path, entries: Dict[str, Any]) -> bool:
+def _promote(entries: Dict[str, Any]) -> bool:
     changed = False
     for key, record in list(entries.items()):
         sessions = record.get("sessions") if isinstance(record.get("sessions"), list) else []
@@ -293,7 +293,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
                 if sid not in sessions:
                     sessions.append(sid)
                 record["sessions"] = sessions[-64:]
-                _promote(path, entries_doc)
+                _promote(entries_doc)
                 _write_index(path, entries_doc)
         return True
     except (ScopedLearningError, OSError) as exc:

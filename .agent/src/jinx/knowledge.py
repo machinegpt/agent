@@ -1351,7 +1351,6 @@ def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord
 
 def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
     """Mark records that depend on ``root_id`` stale, transitively (bounded depth)."""
-    by_id = {r.id: r for r in data.records}
     reverse: Dict[str, List[Tuple[KnowledgeRecord, str]]] = {}
     for record in data.records:
         for edge in record.relations:
@@ -1953,9 +1952,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(prompts.KNOWLEDGE_CLI_ERROR.format(error=e), file=sys.stderr)
         return 1
     return 1
-
-
-knowledge_main = main
 
 
 if __name__ == "__main__":

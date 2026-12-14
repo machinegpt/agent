@@ -108,8 +108,6 @@ class Context:
         self.depth = 0                               # how many runs deep it is nested
         self.split_team = ""
         self.split_task = ""
-        self.split_files: List[str] = []
-        self.split_assignment: Dict[str, Any] = {}
         self._round: Optional[mail.Round] = None
 
     @property
@@ -241,13 +239,13 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
     with scope.admission(office):
-        scope.admit(office, {}, text, None)  # a joined helper has no lineage; session ceilings are disabled
+        scope.admit({}, text, None)  # a joined helper has no lineage; session ceilings are disabled
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
                                   lease_s=_lease(), room=hcard.get("room") or host, who=who)
     ctx = Context(office, sess)
     _seed(ctx, office)
     try:
-        ctx.briefing = team.briefing(office, project_root(), host, office.cmd)
+        ctx.briefing = team.briefing(office, host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
     try:
@@ -309,7 +307,7 @@ def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str,
         # exactly one live waiting caller is required before JINX may infer lineage.
         cards = scope.cards_of(office)
     link = scope.resolve_parent(office, cards, flag=parent, env=env_parent, task=task)
-    return scope.admit(office, cards, task, link)
+    return scope.admit(cards, task, link)
 
 
 def _hold(ctx: Context, hold: Optional[contextlib.ExitStack]) -> None:
@@ -384,8 +382,6 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     raise SessionError(prompts.SESSION_SPLIT_NO_READY_TASK)
                 ctx.split_team = parent_sid
                 ctx.split_task = str(assignment["id"])
-                ctx.split_files = list(assignment["files"])
-                ctx.split_assignment = assignment
         else:
             fresh = False
             if session_id:
@@ -453,9 +449,6 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
         ctx.parent, ctx.depth = str(card.get("parent") or ""), scope.depth_of(card)
         ctx.split_team = str(card.get("split_team") or "")
         ctx.split_task = str(card.get("split_task") or "")
-        ctx.split_files = list(card.get("split_files") or [])
-        assignment = card.get("split_assignment")
-        ctx.split_assignment = dict(assignment) if isinstance(assignment, dict) else {}
         if not fresh:
             old, n = [str(t) for t in (card.get("who") or [])], int(card.get("who_n") or 0)
             tokens, seen = identity.refine(old, who, n)

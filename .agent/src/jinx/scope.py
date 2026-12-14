@@ -340,15 +340,13 @@ def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, fla
     return Link(parent, "batch") if parent else None
 
 
-def admit(office: mail.Office, cards: Dict[str, Dict[str, Any]], task: str, link: Optional[Link],
-          now: Optional[float] = None) -> Dict[str, Any]:
+def admit(cards: Dict[str, Dict[str, Any]], task: str, link: Optional[Link]) -> Dict[str, Any]:
     """Record lineage without applying numerical swarm ceilings.
 
     The one retained refusal is exact recursive repetition of an ancestor task,
     which prevents a task from spawning itself forever without limiting unrelated
     workers, sibling count, project session count or nesting depth.
     """
-    now = time.time() if now is None else now
     fields: Dict[str, Any] = {}
     if link is not None:
         parent = cards[link.parent]

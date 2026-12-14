@@ -92,14 +92,13 @@ def _scan(session: mail.Session) -> List[Tuple[Path, mail.Message]]:
             continue
         for name in names:
             try:
-                stamp = int(name.split("-", 1)[0])
                 env = mail.parse_envelope((folder / name).read_bytes())
                 expired = env.expires_at <= time.time()
             except (ValueError, OSError, mail.InvalidMail):
                 continue
             if expired:
                 continue
-            found.append((folder, mail.Message(name=name, env=env, sent_ns=stamp)))
+            found.append((folder, mail.Message(name=name, env=env)))
     return found
 
 
