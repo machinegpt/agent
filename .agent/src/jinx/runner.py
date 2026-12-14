@@ -2200,13 +2200,9 @@ def _shrink_tool_inputs(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def summarize_dropped_history(
-    dropped: List[Dict[str, Any]], kept: List[Dict[str, Any]]
+    dropped: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
     """Builds a one-message digest of history that fell outside the window.
-
-    ``kept`` is the window the model actually receives, so ``dropped`` should be
-    measured against that same window — otherwise the count describes what was
-    written to disk rather than what the model was shown.
 
     Nothing is lost: the durable record lives in ``JINX.yaml`` via the score
     history, and this note tells the model how much earlier context was elided so
@@ -2246,7 +2242,7 @@ def _request_messages(
             len(compacted.dropped), compacted.shortened_blocks,
         )
 
-    notice = summarize_dropped_history(dropped, send_window)
+    notice = summarize_dropped_history(dropped)
     if notice:
         # The elision notice is part of the actual request too. Reserve space for
         # it and compact once more; previously it was inserted after compaction,
@@ -2259,7 +2255,7 @@ def _request_messages(
         )
         send_window = refined.messages
         dropped.extend(refined.dropped)
-        notice = summarize_dropped_history(dropped, send_window) or notice
+        notice = summarize_dropped_history(dropped) or notice
         if runtime_context._message_size(notice) + 32 > reserve:
             reserve = runtime_context._message_size(notice) + 64
             target = max(512, runtime_context.budget_chars() - reserve)
@@ -2268,7 +2264,7 @@ def _request_messages(
             )
             send_window = refined.messages
             dropped.extend(refined.dropped)
-            notice = summarize_dropped_history(dropped, send_window) or notice
+            notice = summarize_dropped_history(dropped) or notice
         send_window.insert(0, notice)
     return send_window
 
@@ -2552,7 +2548,6 @@ def write_llm_request(
     # the send window; the persist window is deliberately larger. A processed ID
     # needs to cross the host boundary only while its matching call is in the
     # actual request window; the wider retry cache is kept in run_state separately.
-    feedback = None
     mail_msg = None
     fresh_messages: List[Dict[str, Any]] = []
     if request_payload is None:
@@ -2715,7 +2710,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             if waiting_for == "tool_calls":
                 tool_calls = _extract_last_tool_calls(history)
                 if tool_calls:
-                    _write_tool_request(tool_calls, history, rnd, tool_depth, min_rounds, run_state, retry=True)
+                    _write_tool_request(tool_calls, history, rnd, tool_depth, run_state, retry=True)
                     return
             write_llm_request(history, rnd, tool_depth, min_rounds, retry=True,
                               force_team=(waiting_for == "team"))
@@ -2821,7 +2816,7 @@ def _handle_llm_response(
             # A shell command may change any file: look at the tree now and again after the batch.
             sessions.before_batch(SESSION, valid_calls)
         try:
-            _write_tool_request(valid_calls, history, rnd, tool_depth + 1, min_rounds, run_state)
+            _write_tool_request(valid_calls, history, rnd, tool_depth + 1, run_state)
         except (IPCError, OSError, JinxError) as e:
             logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_tool_calls'], e, exc_info=True)
             clean_up_ipc_files()
@@ -3073,8 +3068,8 @@ def _handle_tool_response(
         )
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
-        except JinxError:
-            logger.warning(prompts.LOG_MESSAGES['runner.persist_tool_result_cache'])
+        except JinxError as e:
+            logger.warning(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], RUN_STATE_PATH, e)
     except Exception:
         logger.debug(prompts.LOG_MESSAGES['runner.unable_update_tool_result'], exc_info=True)
 
@@ -3088,7 +3083,7 @@ def _handle_tool_response(
 
 def _write_tool_request(
     tool_calls: List[Dict[str, Any]], history: List[Dict[str, Any]],
-    rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any],
+    rnd: int, tool_depth: int, run_state: Dict[str, Any],
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""

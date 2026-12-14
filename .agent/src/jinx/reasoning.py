@@ -1164,16 +1164,12 @@ def _contradictions(entry: Any) -> List[str]:
     return found
 
 
-def contradiction_window(probe: Any = None) -> int:
-    """Return the configured score-history window for contradiction notes.
-
-    ``probe`` remains accepted for compatibility with callers that used to pass
-    the runner while the window was coupled to a score-progress exit gate.
-    """
+def contradiction_window() -> int:
+    """Return the configured score-history window for contradiction notes."""
     return max(1, SCORE_CONTRADICTION_WINDOW)
 
 
-def render_score_contradiction_note(scores: List[Any], probe: Any = None) -> str:
+def render_score_contradiction_note(scores: List[Any]) -> str:
     """Reports score entries that contradict themselves, over the configured window.
 
     The window is a separate diagnostic setting; score improvement no longer
@@ -1188,7 +1184,7 @@ def render_score_contradiction_note(scores: List[Any], probe: Any = None) -> str
     if text is None:
         return ""
     problems: List[str] = []
-    for entry in list(scores)[-contradiction_window(probe or _runner()):]:
+    for entry in list(scores)[-contradiction_window():]:
         for problem in _contradictions(entry):
             problems.append(text.round_problem(_val(entry, "round", "?"), problem))
     if not problems:

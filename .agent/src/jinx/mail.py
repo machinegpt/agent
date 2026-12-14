@@ -672,7 +672,6 @@ def parse_draft(text: "str | bytes") -> Draft:
 class Message:
     name: str            # file name inside inbox/new
     env: Envelope
-    sent_ns: int         # taken from the file name; used for ordering and latency
 
     @property
     def id(self) -> str:
@@ -1638,7 +1637,7 @@ class Session:
                 self._quarantine(name, "duplicate content: exact copy already delivered")
                 continue
             seen.add(sig)
-            out.append(Message(name=name, env=env, sent_ns=ts))
+            out.append(Message(name=name, env=env))
         return out
 
     def _quarantine(self, name: str, why: str) -> None:

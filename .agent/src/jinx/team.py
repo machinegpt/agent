@@ -818,7 +818,7 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
     return _bound_swarm_context(result, session_id, room, files_source=files_source)
 
 
-def briefing(office: mail.Office, root: Path, host: str, cmd: Optional[str] = None) -> Dict[str, Any]:
+def briefing(office: mail.Office, host: str, cmd: Optional[str] = None) -> Dict[str, Any]:
     """What a session that joins ``host`` is told once, before its first step, as a few short lines.
 
     The task in the host's own words, what its rounds changed and its open questions:

@@ -437,8 +437,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          '  open:\n'
                                          '    - <blocker>\n'
                                          '  lessons: [] # legacy only; populate only when JINX_NATIVE_MEMORY=0\n'
-                                         'exit_ready: <bool>\n'
-                                         'deadlock: <bool>\n'
+                                         '  exit_ready: <bool>\n'
+                                         '  deadlock: <bool>\n'
                                          '```',
                         'RUNTIME_CONTEXT_ROUTER': 'JINX RUNTIME CONTEXT ROUTER|v2\n'
                                                   'DISPATCH=runtime owns '
