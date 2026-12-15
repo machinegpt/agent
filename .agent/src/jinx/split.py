@@ -325,7 +325,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
     max_attempts = _attempt_budget(plan)
     now = _queue_time(state)
     changed = False
-    for task_id, item in tasks.items():
+    for item in tasks.values():
         if not isinstance(item, dict) or item.get("status") != "running":
             continue
         old_sid = str(item.get("worker") or "")
