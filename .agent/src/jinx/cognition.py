@@ -363,12 +363,11 @@ def _world_compact_view(state: Dict[str, Any], limit: int) -> str:
         debt=debt[0] if debt else empty,
     )
     try:
-        from .vedic import render_state
+        from .vedic import render_state_brief
 
-        signal = render_state(state)
-        # Preserve a short form in compact contexts without displacing the
-        # existing world-state evidence.
-        rendered += "\n" + signal[:180]
+        # Use the kernel's own short form: slicing a full signal mid-string
+        # discarded its meaning and its advisory caveat.
+        rendered += "\n" + render_state_brief(state)
     except Exception:
         pass
     return _clip(rendered, limit) if limit > 0 else ""
