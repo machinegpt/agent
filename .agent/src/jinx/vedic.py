@@ -2,20 +2,18 @@
 # Use of this software is governed by the JINX End User License Agreement.
 """Deterministic Vedic state projection and addressed arithmetic for JINX.
 
-This module is intentionally an inference-time, pure-Python kernel. It does
-not train parameters, run a neural network, start a worker, or persist changes.
-It uses the reference geometry (192 rows, base-9 digits, addressed hot-zone
-sweeps) while keeping JINX's canonical task state as the source of truth.
+This inference-time, pure-Python kernel does not train parameters, run a
+neural network, start a worker, or persist changes. Numeric transforms live
+here; semantic priority policy is isolated in :mod:`jinx.attention`, while
+model-facing prompt composition belongs to :mod:`jinx.cognition`.
 """
 
 from __future__ import annotations
 
-import copy
-import json
-from functools import lru_cache
-from typing import Any, Iterable, Sequence
+from dataclasses import dataclass
+from hashlib import blake2b
+from typing import Any, Iterable, Iterator, Sequence, overload
 
-from . import prompts
 
 BASE_DIGIT = 9
 SYMBOL_DIGIT_COUNT = 3  # 9**3 = 729 coordinate codes; covers byte values.
@@ -247,10 +245,49 @@ def mind_field(matrix: Sequence[Sequence[int]]) -> tuple[list[int], list[int], l
 # ---------------------------------------------------------------------------
 
 # A step stores (column index, peer operands by row, addressed peer values by
-# row, trail columns by row). Capturing both operands lets erase replay the
-# exact Vedic subtraction even when earlier/later sweeps mutate their columns.
-_SweepStep = tuple[int, list[int], list[int], list[int]]
-_SweepTrace = list[_SweepStep]
+# row, trail columns by row). Tuples make the trace immutable after creation.
+_SweepStep = tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class _SweepTrace:
+    """Immutable inverse data bound to the exact learned embedding."""
+
+    steps: tuple[_SweepStep, ...]
+    learned_digest: bytes
+    steps_digest: bytes
+
+    def __len__(self) -> int:
+        return len(self.steps)
+
+    def __iter__(self) -> Iterator[_SweepStep]:
+        return iter(self.steps)
+
+    @overload
+    def __getitem__(self, index: int) -> _SweepStep: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[_SweepStep, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> _SweepStep | tuple[_SweepStep, ...]:
+        return self.steps[index]
+
+
+def _embedding_digest(embedding: Sequence[Sequence[int]]) -> bytes:
+    digest = blake2b(digest_size=32, person=b"jinx-vedic-embed")
+    for row in embedding:
+        digest.update(bytes(row))
+    return digest.digest()
+
+
+def _steps_digest(steps: Sequence[_SweepStep]) -> bytes:
+    digest = blake2b(digest_size=32, person=b"jinx-vedic-trace")
+    for step in steps:
+        # repr also hashes malformed/tampered values safely; structural and
+        # digit validation below can then raise a controlled ValueError.
+        digest.update(repr(step).encode("utf-8", errors="backslashreplace"))
+        digest.update(b"\0")
+    return digest.digest()
 
 
 def _validate_embedding(embedding: Sequence[Sequence[int]]) -> None:
@@ -283,7 +320,7 @@ def sweep_learn_pass(
     weights, *_ = mind_field(embedding)
     order = tuple(sorted(range(MIND_FIELD_ROWS), key=lambda row_id: weights[row_id]))
     work = [list(row) for row in embedding]
-    trace: _SweepTrace = []
+    trace_steps: list[_SweepStep] = []
 
     for i in order:
         peer_operands: list[int] = []
@@ -305,13 +342,20 @@ def sweep_learn_pass(
             peer_operands.append(b)
             addressed_peers.append(peer)
             trail_columns.append(trail_column)
-        trace.append((i, peer_operands, addressed_peers, trail_columns))
+        trace_steps.append((i, tuple(peer_operands), tuple(addressed_peers), tuple(trail_columns)))
 
-    return _roll_columns(work, ZONE_STEP), trace, order, weights
+    learned = _roll_columns(work, ZONE_STEP)
+    immutable_steps = tuple(trace_steps)
+    trace = _SweepTrace(
+        steps=immutable_steps,
+        learned_digest=_embedding_digest(learned),
+        steps_digest=_steps_digest(immutable_steps),
+    )
+    return learned, trace, order, weights
 
 
 def sweep_erase_pass(
-    learned_embedding: Sequence[Sequence[int]], trace: Sequence[_SweepStep],
+    learned_embedding: Sequence[Sequence[int]], trace: _SweepTrace,
 ) -> list[list[int]]:
     """Restore the exact pre-sweep tensor with inverse Vedic operations.
 
@@ -323,12 +367,18 @@ def sweep_erase_pass(
     an arithmetic inverse rather than a snapshot rollback.
     """
     _validate_embedding(learned_embedding)
+    if not isinstance(trace, _SweepTrace):
+        raise ValueError("trace must be the immutable trace returned by sweep_learn_pass")
     if len(trace) != THINK_SWEEP_ROWS:
         raise ValueError(f"trace must contain exactly {THINK_SWEEP_ROWS} sweep steps")
+    if _steps_digest(trace.steps) != trace.steps_digest:
+        raise ValueError("sweep trace integrity check failed")
+    if _embedding_digest(learned_embedding) != trace.learned_digest:
+        raise ValueError("sweep trace does not match the supplied learned embedding")
 
     work = _roll_columns(learned_embedding, -ZONE_STEP)
     seen_steps: set[int] = set()
-    for step in trace:
+    for step in trace.steps:
         if len(step) != 4:
             raise ValueError("sweep trace entry must contain four fields")
         i, peer_operands, addressed_peers, trail_columns = step
@@ -345,7 +395,7 @@ def sweep_erase_pass(
     if len(seen_steps) != THINK_SWEEP_ROWS:
         raise ValueError("sweep trace does not cover every sweep step")
 
-    for i, peer_operands, addressed_peers, trail_columns in reversed(trace):
+    for i, peer_operands, addressed_peers, trail_columns in reversed(trace.steps):
         current_column = AXIS_HERE + i
         for row_index, row in enumerate(work):
             trail_column = trail_columns[row_index]
@@ -368,80 +418,7 @@ def sweep_erase_pass(
     return work
 
 
-def _attention_shortlist(
-    state: dict[str, Any], weights: Sequence[int],
-) -> list[tuple[str, str, int]]:
-    """Rank canonical state records by unresolved work, not by raw digits.
-
-    Priorities reuse fields JINX already validates: open blockers, phase
-    status, failed/partial score rounds, debt and facts. The Vedic weight is
-    only a deterministic tie-break, so the kernel keeps its role without
-    becoming a second source of truth.
-    """
-    records = _state_records(state)
-    row_of = {label: row_id for row_id, (label, _) in enumerate(records)}
-    best: dict[str, tuple[int, str]] = {}
-
-    def offer(label: str, priority: int, reason: str) -> None:
-        if label not in best or priority < best[label][0]:
-            best[label] = (priority, reason)
-
-    offer("TASK", 70, "goal")
-
-    phases = state.get("phases") if isinstance(state.get("phases"), list) else []
-    for phase in phases[:8]:
-        if not isinstance(phase, dict):
-            continue
-        label = f"PHASE:{phase.get('id', '')}"
-        status = str(phase.get("status") or "")
-        if status == "blocked":
-            offer(label, 10, "blocked phase")
-        elif status == "in_progress":
-            offer(label, 20, "active phase")
-        elif status == "pending":
-            offer(label, 50, "pending phase")
-
-    open_items = state.get("open") if isinstance(state.get("open"), list) else []
-    for index, _ in enumerate(open_items[:8]):
-        offer(f"OPEN:{index + 1}", 5, "unresolved blocker")
-
-    scores = state.get("scores") if isinstance(state.get("scores"), list) else []
-    for index, item in enumerate(scores[-8:]):
-        if not isinstance(item, dict):
-            continue
-        requirements = item.get("requirements")
-        failed = item.get("all_pass") is False or (
-            isinstance(requirements, dict)
-            and any(value is False for value in requirements.values())
-        )
-        check = str(item.get("prediction_check") or "").strip().lower()
-        partial = check in ("miss", "missed", "partial", "partly", "partially")
-        if failed:
-            offer(f"SCORE:{index + 1}", 15, "failed round")
-        elif partial:
-            offer(f"SCORE:{index + 1}", 25, "partial round")
-        else:
-            offer(f"SCORE:{index + 1}", 60, "passed round")
-
-    debt = state.get("debt") if isinstance(state.get("debt"), list) else []
-    for index, _ in enumerate(debt[:8]):
-        offer(f"DEBT:{index + 1}", 55, "known shortcut")
-
-    facts = state.get("facts") if isinstance(state.get("facts"), list) else []
-    for index, _ in enumerate(facts[:8]):
-        offer(f"FACT:{index + 1}", 65, "fact to re-check")
-
-    ranked: list[tuple[int, int, int, str, str]] = []
-    for label, (priority, reason) in best.items():
-        row_id = row_of.get(label)
-        weight = weights[row_id] if row_id is not None and row_id < len(weights) else 0
-        row_key = row_id if row_id is not None else 0
-        ranked.append((priority, -weight, row_key, label, reason))
-    ranked.sort()
-    return [(label, reason, -neg_weight) for _, neg_weight, _, label, reason in ranked[:5]]
-
-
-def _instant_sweep_uncached(state: dict[str, Any]) -> dict[str, Any]:
+def _compute_instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
     """Compute the deterministic one-pass signal; never train or persist state."""
     embedding = state_embedding(state)
     learned, trace, order, weights = sweep_learn_pass(embedding)
@@ -460,6 +437,7 @@ def _instant_sweep_uncached(state: dict[str, Any]) -> dict[str, Any]:
         for i in range(MIND_FIELD_COLS)
     ]
     post_channels = [vedic_reduce(post_rows[i::MIND_FIELD_COLS]) for i in range(MIND_FIELD_COLS)]
+    record_labels = tuple(label for label, _ in _state_records(state))
 
     return {
         "shape": (MIND_FIELD_ROWS, MIND_TENSOR_COLS),
@@ -470,44 +448,31 @@ def _instant_sweep_uncached(state: dict[str, Any]) -> dict[str, Any]:
         "channels": channels,
         "post_channels": post_channels,
         "route_counts": route_counts,
-        "focus": _attention_shortlist(state, weights),
+        "record_labels": record_labels,
     }
 
 
-def _canonical_state_key(state: dict[str, Any]) -> str:
-    """Hashable JSON key for an otherwise unhashable canonical state dict."""
-    try:
-        return json.dumps(state, sort_keys=True, default=str, ensure_ascii=False)
-    except Exception:
-        return json.dumps({"_repr": repr(state)}, sort_keys=True)
-
-
-@lru_cache(maxsize=16)
-def _instant_sweep_keyed(key: str) -> dict[str, Any]:
-    return _instant_sweep_uncached(json.loads(key))
-
-
 def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
-    """Return a fresh signal, reusing the cached result for an unchanged state."""
-    return copy.deepcopy(_instant_sweep_keyed(_canonical_state_key(state)))
+    """Compute a fresh deterministic signal from the supplied canonical state.
+
+    The state is already an in-memory Python mapping. Do not serialize it to
+    JSON or YAML merely to manufacture a cache key: that adds a second data
+    representation and can change the meaning of non-string values.
+    """
+    from .cognition import instant_sweep as compose_instant_sweep
+
+    return compose_instant_sweep(state)
 
 
 def render_state(state: dict[str, Any]) -> str:
-    """Render an actionable attention shortlist for the cognitive prompt."""
-    signal = instant_sweep(state)
-    focus = ", ".join(
-        f"{label}({reason})" for label, reason, _ in signal["focus"]
-    ) or "none"
-    return prompts.VEDIC_FULL_TEMPLATE.format(
-        geometry=f"{signal['shape'][0]}x{signal['shape'][1]}",
-        focus=focus,
-    )
+    """Backward-compatible delegate; cognitive prompt rendering lives in cognition."""
+    from .cognition import render_vedic_state
+
+    return render_vedic_state(state)
 
 
 def render_state_brief(state: dict[str, Any]) -> str:
-    """Short advisory line that fits the compact cognitive view intact."""
-    signal = instant_sweep(state)
-    focus = ", ".join(
-        f"{label}({reason})" for label, reason, _ in signal["focus"][:2]
-    ) or "none"
-    return prompts.VEDIC_BRIEF_TEMPLATE.format(focus=focus)
+    """Backward-compatible delegate; cognitive prompt rendering lives in cognition."""
+    from .cognition import render_vedic_state_brief
+
+    return render_vedic_state_brief(state)

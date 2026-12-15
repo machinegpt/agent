@@ -35,6 +35,7 @@ from .config import (
     COGNITIVE_TOOL_LIMIT,
 )
 from .yamlutil import load_yaml_document
+from .attention import rank_attention
 
 _HIT = frozenset(("hit", "hits", "confirmed", "correct", "true", "yes", "pass", "passed", "ok"))
 _MISS = frozenset(("miss", "missed", "refuted", "wrong", "false", "no", "fail", "failed", "incorrect"))
@@ -294,6 +295,42 @@ def _compact_goal_view(state: Dict[str, Any], task_chars: int) -> str:
         status=status,
     )
 
+def instant_sweep(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Compose numeric Vedic output with JINX's semantic attention policy."""
+    from .vedic import _compute_instant_sweep
+
+    signal = _compute_instant_sweep(state)
+    record_labels = signal.pop("record_labels")
+    signal["focus"] = rank_attention(state, signal["weights"], record_labels)
+    return signal
+
+
+def _vedic_signal(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Internal alias used by model-facing cognitive prompt renderers."""
+    return instant_sweep(state)
+
+
+def render_vedic_state(state: Dict[str, Any]) -> str:
+    """Render the full advisory Vedic hint using the canonical prompt catalog."""
+    signal = _vedic_signal(state)
+    focus = ", ".join(
+        f"{label}({reason})" for label, reason, _ in signal.get("focus", [])
+    ) or "none"
+    return _prompt(
+        "VEDIC_FULL_TEMPLATE",
+        geometry=f"{signal['shape'][0]}x{signal['shape'][1]}",
+        focus=focus,
+    )
+
+
+def render_vedic_state_brief(state: Dict[str, Any]) -> str:
+    """Render the short advisory hint for the compact cognitive view."""
+    signal = _vedic_signal(state)
+    focus = ", ".join(
+        f"{label}({reason})" for label, reason, _ in signal.get("focus", [])[:2]
+    ) or "none"
+    return _prompt("VEDIC_BRIEF_TEMPLATE", focus=focus)
+
 def _world_view(state: Dict[str, Any]) -> str:
     """Expose task-local evidence and uncertainty without upgrading claims to facts."""
     empty = _prompt("COGNITIVE_EMPTY_STATE_VALUE")
@@ -310,9 +347,7 @@ def _world_view(state: Dict[str, Any]) -> str:
     # canonical state. It is advisory only; exact state and source evidence
     # remain authoritative. Keep prompt rendering failure-safe.
     try:
-        from .vedic import render_state
-
-        rendered += "\n" + render_state(state)
+        rendered += "\n" + render_vedic_state(state)
     except Exception:
         pass
     return rendered
@@ -363,11 +398,8 @@ def _world_compact_view(state: Dict[str, Any], limit: int) -> str:
         debt=debt[0] if debt else empty,
     )
     try:
-        from .vedic import render_state_brief
-
-        # Use the kernel's own short form: slicing a full signal mid-string
-        # discarded its meaning and its advisory caveat.
-        rendered += "\n" + render_state_brief(state)
+        # Keep the complete compact advisory hint and its caveat intact.
+        rendered += "\n" + render_vedic_state_brief(state)
     except Exception:
         pass
     return _clip(rendered, limit) if limit > 0 else ""
