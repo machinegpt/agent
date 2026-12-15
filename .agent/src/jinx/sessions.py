@@ -507,12 +507,52 @@ def describe_shared() -> str:
     )
 
 
+def _vedic_presence(ctx: Context, rnd: Optional[int]) -> Dict[str, Any]:
+    """Publish this session's bounded Vedic focus on its existing public presence card.
+
+    A session reads only its own canonical manifest. Peers consume the resulting
+    summary from ``card.yaml``; they never need to open another session's private
+    ``JINX.yaml``. The round marker avoids recomputing the projection on every
+    host heartbeat within the same round.
+    """
+    if rnd is None:
+        return {}
+    card = ctx.session.card()
+    published = card.get("vedic") if isinstance(card, dict) else None
+    if isinstance(published, dict) and published.get("round") == rnd:
+        return {}
+
+    state = team.read_state(ctx.dir)
+    if not state:
+        return {"vedic": None}
+
+    # Keep the numerical kernel and semantic policy in their existing owners.
+    # The card receives labels/reasons only, never the tensor or private prose.
+    from .cognition import instant_sweep
+
+    focus = instant_sweep(state).get("focus", [])
+    public_focus = []
+    for item in focus[:3] if isinstance(focus, list) else []:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        label, reason = str(item[0]).strip(), str(item[1]).strip()
+        if label and reason:
+            public_focus.append({"item": label[:40], "reason": reason[:48]})
+    return {"vedic": {"round": rnd, "focus": public_focus}}
+
+
 def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
-    """Tells the other sessions that this one is working."""
+    """Publish liveness and this session's current advisory Vedic focus."""
     try:
         fields: Dict[str, Any] = {"state": "working"}
         if rnd is not None:
             fields["round"] = rnd
+        try:
+            fields.update(_vedic_presence(ctx, rnd))
+        except Exception as e:
+            # Vedic is advisory: a projection failure must never interrupt a run
+            # or prevent the authoritative heartbeat from being written.
+            logger.debug("could not publish Vedic session focus for %s: %s", ctx.sid, e)
         ctx.session.beat(**fields)
     except (OSError, mail.MailError) as e:
         # A malformed or legacy card must not be overwritten by a heartbeat, but
