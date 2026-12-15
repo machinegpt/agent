@@ -33,7 +33,7 @@ four rules make it safe for any number of agents on one machine:
 Layout under the office root (JINX uses .agent/ipc/):
 
     sessions/<sid>/card.yaml          presence: task, room, round, what it is doing, recently changed
-                                      files, heartbeat, a fingerprint of its editor (identity.py)
+                                      files, heartbeat, Vedic focus summary, editor fingerprint
     sessions/<sid>/.card.lock         serialises read/modify/write updates to the presence card
     sessions/<sid>/mail.yaml          what the session has been shown, and the drafts it has under way
     sessions/<sid>/round.yaml         the round in progress: first-observed file snapshots for patch attribution
@@ -1117,14 +1117,36 @@ def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", par
         bits.append(prompts.MAIL_PEER_CHANGED.format(files=_names(fresh)))
     if both:
         bits.append(prompts.MAIL_PEER_ON_FILES.format(files=_names(both)))
+    vedic = p.get("vedic") if isinstance(p.get("vedic"), dict) else {}
+    focus = vedic.get("focus") if isinstance(vedic.get("focus"), list) else []
+    focus_bits = []
+    for item in focus[:3]:
+        if not isinstance(item, dict):
+            continue
+        label = _short(item.get("item"), 40)
+        reason = _short(item.get("reason"), 48)
+        if label and reason:
+            focus_bits.append(f"{label} ({reason})")
+    if focus_bits:
+        bits.append("Vedic focus: " + ", ".join(focus_bits))
     return "; ".join(bits)
 
 
 def _snapshot(peers: Sequence[Dict[str, Any]], mine: Set[str]) -> Dict[str, Dict[str, Any]]:
-    """The latest touched-file revisions from every live session for ``mine``."""
+    """The latest touched-file revisions and Vedic focus of every live session."""
     out: Dict[str, Dict[str, Any]] = {}
     for p in peers:
-        out[p["id"]] = {"t": {f: r for f, r in touched_of(p).items() if f in mine}}
+        vedic = p.get("vedic") if isinstance(p.get("vedic"), dict) else {}
+        raw_focus = vedic.get("focus") if isinstance(vedic.get("focus"), list) else []
+        focus = [
+            {"item": _short(item.get("item"), 40), "reason": _short(item.get("reason"), 48)}
+            for item in raw_focus[:3] if isinstance(item, dict)
+            and _short(item.get("item"), 40) and _short(item.get("reason"), 48)
+        ]
+        out[p["id"]] = {
+            "t": {f: r for f, r in touched_of(p).items() if f in mine},
+            "v": focus,
+        }
     return out
 
 
@@ -1140,6 +1162,13 @@ def _news(prev: Dict[str, Any], now: Dict[str, Dict[str, Any]]) -> List[str]:
         bits = []
         if changed:
             bits.append("changed " + _names(changed))
+        if cur.get("v", []) != was.get("v", []):
+            current_focus = cur.get("v") if isinstance(cur.get("v"), list) else []
+            focus_bits = [
+                f"{_short(item.get('item'), 40)} ({_short(item.get('reason'), 48)})"
+                for item in current_focus[:2] if isinstance(item, dict)
+            ]
+            bits.append("Vedic focus: " + (", ".join(focus_bits) if focus_bits else "cleared"))
         if bits:
             out.append(f"{sid} " + "; ".join(bits))
     return out
