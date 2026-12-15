@@ -10,7 +10,12 @@ sweeps) while keeping JINX's canonical task state as the source of truth.
 
 from __future__ import annotations
 
+import copy
+import json
+from functools import lru_cache
 from typing import Any, Iterable, Sequence
+
+from . import prompts
 
 BASE_DIGIT = 9
 SYMBOL_DIGIT_COUNT = 3  # 9**3 = 729 coordinate codes; covers byte values.
@@ -363,14 +368,87 @@ def sweep_erase_pass(
     return work
 
 
-def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
-    """Compute a deterministic one-pass signal; never train or persist state."""
+def _attention_shortlist(
+    state: dict[str, Any], weights: Sequence[int],
+) -> list[tuple[str, str, int]]:
+    """Rank canonical state records by unresolved work, not by raw digits.
+
+    Priorities reuse fields JINX already validates: open blockers, phase
+    status, failed/partial score rounds, debt and facts. The Vedic weight is
+    only a deterministic tie-break, so the kernel keeps its role without
+    becoming a second source of truth.
+    """
     records = _state_records(state)
+    row_of = {label: row_id for row_id, (label, _) in enumerate(records)}
+    best: dict[str, tuple[int, str]] = {}
+
+    def offer(label: str, priority: int, reason: str) -> None:
+        if label not in best or priority < best[label][0]:
+            best[label] = (priority, reason)
+
+    offer("TASK", 70, "goal")
+
+    phases = state.get("phases") if isinstance(state.get("phases"), list) else []
+    for phase in phases[:8]:
+        if not isinstance(phase, dict):
+            continue
+        label = f"PHASE:{phase.get('id', '')}"
+        status = str(phase.get("status") or "")
+        if status == "blocked":
+            offer(label, 10, "blocked phase")
+        elif status == "in_progress":
+            offer(label, 20, "active phase")
+        elif status == "pending":
+            offer(label, 50, "pending phase")
+
+    open_items = state.get("open") if isinstance(state.get("open"), list) else []
+    for index, _ in enumerate(open_items[:8]):
+        offer(f"OPEN:{index + 1}", 5, "unresolved blocker")
+
+    scores = state.get("scores") if isinstance(state.get("scores"), list) else []
+    for index, item in enumerate(scores[-8:]):
+        if not isinstance(item, dict):
+            continue
+        requirements = item.get("requirements")
+        failed = item.get("all_pass") is False or (
+            isinstance(requirements, dict)
+            and any(value is False for value in requirements.values())
+        )
+        check = str(item.get("prediction_check") or "").strip().lower()
+        partial = check in ("miss", "missed", "partial", "partly", "partially")
+        if failed:
+            offer(f"SCORE:{index + 1}", 15, "failed round")
+        elif partial:
+            offer(f"SCORE:{index + 1}", 25, "partial round")
+        else:
+            offer(f"SCORE:{index + 1}", 60, "passed round")
+
+    debt = state.get("debt") if isinstance(state.get("debt"), list) else []
+    for index, _ in enumerate(debt[:8]):
+        offer(f"DEBT:{index + 1}", 55, "known shortcut")
+
+    facts = state.get("facts") if isinstance(state.get("facts"), list) else []
+    for index, _ in enumerate(facts[:8]):
+        offer(f"FACT:{index + 1}", 65, "fact to re-check")
+
+    ranked: list[tuple[int, int, int, str, str]] = []
+    for label, (priority, reason) in best.items():
+        row_id = row_of.get(label)
+        weight = weights[row_id] if row_id is not None and row_id < len(weights) else 0
+        row_key = row_id if row_id is not None else 0
+        ranked.append((priority, -weight, row_key, label, reason))
+    ranked.sort()
+    return [(label, reason, -neg_weight) for _, neg_weight, _, label, reason in ranked[:5]]
+
+
+def _instant_sweep_uncached(state: dict[str, Any]) -> dict[str, Any]:
+    """Compute the deterministic one-pass signal; never train or persist state."""
     embedding = state_embedding(state)
     learned, trace, order, weights = sweep_learn_pass(embedding)
 
-    # Each of the 192 x 192 addressed operations selects one of nine trail
-    # cells. Keep exact raw counts for diagnostics; they are not learned values.
+    # Raw counters stay available for diagnostics, but the model-facing prompt
+    # now uses the semantic shortlist below instead of these uninterpretable
+    # base-9 digits.
     route_counts = [0] * BASE_DIGIT
     for _, _, _, trail_columns in trace:
         for column in trail_columns:
@@ -383,10 +461,6 @@ def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
     ]
     post_channels = [vedic_reduce(post_rows[i::MIND_FIELD_COLS]) for i in range(MIND_FIELD_COLS)]
 
-    rankable = [i for i, (_, value) in enumerate(records) if value.strip()]
-    focus_ids = sorted(rankable, key=lambda row_id: (weights[row_id], -row_id), reverse=True)[:5]
-    focus = [(records[row_id][0], weights[row_id]) for row_id in focus_ids]
-
     return {
         "shape": (MIND_FIELD_ROWS, MIND_TENSOR_COLS),
         "sweep_steps": len(trace),
@@ -396,22 +470,44 @@ def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
         "channels": channels,
         "post_channels": post_channels,
         "route_counts": route_counts,
-        "focus": focus,
+        "focus": _attention_shortlist(state, weights),
     }
 
 
+def _canonical_state_key(state: dict[str, Any]) -> str:
+    """Hashable JSON key for an otherwise unhashable canonical state dict."""
+    try:
+        return json.dumps(state, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        return json.dumps({"_repr": repr(state)}, sort_keys=True)
+
+
+@lru_cache(maxsize=16)
+def _instant_sweep_keyed(key: str) -> dict[str, Any]:
+    return _instant_sweep_uncached(json.loads(key))
+
+
+def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
+    """Return a fresh signal, reusing the cached result for an unchanged state."""
+    return copy.deepcopy(_instant_sweep_keyed(_canonical_state_key(state)))
+
+
 def render_state(state: dict[str, Any]) -> str:
-    """Render an inference-time signal for the cognitive prompt."""
+    """Render an actionable attention shortlist for the cognitive prompt."""
     signal = instant_sweep(state)
-    focus = ",".join(f"{label}={weight}" for label, weight in signal["focus"]) or "none"
-    routes = ",".join(str(value) for value in signal["route_counts"])
-    return (
-        "VEDIC INSTANT PASS (deterministic; no training; ephemeral only): "
-        f"tensor={signal['shape'][0]}x{signal['shape'][1]}; "
-        f"steps={signal['sweep_steps']}; updates={signal['addressed_updates']}; "
-        f"channels={''.join(map(str, signal['channels']))}; "
-        f"post={''.join(map(str, signal['post_channels']))}; "
-        f"routes=[{routes}]; focus=[{focus}]. "
-        "Treat focus and routes as a compact navigation hint, not proof; "
-        "verify decisions against exact task state and source evidence."
+    focus = ", ".join(
+        f"{label}({reason})" for label, reason, _ in signal["focus"]
+    ) or "none"
+    return prompts.VEDIC_FULL_TEMPLATE.format(
+        geometry=f"{signal['shape'][0]}x{signal['shape'][1]}",
+        focus=focus,
     )
+
+
+def render_state_brief(state: dict[str, Any]) -> str:
+    """Short advisory line that fits the compact cognitive view intact."""
+    signal = instant_sweep(state)
+    focus = ", ".join(
+        f"{label}({reason})" for label, reason, _ in signal["focus"][:2]
+    ) or "none"
+    return prompts.VEDIC_BRIEF_TEMPLATE.format(focus=focus)
