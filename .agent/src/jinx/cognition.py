@@ -300,12 +300,22 @@ def _world_view(state: Dict[str, Any]) -> str:
     facts = _items(state.get("facts"))
     open_items = _items(state.get("open"), limit=min(COGNITIVE_OPEN_ITEMS_LIMIT, COGNITIVE_MAX_ITEMS))
     debt = _items(state.get("debt"), limit=min(COGNITIVE_DEBT_ITEMS_LIMIT, COGNITIVE_MAX_ITEMS))
-    return _prompt(
+    rendered = _prompt(
         "COGNITIVE_WORLD_TEMPLATE",
         facts="; ".join(facts) if facts else empty,
         open_items="; ".join(open_items) if open_items else empty,
         debt="; ".join(debt) if debt else empty,
     )
+    # The Vedic kernel is a deterministic mathematical view of the current
+    # canonical state. It is advisory only; exact state and source evidence
+    # remain authoritative. Keep prompt rendering failure-safe.
+    try:
+        from .vedic import render_state
+
+        rendered += "\n" + render_state(state)
+    except Exception:
+        pass
+    return rendered
 
 
 def _tool_names() -> List[str]:
@@ -352,6 +362,15 @@ def _world_compact_view(state: Dict[str, Any], limit: int) -> str:
         open_items=open_items[0] if open_items else empty,
         debt=debt[0] if debt else empty,
     )
+    try:
+        from .vedic import render_state
+
+        signal = render_state(state)
+        # Preserve a short form in compact contexts without displacing the
+        # existing world-state evidence.
+        rendered += "\n" + signal[:180]
+    except Exception:
+        pass
     return _clip(rendered, limit) if limit > 0 else ""
 
 

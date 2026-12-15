@@ -235,7 +235,7 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
 
 def _promote(entries: Dict[str, Any]) -> bool:
     changed = False
-    for key, record in list(entries.items()):
+    for record in list(entries.values()):
         sessions = record.get("sessions") if isinstance(record.get("sessions"), list) else []
         distinct = len(set(str(s) for s in sessions))
         candidate = {

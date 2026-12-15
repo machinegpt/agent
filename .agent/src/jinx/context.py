@@ -348,7 +348,7 @@ def _shrink_payloads(
     input_leaf_count = sum(max(1, len(item[3])) for item in inputs)
     input_floor = max(48, min(180, budget // max(24, input_leaf_count * 12)))
     input_cap = max(input_floor, min(900, budget // max(12, input_leaf_count * 3)))
-    for msg_index, block_index, value, lengths in inputs:
+    for msg_index, block_index, value, _ in inputs:
         if _json_size(value) > input_cap:
             compacted, count = _shrink_string_tree(value, input_cap, kind="tool input")
             _replace_payload(messages, msg_index, block_index, "input", compacted)
@@ -364,7 +364,7 @@ def _shrink_payloads(
         if largest <= input_floor:
             break
         next_cap = max(input_floor, int(largest * 0.65))
-        for msg_index, block_index, value, lengths in inputs:
+        for msg_index, block_index, value, _ in inputs:
             if _json_size(value) > next_cap:
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool input")
                 _replace_payload(messages, msg_index, block_index, "input", compacted)
@@ -380,7 +380,7 @@ def _shrink_payloads(
     results = _payload_blocks(messages, protected, "tool_result", "content")
     result_count = len(results)
     result_floor = max(48, min(500, budget // max(8, result_count * 8)))
-    for msg_index, block_index, value, lengths in results:
+    for msg_index, block_index, value, _ in results:
         active = msg_index >= round_index
         cap_ceiling = 2_000 if active else 900
         cap = max(result_floor, min(cap_ceiling, budget // max(1, result_count * 3)))
@@ -396,7 +396,7 @@ def _shrink_payloads(
         if largest <= result_floor:
             break
         next_cap = max(result_floor, int(largest * 0.65))
-        for msg_index, block_index, value, lengths in results:
+        for msg_index, block_index, value, _ in results:
             if _json_size(value) > next_cap:
                 compacted, count = _shrink_string_tree(value, next_cap, kind="tool result")
                 _replace_payload(messages, msg_index, block_index, "content", compacted)
