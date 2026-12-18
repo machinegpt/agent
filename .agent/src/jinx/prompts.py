@@ -119,6 +119,16 @@ TOOL_DEPTH_CRITICAL_MSG: Any = _PROMPT_EXPORT_UNSET
 SYSTEM_PROMPT: Any = _PROMPT_EXPORT_UNSET
 LEARNED_RULES_HEADER: Any = _PROMPT_EXPORT_UNSET
 
+# Catalog exports are loaded from the validated document in the same way as
+# templates. Declare them here so static analyzers can resolve in-module uses.
+LOG_MESSAGES: Any = _PROMPT_EXPORT_UNSET
+CLI_TEXT: Any = _PROMPT_EXPORT_UNSET
+CLI_PROGRAMS: Any = _PROMPT_EXPORT_UNSET
+ERROR_MESSAGES: Any = _PROMPT_EXPORT_UNSET
+DOCTOR_TEXT: Any = _PROMPT_EXPORT_UNSET
+RUNTIME_NOTICES: Any = _PROMPT_EXPORT_UNSET
+INSTALL_TEXT: Any = _PROMPT_EXPORT_UNSET
+
 
 def __getattr__(name: str) -> Any:
     """Expose names published dynamically from the validated prompt catalog."""
