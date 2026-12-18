@@ -1,6 +1,6 @@
 ---
 name: jinx
-description: Runs requests through JINX. Use it for every user message, including greetings and tasks, and to continue an in-progress JINX run.
+description: Runs requests through JINX in FULL mode, the default for all development tasks and uncertain cases. Use it unless the request strictly qualifies for DIRECT mode: a no-edit code question/search, a trivial guaranteed non-business-logic edit in 1–2 files, or an explicit request to work without JINX. Continue an in-progress JINX run.
 ---
 RUN=project-root
 COMMAND:
