@@ -118,6 +118,7 @@ def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:
         MAX_PACKAGE_YAML_DOCUMENT_BYTES,
         MAX_YAML_COLLECTIONS,
         MAX_YAML_DEPTH,
+        MAX_YAML_TOKENS,
     )
 
     if not isinstance(text, str):
@@ -132,7 +133,13 @@ def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:
             limit=MAX_PACKAGE_YAML_DOCUMENT_BYTES,
         ))
     try:
-        value = yaml.load(text.lstrip("\ufeff"), Loader=UniqueKeySafeLoader)
+        normalized_text = text.lstrip("\ufeff")
+        for token_count, _token in enumerate(yaml.scan(normalized_text), start=1):
+            if token_count > MAX_YAML_TOKENS:
+                raise PackageDataError(_message(
+                    "package_data.token_limit", source=source, limit=MAX_YAML_TOKENS,
+                ))
+        value = yaml.load(normalized_text, Loader=UniqueKeySafeLoader)
         _reject_recursive_aliases(
             value, source=source, max_nodes=MAX_YAML_COLLECTIONS, max_depth=MAX_YAML_DEPTH,
         )

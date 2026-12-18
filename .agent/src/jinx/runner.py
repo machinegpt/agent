@@ -41,7 +41,8 @@ from .config import (
     RUN_SIZING_ROUNDS as SIZING_ROUNDS, RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
     RUN_DEAD_ROUND_CAP as DEAD_ROUND_CAP, RUN_NO_PROGRESS_CAP as NO_PROGRESS_CAP,
     RUN_NO_STATE_CAP as NO_STATE_CAP,
-    RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
+    RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD,
+    RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
     RUN_BACKGROUND_WAIT_TIMEOUT_S as BACKGROUND_WAIT_TIMEOUT,
     RUN_HISTORY_WINDOW as HISTORY_WINDOW, RUN_HISTORY_PERSIST_WINDOW as HISTORY_PERSIST_WINDOW,
     RUN_HISTORY_TOOL_INPUT_CHARS as HISTORY_TOOL_INPUT_CHARS,
@@ -1288,7 +1289,7 @@ def _record_tool_results(
         seen[key] = [outcome, same, total]
         if same == 1:
             ledger["round_novel"] += 1
-        elif same in (REPEAT_NOTICE_AFTER, prompts.REPEAT_CALL_HARD):
+        elif same in (REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD):
             # Emit stable one-shot notices; a changing counter on every retry
             # was itself creating needless prompt noise.
             repeats.append((_call_label(call), same))

@@ -23,6 +23,7 @@ _BOOTSTRAP_ERROR_MESSAGES = {
     "package_data.input_must_be_utf8_text": "{source} must contain UTF-8 text",
     "package_data.invalid_unicode_text": "{source} contains invalid Unicode text",
     "package_data.document_byte_limit": "{source} exceeds the {limit}-byte YAML data limit",
+    "package_data.token_limit": "{source} exceeds the {limit}-token YAML limit",
     "package_data.parse_failed": "cannot parse {source}: {error}",
 }
 
