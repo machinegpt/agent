@@ -121,6 +121,15 @@ def find_kit() -> Kit:
     return kit
 
 
+def _is_jinx_project(root: Path) -> bool:
+    """True when ``root`` is the JINX source checkout, not a project with an unrelated license."""
+    try:
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(re.search(r"(?m)^\s*name\s*=\s*['\"]jinx['\"]\s*$", text))
+
+
 def read_version(init: Path) -> Optional[str]:
     """The ``__version__`` that ``init`` (the ``__init__.py`` of a jinx package) declares; None where it cannot be read."""
     try:
@@ -1005,7 +1014,11 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         out.append(("ok" if have == latest else "warn", _doctor("runtime.version", version=have),
                     "" if have == latest else _doctor("runtime.update", latest=latest)))
         own = (agent / "src" / "jinx").resolve() == PKG.resolve()
-        licensed = (agent / LICENSE_FILES[0]).is_file() or (own and (root / LICENSE_FILES[0]).is_file())
+        # A source checkout keeps the license at the repository root even when
+        # the `jinx` command runs from a globally installed tool: do not warn.
+        checkout = (agent / "src" / "jinx" / "__init__.py").is_file() and _is_jinx_project(root)
+        licensed = ((agent / LICENSE_FILES[0]).is_file()
+                    or ((own or checkout) and (root / LICENSE_FILES[0]).is_file()))
         out.append(("ok" if licensed else "warn", _doctor("license.label"),
                     "" if licensed else _doctor("license.missing", license=LICENSE_FILES[0], agent=AGENT_DIR)))
 
@@ -1184,7 +1197,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args is None:
         return 2
     if args.cmd in ("install", "doctor"):
-        ensure_cli_path(Path.cwd())
+        # report() prints this status once, together with the other checks.
+        ensure_cli_path(Path.cwd(), out=None)
     if args.cmd == "install":
         return install(Path(args.dir), force=args.force, shell=args.claude_shell, agents_shell=args.agents_shell)
     if args.cmd == "doctor":

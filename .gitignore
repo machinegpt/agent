@@ -22,6 +22,9 @@ env/
 ENV/
 *.bak/
 
+# --- uv ---
+uv.lock
+
 # --- Build & Distribution (setuptools) ---
 node_modules/
 coverage/
