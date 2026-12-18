@@ -217,6 +217,10 @@ def parse_install_args(
                                 help=prompts.CLI_TEXT["install.shell_agent_cli_runs"])
     doctor_parser = sub.add_parser("doctor", help=prompts.CLI_TEXT["install.check_project_can_run"])
     doctor_parser.add_argument("dir", nargs="?", default=".")
+    knowledge_parser = sub.add_parser(
+        "knowledge", help=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"], add_help=False,
+    )
+    knowledge_parser.add_argument("knowledge_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(list(argv))
     if args.cmd is None:
         parser.print_help()

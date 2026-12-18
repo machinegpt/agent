@@ -1648,7 +1648,7 @@ def _adaptive_info(
 def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
     """Renders bounded, task-relevant SHARED KNOWLEDGE and records what was shown.
 
-    Reads only: writes go through the ``--knowledge`` runtime command, so a
+    Reads only: writes go through the ``jinx knowledge`` CLI, so a
     malformed round block can never corrupt the project's knowledge.
     """
     try:

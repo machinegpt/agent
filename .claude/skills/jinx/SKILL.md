@@ -5,7 +5,7 @@ argument-hint: '<request> | --session <id>'
 allowed-tools: Bash(uv run --managed-python --python 3.15 python .agent/jinx.py *)
 ---
 ```!
-uv run --managed-python --python 3.15 python .agent/jinx.py --via /jinx --stdin <<'JINX_ARGS'
+uv run --managed-python --python 3.15 python .agent/jinx.py --host-shell bash --via /jinx --stdin <<'JINX_ARGS'
 $ARGUMENTS
 JINX_ARGS
 ```

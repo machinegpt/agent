@@ -5,18 +5,20 @@
 # a project where JINX is installed. It is free for personal, educational and non-commercial use,
 # including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
 # ==============================================================================
-"""Installs JINX into a project: ``jinx install`` and ``jinx doctor``.
+"""Installs JINX into a project and exposes ``jinx install``, ``jinx doctor`` and ``jinx knowledge``.
 
     uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
-    jinx install  # in the project folder; uv provisions CPython and package dependencies
+    uv tool update-shell  # add the tool directory to the persistent shell PATH
+    uv tool run jinx install  # first call, before the current shell reloads PATH
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
-keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
-``uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
-by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
+keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. To update the global CLI, use
+``uv tool upgrade jinx --python 3.15``; then run ``jinx install`` in a project when its copied runtime or skills need updating.
+A file changed since it was installed (by a person, or by JINX improving its own source) is left alone, and the new
+release is written beside it as ``<name>.new``. Never reinstall or run ``jinx install`` before every task/resume.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
 project's own text around it is kept as it is, line endings included. Installation uses the declared runtime dependencies
@@ -221,6 +223,14 @@ def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
                 words = shlex.split(executable_text, posix=False)
             except ValueError:
                 return None
+            if (len(words) >= 2 and Path(words[0]).name.lower() == "uv"
+                    and words[1] == "run" and "--managed-python" in words
+                    and "--python" in words and words[-1] == "python"):
+                try:
+                    requested = words[words.index("--python") + 1]
+                except (ValueError, IndexError):
+                    return None
+                return (tuple(words), "powershell") if requested == "3.15" else None
             if len(words) != 1:
                 return None
             executable = _absolute_interpreter(words[0], "powershell")
@@ -245,7 +255,15 @@ def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
                 return None
             if requested != "3.15" or words[-1] != "python":
                 return None
-            return tuple(words), "bash"
+            shell = "bash"
+            if "--host-shell" in words:
+                shell_index = words.index("--host-shell")
+                if shell_index + 1 >= len(words):
+                    return None
+                shell = words[shell_index + 1]
+                if shell not in ("bash", "powershell"):
+                    return None
+            return tuple(words), shell
 
         executable = words[0]
         # Installed skills pin an absolute interpreter path. A bare `python` would
@@ -745,6 +763,7 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
 
 # --------------------------------------------------------------------------- doctor
 Check = Tuple[str, str, str]            # (ok | warn | FAIL, what, hint)
+_TOOL_PATH_CHECK: Optional[Check] = None
 
 
 def _run_full(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S) -> Tuple[int, str, str]:
@@ -760,6 +779,110 @@ def _run(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S
     """Runs a command in ``cwd``: (its exit code, what it said: the error text if there is one, else the output)."""
     code, stdout, stderr = _run_full(cmd, cwd, timeout)
     return code, (stderr or stdout)
+
+
+def _uv_executable() -> Optional[Path]:
+    """Find an absolute uv executable on PATH or in its per-user install locations."""
+    binary = "uv.exe" if os.name == "nt" else "uv"
+    candidates = []
+    on_path = shutil.which("uv")
+    if on_path:
+        try:
+            return Path(on_path).expanduser().resolve()
+        except OSError:
+            pass
+
+    install_dir = os.environ.get("UV_INSTALL_DIR", "").strip()
+    if install_dir:
+        candidates.append(Path(install_dir).expanduser() / binary)
+    candidates.extend((
+        Path.home() / ".local" / "bin" / binary,
+        Path.home() / ".cargo" / "bin" / binary,
+    ))
+
+    for candidate in candidates:
+        try:
+            executable = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if executable.is_file() and (os.name == "nt" or os.access(executable, os.X_OK)):
+            return executable
+    return None
+
+
+def _tool_bin_dir(cwd: Path) -> Optional[Path]:
+    """Return uv's executable directory for installed tools."""
+    uv = _uv_executable()
+    if uv is None:
+        return None
+    code, stdout, _stderr = _run_full([str(uv), "tool", "dir", "--bin"], cwd, 15)
+    if code or not stdout:
+        return None
+    return Path(stdout.strip()).expanduser()
+
+
+def _path_has(directory: Path) -> bool:
+    """Compare PATH entries using the platform's path rules."""
+    wanted = os.path.normcase(os.path.abspath(str(directory)))
+    return any(
+        os.path.normcase(os.path.abspath(entry or os.curdir)) == wanted
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+    )
+
+
+def _tool_launcher(directory: Path) -> Optional[Path]:
+    """Find a runnable JINX console-script launcher in uv's tool bin directory."""
+    names = ("jinx.exe", "jinx.cmd", "jinx.bat", "jinx") if os.name == "nt" else ("jinx",)
+    for name in names:
+        launcher = directory / name
+        if launcher.is_file() and (os.name == "nt" or os.access(launcher, os.X_OK)):
+            return launcher
+    return None
+
+
+def _cli_path_check(cwd: Path) -> Tuple[Optional[Path], Optional[Check]]:
+    """Inspect the globally installed JINX command; source-checkout runs have no global PATH requirement."""
+    directory = _tool_bin_dir(cwd)
+    if directory is None or _tool_launcher(directory) is None:
+        return None, None
+    if _path_has(directory):
+        return directory, ("ok", _doctor("path.label"), str(directory))
+    return directory, ("warn", _doctor("path.label"), _doctor("path.missing", path=directory))
+
+
+def ensure_cli_path(cwd: Path, out=print) -> Optional[Check]:
+    """Repair uv's persistent tool PATH and expose its binaries to child processes."""
+    global _TOOL_PATH_CHECK
+    directory, status = _cli_path_check(cwd)
+    uv = _uv_executable()
+
+    # A child cannot rewrite the already-running editor's environment. It can,
+    # however, pass both uv and JINX to subprocesses started during this invocation.
+    current_entries = []
+    if directory is not None:
+        current_entries.append(str(directory))
+    if uv is not None:
+        current_entries.append(str(uv.parent))
+    current_entries.extend(os.environ.get("PATH", "").split(os.pathsep))
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entry for entry in current_entries if entry))
+
+    if status is None or status[0] == "ok":
+        _TOOL_PATH_CHECK = status
+        return status
+
+    if uv is None:
+        _TOOL_PATH_CHECK = ("FAIL", _doctor("path.label"), _doctor("path.uv_missing", path=directory))
+    else:
+        code, stdout, stderr = _run_full([str(uv), "tool", "update-shell"], cwd, 30)
+        if code == 0:
+            _TOOL_PATH_CHECK = ("warn", _doctor("path.label"), _doctor("path.repaired", path=directory))
+        else:
+            detail = (stderr or stdout or "uv tool update-shell failed").splitlines()[-1][:240]
+            _TOOL_PATH_CHECK = ("FAIL", _doctor("path.label"), _doctor("path.repair_failed", path=directory, error=detail))
+
+    if out and _TOOL_PATH_CHECK:
+        out(f"{_TOOL_PATH_CHECK[1]}: {_TOOL_PATH_CHECK[2]}")
+    return _TOOL_PATH_CHECK
 
 
 def _skill_interpreters(root: Path) -> List[PythonCommand]:
@@ -806,7 +929,10 @@ def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include
     found: List[PythonCommand] = []
     seen = set()
     for command in candidates:
-        key = tuple(os.path.normcase(os.path.realpath(part)) if index == 0 and len(command) == 1 else part
+        # Keep the venv executable path itself: venv/bin/python is often a symlink to
+        # the base CPython, but its sys.prefix and installed dependencies are different.
+        key = tuple(os.path.normcase(os.path.abspath(part))
+                    if index == 0 and len(command) == 1 and os.path.isabs(part) else part
                     for index, part in enumerate(command))
         if key in seen:
             continue
@@ -818,11 +944,11 @@ def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include
 
 
 def _uv_version(cwd: Path) -> Optional[Tuple[int, int, int]]:
-    """Return the installed uv version, or None when uv is absent or cannot be queried."""
-    executable = shutil.which("uv")
-    if not executable:
+    """Return the installed uv version, including standard user install locations."""
+    executable = _uv_executable()
+    if executable is None:
         return None
-    code, stdout, stderr = _run_full([executable, "--version"], cwd, 15)
+    code, stdout, stderr = _run_full([str(executable), "--version"], cwd, 15)
     if code:
         return None
     match = re.search(r"\b(\d+)\.(\d+)\.(\d+)(?![A-Za-z0-9.-])", stdout or stderr)
@@ -830,12 +956,14 @@ def _uv_version(cwd: Path) -> Optional[Tuple[int, int, int]]:
 
 
 def _dependency_probe() -> str:
-    """Build one import-and-version probe for the exact interpreter used by /jinx."""
+    """Check imports and minimum versions without optimizable assertions."""
     return (
-        "import importlib.metadata as m, re, yaml, pydantic, filelock; "
+        "import importlib.metadata as m, re, sys, yaml, pydantic, filelock; "
         "v=lambda n: tuple(int(x) for x in re.findall(r'\\d+', m.version(n))[:3]); "
-        "assert v('PyYAML') >= (6, 0, 5) and v('pydantic') >= (2, 14, 4) "
-        "and v('filelock') >= (4, 3, 3)"
+        "required={'PyYAML':(6,0,5),'pydantic':(2,14,4),'filelock':(4,3,3)}; "
+        "bad=[(name,minimum,v(name)) for name,minimum in required.items() if v(name)<minimum]; "
+        "print('Dependencies below minimum: '+', '.join(name+' '+'.'.join(map(str,got))+' < '+'.'.join(map(str,want)) for name,want,got in bad), file=sys.stderr) if bad else None; "
+        "sys.exit(1 if bad else 0)"
     )
 
 
@@ -862,6 +990,11 @@ def _doctor(key: str, **values: object) -> str:
 def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     """Check the project against the exact Python environment that its editor skill launches."""
     out: List[Check] = []
+    _directory, path_status = _cli_path_check(root)
+    if _TOOL_PATH_CHECK is not None:
+        path_status = _TOOL_PATH_CHECK
+    if path_status is not None:
+        out.append(path_status)
     agent = root / AGENT_DIR
     runtime = (agent / "jinx.py").is_file() and (agent / "src" / "jinx" / "cli.py").is_file()
     out.append(("ok" if runtime else "FAIL", _doctor("runtime.label"),
@@ -908,8 +1041,17 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
                     _doctor("python.install")))
     for python in targets:
         version = _python_version(python, root)
+        if version is None:
+            out.append(("FAIL", _doctor("python.available", python=_command_label(python), version="unknown"),
+                        _doctor("python.probe_failed")))
+            continue
+        if version < _PYTHON_MIN:
+            out.append(("FAIL", _doctor("python.available", python=_command_label(python),
+                                         version=".".join(map(str, version))),
+                        _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1])))
+            continue
         out.append(("ok", _doctor("python.available", python=_command_label(python),
-                                  version=".".join(map(str, version or _PYTHON_MIN))), ""))
+                                  version=".".join(map(str, version))), ""))
         dependency = _dependency_check(python, root)
         out.append(dependency)
         if runtime and dependency[0] == "ok":
@@ -1028,6 +1170,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
     args_in = list(sys.argv[1:] if argv is None else argv)
+    if args_in and args_in[0].lower() == "knowledge":
+        # argparse treats -h as the parent command's help even after a subcommand
+        # with REMAINDER; dispatch the knowledge parser before parsing installer args.
+        ensure_cli_path(Path.cwd(), out=lambda message: print(message, file=sys.stderr))
+        from .knowledge import main as knowledge_main
+        return knowledge_main(args_in[1:])
     if args_in and args_in[0].lower() in ("install", "init", "doctor"):       # `jinx Install` is `jinx install`; `init` is its old name
         args_in[0] = {"init": "install"}.get(args_in[0].lower(), args_in[0].lower())
     kit_version = read_version(PKG / "__init__.py") or "unknown"
@@ -1035,6 +1183,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_install_args(args_in, kit_version)
     if args is None:
         return 2
+    if args.cmd in ("install", "doctor"):
+        ensure_cli_path(Path.cwd())
     if args.cmd == "install":
         return install(Path(args.dir), force=args.force, shell=args.claude_shell, agents_shell=args.agents_shell)
     if args.cmd == "doctor":

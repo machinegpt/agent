@@ -29,9 +29,10 @@ This module adds that third layer without replacing either:
 * the store is one project-level YAML file guarded by an OS file lock and an
   atomic replace, so every session sees the same knowledge.
 
-The model writes through ``<jinx-python> .agent/jinx.py --knowledge apply --file ...``
-(or directly through :func:`apply_ops` from the runtime). The runtime validates
-every field; a malformed operation is rejected without losing the store.
+The model writes through ``jinx knowledge apply --file ...``
+(or directly through :func:`apply_ops` from the runtime). The CLI resolves the
+nearest installed project from the current directory; a malformed operation is
+rejected without losing the store.
 """
 
 from __future__ import annotations
@@ -151,15 +152,11 @@ def _age_days(value: Any) -> float:
 
 
 def default_project() -> str:
-    """The project name a new record is filed under when the caller gives none."""
-    env = KNOWLEDGE_PROJECT
-    if env:
-        return env
-    root = os.environ.get("JINX_PROJECT_ROOT", "").strip()
-    try:
-        return Path(root).name if root else AGENT_DIR.parent.name
-    except (OSError, ValueError):
-        return "project"
+    """Name records for the active project, never for the global CLI environment."""
+    if KNOWLEDGE_PROJECT:
+        return KNOWLEDGE_PROJECT
+    project_agent = _project_agent_dir()
+    return project_agent.parent.name if project_agent else "project"
 
 
 class KnowledgeError(RuntimeError):
@@ -1811,10 +1808,53 @@ class KnowledgeStore:
 _DEFAULT: Optional[KnowledgeStore] = None
 
 
+def _project_agent_dir() -> Optional[Path]:
+    """Find the nearest installed project's `.agent` directory from the current working directory."""
+    configured_root = os.environ.get("JINX_PROJECT_ROOT", "").strip()
+    start = Path(configured_root).expanduser() if configured_root else Path.cwd()
+    try:
+        start = start.resolve()
+    except OSError:
+        return None
+
+    # An explicit project root is authoritative: never walk into a parent project
+    # or silently fall back to the package that happens to contain this CLI.
+    roots = (start,) if configured_root else (start, *start.parents)
+    for root in roots:
+        agent = root / ".agent"
+        if (agent / "jinx.py").is_file() or (agent / ".installed.yaml").is_file():
+            return agent
+    if configured_root:
+        return None
+
+    # When knowledge is used by the project's copied runtime, its package path is
+    # already the authoritative `.agent` directory. A globally installed CLI must
+    # never fall back to its own uv tool environment as a project store.
+    if (AGENT_DIR / "jinx.py").is_file():
+        return AGENT_DIR
+    return None
+
+
+def _default_store_path() -> Path:
+    """Resolve the store inside the active project, not inside the global uv tool environment."""
+    project_agent = _project_agent_dir()
+    override = os.environ.get("JINX_KNOWLEDGE_PATH", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if path.is_absolute():
+            return path
+        if project_agent is None:
+            raise KnowledgeError("JINX_KNOWLEDGE_PATH is relative but no installed project was found; run `jinx install` first")
+        return project_agent / path
+    if project_agent is None:
+        raise KnowledgeError("no installed JINX project was found from the current directory; run `jinx install` first")
+    return project_agent / "knowledge" / "store.yaml"
+
+
 def default_store(session: Optional[str] = None) -> KnowledgeStore:
     global _DEFAULT
     if _DEFAULT is None:
-        _DEFAULT = KnowledgeStore()
+        _DEFAULT = KnowledgeStore(path=_default_store_path())
     if session:
         _DEFAULT.session = session
         if _DEFAULT.actor == "jinx":
@@ -1835,7 +1875,7 @@ def stats() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# CLI: <jinx-python> .agent/jinx.py --knowledge ...
+# CLI: jinx knowledge ...
 # ---------------------------------------------------------------------------
 
 
@@ -1862,7 +1902,7 @@ def _print_yaml(value: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point for ``<jinx-python> .agent/jinx.py --knowledge ...``."""
+    """Entry point for the ``jinx knowledge`` command."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -1871,9 +1911,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     from .cli import parse_knowledge_args
     args = parse_knowledge_args(argv)
-    store = default_store()
 
     try:
+        # `path` is a recovery/diagnostic command: it must still work when the
+        # store itself is missing or malformed, so do not load the YAML file.
+        if args.command == "path":
+            print(_default_store_path())
+            return 0
+
+        store = default_store()
         if args.command == "apply":
             # Match the lessons toggle: a disabled layer is a hard
             # refusal, not a silent no-op that reports success.
@@ -1944,9 +1990,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "stats":
             _print_yaml(store.stats())
-            return 0
-        if args.command == "path":
-            print(store.path)
             return 0
     except (KnowledgeError, OSError, yaml.YAMLError) as e:
         print(prompts.KNOWLEDGE_CLI_ERROR.format(error=e), file=sys.stderr)

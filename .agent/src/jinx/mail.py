@@ -729,19 +729,23 @@ class Digest:
 _COMMAND_OK = re.compile(r'[^"\x00-\x1f\x7f]+')      # it is printed inside resume="..." on a single line
 
 
-def _interpreter() -> str:
-    """Return this process's exact interpreter, quoted for the shell used by the editor CLI.
-
-    Never search PATH for another Python: the `/jinx` skill and the runtime must use the same uv-managed
-    CPython environment. On Windows, use the shell recorded by the host environment to format the path.
-    """
-    executable = os.path.abspath(sys.executable)
+def _host_shell() -> str:
+    """Return the shell selected by the installed skill, with a safe platform fallback."""
+    selected = os.environ.get("JINX_SHELL", "").strip().lower()
+    if selected in ("bash", "powershell"):
+        return selected
     if os.name == "nt":
-        shell = os.environ.get("JINX_SHELL", "").lower()
-        if not shell:
-            shell = "bash" if ("bash" in os.environ.get("SHELL", "").lower() or os.environ.get("MSYSTEM")) else "powershell"
-        if shell == "powershell":
-            return "& '" + executable.replace("'", "''") + "'"
+        return "bash" if ("bash" in os.environ.get("SHELL", "").lower() or os.environ.get("MSYSTEM")) else "powershell"
+    return "bash"
+
+
+def _interpreter() -> str:
+    """Quote this exact interpreter for the selected host shell; never search PATH."""
+    executable = os.path.abspath(sys.executable)
+    shell = _host_shell()
+    if shell == "powershell":
+        return "& '" + executable.replace("'", "''") + "'"
+    if os.name == "nt":
         drive, tail = os.path.splitdrive(executable)
         if drive:
             executable = f"/{drive[0].lower()}{tail.replace(chr(92), '/')}"
@@ -760,7 +764,7 @@ def jinx_command(agent: str = ".agent") -> str:
     cmd = (os.environ.get("JINX_CMD") or "").strip()
     if cmd and _COMMAND_OK.fullmatch(cmd):
         return cmd
-    return f"{_interpreter()} {agent}/jinx.py"
+    return f"{_interpreter()} {agent}/jinx.py --host-shell {_host_shell()}"
 
 
 class Office:
