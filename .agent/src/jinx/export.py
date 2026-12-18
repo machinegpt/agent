@@ -45,7 +45,7 @@ from .config import (
     EXPORT_MAX_LABEL_SESSIONS as MAX_LABEL_SESSIONS,
     EXPORT_DIR_NAME as EXPORT_DIR,
     EXPORT_UNCOMMITTED_PATH_CAP,
-    GIT_COMMAND_TIMEOUT_S,
+    GIT_COMMAND_TIMEOUT_S, MAIL_ROUND_MBOX_MAX_BYTES,
 )
 
 logger = logging.getLogger("jinx.export")
@@ -130,7 +130,9 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
                 skipped.append({"session": sid, "round": n, "why": why})
                 continue
             try:
-                data = read_bytes(p, team.MAX_PATCH_BYTES)
+                # TEAM_MAX_PATCH_BYTES is a display budget, not an export limit.
+                # Round creation and export share one explicit persistence bound.
+                data = read_bytes(p, MAIL_ROUND_MBOX_MAX_BYTES)
                 closed = float(record.get("closed") or p.stat().st_mtime)
                 if not (closed >= 0 and closed < float("inf")):
                     raise ValueError(prompts.ERROR_MESSAGES['export.round_timestamp_must_be_finite_and_non_negative'])
@@ -150,14 +152,53 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
 
 
 # --------------------------------------------------------------------------- does the series apply?
-def _git_ok(repo: Path, *args: str, env: Optional[Dict[str, str]] = None) -> bool:
-    """Whether ``git -C <repo> <args>`` ends with exit code 0."""
+def _git_run(repo: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+    """Run a read-only git probe; failures remain distinguishable from valid empty states."""
     try:
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env,
-                           timeout=GIT_COMMAND_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, env=env,
+            timeout=GIT_COMMAND_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_probe_timed_out'].format(
+            timeout=GIT_COMMAND_TIMEOUT_S, command=" ".join(args),
+        )) from exc
+    except OSError as exc:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_probe_could_not_run'].format(
+            command=" ".join(args), error=exc,
+        )) from exc
+
+
+def _head_exists(repo: Path) -> bool:
+    """Return False only for a valid unborn symbolic branch; probe failures are errors."""
+    probe = _git_run(repo, "rev-parse", "--show-toplevel")
+    if probe.returncode != 0:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_repository_probe_failed'].format(
+            error=probe.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
+        ))
+    head = _git_run(repo, "rev-parse", "--verify", "-q", "HEAD")
+    if head.returncode == 0:
+        return True
+    symbolic = _git_run(repo, "symbolic-ref", "-q", "HEAD")
+    if symbolic.returncode != 0:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+            error=head.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
+        ))
+    ref = symbolic.stdout.decode(errors="replace").strip()
+    if not ref.startswith("refs/") or "\x00" in ref:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+            error=prompts.ERROR_MESSAGES['export.git_head_ref_invalid'],
+        ))
+    target = _git_run(repo, "show-ref", "--verify", "--quiet", ref)
+    if target.returncode == 1:
+        return False                              # a valid symbolic branch with no commit yet
+    if target.returncode == 0:
+        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+            error=head.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
+        ))
+    raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+        error=target.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
+    ))
 
 
 def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
@@ -173,7 +214,7 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
     noops: List[int] = []
     with tempfile.TemporaryDirectory(prefix="jinx-export-") as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        has_head = _git_ok(repo, "rev-parse", "--verify", "-q", "HEAD")
+        has_head = _head_exists(repo)
         try:
             r = subprocess.run(["git", "-C", str(repo), "read-tree", "HEAD" if has_head else "--empty"],
                                capture_output=True, env=env, timeout=GIT_COMMAND_TIMEOUT_S)
@@ -185,13 +226,14 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
             raise mail.MailError(prompts.ERROR_MESSAGES['export.git_read_tree_failed'].format(error=r.stderr.decode(errors='replace').strip()[:MAX_DETAIL]))
 
         def tree() -> str:
-            """The tree that the private index holds now ('' where git cannot write it)."""
-            try:
-                w = subprocess.run(["git", "-C", str(repo), "write-tree"], capture_output=True, env=env,
-                                   timeout=GIT_COMMAND_TIMEOUT_S)
-            except (OSError, subprocess.TimeoutExpired):
-                return ""
-            return w.stdout.decode().strip() if w.returncode == 0 else ""
+            """Return a real tree object id or fail the observation as unknown."""
+            w = _git_run(repo, "write-tree", env=env)
+            value = w.stdout.decode(errors="replace").strip()
+            if w.returncode != 0 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_write_tree_failed'].format(
+                    error=w.stderr.decode(errors="replace").strip()[:MAX_DETAIL] or value[:MAX_DETAIL],
+                ))
+            return value
 
         order = list(enumerate(diffs))
         if reverse:
@@ -203,10 +245,14 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
             try:
                 r = subprocess.run(cmd, input=diff, capture_output=True, env=env,
                                    timeout=GIT_COMMAND_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                return (i, f"git apply timed out after {GIT_COMMAND_TIMEOUT_S}s"), noops
+            except subprocess.TimeoutExpired as exc:
+                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_apply_timed_out'].format(
+                    timeout=GIT_COMMAND_TIMEOUT_S,
+                )) from exc
             except OSError as exc:
-                return (i, f"could not run git apply: {exc}"), noops
+                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_apply_could_not_run'].format(
+                    error=exc,
+                )) from exc
             if r.returncode != 0:
                 return (i, " ".join(r.stderr.decode(errors="replace").split())[:MAX_DETAIL]), noops
             if three_way:

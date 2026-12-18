@@ -140,7 +140,8 @@ class RoundInfo:
     plus: int = 0
     minus: int = 0
     diff: str = ""
-    intact: bool = True
+    intact: Optional[bool] = None                       # None means integrity could not be verified
+    diff_omitted_reason: str = ""
     flags: List[str] = field(default_factory=list)       # what the round's record says about its own limits
 
 
@@ -172,10 +173,13 @@ def rounds_of(d: Path) -> List[RoundInfo]:
         want = record.get("sha256")
         files = [str(f) for f in (record.get("touches") or [])] or sorted(stat)
         summary = record.get("summary") or fields.get("subject", "").removeprefix("[PATCH] ")
+        intact = (mail.checksum(data) == want) if (want and not big) else None
         out.append(RoundInfo(
             n=n, summary=mail._short(summary, mail.MAX_SUMMARY), files=files,
             plus=sum(a for a, _ in stat.values()), minus=sum(r for _, r in stat.values()), diff=text,
-            intact=(not big and (not want or want == mail.checksum(data))),
+            intact=intact,
+            diff_omitted_reason=(prompts.TEAM_DIFF_ROUND_PATCH_TOO_LARGE.format(limit=MAX_PATCH_BYTES)
+                                 if big else ""),
             flags=[f for f in mail.FLAGS if record.get(f)]))
     return out
 
@@ -413,7 +417,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
         lines.append(prompts.TEAM_STATUS_CHANGED.format(total=len(rounds), shown=shown_label))
         for r in shown:
             flags = prompts.TEAM_STATUS_ROUND_FLAGS.format(flags=", ".join(r.flags)) if r.flags else ""
-            flags += prompts.TEAM_STATUS_ROUND_EDITED if not r.intact else ""
+            flags += prompts.TEAM_STATUS_ROUND_EDITED if r.intact is False else ""
             summary = prompts.TEAM_STATUS_ROUND_SUMMARY.format(
                 summary=mail._short(r.summary, 70)) if r.summary else ""
             lines.append(prompts.TEAM_STATUS_ROUND.format(
@@ -446,6 +450,9 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
                 break
             out.append(prompts.TEAM_DIFF_ROUND.format(round=r.n, summary=(prompts.TEAM_STATUS_ROUND_SUMMARY.format(
                     summary=mail._short(r.summary, 70)) if r.summary else "")))
+            if r.diff_omitted_reason:
+                out.append(prompts.TEAM_DIFF_ROUND_PATCH_OMITTED.format(reason=r.diff_omitted_reason))
+                continue
             for rel, chunk in _chunks(r.diff):
                 if not ok:
                     break

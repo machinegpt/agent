@@ -41,6 +41,7 @@ from __future__ import annotations
 from . import prompts
 import contextlib
 import hashlib
+import io
 import logging
 import math
 import os
@@ -760,7 +761,22 @@ def _save(path: Path, data: StoreData) -> None:
         data.records = (live + rest)[:MAX_RECORDS]
     data.history = data.history[-MAX_HISTORY:]
     data.updated_at = utc_now_iso("microseconds")
-    atomic_write_yaml(path, data.model_dump(mode="python"))
+    document = data.model_dump(mode="python")
+    # Match state.atomic_write_yaml's serializer exactly, then enforce the same
+    # byte ceiling that _load applies before replacing the existing valid store.
+    stream = io.StringIO()
+    yaml.safe_dump(
+        document, stream, allow_unicode=True, default_flow_style=False,
+        sort_keys=False, width=sys.maxsize,
+    )
+    serialized = stream.getvalue()
+    if serialized and not serialized.endswith("\n"):
+        serialized += "\n"
+    if len(serialized.encode("utf-8")) > MAX_YAML_DOCUMENT_BYTES:
+        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
+            size=len(serialized.encode("utf-8")), limit=MAX_YAML_DOCUMENT_BYTES,
+        ))
+    atomic_write_yaml(path, document)
 
 
 # ---------------------------------------------------------------------------

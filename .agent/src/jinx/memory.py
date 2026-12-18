@@ -241,7 +241,13 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
         mtime, amtime = _ledger_mtimes()
         if not force and cache.get("mtime") == mtime and cache.get("archive_mtime") == amtime and (stamp - float(cache.get("ts") or 0)) < interval:
             return copy.deepcopy(cache.get("active") or []), list(cache.get("delta") or [])
-        ledger = learning.load_ledger()
+        try:
+            # A failed/over-limit read must never be mistaken for an empty ledger:
+            # that could compact away a valid archive on the next save.
+            ledger = learning.load_ledger(strict_archive=True)
+        except Exception as exc:
+            logger.warning(prompts.LOG_MESSAGES['memory.ledger_rebuild_read_failed'], exc)
+            return copy.deepcopy(cache.get("active") or []), []
         before = copy.deepcopy(ledger)
         full, delta = _compact_full(ledger.get("lessons"), stamp)
         ledger["lessons"] = full

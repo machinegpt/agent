@@ -26,6 +26,7 @@ import contextlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 from pathlib import Path
@@ -44,6 +45,7 @@ from .config import (
     SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP,
     SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
     TEAM_SWARM_MEMBER_LIMIT, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP,
+    MAX_YAML_DOCUMENT_BYTES,
 )
 
 logger = logging.getLogger("jinx.sessions")
@@ -426,7 +428,7 @@ def _require_open(ctx: Context) -> None:
     ended = {k: card.get(k) for k in ("ended", "closed_by")}
     if is_link_or_reparse_point(ctx.response):
         raise SessionError(prompts.ERROR_MESSAGES['sessions.session_response_path_is_unsafe'])
-    pending_response = read_bytes(ctx.response, mail.MAX_YAML_BYTES) if ctx.response.exists() else None
+    pending_response = read_bytes(ctx.response, MAX_YAML_DOCUMENT_BYTES) if ctx.response.exists() else None
     if card.get("state") != "done":
         orphaned = scope.orphan_close(ctx.office, ctx.sid, card)
         if orphaned is None:
@@ -865,7 +867,7 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
         ttl = MAIL_NUDGE_TTL_S
         max_nudges = MAIL_NUDGE_MAX
         marker = mail.utc_iso(now)
-        reservations: Dict[str, Dict[str, Any]] = {}
+        reservation_ids: Dict[str, str] = {}
 
         def reserve(state: Dict[str, Any]) -> bool:
             awaiting = state.get("awaiting")
@@ -890,25 +892,29 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
                 live = [target for target in targets if ctx.office.alive(target)]
                 if not live:
                     continue
+                reservation_id = secrets.token_hex(16)
                 info["reminders"] = reminders + 1
                 info["last_nudge"] = marker
+                info["nudge_reservation_id"] = reservation_id
                 info["nudge_targets"] = live
                 awaiting[message_id] = info
-                reservations[message_id] = info
+                reservation_ids[message_id] = reservation_id
                 changed = True
             return changed
 
         if not ctx.session.update_mail_state(reserve):
             return
 
-        def release(message_id: str, *, rollback: bool) -> None:
+        def release(message_id: str, reservation_id: str, *, rollback: bool) -> None:
             def update(state: Dict[str, Any]) -> bool:
                 awaiting = state.get("awaiting")
                 info = awaiting.get(message_id) if isinstance(awaiting, dict) else None
-                if not isinstance(info, dict) or info.get("last_nudge") != marker:
+                if (not isinstance(info, dict)
+                        or info.get("nudge_reservation_id") != reservation_id):
                     return False
                 info = dict(info)
                 info.pop("nudge_targets", None)
+                info.pop("nudge_reservation_id", None)
                 if rollback:
                     info["reminders"] = max(0, mail._safe_int(info.get("reminders"), 1) - 1)
                     info.pop("last_nudge", None)
@@ -916,18 +922,35 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
                 return True
             ctx.session.update_mail_state(update)
 
-        for message_id, info in reservations.items():
-            targets = [target for target in info.get("nudge_targets", []) if ctx.office.alive(target)]
-            if not targets:
-                release(message_id, rollback=True)
+        for message_id, reservation_id in reservation_ids.items():
+            current: Dict[str, Any] = {}
+
+            def revalidate(state: Dict[str, Any], mid: str = message_id,
+                           expected: str = reservation_id) -> bool:
+                awaiting = state.get("awaiting")
+                current_info = awaiting.get(mid) if isinstance(awaiting, dict) else None
+                if (isinstance(current_info, dict)
+                        and current_info.get("nudge_reservation_id") == expected
+                        and current_info.get("last_nudge") == marker):
+                    current.update(current_info)
+                return False
+
+            # Re-read under the state lock immediately before dispatch. The lock
+            # cannot cover external delivery, but stale/cancelled reservations skip.
+            if not ctx.session.update_mail_state(revalidate) or not current:
+                release(message_id, reservation_id, rollback=True)
                 continue
-            sent = info.get("sent")
-            reminders = mail._safe_int(info.get("reminders"), 1)
+            targets = [target for target in current.get("nudge_targets", []) if ctx.office.alive(target)]
+            if not targets:
+                release(message_id, reservation_id, rollback=True)
+                continue
+            sent = current.get("sent")
+            reminders = mail._safe_int(current.get("reminders"), 1)
             summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=message_id)
             body = {
                 "STATUS": "waiting",
                 "DONE": prompts.MAIL_REMINDER_DONE.format(
-                    message_id=message_id, summary=str(info.get("summary", ""))[:120]),
+                    message_id=message_id, summary=str(current.get("summary", ""))[:120]),
                 "NOW": prompts.MAIL_REMINDER_NOW,
                 "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
                 "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=message_id),
@@ -938,11 +961,11 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             try:
                 receipt = ctx.session.send(targets, "tell", summary, body=body, re=message_id)
             except Exception:
-                release(message_id, rollback=True)
+                release(message_id, reservation_id, rollback=True)
                 continue
-            # A successfully delivered reminder consumes this nudge slot. Clear only
-            # the transient reservation; last_nudge remains the cooldown anchor.
-            release(message_id, rollback=not bool(receipt.delivered))
+            # A successful delivery consumes this nudge slot; last_nudge remains
+            # only the cooldown timestamp, never the reservation owner token.
+            release(message_id, reservation_id, rollback=not bool(receipt.delivered))
     except Exception as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
 

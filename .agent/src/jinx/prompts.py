@@ -1162,6 +1162,9 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                         'TEAM_STATUS_OPEN': 'open: {items}',
                         'TEAM_DIFF_PENDING_FILE': '=== {path} (not yet in a round file)',
                         'TEAM_DIFF_ROUND': '=== round {round}{summary}',
+                        'TEAM_DIFF_ROUND_PATCH_OMITTED': '[patch omitted: {reason}]',
+                        'TEAM_DIFF_ROUND_PATCH_TOO_LARGE': 'patch exceeds the {limit}-byte display limit; '
+                                                            'integrity was not checked',
                         'TEAM_DIFF_MORE': '(not everything is shown; all of it: {command} --peek '
                                           '{session} --full)',
                         'TEAM_DIFF_COMMAND': 'the changes themselves: {command} --peek {session} '
@@ -1387,7 +1390,13 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                              '{session})',
                         'WAIT_TEXT_REPLY': '[JINX_REPLY] id={id} re={reply_to} from={sender} '
                                            'kind={kind} folder={folder} summary={summary}',
-                        'WAIT_TEXT_CLEARED': 'cleared: {ids}'},
+                        'WAIT_TEXT_CLEARED': 'cleared: {ids}',
+                        'WAIT_ACK_STATUS': 'ack: moved {moved}/{matched} inbox message(s); '
+                                           'receipt drafts queued={queued}, already present={existing}, '
+                                           'failed={errors}',
+                        'WAIT_ACK_OPERATION_ERROR': 'ack operation could not complete: {error}',
+                        'WAIT_ACK_RECEIPT_ERRORS': 'transport receipt draft failed: {errors}',
+                        'WAIT_ACK_FLUSH_ERROR': 'transport receipt delivery is pending: {error}'},
                'cli': {'CLI_REFUSED_PREFIX': '[JINX_REFUSED] ',
                        'CLI_CLOSED_PREFIX': '[JINX_CLOSED] ',
                        'CLI_SESSION_BUSY': '[JINX_BUSY] session {session} is being advanced by '
@@ -1869,6 +1878,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                            'learning.persist_lessons_ledger_s': 'Failed to persist '
                                                                                 'lessons ledger: '
                                                                                 '%s',
+                                           'memory.ledger_rebuild_read_failed': 'Skipping lesson ledger rebuild because a source file could not be read safely: %s',
                                            'mail.not_update_awaiting_mail': 'Could not update '
                                                                             'awaiting mail state: '
                                                                             '%s',
@@ -2303,6 +2313,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                             'yaml.byte_limit': 'YAML document exceeds the {limit}-byte limit',
                                             'yaml.max_bytes_invalid': 'max_bytes must be a non-negative integer or None',
                                             'knowledge.records_must_be_list': '{message}; records must be a list',
+                                            'knowledge.serialized_store_exceeds_document_limit': 'serialized knowledge store is {size} bytes; maximum is {limit} bytes',
+                                            'mail.round_mbox_exceeds_max_bytes': 'round mbox is {size} bytes; configured maximum is {limit} bytes',
                                             'prompts.project_instruction_block_missing_end_marker': 'project instruction block has no end marker',
                                             **_BOOTSTRAP_ERROR_MESSAGES,
                                             'config.config_defaults_contain_an_unknown_reference_or_cycle_s': 'config defaults contain an unknown reference or cycle: %s',
@@ -2365,6 +2377,14 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                             'config.unsupported_type_s_for_s': 'unsupported type %s for %s',
                                             'export.could_not_run_git_read_tree_error': 'could not run git read-tree: {error}',
                                             'export.git_read_tree_timed_out_after_timeout_s': 'git read-tree timed out after {timeout}s',
+                                            'export.git_probe_timed_out': 'git probe timed out after {timeout}s: {command}',
+                                            'export.git_probe_could_not_run': 'could not run git probe {command}: {error}',
+                                            'export.git_repository_probe_failed': 'cannot inspect repository before export: {error}',
+                                            'export.git_head_state_unknown': 'cannot determine repository HEAD safely: {error}',
+                                            'export.git_head_ref_invalid': 'symbolic HEAD reference is invalid',
+                                            'export.git_write_tree_failed': 'git write-tree failed: {error}',
+                                            'export.git_apply_timed_out': 'git apply timed out after {timeout}s; export applicability is unknown',
+                                            'export.git_apply_could_not_run': 'could not run git apply; export applicability is unknown: {error}',
                                             'export.round_timestamp_must_be_finite_and_non_negative': 'round timestamp must be finite and non-negative',
                                             'fileops.limit_must_be_a_non_negative_integer_or_none': 'limit must be a non-negative integer or None',
                                             'fileops.path_exceeds_the_limit_byte_read_limit': '{path} exceeds the {limit}-byte read limit',

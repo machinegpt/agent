@@ -86,7 +86,8 @@ from .config import (
     MAIL_SWEEP_CURRENT_AGE_S, MAIL_SWEEP_ARCHIVE_AGE_S,
     MAIL_DIGEST_LIMIT, MAIL_DIGEST_INLINE_CHARS, MAIL_INBOX_SCAN_LIMIT,
     MAIL_RECEIPT_RECOVERY_LIMIT, MAIL_SEND_LOCK_TIMEOUT_S,
-    MAIL_SEQUENCE_LOCK_TIMEOUT_S,
+    MAIL_SEQUENCE_LOCK_TIMEOUT_S, MAIL_INBOX_ENUMERATION_LIMIT,
+    MAIL_ROUND_MBOX_MAX_BYTES,
     GIT_COMMAND_TIMEOUT_S,
 )
 from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
@@ -1975,14 +1976,18 @@ class Session:
         for folder in scan_order:
             directory = self.cur if folder == "cur" else self.new
             try:
-                names = sorted(
-                    entry.name for entry in os.scandir(directory)
-                    if _INBOX_NAME_RE.fullmatch(entry.name)
-                )
+                # Bound directory enumeration separately from the number of files
+                # opened and parsed. Sorting is limited to this bounded candidate set.
+                with os.scandir(directory) as entries:
+                    names = sorted(
+                        entry.name for entry in islice(entries, MAIL_INBOX_ENUMERATION_LIMIT)
+                        if _INBOX_NAME_RE.fullmatch(entry.name)
+                    )
             except OSError:
                 continue
             # Keep the oldest unread mail, but for read mail retain the newest
-            # identities: only recent cur/ copies can suppress a still-live retry.
+            # identities among the bounded sample: only recent cur/ copies can
+            # suppress a still-live retry.
             if len(names) > MAIL_INBOX_SCAN_LIMIT:
                 names = names[:MAIL_INBOX_SCAN_LIMIT] if folder == "new" else names[-MAIL_INBOX_SCAN_LIMIT:]
             for name in names:
@@ -2026,10 +2031,11 @@ class Session:
         for folder in ("new", "cur"):
             directory = self.new if folder == "new" else self.cur
             try:
-                names = sorted(
-                    entry.name for entry in os.scandir(directory)
-                    if _INBOX_NAME_RE.fullmatch(entry.name)
-                )
+                with os.scandir(directory) as entries:
+                    names = sorted(
+                        entry.name for entry in islice(entries, MAIL_INBOX_ENUMERATION_LIMIT)
+                        if _INBOX_NAME_RE.fullmatch(entry.name)
+                    )
             except OSError:
                 continue
             for name in names[:MAIL_INBOX_SCAN_LIMIT]:
@@ -2132,7 +2138,10 @@ class Session:
                 logger.warning(prompts.LOG_MESSAGES['mail.receipt_recovery_failed'], self.sid, message.env.id, exc)
         return recovered
 
-    def ack(self, items: "Iterable[Message | str]") -> int:
+    def ack(
+        self, items: "Iterable[Message | str]", *, receipt_errors: Optional[List[str]] = None,
+        receipt_status: Optional[Dict[str, int]] = None,
+    ) -> int:
         """Commit inbox entries and durably queue any requested transport receipts.
 
         Competing editor/CLI consumers serialize the rename. Each file is re-read
@@ -2179,6 +2188,8 @@ class Session:
                         try:
                             os.rename(source, destination)
                             moved += 1
+                            if receipt_status is not None:
+                                receipt_status["moved"] = receipt_status.get("moved", 0) + 1
                             message.folder = "cur"
                         except FileNotFoundError:
                             # Another supported reader completed the same consume.
@@ -2194,7 +2205,18 @@ class Session:
                         except OSError:
                             continue
                     if message.env.needs == "ack":
-                        self._queue_receipt(message)
+                        try:
+                            queued = self._queue_receipt(message)
+                            if receipt_status is not None:
+                                key = "queued" if queued else "already_present"
+                                receipt_status[key] = receipt_status.get(key, 0) + 1
+                        except InvalidMail as exc:
+                            if receipt_errors is None and receipt_status is None:
+                                raise
+                            if receipt_errors is not None:
+                                receipt_errors.append(str(exc))
+                            if receipt_status is not None:
+                                receipt_status["failed"] = receipt_status.get("failed", 0) + 1
         except (OSError, TimeoutError):
             logger.warning(prompts.LOG_MESSAGES['mail.inbox_consume_lock_failed'], self.sid)
         return moved
@@ -2907,6 +2929,10 @@ def write_round(session: "Session", repo: "str | Path", n: int, summary: str, t0
     closed = time.time()
     summary = clean_text(summary)
     mbox = make_round_mbox(session.sid, n, summary, closed, t1, diff, stat, flags)
+    if len(mbox) > MAIL_ROUND_MBOX_MAX_BYTES:
+        raise MailError(prompts.ERROR_MESSAGES['mail.round_mbox_exceeds_max_bytes'].format(
+            size=len(mbox), limit=MAIL_ROUND_MBOX_MAX_BYTES,
+        ))
     record: Dict[str, Any] = {
         "jinx": PROTOCOL, "kind": "round", "session": session.sid, "round": n, "closed": round(closed, 3),
         "summary": " ".join(summary.split())[:MAX_SUMMARY], "patch": f"{n:04d}.mbox",

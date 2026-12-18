@@ -283,8 +283,10 @@ def _promote(entries: Dict[str, Any]) -> bool:
             with _lock(project) as held:
                 if held:
                     _write(project, _merge(_read(project), [candidate], PROJECT_CAP))
-            record["projected"] = True
-            changed = True
+                    # A promotion is durable only after its target has been written.
+                    # Do not persist a false-positive index flag when the lock is busy.
+                    record["projected"] = True
+                    changed = True
         if distinct >= CORE_AFTER and not record.get("cored"):
             core = dict(candidate)
             core["scope"] = "core"
@@ -292,8 +294,8 @@ def _promote(entries: Dict[str, Any]) -> bool:
             with _lock(core_path) as held:
                 if held:
                     _write(core_path, _merge(_read(core_path), [core], CORE_CAP))
-            record["cored"] = True
-            changed = True
+                    record["cored"] = True
+                    changed = True
     return changed
 
 
