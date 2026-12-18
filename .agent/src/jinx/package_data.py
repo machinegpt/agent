@@ -4,6 +4,9 @@
 
 Engine defaults and built-in prompt text are code-owned. This module parses
 editable per-session YAML without importing the runtime modules that consume it.
+The catalog is resolved lazily for runtime diagnostics. During prompts.py
+self-validation, a minimal bootstrap catalog in prompts.py supplies the small
+set of messages needed before the full catalog is published.
 """
 
 from __future__ import annotations
@@ -17,12 +20,31 @@ class PackageDataError(ValueError):
     """A packaged YAML resource is missing, malformed, or has an invalid header."""
 
 
+def _message(message_key: str, **values: Any) -> str:
+    """Resolve a package-data diagnostic from the canonical prompt catalog.
+
+    ``prompts.py`` publishes its bootstrap map before importing this module, so
+    the few failures possible while that catalog validates itself still resolve
+    from the same text-owning module without retaining duplicate fallbacks here.
+    """
+    from . import prompts
+
+    catalog = getattr(prompts, "ERROR_MESSAGES", None)
+    template = catalog.get(message_key) if isinstance(catalog, dict) else None
+    if not isinstance(template, str):
+        bootstrap = getattr(prompts, "_BOOTSTRAP_ERROR_MESSAGES", {})
+        template = bootstrap.get(message_key) if isinstance(bootstrap, dict) else None
+    if not isinstance(template, str):
+        raise KeyError(message_key)
+    return template.format(**values)
+
+
 class UniqueKeySafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys instead of overwriting them."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         if not isinstance(node, yaml.MappingNode):
-            raise PackageDataError("packaged YAML root must be a mapping")
+            raise PackageDataError(_message("package_data.root_mapping_required"))
         seen = set()
         for key_node, _value_node in node.value:
             key = self.construct_object(key_node, deep=True)
@@ -34,14 +56,16 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
                 raise yaml.constructor.ConstructorError(
                     None,
                     None,
-                    "duplicate YAML key %r" % (key,),
+                    _message("package_data.duplicate_yaml_key", key=key),
                     key_node.start_mark,
                 )
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
 
-def _reject_recursive_aliases(value: Any, *, source: str) -> None:
+def _reject_recursive_aliases(
+    value: Any, *, source: str, max_nodes: int, max_depth: int,
+) -> None:
     """Reject cyclic YAML aliases while allowing ordinary shared aliases.
 
     PyYAML's safe loader intentionally supports recursive aliases. They are
@@ -53,8 +77,6 @@ def _reject_recursive_aliases(value: Any, *, source: str) -> None:
     complete: set[int] = set()
     stack: list[tuple[Any, bool, int]] = [(value, False, 0)]
     visited_nodes = 0
-    max_nodes = 200_000
-    max_depth = 128
 
     while stack:
         current, leaving, depth = stack.pop()
@@ -66,14 +88,14 @@ def _reject_recursive_aliases(value: Any, *, source: str) -> None:
             complete.add(identity)
             continue
         if identity in active:
-            raise PackageDataError("%s contains a recursive YAML alias" % source)
+            raise PackageDataError(_message("package_data.recursive_alias", source=source))
         if identity in complete:
             continue
         if depth > max_depth:
-            raise PackageDataError("%s exceeds the YAML nesting limit" % source)
+            raise PackageDataError(_message("package_data.nesting_limit", source=source))
         visited_nodes += 1
         if visited_nodes > max_nodes:
-            raise PackageDataError("%s exceeds the YAML collection limit" % source)
+            raise PackageDataError(_message("package_data.collection_limit", source=source))
         active.add(identity)
         stack.append((current, True, depth))
         if isinstance(current, dict):
@@ -90,19 +112,39 @@ def _reject_recursive_aliases(value: Any, *, source: str) -> None:
 
 def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:
     """Parse text with safe constructors and duplicate-key rejection."""
+    # Imported lazily: config.py imports PackageDataError from this module, but
+    # every runtime parse happens after the config and prompt catalogs are ready.
+    from .config import (
+        MAX_PACKAGE_YAML_DOCUMENT_BYTES,
+        MAX_YAML_COLLECTIONS,
+        MAX_YAML_DEPTH,
+        MAX_YAML_TOKENS,
+    )
+
     if not isinstance(text, str):
-        raise PackageDataError("%s must contain UTF-8 text" % source)
+        raise PackageDataError(_message("package_data.input_must_be_utf8_text", source=source))
     try:
         encoded_size = len(text.encode("utf-8"))
     except UnicodeEncodeError as exc:
-        raise PackageDataError("%s contains invalid Unicode text" % source) from exc
-    if encoded_size > 2 * 1024 * 1024:
-        raise PackageDataError("%s exceeds the 2 MiB YAML data limit" % source)
+        raise PackageDataError(_message("package_data.invalid_unicode_text", source=source)) from exc
+    if encoded_size > MAX_PACKAGE_YAML_DOCUMENT_BYTES:
+        raise PackageDataError(_message(
+            "package_data.document_byte_limit", source=source,
+            limit=MAX_PACKAGE_YAML_DOCUMENT_BYTES,
+        ))
     try:
-        value = yaml.load(text.lstrip("\ufeff"), Loader=UniqueKeySafeLoader)
-        _reject_recursive_aliases(value, source=source)
+        normalized_text = text.lstrip("\ufeff")
+        for token_count, _token in enumerate(yaml.scan(normalized_text), start=1):
+            if token_count > MAX_YAML_TOKENS:
+                raise PackageDataError(_message(
+                    "package_data.token_limit", source=source, limit=MAX_YAML_TOKENS,
+                ))
+        value = yaml.load(normalized_text, Loader=UniqueKeySafeLoader)
+        _reject_recursive_aliases(
+            value, source=source, max_nodes=MAX_YAML_COLLECTIONS, max_depth=MAX_YAML_DEPTH,
+        )
         return value
     except PackageDataError:
         raise
     except (yaml.YAMLError, RecursionError) as exc:
-        raise PackageDataError("cannot parse %s: %s" % (source, exc)) from exc
+        raise PackageDataError(_message("package_data.parse_failed", source=source, error=exc)) from exc

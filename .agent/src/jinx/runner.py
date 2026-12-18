@@ -10,6 +10,7 @@
 import difflib
 import hashlib
 import logging
+import math
 import os
 import re
 import sys
@@ -29,16 +30,19 @@ from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
 from .tools import tool_schema
-from .pathutil import relative_posix
+from .pathutil import is_link_or_reparse_point, relative_posix
 from . import knowledge, mail, memory, sessions
 from .locking import process_lock
+from .fileops import read_bytes
 from .config import (
+    MAX_YAML_DOCUMENT_BYTES,
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
     RUN_TOOL_DEPTH_CAP as TOOL_DEPTH_CAP, RUN_DEFAULT_MIN_ROUNDS as DEFAULT_MIN_ROUNDS,
     RUN_SIZING_ROUNDS as SIZING_ROUNDS, RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
     RUN_DEAD_ROUND_CAP as DEAD_ROUND_CAP, RUN_NO_PROGRESS_CAP as NO_PROGRESS_CAP,
     RUN_NO_STATE_CAP as NO_STATE_CAP,
-    RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
+    RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD,
+    RUN_CALL_LEDGER_CAP as CALL_LEDGER_CAP,
     RUN_BACKGROUND_WAIT_TIMEOUT_S as BACKGROUND_WAIT_TIMEOUT,
     RUN_HISTORY_WINDOW as HISTORY_WINDOW, RUN_HISTORY_PERSIST_WINDOW as HISTORY_PERSIST_WINDOW,
     RUN_HISTORY_TOOL_INPUT_CHARS as HISTORY_TOOL_INPUT_CHARS,
@@ -160,8 +164,11 @@ class Yaml:
     def load_from_file(path: Path) -> Any:
         """Safely loads and parses YAML structures from disk."""
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                return load_yaml_document(f)
+            target = Path(path)
+            if is_link_or_reparse_point(target) or not target.is_file():
+                raise ValueError(prompts.ERROR_MESSAGES['runner.yaml_path_must_be_a_regular_non_symlink_file'])
+            raw = read_bytes(target, MAX_YAML_DOCUMENT_BYTES)
+            return load_yaml_document(raw, max_bytes=MAX_YAML_DOCUMENT_BYTES)
         except Exception as e:
             raise SerializationError(prompts.RUNNER_YAML_LOAD_FAILED.format(path=path, error=e)) from e
 
@@ -657,12 +664,16 @@ def _gate_keep(active: Any, sid: str, now: float) -> List[Dict[str, Any]]:
     for item in active if isinstance(active, list) else []:
         if not isinstance(item, dict):
             continue
-        who = str(item.get("session") or "")
-        if not who or who == sid or who in seen:
+        who = item.get("session")
+        if not isinstance(who, str) or not mail._SID_RE.fullmatch(who) or who == sid or who in seen:
             continue
         try:
-            fresh = now - float(item.get("updated_at") or 0) <= GATE_ACTIVE_TTL_S
-        except (TypeError, ValueError):
+            stamp = item.get("updated_at")
+            if isinstance(stamp, bool):
+                raise ValueError(prompts.ERROR_MESSAGES['runner.boolean_gate_timestamp'])
+            stamp = float(stamp or 0)
+            fresh = math.isfinite(stamp) and now - stamp <= GATE_ACTIVE_TTL_S
+        except (TypeError, ValueError, OverflowError):
             fresh = False
         if not fresh:
             continue
@@ -678,7 +689,7 @@ def _gate_session_id() -> str:
         data = Yaml.load_from_file(RUN_STATE_PATH)
         if isinstance(data, dict):
             sid = data.get("session")
-            if isinstance(sid, str) and sid:
+            if isinstance(sid, str) and mail._SID_RE.fullmatch(sid):
                 return sid
     except Exception:
         pass
@@ -686,10 +697,10 @@ def _gate_session_id() -> str:
 
 
 def _gate_paths(session_id: str) -> Tuple[str, str]:
-    if session_id and SESSION is not None and str(getattr(SESSION, "sid", "")) == session_id:
+    if session_id and mail._SID_RE.fullmatch(session_id) and SESSION is not None and str(getattr(SESSION, "sid", "")) == session_id:
         req = SESSION.request
         res = SESSION.response
-    elif session_id:
+    elif session_id and mail._SID_RE.fullmatch(session_id):
         base = AGENT_DIR / "ipc" / "sessions" / session_id
         req = base / sessions.REQUEST_NAME
         res = base / sessions.RESPONSE_NAME
@@ -713,15 +724,21 @@ def _write_jinx_gate(waiting_state: str) -> None:
         token_path = (SESSION.dir / "jinx_gate.token") if SESSION is not None else (AGENT_DIR / "ipc" / "jinx_gate.token")
         if _JINX_GATE_TOKEN is None:
             try:
-                _JINX_GATE_TOKEN = token_path.read_text(encoding="utf-8").strip() or None
-            except Exception:
+                if is_link_or_reparse_point(token_path):
+                    raise OSError(prompts.ERROR_MESSAGES['runner.gate_token_path_is_a_symlink_or_reparse_point'])
+                if token_path.exists() and not token_path.is_file():
+                    raise OSError(prompts.ERROR_MESSAGES['runner.gate_token_path_is_not_a_regular_file'])
+                _JINX_GATE_TOKEN = read_bytes(token_path, 4096).decode("utf-8").strip() or None
+            except (OSError, UnicodeError, ValueError):
                 _JINX_GATE_TOKEN = None
         if _JINX_GATE_TOKEN is None:
             _JINX_GATE_TOKEN = hashlib.sha256(f"{sid}:{os.getpid()}:{time.time()}:{os.urandom(8).hex()}".encode("utf-8")).hexdigest()[:24]
             try:
                 token_path.parent.mkdir(parents=True, exist_ok=True)
-                token_path.write_text(_JINX_GATE_TOKEN, encoding="utf-8")
-            except Exception:
+                if not token_path.exists() and not is_link_or_reparse_point(token_path):
+                    from .mail import atomic_write
+                    atomic_write(token_path, _JINX_GATE_TOKEN, fsync=True)
+            except (OSError, ValueError):
                 pass
         marker = {
             "version": 2,
@@ -747,7 +764,10 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # Several sessions write this file at once, so it is a registry and not a single slot: the entries
         # other sessions left are kept, and the read-modify-write runs under the same OS file lock the
         # ledger uses, so two writers cannot drop each other's entry.
-        with process_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+        gate_lock = JINX_GATE_PATH.with_suffix(".lock")
+        if is_link_or_reparse_point(JINX_GATE_PATH) or is_link_or_reparse_point(gate_lock):
+            raise OSError(prompts.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
+        with process_lock(gate_lock, 2.0) as held:
             if not held:
                 logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate'])
             else:
@@ -785,7 +805,10 @@ def _clear_jinx_gate() -> None:
             # The file is shared by every session, so this is a read-modify-write like the write above:
             # under the lock, and it removes this session's entry only. Dropping the whole file would
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
-            with process_lock(JINX_GATE_PATH.with_suffix(".lock"), 2.0) as held:
+            gate_lock = JINX_GATE_PATH.with_suffix(".lock")
+        if is_link_or_reparse_point(JINX_GATE_PATH) or is_link_or_reparse_point(gate_lock):
+            raise OSError(prompts.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
+        with process_lock(gate_lock, 2.0) as held:
                 if not held:
                     logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate_2'])
                     return
@@ -1266,7 +1289,7 @@ def _record_tool_results(
         seen[key] = [outcome, same, total]
         if same == 1:
             ledger["round_novel"] += 1
-        elif same in (REPEAT_NOTICE_AFTER, prompts.REPEAT_CALL_HARD):
+        elif same in (REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD):
             # Emit stable one-shot notices; a changing counter on every retry
             # was itself creating needless prompt noise.
             repeats.append((_call_label(call), same))
@@ -2271,45 +2294,32 @@ def _request_messages(
 def _patch_tracking_status() -> str:
     """Describe whether this run can produce the automatic Git round patches."""
     if SESSION is None:
-        return (
-            "PATCH_TRACKING=OFF: no isolated JINX session is active (for example, "
-            "JINX_SESSIONS=0). Do not claim that JINX will create a round `.mbox` patch."
-        )
+        return prompts.PATCH_TRACKING_TEXT["session_off"]
     try:
         round_state = SESSION.round
     except Exception as exc:
-        logger.debug("Could not inspect round patch tracking: %s", exc, exc_info=True)
-        return "PATCH_TRACKING=UNKNOWN: round tracking could not be inspected; do not claim an export exists."
+        logger.debug(prompts.LOG_MESSAGES['runner.round_patch_tracking_inspect_failed'], exc, exc_info=True)
+        return prompts.PATCH_TRACKING_TEXT["inspection_unknown"]
 
     if not round_state.git:
-        return (
-            "PATCH_TRACKING=OFF: JINX_PROJECT_ROOT is not the top level of a Git working tree. "
-            "Session/IPC features still work, but JINX cannot create `.mbox` round patches. "
-            "Do not claim a patch was recorded; the project root must resolve to the repository top level."
-        )
+        return prompts.PATCH_TRACKING_TEXT["git_off"]
     if not round_state.watch:
-        captured = " Some changes may already be captured." if round_state.base else ""
-        return (
-            "PATCH_TRACKING=DEGRADED: the working-tree watcher was disabled after its scan budget "
-            "was exceeded; later file edits may not be attributed to this round." + captured +
-            " Do not claim the round patch is complete; inspect the Git diff and report the limitation."
-        )
+        captured = prompts.PATCH_TRACKING_TEXT["watch_captured"] if round_state.base else ""
+        return prompts.PATCH_TRACKING_TEXT["watch_degraded"].format(captured=captured)
 
     warnings = []
     notes = round_state.notes if isinstance(round_state.notes, dict) else {}
     if notes.get("shell_unrecorded"):
-        warnings.append("a shell batch changed more files than the recorder can adopt")
+        warnings.append(prompts.PATCH_TRACKING_TEXT["shell_unrecorded"])
     if notes.get("shell_unattributed"):
-        warnings.append("some concurrent shell changes could not be attributed")
+        warnings.append(prompts.PATCH_TRACKING_TEXT["shell_unattributed"])
     if notes.get("includes_unrecorded"):
-        warnings.append("some files had changes outside the observed batch")
-    suffix = (" WARNING: " + "; ".join(warnings) + ".") if warnings else ""
-    return (
-        "PATCH_TRACKING=AUTO: an active Git-root session snapshots completed editor file-write/shell "
-        "batches and records their net changes as a round `.mbox` when the round closes; the series "
-        "is exported at session end. No manual patch file is needed." + suffix +
-        " Never commit edits in the same shell command as the edits; that hides them from the post-command snapshot."
-    )
+        warnings.append(prompts.PATCH_TRACKING_TEXT["outside_observed_batch"])
+    suffix = (
+        prompts.PATCH_TRACKING_TEXT["warning_prefix"] + "; ".join(warnings)
+        + prompts.PATCH_TRACKING_TEXT["warning_suffix"]
+    ) if warnings else ""
+    return prompts.PATCH_TRACKING_TEXT["auto"].format(warnings=suffix)
 
 
 def _runtime_system_prompt() -> str:
@@ -2677,11 +2687,10 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
     # Resume path
     try:
-        with open(RUN_STATE_PATH, "r", encoding="utf-8") as f:
-            run_state = load_yaml_document(f) or {}
+        run_state = Yaml.load_from_file(RUN_STATE_PATH) or {}
         if not isinstance(run_state, dict):
             raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
-    except (yaml.YAMLError, OSError, ValueError) as e:       # a file that is not UTF-8 raises UnicodeDecodeError: a ValueError
+    except Exception as e:       # includes oversized, non-UTF-8 and redirected state files
         logger.error(prompts.LOG_MESSAGES['runner.load_run_state_s'], e)
         clean_up_ipc_files()
         sys.exit(1)
@@ -2721,9 +2730,8 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         sys.exit(1)
 
     try:
-        with open(RESPONSE_PATH, "r", encoding="utf-8") as f:
-            response_data = load_yaml_document(f) or {}
-    except (yaml.YAMLError, OSError, ValueError) as e:       # not UTF-8 (a file that Windows PowerShell wrote): UnicodeDecodeError
+        response_data = Yaml.load_from_file(RESPONSE_PATH) or {}
+    except Exception as e:       # not UTF-8, oversized or redirected editor responses are rejected
         logger.error(prompts.LOG_MESSAGES['runner.read_response_yaml_s'], e)
         sys.exit(1)
 

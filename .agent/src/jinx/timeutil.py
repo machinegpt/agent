@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
+
+from . import prompts
 
 
 def format_utc_iso(value: datetime, timespec: str = "seconds") -> str:
@@ -14,6 +17,8 @@ def format_utc_iso(value: datetime, timespec: str = "seconds") -> str:
 
     Naive values are treated as UTC to match JINX's persisted timestamp contract.
     """
+    if not isinstance(value, datetime):
+        raise TypeError(prompts.ERROR_MESSAGES['timeutil.value_must_be_a_datetime'])
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     else:
@@ -32,5 +37,13 @@ def utc_timestamp_iso(timestamp: float, timespec: str = "auto") -> str:
     ``auto`` preserves datetime's prior default precision: fractional seconds are
     included only when present. ``seconds`` produces the compact mail format.
     """
-    value = datetime.fromtimestamp(float(timestamp), timezone.utc)
+    if isinstance(timestamp, bool):
+        raise ValueError(prompts.ERROR_MESSAGES['timeutil.timestamp_must_be_a_finite_number'])
+    try:
+        stamp = float(timestamp)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(prompts.ERROR_MESSAGES['timeutil.timestamp_must_be_a_finite_number']) from exc
+    if not math.isfinite(stamp):
+        raise ValueError(prompts.ERROR_MESSAGES['timeutil.timestamp_must_be_a_finite_number'])
+    value = datetime.fromtimestamp(stamp, timezone.utc)
     return format_utc_iso(value, timespec=timespec)

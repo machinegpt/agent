@@ -5,7 +5,12 @@
 # a project where JINX is installed. It is free for personal, educational and non-commercial use,
 # including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
 # ==============================================================================
-"""Command-line parsing interface and runner delegation module for JINX."""
+"""Canonical command-line parser definitions and runtime delegation for JINX.
+
+All argparse construction, option names, defaults, and help wiring live here.
+Command modules own their execution logic and obtain parsed arguments through
+these factories, preventing editor/CLI entry points from drifting apart.
+"""
 
 import argparse
 import contextlib
@@ -145,7 +150,7 @@ def parse_wait_args(argv: Sequence[str]) -> argparse.Namespace:
     return _parse_runtime_mode(argv, add_wait_arguments)
 
 
-def _build_knowledge_parser() -> argparse.ArgumentParser:
+def build_knowledge_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prompts.CLI_PROGRAMS["knowledge"],
         description=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"],
@@ -188,17 +193,15 @@ def _build_knowledge_parser() -> argparse.ArgumentParser:
 
 
 def parse_knowledge_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    return _build_knowledge_parser().parse_args(list(argv) if argv is not None else None)
+    return build_knowledge_parser().parse_args(list(argv) if argv is not None else None)
 
 
 
 
 
 
-def parse_install_args(
-    argv: Sequence[str], kit_version: str,
-) -> Optional[argparse.Namespace]:
-    """Parse installer commands. Return None after printing help when no command is supplied."""
+def build_install_parser(kit_version: str) -> argparse.ArgumentParser:
+    """Build the installer/doctor/knowledge dispatcher parser."""
     parser = argparse.ArgumentParser(
         prog=prompts.CLI_PROGRAMS["installer"],
         description=prompts.CLI_TEXT["install.install_jinx_into_project"],
@@ -221,6 +224,14 @@ def parse_install_args(
         "knowledge", help=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"], add_help=False,
     )
     knowledge_parser.add_argument("knowledge_args", nargs=argparse.REMAINDER)
+    return parser
+
+
+def parse_install_args(
+    argv: Sequence[str], kit_version: str,
+) -> Optional[argparse.Namespace]:
+    """Parse installer commands. Return None after printing help when no command is supplied."""
+    parser = build_install_parser(kit_version)
     args = parser.parse_args(list(argv))
     if args.cmd is None:
         parser.print_help()

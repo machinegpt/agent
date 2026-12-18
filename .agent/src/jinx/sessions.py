@@ -26,6 +26,7 @@ import contextlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 from pathlib import Path
@@ -36,13 +37,15 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import export, identity, mail, prompts, scope, split, team
-from .pathutil import relative_posix
+from .pathutil import is_link_or_reparse_point, relative_posix
+from .fileops import read_bytes
 from .state import AGENT_DIR
 from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
     SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP,
     SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
-    TEAM_SWARM_MEMBER_LIMIT,
+    TEAM_SWARM_MEMBER_LIMIT, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP,
+    MAX_YAML_DOCUMENT_BYTES,
 )
 
 logger = logging.getLogger("jinx.sessions")
@@ -423,7 +426,9 @@ def _require_open(ctx: Context) -> None:
     """
     card = ctx.session.card()
     ended = {k: card.get(k) for k in ("ended", "closed_by")}
-    pending_response = ctx.response.read_bytes() if ctx.response.exists() else None
+    if is_link_or_reparse_point(ctx.response):
+        raise SessionError(prompts.ERROR_MESSAGES['sessions.session_response_path_is_unsafe'])
+    pending_response = read_bytes(ctx.response, MAX_YAML_DOCUMENT_BYTES) if ctx.response.exists() else None
     if card.get("state") != "done":
         orphaned = scope.orphan_close(ctx.office, ctx.sid, card)
         if orphaned is None:
@@ -552,7 +557,7 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         except Exception as e:
             # Vedic is advisory: a projection failure must never interrupt a run
             # or prevent the authoritative heartbeat from being written.
-            logger.debug("could not publish Vedic session focus for %s: %s", ctx.sid, e)
+            logger.debug(prompts.LOG_MESSAGES['sessions.vedic_focus_publish_failed'], ctx.sid, e)
         ctx.session.beat(**fields)
     except (OSError, mail.MailError) as e:
         # A malformed or legacy card must not be overwritten by a heartbeat, but
@@ -629,16 +634,24 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
         if not sid or peer.get("state") == "done":
             continue
         sid_dir = ctx.office.sessions_dir / sid
-        pending_ipc = (sid_dir / "jinx_request.yaml").exists() and not (sid_dir / "jinx_response.yaml").exists()
+        request_path = sid_dir / "jinx_request.yaml"
+        response_path = sid_dir / "jinx_response.yaml"
+        pending_ipc = (not is_link_or_reparse_point(request_path) and request_path.is_file()
+                       and (is_link_or_reparse_point(response_path) or not response_path.is_file()))
         unread = False
         try:
             new_dir = sid_dir / "inbox" / "new"
-            unread = new_dir.is_dir() and any(p.name.endswith(".yaml") for p in new_dir.iterdir())
+            unread = (not is_link_or_reparse_point(new_dir) and new_dir.is_dir()
+                      and any(p.is_file() and p.name.endswith(".yaml") for p in new_dir.iterdir()
+                              if not is_link_or_reparse_point(p)))
         except OSError:
             unread = False
         ready = False
         try:
-            data = mail.load_yaml((sid_dir / "JINX.yaml").read_text(encoding="utf-8", errors="replace"))
+            manifest_path = sid_dir / "JINX.yaml"
+            if is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
+                raise ValueError(prompts.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
+            data = mail.load_yaml(read_bytes(manifest_path, mail.MAX_YAML_BYTES))
             state = data.get("state") if isinstance(data, dict) else {}
             ready = bool(isinstance(state, dict) and state.get("exit_ready"))
         except (OSError, ValueError, TypeError):
@@ -676,7 +689,10 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     manifest_path = getattr(ctx, "manifest", None)
     if manifest_path is not None:
         try:
-            manifest = load_yaml_document(Path(manifest_path).read_text(encoding="utf-8")) or {}
+            if is_link_or_reparse_point(Path(manifest_path)):
+                raise ValueError(prompts.ERROR_MESSAGES['sessions.session_manifest_path_is_unsafe'])
+            manifest_bytes = read_bytes(Path(manifest_path), REQUEST_READ_CAP)
+            manifest = load_yaml_document(manifest_bytes, max_bytes=REQUEST_READ_CAP) or {}
             protocol = manifest.get("protocol") if isinstance(manifest, dict) else None
             if isinstance(protocol, dict):
                 pending_cancellations = protocol.get("split_cancel")
@@ -838,67 +854,120 @@ def _note_outbox(ctx: Context, name: str, ok: bool, why: str) -> None:
 
 
 def _auto_nudge_awaiting(ctx: Context) -> None:
-    """Send at most one compact reminder for stale unanswered asks; never block main work."""
+    """Reserve and send one reminder for stale work replies, without racing mail.yaml writers.
+
+    Transport receipts are deliberately excluded: the mailbox queues those automatically
+    when an editor commits a message to its request. Only a human/model work response can
+    benefit from a reminder. The reservation is persisted through Session.update_mail_state,
+    never by an unlocked read/modify/write.
+    """
     try:
-        st = ctx.session._mail_state()
-        awaiting = st.get("awaiting") if isinstance(st.get("awaiting"), dict) else {}
-        if not awaiting:
-            return
+        ctx.session._reconcile_awaiting()
         now = time.time()
         ttl = MAIL_NUDGE_TTL_S
         max_nudges = MAIL_NUDGE_MAX
-        changed = False
-        for mid, info in list(awaiting.items()):
-            if not isinstance(info, dict):
-                awaiting.pop(mid, None); changed = True; continue
-            reminders = int(info.get("reminders") or 0)
-            if reminders >= max_nudges:
+        marker = mail.utc_iso(now)
+        reservation_ids: Dict[str, str] = {}
+
+        def reserve(state: Dict[str, Any]) -> bool:
+            awaiting = state.get("awaiting")
+            if not isinstance(awaiting, dict):
+                return False
+            changed = False
+            for message_id, raw_info in list(awaiting.items()):
+                if not isinstance(raw_info, dict) or raw_info.get("expects", "reply") == "ack":
+                    continue
+                info = dict(raw_info)
+                reminders = max(0, mail._safe_int(info.get("reminders"), 0))
+                if reminders >= max_nudges:
+                    continue
+                baseline = info.get("last_nudge") or info.get("sent")
+                try:
+                    age = now - mail.parse_iso(baseline) if isinstance(baseline, str) else ttl + 1
+                except (TypeError, ValueError, OverflowError):
+                    age = ttl + 1
+                if age < ttl:
+                    continue
+                targets = mail.Session._awaiting_targets(info)
+                live = [target for target in targets if ctx.office.alive(target)]
+                if not live:
+                    continue
+                reservation_id = secrets.token_hex(16)
+                info["reminders"] = reminders + 1
+                info["last_nudge"] = marker
+                info["nudge_reservation_id"] = reservation_id
+                info["nudge_targets"] = live
+                awaiting[message_id] = info
+                reservation_ids[message_id] = reservation_id
+                changed = True
+            return changed
+
+        if not ctx.session.update_mail_state(reserve):
+            return
+
+        def release(message_id: str, reservation_id: str, *, rollback: bool) -> None:
+            def update(state: Dict[str, Any]) -> bool:
+                awaiting = state.get("awaiting")
+                info = awaiting.get(message_id) if isinstance(awaiting, dict) else None
+                if (not isinstance(info, dict)
+                        or info.get("nudge_reservation_id") != reservation_id):
+                    return False
+                info = dict(info)
+                info.pop("nudge_targets", None)
+                info.pop("nudge_reservation_id", None)
+                if rollback:
+                    info["reminders"] = max(0, mail._safe_int(info.get("reminders"), 1) - 1)
+                    info.pop("last_nudge", None)
+                awaiting[message_id] = info
+                return True
+            ctx.session.update_mail_state(update)
+
+        for message_id, reservation_id in reservation_ids.items():
+            current: Dict[str, Any] = {}
+
+            def revalidate(state: Dict[str, Any], mid: str = message_id,
+                           expected: str = reservation_id) -> bool:
+                awaiting = state.get("awaiting")
+                current_info = awaiting.get(mid) if isinstance(awaiting, dict) else None
+                if (isinstance(current_info, dict)
+                        and current_info.get("nudge_reservation_id") == expected
+                        and current_info.get("last_nudge") == marker):
+                    current.update(current_info)
+                return False
+
+            # Re-read under the state lock immediately before dispatch. The lock
+            # cannot cover external delivery, but stale/cancelled reservations skip.
+            if not ctx.session.update_mail_state(revalidate) or not current:
+                release(message_id, reservation_id, rollback=True)
                 continue
-            sent = info.get("sent")
-            try:
-                ts = mail.parse_iso(sent) if isinstance(sent, str) else None
-                age = now - ts if ts is not None else ttl + 1
-            except Exception:
-                age = ttl + 1
-            if age < ttl:
+            targets = [target for target in current.get("nudge_targets", []) if ctx.office.alive(target)]
+            if not targets:
+                release(message_id, reservation_id, rollback=True)
                 continue
-            targets = info.get("to") or []
-            if not isinstance(targets, list) or not targets:
-                continue
-            live = [t for t in targets if isinstance(t, str) and ctx.office.alive(t)]
-            if not live:
-                continue
-            summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=mid)
+            sent = current.get("sent")
+            reminders = mail._safe_int(current.get("reminders"), 1)
+            summary = prompts.MAIL_REMINDER_SUMMARY.format(mid=message_id)
             body = {
                 "STATUS": "waiting",
-                "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(info.get("summary", ""))[:120]),
+                "DONE": prompts.MAIL_REMINDER_DONE.format(
+                    message_id=message_id, summary=str(current.get("summary", ""))[:120]),
                 "NOW": prompts.MAIL_REMINDER_NOW,
                 "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
-                "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
+                "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=message_id),
                 "FILES": "none",
-                "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=sent, reminders=reminders),
+                "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(
+                    sent=sent, reminders=reminders - 1),
             }
             try:
-                receipt = ctx.session.send(live, "tell", summary, body=body, re=mid)
+                receipt = ctx.session.send(targets, "tell", summary, body=body, re=message_id)
             except Exception:
+                release(message_id, reservation_id, rollback=True)
                 continue
-            if not receipt.delivered:
-                # A full inbox is not a reminder anybody read. Counting it would use up the one nudge
-                # a recipient gets (JINX_MAIL_NUDGE_MAX) before they ever saw it.
-                continue
-            info["reminders"] = reminders + 1
-            info["last_nudge"] = mail.utc_iso()
-            awaiting[mid] = info
-            changed = True
-        if changed:
-            if awaiting:
-                st["awaiting"] = awaiting
-            else:
-                st.pop("awaiting", None)
-            mail.atomic_write(ctx.session.dir / "mail.yaml", mail.dump_yaml(st))
+            # A successful delivery consumes this nudge slot; last_nudge remains
+            # only the cooldown timestamp, never the reservation owner token.
+            release(message_id, reservation_id, rollback=not bool(receipt.delivered))
     except Exception as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
-
 
 def flush_outbox(ctx: Context) -> None:
     """Delivers the drafts in the outbox of this session; the ones that are refused are reported with the next
@@ -952,7 +1021,7 @@ def record_file_read(ctx: Context, params: Dict[str, Any]) -> None:
         if not _in_ipc(ctx, rel):
             ctx.round.note_read(rel)
     except (OSError, ValueError, mail.MailError) as exc:
-        logger.debug("Could not record file read %s: %s", raw, exc)
+        logger.debug(prompts.LOG_MESSAGES['sessions.file_read_record_failed'], raw, exc)
 
 
 def _own_prefixes(ctx: Context) -> List[str]:
@@ -1158,7 +1227,11 @@ def _prepare_split_plan(ctx: Context) -> None:
             ctx.pending_notes.append(note)
 
     try:
-        raw_state = load_yaml_document(ctx.manifest.read_text(encoding="utf-8")) or {}
+        if is_link_or_reparse_point(ctx.manifest) or not ctx.manifest.is_file():
+            raise OSError(prompts.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
+        raw_state = load_yaml_document(
+            read_bytes(ctx.manifest, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP
+        ) or {}
         if not isinstance(raw_state, dict):
             raise ValueError(prompts.ERROR_MESSAGES["sessions.manifest_mapping_required"])
         protocol = raw_state.get("protocol")

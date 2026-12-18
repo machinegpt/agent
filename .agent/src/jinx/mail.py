@@ -19,26 +19,32 @@ Everything stored on disk is one of two formats:
 There is no database and no server process. The file system is the broker, and
 four rules make it safe for any number of agents on one machine:
 
-  1. ONE WRITER PER FILE. Shared state is a *set* of files, never one file that
-     several writers edit in place. Session cards are the exception: their
-     read/modify/write is protected by a cross-process OS lock.
+  1. ONE WRITER PER FILE. Mail is published as immutable, uniquely named files;
+     mutable session metadata is updated by a read/modify/write under a
+     cross-process OS lock (`card.yaml` and `mail.yaml` have separate locks).
   2. PUBLISH BY LINK. A file is written completely under a hidden temporary name
      and only then given its final name in a single atomic step, so a reader can
      never see half a message.
   3. CONSUME BY RENAME. The reader moves new/X to cur/X. If two readers race,
      exactly one rename succeeds.
-  4. UNIQUE NAMES. time + sender + sequence, so senders never need a lock and
-     can never overwrite each other.
+  4. UNIQUE NAMES. time + sender + a session-wide reserved sequence. A
+     cross-process sequence lock reserves disjoint blocks, so multiple editor
+     processes sharing one session cannot allocate the same message id.
 
 Layout under the office root (JINX uses .agent/ipc/):
 
     sessions/<sid>/card.yaml          presence: task, room, round, what it is doing, recently changed
                                       files, heartbeat, Vedic focus summary, editor fingerprint
     sessions/<sid>/.card.lock         serialises read/modify/write updates to the presence card
-    sessions/<sid>/mail.yaml          what the session has been shown, and the drafts it has under way
+    sessions/<sid>/.mail-state.lock   serialises updates to awaiting/receipt progress in mail.yaml
+    sessions/<sid>/.mail-ids/         immutable send journal: retry identity, audience, timestamp and TTL
+    sessions/<sid>/.mail-sequence.lock reserves disjoint message-id sequence blocks across processes
+    sessions/<sid>/.inbox-consume.lock serialises runtime/CLI consume and receipt creation
+    sessions/<sid>/mail.yaml          what the session has been shown and outstanding response contracts
     sessions/<sid>/round.yaml         the round in progress: first-observed file snapshots for patch attribution
     sessions/<sid>/inbox/{new,cur,bad}/   mail for <sid>: many writers, one reader
     sessions/<sid>/outbox/            drafts the agent writes; the runner delivers
+    sessions/.<sid>.mail-send.lock    serialises message-id preflight and publication for a sender
     sessions/<sid>/rounds/NNNN.mbox   the change of one round, as one mail message (`git am` applies it)
     sessions/<sid>/rounds/NNNN.yaml   its record: tree ids, checksum, files, flags, what the model said
     claims/<key>/<generation>.yaml    short-lived coordination claims
@@ -57,6 +63,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -77,11 +84,15 @@ from .config import (
     MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
     DEFAULT_FILE_LOCK_TIMEOUT_S, MAIL_NAMES_PREVIEW_LIMIT, MAIL_BLOB_MAX_BYTES,
     MAIL_SWEEP_CURRENT_AGE_S, MAIL_SWEEP_ARCHIVE_AGE_S,
-    MAIL_DIGEST_LIMIT, MAIL_DIGEST_INLINE_CHARS,
+    MAIL_DIGEST_LIMIT, MAIL_DIGEST_INLINE_CHARS, MAIL_INBOX_SCAN_LIMIT,
+    MAIL_RECEIPT_RECOVERY_LIMIT, MAIL_SEND_LOCK_TIMEOUT_S,
+    MAIL_SEQUENCE_LOCK_TIMEOUT_S, MAIL_INBOX_ENUMERATION_LIMIT,
+    MAIL_ROUND_MBOX_MAX_BYTES,
+    GIT_COMMAND_TIMEOUT_S,
 )
 from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
 from .locking import process_lock
-from .fileops import replace_file
+from .fileops import read_bytes, replace_file
 from .pathutil import is_link_or_reparse_point
 from .timeutil import utc_timestamp_iso
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -112,6 +123,8 @@ def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     try:
+        if isinstance(value, float) and not value.is_integer():
+            return default
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
@@ -131,9 +144,40 @@ def _finite_float(value: Any, default: float = 0.0) -> float:
 # --------------------------------------------------------------------------- small helpers
 _SID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}$")
 _MSGID_RE = re.compile(r"^[a-z][a-z0-9]{2,31}-[0-9]{1,9}$")
+_INBOX_NAME_RE = re.compile(
+    r"^(?P<stamp>[0-9]{19})-(?P<sender>[a-z][a-z0-9]{2,31})-"
+    r"(?P<seq>[0-9]{1,9})\.yaml$"
+)
 _CLAIM_FILE_RE = re.compile(r"^[0-9]{8}\.yaml$")
 _TMP_FILE_RE = re.compile(r"^\..*\.tmp$")
 SESSION_STEP_LOCK_NAME = ".step.lock"  # legacy path retained for session layout validation
+SESSION_SEQUENCE_LOCK_NAME = ".mail-sequence.lock"
+SESSION_INBOX_LOCK_NAME = ".inbox-consume.lock"
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Return true only for a real regular file (never a symlink, FIFO or device)."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode) and not is_link_or_reparse_point(path)
+    except OSError:
+        return False
+
+
+def _read_mail_bytes(path: Path) -> bytes:
+    """Read one protocol YAML file within the configured mail byte budget."""
+    try:
+        return read_bytes(path, MAX_YAML_BYTES)
+    except ValueError as exc:
+        raise InvalidMail(prompts.MAIL_YAML_TOO_LARGE.format(size=MAX_YAML_BYTES + 1,
+                                                            limit=MAX_YAML_BYTES)) from exc
+
+
+def _inbox_name_identity(name: str) -> Optional[Tuple[int, str]]:
+    """Return the ordered delivery stamp and message id encoded by an inbox filename."""
+    match = _INBOX_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+    if match is None:
+        return None
+    return int(match.group("stamp")), f"{match.group('sender')}-{match.group('seq')}"
 
 
 def session_step_lock_path(sessions_dir: Path, sid: str) -> Path:
@@ -143,7 +187,7 @@ def session_step_lock_path(sessions_dir: Path, sid: str) -> Path:
     open lock file inside a directory prevents that directory from being renamed.
     """
     if not isinstance(sid, str) or not _SID_RE.fullmatch(sid):
-        raise ValueError("invalid session id")
+        raise ValueError(prompts.ERROR_MESSAGES['mail.invalid_session_id'])
     return Path(sessions_dir) / f".{sid}.step.lock"
 
 
@@ -194,12 +238,11 @@ def _signature_parts(*, to: Iterable[Any], kind: Any, summary: Any, needs: Any =
 
 
 def _content_signature(draft: "Draft") -> str:
-    """Fingerprint the *meaning* of a draft, not its filename, id or send time.
+    """Fingerprint one draft for immutable message-id retry validation.
 
-    Two agents that independently write the same message must not flood the
-    recipients' contexts with two copies. The volatile fields (``id``, ``sent``,
-    ``ttl``) are deliberately left out; recipients, message content and attachment
-    references are included so a new patch cannot be mistaken for an old one.
+    This is not a cross-message deduplicator: independent sends with different
+    ids remain distinct even when their text is identical. Volatile fields
+    (``id``, ``sent``, ``ttl``) are excluded; recipients, content and refs remain.
     """
     raw = _signature_parts(to=draft.to, kind=draft.kind, summary=draft.summary, needs=draft.needs,
                            re=draft.re, thread=draft.thread, body=draft.body, refs=draft.refs)
@@ -207,14 +250,11 @@ def _content_signature(draft: "Draft") -> str:
 
 
 def _envelope_signature(env: "Envelope") -> str:
-    """The delivery-time twin of :func:`_content_signature`, plus the sender.
+    """Delivery-time signature, including the sender identity.
 
-    The sender is part of what a received message means. Two agents can honestly send the same
-    words to a third one (both answer "tests pass", both report the same STATUS); those are two
-    pieces of news, not one delivered twice. Dedup exists for a copy of one message that slipped
-    through the sender-side check, and that copy always has the same ``frm``. Leaving the sender
-    out made :meth:`Session.receive` quarantine the second agent's message as a duplicate, so the
-    recipient never saw what that agent said.
+    Identical content from two sessions remains two independent messages. This
+    helper is retained for diagnostics and legacy tooling; inbox uniqueness is
+    enforced by immutable message ids, not content equality.
     """
     raw = _signature_parts(to=env.to, kind=env.kind, summary=env.summary, needs=env.needs,
                            re=env.re, thread=env.thread, body=env.body, refs=env.refs)
@@ -288,7 +328,13 @@ def _write_new(path: Path, data: bytes, fsync: bool = False) -> None:
     try:
         view = memoryview(data)
         while view:
-            view = view[os.write(fd, view):]
+            try:
+                written = os.write(fd, view)
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError(errno.EIO, "short write while publishing mail", str(path))
+            view = view[written:]
         if fsync:
             os.fsync(fd)
     finally:
@@ -303,12 +349,20 @@ _CARD_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
     """Replace path with text. Readers see the whole old file or the whole new one."""
+    if not isinstance(text, (str, bytes)):
+        raise TypeError(prompts.ERROR_MESSAGES['mail.atomic_write_content_must_be_str_or_bytes'])
     lock = _ATOMIC_WRITE_LOCKS[hash(str(path)) % len(_ATOMIC_WRITE_LOCKS)]
     with lock:
         for attempt in range(25):
             tmp = path.with_name(_tmp_name())
             try:
                 _write_new(tmp, text if isinstance(text, bytes) else text.encode("utf-8"), fsync)
+            except FileExistsError:
+                # A random temporary-name collision did not create ``tmp``;
+                # leave the existing file alone and choose another name.
+                if attempt >= 24:
+                    raise
+                continue
             except PermissionError:
                 _unlink(tmp)
                 if os.name != "nt" or attempt >= 24:
@@ -317,10 +371,29 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
                 continue
             try:
                 replace_file(tmp, path)
+                if fsync:
+                    _fsync_directory(path.parent)
                 return
             except BaseException:
                 _unlink(tmp)
                 raise
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort durability for an atomic rename when directory handles allow it."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -347,8 +420,9 @@ def _annotate(path: Path, note: str) -> None:
     content reads (or fails to read): the file can still be opened and fixed as it is.
     """
     try:
-        atomic_write(path, ("# " + " ".join(note.split())[:300] + "\n").encode("utf-8") + path.read_bytes())
-    except OSError:
+        atomic_write(path, ("# " + " ".join(note.split())[:300] + "\n").encode("utf-8")
+                     + _read_mail_bytes(path))
+    except (OSError, InvalidMail):
         pass
 
 
@@ -540,7 +614,7 @@ class Draft(BaseModel):
     @classmethod
     def _one_line_summary(cls, v: Any) -> Any:
         if v is not None and not isinstance(v, str):
-            raise ValueError("summary must be a string")
+            raise ValueError(prompts.ERROR_MESSAGES['mail.summary_must_be_a_string'])
         return " ".join(v.split()) if v is not None else v
 
     @field_validator("re", "thread")
@@ -595,14 +669,14 @@ class Envelope(BaseModel):
         if any(not isinstance(item, str) or not _SID_RE.fullmatch(item) for item in v):
             raise ValueError(prompts.MAIL_RECIPIENT_LIST_REQUIRED)
         if len(set(v)) != len(v):
-            raise ValueError("stored message recipients must be unique")
+            raise ValueError(prompts.ERROR_MESSAGES['mail.stored_message_recipients_must_be_unique'])
         return v
 
     @field_validator("summary")
     @classmethod
     def _summary_ok(cls, v: str) -> str:
         if not v.strip():
-            raise ValueError("summary must not be empty")
+            raise ValueError(prompts.ERROR_MESSAGES['mail.summary_must_not_be_empty'])
         return v
 
     @field_validator("sent")
@@ -611,13 +685,13 @@ class Envelope(BaseModel):
         try:
             parse_iso(v)
         except (TypeError, ValueError, OverflowError):
-            raise ValueError("sent must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format") from None
+            raise ValueError(prompts.ERROR_MESSAGES['mail.sent_must_be_a_utc_timestamp_in_yyyy_mm_ddthh_mm_ssz_forma']) from None
         return v
 
     @model_validator(mode="after")
     def _sender_stamp_matches(self) -> "Envelope":
         if not self.id.startswith(self.frm + "-"):
-            raise ValueError("message id must be stamped with the sender session id")
+            raise ValueError(prompts.ERROR_MESSAGES['mail.message_id_must_be_stamped_with_the_sender_session_id'])
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -671,8 +745,9 @@ def parse_draft(text: "str | bytes") -> Draft:
 
 @dataclass
 class Message:
-    name: str            # file name inside inbox/new
+    name: str            # inbox file basename (new/ or cur/)
     env: Envelope
+    folder: str = "new"  # inbox/new or inbox/cur; used by CLI wait without re-parsing paths
 
     @property
     def id(self) -> str:
@@ -682,14 +757,17 @@ class Message:
 @dataclass
 class Receipt:
     id: str
+    targets: List[str] = field(default_factory=list)
     delivered: List[str] = field(default_factory=list)
     full: List[str] = field(default_factory=list)    # only when an operator explicitly configures an inbox cap
     stale: List[str] = field(default_factory=list)   # delivered, but that session's heartbeat has expired
+    sent: Optional[str] = None                      # immutable timestamp shared by every retry
+    ttl: Optional[int] = None                        # immutable lifetime shared by every retry
 
 
-# The kinds that answer the ask they name in ``re``: a reply is a full answer, an ack or a nack a short
-# one. A ``tell`` answers only when its summary starts with ``RESOLVED:``. The digest and ``--wait`` share this
-# rule; three separate rules once showed an answered ask as still pending.
+# Generic ask closure: a reply is a full answer, an ack or a nack a short one, and a tell
+# resolves only when its summary starts with ``RESOLVED:``. ``needs: reply`` uses the
+# stricter ``closes_work_ask`` contract below, so transport receipts never satisfy work.
 CLOSING_KINDS = frozenset({"reply", "ack", "nack"})
 
 
@@ -700,6 +778,19 @@ def closes_ask(env: Any) -> bool:
     if str(getattr(env, "kind", "") or "") in CLOSING_KINDS:
         return True
     return str(getattr(env, "summary", "") or "").upper().startswith("RESOLVED:")
+
+
+def closes_work_ask(env: Any) -> bool:
+    """Whether a message fulfills a ``needs: reply`` work contract.
+
+    A transport ``ack``/``nack`` proves receipt, not completion of the requested
+    work. Only a substantive ``reply`` or an explicit ``RESOLVED:`` tell can close it.
+    """
+    if not str(getattr(env, "re", "") or ""):
+        return False
+    kind = str(getattr(env, "kind", "") or "")
+    summary = str(getattr(env, "summary", "") or "")
+    return kind == "reply" or (kind == "tell" and summary.upper().startswith("RESOLVED:"))
 
 
 @dataclass
@@ -723,6 +814,7 @@ class Digest:
     intro: bool = False            # the one-time explanation of the protocol is in the text
     known: Optional[Dict[str, Any]] = None     # what the other sessions looked like when this was shown (see Session.digest)
     board_round: Optional[int] = None          # this session's round when the whole list of the others was shown
+    receipts: List[Message] = field(default_factory=list)  # needs: ack messages to receipt after presentation
 
 
 # --------------------------------------------------------------------------- the office
@@ -785,12 +877,15 @@ class Office:
         self.sessions_dir = self.root / "sessions"
         self.claims_dir = self.root / "claims"
         if is_link_or_reparse_point(self.root):
-            raise MailError("IPC office root must not be a symlink or reparse point")
+            raise MailError(prompts.ERROR_MESSAGES['mail.ipc_office_root_must_not_be_a_symlink_or_reparse_point'])
         self.root.mkdir(parents=True, exist_ok=True)
         if is_link_or_reparse_point(self.root):
-            raise MailError("IPC office root must be a real directory")
+            raise MailError(prompts.ERROR_MESSAGES['mail.ipc_office_root_must_be_a_real_directory'])
         self.sessions_dir.mkdir(exist_ok=True)
         self.claims_dir.mkdir(exist_ok=True)
+        if (is_link_or_reparse_point(self.sessions_dir) or not self.sessions_dir.is_dir()
+                or is_link_or_reparse_point(self.claims_dir) or not self.claims_dir.is_dir()):
+            raise MailError(prompts.ERROR_MESSAGES['mail.ipc_sessions_and_claims_directories_must_be_real_directori'])
 
     # -- sessions -----------------------------------------------------------------
     def _session_dir(self, sid: str) -> Optional[Path]:
@@ -802,8 +897,10 @@ class Office:
             if (
                 is_link_or_reparse_point(self.root)
                 or is_link_or_reparse_point(self.sessions_dir)
+                or is_link_or_reparse_point(self.claims_dir)
                 or not self.root.is_dir()
                 or not self.sessions_dir.is_dir()
+                or not self.claims_dir.is_dir()
             ):
                 return None
             if is_link_or_reparse_point(directory) or not directory.is_dir():
@@ -811,7 +908,8 @@ class Office:
             directory.resolve(strict=True).relative_to(self.sessions_dir.resolve(strict=True))
             # The stable lock lives beside session directories and must not be
             # redirected independently of the session it protects.
-            if is_link_or_reparse_point(session_step_lock_path(self.sessions_dir, sid)):
+            if (is_link_or_reparse_point(session_step_lock_path(self.sessions_dir, sid))
+                    or is_link_or_reparse_point(self.sessions_dir / f".{sid}.mail-send.lock")):
                 return None
             # Session operations use these fixed children for reads, atomic writes,
             # locks and mail delivery. A symlink in any of them can redirect an
@@ -819,12 +917,30 @@ class Office:
             children = (
                 "inbox", "inbox/new", "inbox/cur", "inbox/bad", "inbox/tmp",
                 "outbox", "outbox/sent", "outbox/rejected", "outbox/duplicates", "outbox/.tmp",
-                "rounds",
+                "rounds", ".mail-ids",
                 "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml",
                 "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
-                ".card.lock", SESSION_STEP_LOCK_NAME,
+                ".card.lock", ".mail-state.lock", ".outbox.lock", SESSION_STEP_LOCK_NAME,
+                SESSION_SEQUENCE_LOCK_NAME, SESSION_INBOX_LOCK_NAME,
             )
             if any(is_link_or_reparse_point(directory / child) for child in children):
+                return None
+            directory_children = {
+                "inbox", "inbox/new", "inbox/cur", "inbox/bad", "inbox/tmp",
+                "outbox", "outbox/sent", "outbox/rejected", "outbox/duplicates", "outbox/.tmp",
+                "rounds", ".mail-ids",
+            }
+            file_children = {
+                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml",
+                "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
+                ".card.lock", ".mail-state.lock", ".outbox.lock", SESSION_STEP_LOCK_NAME,
+                SESSION_SEQUENCE_LOCK_NAME, SESSION_INBOX_LOCK_NAME,
+            }
+            if any((directory / child).exists() and not (directory / child).is_dir()
+                   for child in directory_children):
+                return None
+            if any((directory / child).exists() and not (directory / child).is_file()
+                   for child in file_children):
                 return None
         except (OSError, RuntimeError, ValueError):
             return None
@@ -837,13 +953,33 @@ class Office:
         ``who`` is the fingerprint of the editor that starts it (see identity.py). ``extra`` are more fields of
         its first card (the lineage of a run that was started inside another one, see scope.py): they are there
         from the first moment the session exists, never added later."""
+        if extra is not None and not isinstance(extra, dict):
+            raise TypeError(prompts.ERROR_MESSAGES['mail.extra_session_fields_must_be_a_mapping'])
+        extra = dict(extra or {})
+        if any(not isinstance(key, str) or not key or len(key) > 80 for key in extra):
+            raise ValueError(prompts.ERROR_MESSAGES['mail.extra_session_field_names_must_be_non_empty_strings_of_at'])
+        if room is not None and (not isinstance(room, str) or not room.strip() or len(room) > 80):
+            raise ValueError(prompts.ERROR_MESSAGES['mail.room_must_be_a_non_empty_string_of_at_most_80_characters'])
+        if who is not None and (isinstance(who, (str, bytes)) or not isinstance(who, Sequence)):
+            raise ValueError(prompts.ERROR_MESSAGES['mail.who_must_be_a_sequence_of_editor_fingerprint_tokens'])
+        who_values = list(who or [])
+        if any(not isinstance(item, str) or len(item) > 256 for item in who_values):
+            raise ValueError(prompts.ERROR_MESSAGES['mail.editor_fingerprint_tokens_must_be_strings_of_at_most_256_c'])
+        reserved = {"id", "hb", "state", "round", "holds", "seq", "pid", "started", "room", "who", "who_n"}
+        overlap = reserved.intersection(extra)
+        if overlap:
+            raise ValueError(prompts.ERROR_MESSAGES['mail.extra_session_fields_cannot_override_reserved_fields'].format(fields=', '.join(sorted(overlap))))
+        if isinstance(lease_s, bool) or not isinstance(lease_s, int) or lease_s <= 0:
+            raise ValueError(prompts.ERROR_MESSAGES['mail.lease_s_must_be_a_positive_integer'])
         if (
             is_link_or_reparse_point(self.root)
             or is_link_or_reparse_point(self.sessions_dir)
+            or is_link_or_reparse_point(self.claims_dir)
             or not self.root.is_dir()
             or not self.sessions_dir.is_dir()
+            or not self.claims_dir.is_dir()
         ):
-            raise MailError("IPC root and sessions directory must be real directories")
+            raise MailError(prompts.ERROR_MESSAGES['mail.ipc_root_sessions_and_claims_directories_must_be_real_dire'])
         while True:
             cand = sid or "s" + secrets.token_hex(12)  # 96 random bits; starts with a letter and remains YAML-safe
             if not _SID_RE.match(cand):
@@ -855,11 +991,15 @@ class Office:
                     raise MailError(prompts.MAIL_SESSION_EXISTS.format(session_id=sid)) from None
                 continue
             s = Session(self, cand)
-            s._make_dirs()
-            s.beat(task=" ".join(task.split())[:200], editor=editor, lease_s=lease_s, state="working",
-                   round=0, holds={}, seq=0, pid=os.getpid(), started=utc_iso(), room=room or cand,
-                   who=list(who or []), who_n=1 if who else 0, **(extra or {}))
-            return s
+            try:
+                s._make_dirs()
+                s.beat(task=" ".join(str(task).split())[:200], editor=str(editor)[:160], lease_s=lease_s, state="working",
+                       round=0, holds={}, seq=0, pid=os.getpid(), started=utc_iso(), room=room or cand,
+                       who=who_values[:32], who_n=1 if who_values else 0, **extra)
+                return s
+            except BaseException:
+                shutil.rmtree(self.sessions_dir / cand, ignore_errors=True)
+                raise
 
     def session(self, sid: str) -> "Session":
         if self._session_dir(sid) is None:
@@ -880,7 +1020,7 @@ class Office:
                 if e.is_dir(follow_symlinks=False) and _SID_RE.fullmatch(e.name)
                 and self._session_dir(e.name) is not None
             )
-        except FileNotFoundError:
+        except OSError:
             return []
 
     def _read_card(self, sid: str) -> Dict[str, Any]:
@@ -891,7 +1031,7 @@ class Office:
         if not path.exists():
             return {}
         try:
-            data = load_yaml(path.read_text("utf-8", errors="replace"))
+            data = load_yaml(_read_mail_bytes(path))
         except (OSError, InvalidMail) as exc:
             raise InvalidMail(prompts.MAIL_SESSION_CARD_UPDATE_FAILED.format(session_id=sid, error=exc)) from exc
         if not isinstance(data, dict):
@@ -905,6 +1045,8 @@ class Office:
             return {}
 
     def alive(self, sid: str, card: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> bool:
+        if not isinstance(sid, str) or not _SID_RE.fullmatch(sid) or self._session_dir(sid) is None:
+            return False
         c = card if card is not None else self.card(sid)
         if not c:
             # No card at all means no such session. A card that exists but could not be read (a
@@ -974,18 +1116,13 @@ class Office:
             base = self.sessions_dir / sid
             for d in (base / "inbox" / "tmp", base / "outbox" / ".tmp"):
                 sweep_tmp(d, False)               # staging areas hold nothing but temporary files
-            for d in (base, base / "outbox", base / "outbox" / "rejected", base / "inbox" / "bad"):
+            for d in (base, base / "outbox", base / "outbox" / "rejected", base / "inbox" / "bad",
+                      base / ".mail-ids"):
                 sweep_tmp(d, True)                # an atomic_write killed between write and replace
-            for p in _files(base / "inbox" / "new"):
-                if not p.name.endswith(".yaml"):
-                    continue
-                try:
-                    ts = int(p.name.split("-", 1)[0]) / 1e9
-                    if ts + parse_envelope(p.read_bytes()).ttl < now:
-                        _unlink(p)
-                        stats["expired"] += 1
-                except (OSError, ValueError, InvalidMail):
-                    continue
+            try:
+                stats["expired"] += Session(self, sid).purge_expired(now=now)
+            except (OSError, InvalidMail, ValueError):
+                continue
             for d in (base / "inbox" / "cur", base / "inbox" / "bad"):
                 for p in _files(d):
                     if old(p, cur_age):
@@ -1057,8 +1194,14 @@ def _count_capped(d: Path, cap: Optional[int]) -> int:
     """Count an inbox, optionally stopping at an explicitly configured cap."""
     try:
         with os.scandir(d) as it:
-            source = it if cap is None else islice(it, max(0, cap))
-            return sum(1 for _ in source)
+            source = it if cap is None else islice(it, max(0, cap) * 4 + 1)
+            count = 0
+            for entry in source:
+                if entry.is_file(follow_symlinks=False) and _INBOX_NAME_RE.fullmatch(entry.name):
+                    count += 1
+                    if cap is not None and count >= cap:
+                        break
+            return count
     except FileNotFoundError:
         return 0
 
@@ -1190,14 +1333,17 @@ class Session:
         self.rounds = self.dir / "rounds"
         self._seq = 0
         self._seq_reserved = 0
+        self._seq_lock = threading.RLock()
         self._last_ts = 0
         self._alive_cache: Dict[str, Tuple[float, bool]] = {}
 
     def _make_dirs(self) -> None:
         for d in (self.new, self.cur, self.bad, self.dir / "inbox" / "tmp", self.outbox,
                   self.outbox / "sent", self.outbox / "rejected", self.outbox / "duplicates",
-                  self.outbox / ".tmp", self.rounds):
+                  self.outbox / ".tmp", self.rounds, self.dir / ".mail-ids"):
             d.mkdir(parents=True, exist_ok=True)
+            if is_link_or_reparse_point(d) or not d.is_dir():
+                raise MailError(prompts.ERROR_MESSAGES['mail.session_directory_is_unsafe_path'].format(path=d))
 
     # -- presence -----------------------------------------------------------------
     def card(self) -> Dict[str, Any]:
@@ -1211,6 +1357,8 @@ class Session:
         read/merge/write transaction; an atomic replace alone only prevents torn YAML.
         A field given as None is removed.
         """
+        if self.office._session_dir(self.sid) is None:
+            raise UnknownSession(prompts.MAIL_SESSION_UNKNOWN.format(session_id=self.sid))
         card_path = self.dir / "card.yaml"
         lock_key = os.path.normcase(str(card_path.resolve()))
         local_lock = _CARD_WRITE_LOCKS[hash(lock_key) % len(_CARD_WRITE_LOCKS)]
@@ -1237,18 +1385,40 @@ class Session:
         duplicate is dropped instead of crashing.
         """
         fields.pop("state", None)
-        self.release_all()
+        try:
+            self.release_all()
+        except (OSError, MailError, TimeoutError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['mail.close_claims_release_failed'], self.sid, exc)
         self.beat(state="done", **fields)
 
     # -- sending ------------------------------------------------------------------
     def _next_seq(self) -> int:
-        if self._seq >= self._seq_reserved:
-            base = max(int(self.card().get("seq", 0) or 0), self._seq)
-            self._seq = base
-            self._seq_reserved = base + SEQ_BLOCK
-            self.beat(seq=self._seq_reserved)        # persist the reservation; a crash only skips numbers
-        self._seq += 1
-        return self._seq
+        """Return a session-unique sequence, even when two editor processes send at once.
+
+        The card's ``seq`` is a persisted high-water mark. Reserving a block under a
+        separate process lock means one process can allocate several IDs cheaply while
+        another editor cannot reserve the same block. A crash only wastes unused values.
+        """
+        with self._seq_lock:
+            if self._seq >= self._seq_reserved:
+                lock_path = self.dir / SESSION_SEQUENCE_LOCK_NAME
+                with process_lock(lock_path, MAIL_SEQUENCE_LOCK_TIMEOUT_S, create_parent=False) as held:
+                    if not held:
+                        raise TimeoutError(prompts.MAIL_SEQUENCE_LOCK_TIMEOUT)
+                    # Re-read after acquiring the inter-process lock: another process may
+                    # have reserved a newer block since this Session object was created.
+                    card_seq = _safe_int(self.card().get("seq", 0))
+                    base = max(0, card_seq, self._seq, self._seq_reserved)
+                    if base >= 999_999_999:
+                        raise MailError(prompts.MAIL_SEQUENCE_EXHAUSTED)
+                    reserved = min(999_999_999, base + max(1, SEQ_BLOCK))
+                    if reserved <= base:
+                        raise MailError(prompts.MAIL_SEQUENCE_RESERVATION_STALLED)
+                    self.beat(seq=reserved)
+                    self._seq = base
+                    self._seq_reserved = reserved
+            self._seq += 1
+            return self._seq
 
     def _stamp(self) -> int:
         self._last_ts = max(time.time_ns(), self._last_ts + 1)
@@ -1264,23 +1434,57 @@ class Session:
         except ValidationError as e:
             raise InvalidMail(_problems(e)) from None
         receipt = self.deliver(draft, id=id)
-        try:
-            state = self._mail_state()
-            awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
-            changed = False
-            if needs == "reply" and receipt.delivered:
-                awaiting[receipt.id] = {"id": receipt.id, "to": list(receipt.delivered or []), "summary": str(summary)[:160], "sent": utc_iso(), "reminders": 0, "full": list(receipt.full or [])}
-                changed = True
-            if re and (str(summary).upper().startswith("RESOLVED:") or kind == "reply"):
-                if awaiting.pop(str(re), None) is not None:
-                    changed = True
-            if changed:
-                state["awaiting"] = awaiting if awaiting else {}
-                if not awaiting: state.pop("awaiting", None)
-                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
-        except Exception:
-            pass
+        self._register_awaiting(receipt, draft)
         return receipt
+
+    def _register_awaiting(self, receipt: Receipt, draft: Draft) -> bool:
+        """Persist the response contract for a fully delivered ask/receipt request.
+
+        ``needs: reply`` is satisfied by the first valid response from an intended
+        recipient. ``needs: ack`` is a transport-level barrier and remains pending
+        until every intended recipient has committed the message to its editor request.
+        Existing progress survives idempotent outbox retries.
+        """
+        if draft.needs not in ("ack", "reply") or receipt.full or not receipt.targets:
+            return False
+        targets = list(receipt.targets)
+        sent = receipt.sent or utc_iso()
+
+        def update(state: Dict[str, Any]) -> bool:
+            awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
+            old = awaiting.get(receipt.id)
+            received: Dict[str, Any] = {}
+            reminders = 0
+            last_nudge = None
+            if isinstance(old, dict) and old.get("to") == targets and old.get("expects", "reply") == draft.needs:
+                raw_received = old.get("received")
+                if isinstance(raw_received, dict):
+                    received = {sid: value for sid, value in raw_received.items() if sid in targets}
+                reminders = max(0, _safe_int(old.get("reminders"), 0))
+                last_nudge = old.get("last_nudge")
+            info: Dict[str, Any] = {
+                "id": receipt.id, "to": targets, "expects": draft.needs,
+                "summary": str(draft.summary or "")[:160], "sent": sent,
+                "reminders": reminders,
+            }
+            if received:
+                info["received"] = received
+            if isinstance(last_nudge, str):
+                info["last_nudge"] = last_nudge
+            if old == info:
+                return False
+            awaiting[receipt.id] = info
+            state["awaiting"] = awaiting
+            return True
+
+        try:
+            if not self.update_mail_state(update):
+                logger.warning(prompts.LOG_MESSAGES['mail.state_lock_acquire_failed'], self.sid)
+                return False
+            return True
+        except (OSError, InvalidMail, TimeoutError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['mail.not_update_awaiting_mail'], exc)
+            return False
 
     def _resolve(self, to: List[str]) -> List[str]:
         out: List[str] = []
@@ -1298,8 +1502,8 @@ class Session:
                 inbox_dir = recipient_dir / "inbox" if recipient_dir is not None else None
                 new_dir = inbox_dir / "new" if inbox_dir is not None else None
                 if (
-                    new_dir is None or inbox_dir.is_symlink() or new_dir.is_symlink()
-                    or not new_dir.is_dir()
+                    new_dir is None or is_link_or_reparse_point(inbox_dir)
+                    or is_link_or_reparse_point(new_dir) or not new_dir.is_dir()
                 ):
                     known = ", ".join(s for s in self.office.session_ids() if s != self.sid) or "none"
                     raise UnknownSession(prompts.MAIL_RECIPIENT_UNKNOWN.format(session=x, known=known))
@@ -1332,19 +1536,16 @@ class Session:
         # Caller-supplied ids are used by outbox retries and may be sent by overlapping
         # runner processes. Serialize preflight + publish for this session so two payloads
         # cannot both claim the same id after independently observing an empty inbox.
+        if self.office._session_dir(self.sid) is None:
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.cannot_send_mail_from_an_unsafe_session_directory'])
         lock_path = self.office.sessions_dir / f".{self.sid}.mail-send.lock"
-        with process_lock(lock_path) as held:
+        with process_lock(lock_path, MAIL_SEND_LOCK_TIMEOUT_S) as held:
             if not held:
                 # A temporary lock timeout must leave an outbox draft retryable.
-                raise TimeoutError("could not acquire the session mail-send lock")
+                raise TimeoutError(prompts.MAIL_SEND_LOCK_TIMEOUT)
             return self._deliver_locked(draft, id=id, retry=retry)
 
-    def _check_message_id_record(self, msg_id: str, draft: Draft) -> Optional[Path]:
-        """Check the session-local immutable record for an explicitly supplied id.
-
-        The record lets retries detect id reuse even when a changed explicit
-        recipient list has no overlap with the original audience.
-        """
+    def _message_id_record_path(self, msg_id: str) -> Path:
         if (not isinstance(msg_id, str) or not _MSGID_RE.fullmatch(msg_id)
                 or not msg_id.startswith(self.sid + "-")):
             raise InvalidMail(prompts.MAIL_BAD_MESSAGE_ID.format(message_id=msg_id))
@@ -1352,171 +1553,288 @@ class Session:
         try:
             records.mkdir(exist_ok=True)
         except OSError as exc:
-            raise InvalidMail(f"cannot prepare message-id records: {exc}") from None
+            raise InvalidMail(prompts.MAIL_ID_RECORD_DIR_FAILED.format(error=exc)) from None
         if is_link_or_reparse_point(records) or not records.is_dir():
-            raise InvalidMail("message-id record directory is unsafe")
+            raise InvalidMail(prompts.MAIL_ID_RECORD_DIR_UNSAFE)
         path = records / f"{msg_id}.yaml"
         if is_link_or_reparse_point(path):
-            raise InvalidMail(f"message-id record for {msg_id!r} is unsafe")
+            raise InvalidMail(prompts.MAIL_ID_RECORD_PATH_UNSAFE.format(message_id=msg_id))
+        return path
+
+    def _existing_message_copies(self, msg_id: str) -> List[Envelope]:
+        """Find legacy copies across the office when a pre-journal send is retried."""
+        found: List[Envelope] = []
+        for recipient in self.office.session_ids():
+            inbox = self.office.sessions_dir / recipient / "inbox"
+            found.extend(_messages_with_id(inbox / "new", msg_id))
+            found.extend(_messages_with_id(inbox / "cur", msg_id))
+        return found
+
+    def _load_message_id_record(self, path: Path, msg_id: str, draft: Draft) -> Optional[Dict[str, Any]]:
         try:
-            raw = path.read_bytes()
+            raw = read_bytes(path, 16384)
         except FileNotFoundError:
-            return path
+            return None
+        except ValueError as exc:
+            raise InvalidMail(prompts.MAIL_ID_RECORD_INVALID.format(message_id=msg_id, error=exc)) from None
         try:
             record = load_yaml(raw)
         except Exception as exc:
-            raise InvalidMail(f"message-id record for {msg_id!r} cannot be verified: {exc}") from None
+            raise InvalidMail(prompts.MAIL_ID_RECORD_INVALID.format(message_id=msg_id, error=exc)) from None
+        signature = _message_payload_signature(draft)
         if (not isinstance(record, dict) or record.get("id") != msg_id
-                or record.get("signature") != _message_payload_signature(draft)):
-            raise InvalidMail(f"message id {msg_id!r} is already used for different content or recipients")
-        return None
+                or record.get("signature") != signature):
+            raise InvalidMail(prompts.MAIL_ID_CONTENT_MISMATCH.format(message_id=msg_id))
+        return record
 
-    def _reserve_message_id(self, path: Path, msg_id: str, draft: Draft) -> None:
-        """Persist a new id before publishing mail, so a crash can safely retry it."""
-        record = {"id": msg_id, "signature": _message_payload_signature(draft)}
+    def _reserve_message_id(
+        self, path: Path, msg_id: str, draft: Draft, targets: Sequence[str], sent: str,
+    ) -> Dict[str, Any]:
+        """Persist immutable audience and expiry before the first copy becomes visible.
+
+        The old record held only a content signature. That was enough to detect id reuse,
+        but not enough to make retries deterministic: a retry could renew TTL or expand a
+        dynamic ``room``/``*`` audience. New records pin both values for the lifetime of
+        this message. The loader below migrates old signature-only records on first retry.
+        """
+        record = {
+            "version": 1,
+            "id": msg_id,
+            "signature": _message_payload_signature(draft),
+            "targets": list(targets),
+            "sent": sent,
+            "ttl": int(draft.ttl),
+        }
         try:
             _write_new(path, dump_yaml(record).encode("utf-8"), self.office.fsync)
         except FileExistsError:
-            # The per-session send lock normally makes this impossible, but fail
-            # closed if another process or older code created the record anyway.
-            self._check_message_id_record(msg_id, draft)
+            loaded = self._load_message_id_record(path, msg_id, draft)
+            if loaded is None:
+                raise InvalidMail(prompts.MAIL_ID_RECORD_GONE.format(message_id=msg_id))
+            return loaded
         except OSError as exc:
-            raise InvalidMail(f"cannot reserve message id {msg_id!r}: {exc}") from None
+            raise InvalidMail(prompts.MAIL_ID_RESERVATION_FAILED.format(message_id=msg_id, error=exc)) from None
+        return record
+
+    def _legacy_delivery_record(
+        self, msg_id: str, draft: Draft, record: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Upgrade a signature-only record, using an already-published envelope if present."""
+        dynamic = any(target in ("room", "*") for target in draft.to)
+        expected = _message_payload_signature(draft, () if dynamic else draft.to)
+        copies = self._existing_message_copies(msg_id)
+        if copies:
+            first = copies[0]
+            if any(
+                _message_payload_signature(env, () if dynamic else env.to) != expected
+                or env.to != first.to or env.sent != first.sent or env.ttl != first.ttl
+                for env in copies
+            ):
+                raise InvalidMail(prompts.MAIL_ID_LEGACY_CONFLICT.format(message_id=msg_id))
+            targets, sent, ttl = list(first.to), first.sent, first.ttl
+        else:
+            targets, sent, ttl = self._resolve(draft.to), utc_iso(), draft.ttl
+        upgraded = {
+            "version": 1, "id": msg_id, "signature": record["signature"],
+            "targets": targets, "sent": sent, "ttl": int(ttl),
+        }
+        atomic_write(self._message_id_record_path(msg_id), dump_yaml(upgraded), self.office.fsync)
+        return upgraded
 
     def _deliver_locked(self, draft: Draft, id: Optional[str] = None,
                         retry: Optional[bool] = None) -> Receipt:
-        targets = self._resolve(draft.to)
-        retry = (id is not None) if retry is None else retry
+        retry = (id is not None) if retry is None else bool(retry)
         msg_id = id if id is not None else f"{self.sid}-{self._next_seq()}"
-        id_record = self._check_message_id_record(msg_id, draft) if id is not None else None
-        # An explicit broadcast can legitimately resolve to no peers (for
-        # example, ``*`` in a one-session office). Preserve the empty receipt
-        # behavior without constructing an invalid stored envelope.
+        path = self._message_id_record_path(msg_id)
+        record = self._load_message_id_record(path, msg_id, draft)
+
+        if record is not None and not retry:
+            raise InvalidMail(prompts.MAIL_ID_ALREADY_EXISTS.format(message_id=msg_id))
+
+        if record is None:
+            # Recover a message sent by an older runtime before creating a new journal.
+            dynamic = any(target in ("room", "*") for target in draft.to)
+            expected = _message_payload_signature(draft, () if dynamic else draft.to)
+            copies = self._existing_message_copies(msg_id) if id is not None else []
+            if copies:
+                first = copies[0]
+                if any(
+                    _message_payload_signature(env, () if dynamic else env.to) != expected
+                    or env.to != first.to or env.sent != first.sent or env.ttl != first.ttl
+                    for env in copies
+                ):
+                    raise InvalidMail(prompts.MAIL_ID_COPY_CONFLICT.format(message_id=msg_id))
+                targets, sent, ttl = list(first.to), first.sent, first.ttl
+            else:
+                targets, sent, ttl = self._resolve(draft.to), utc_iso(), draft.ttl
+            record = self._reserve_message_id(path, msg_id, draft, targets, sent)
+        elif record.get("version") != 1:
+            record = self._legacy_delivery_record(msg_id, draft, record)
+
+        targets = record.get("targets")
+        sent = record.get("sent")
+        ttl = record.get("ttl")
+        if (not isinstance(targets, list) or any(not isinstance(s, str) or not _SID_RE.fullmatch(s) for s in targets)
+                or len(set(targets)) != len(targets) or not isinstance(sent, str)
+                or isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 10 or ttl > 7 * 86400):
+            raise InvalidMail(prompts.MAIL_ID_RECORD_INVALID.format(
+                message_id=msg_id, error=prompts.MAIL_ID_RECORD_FIELDS_INVALID))
+        try:
+            expires_at = parse_iso(sent) + ttl
+        except (TypeError, ValueError, OverflowError):
+            raise InvalidMail(prompts.MAIL_ID_RECORD_INVALID.format(
+                message_id=msg_id, error=prompts.MAIL_ID_SEND_TIMESTAMP_INVALID)) from None
+        if expires_at <= time.time():
+            raise InvalidMail(prompts.MAIL_RETRY_EXPIRED.format(message_id=msg_id, expires=utc_iso(expires_at)))
+
+        # Do not rebuild the envelope on retries: every recipient receives exactly the
+        # same immutable message, and the TTL can never be renewed by an outbox replay.
         if not targets:
-            if id_record is not None:
-                self._reserve_message_id(id_record, msg_id, draft)
-            return Receipt(id=msg_id)
+            return Receipt(id=msg_id, targets=[], sent=sent, ttl=ttl)
         env = Envelope(id=msg_id, frm=self.sid, to=targets, kind=draft.kind, needs=draft.needs, re=draft.re,
-                       thread=draft.thread, sent=utc_iso(), ttl=draft.ttl, summary=draft.summary,
+                       thread=draft.thread, sent=sent, ttl=ttl, summary=draft.summary,
                        body=draft.body, refs=draft.refs)
         data = env.to_yaml().encode("utf-8")
         if len(data) > MAX_YAML_BYTES:
             raise InvalidMail(prompts.MAIL_MESSAGE_TOO_LARGE.format(size=len(data), limit=MAX_YAML_BYTES))
-        dynamic_audience = any(target in ("room", "*") for target in draft.to)
-        signature_recipients = () if dynamic_audience else targets
-        payload_signature = _message_payload_signature(draft, signature_recipients)
+
         retry_targets: Set[str] = set()
-        # Preflight every recipient before writing to any inbox. Reusing an id
-        # for different content must not produce a partly delivered message.
+        # Preflight every copy before publishing anything. The inbox file name is
+        # an index; the envelope id and payload remain the authoritative identity.
         for recipient in targets:
             inbox = self.office.sessions_dir / recipient / "inbox"
-            existing = (
-                _messages_with_id(inbox / "new", msg_id)
-                + _messages_with_id(inbox / "cur", msg_id)
-            )
+            existing = _messages_with_id(inbox / "new", msg_id) + _messages_with_id(inbox / "cur", msg_id)
             if not existing:
                 continue
             if not retry:
-                raise InvalidMail(f"message id {msg_id!r} already exists; retry was not requested")
-            if any(_message_payload_signature(env, () if dynamic_audience else env.to) != payload_signature
-                   for env in existing):
-                raise InvalidMail(f"message id {msg_id!r} is already used for different content")
+                raise InvalidMail(prompts.MAIL_ID_ALREADY_EXISTS.format(message_id=msg_id))
+            if any(
+                existing_env.to != targets
+                or _message_payload_signature(existing_env, () if any(x in ("room", "*") for x in draft.to)
+                                               else existing_env.to)
+                   != _message_payload_signature(draft, () if any(x in ("room", "*") for x in draft.to)
+                                                 else targets)
+                or existing_env.sent != sent or existing_env.ttl != ttl
+                for existing_env in existing
+            ):
+                raise InvalidMail(prompts.MAIL_ID_CONTENT_MISMATCH.format(message_id=msg_id))
             retry_targets.add(recipient)
 
-        if id_record is not None:
-            self._reserve_message_id(id_record, msg_id, draft)
-
-        receipt = Receipt(id=msg_id)
+        receipt = Receipt(id=msg_id, targets=list(targets), sent=sent, ttl=ttl)
         staging = self.outbox / ".tmp" / _tmp_name()
         _write_new(staging, data, self.office.fsync)
         try:
-            for r in targets:
-                if r in retry_targets:
-                    receipt.delivered.append(r)
+            for recipient in targets:
+                recipient_dir = self.office._session_dir(recipient)
+                if recipient_dir is None:
+                    raise UnknownSession(prompts.MAIL_RECIPIENT_UNKNOWN.format(session=recipient, known="none"))
+                inbox = recipient_dir / "inbox"
+                new_dir = inbox / "new"
+                if (is_link_or_reparse_point(inbox) or is_link_or_reparse_point(new_dir)
+                        or not inbox.is_dir() or not new_dir.is_dir()):
+                    raise UnknownSession(prompts.MAIL_RECIPIENT_UNKNOWN.format(session=recipient, known="none"))
+                if recipient in retry_targets:
+                    receipt.delivered.append(recipient)
                     continue
-                inbox = self.office.sessions_dir / r / "inbox"
                 if self.office.max_unread is not None and _count_capped(
                     inbox / "new", self.office.max_unread
                 ) >= self.office.max_unread:
-                    receipt.full.append(r)
+                    receipt.full.append(recipient)
                     continue
                 name = f"{self._stamp():019d}-{msg_id}.yaml"
-                linked = link_new(staging, inbox / "new" / name, exclusive=False)
+                linked = link_new(staging, new_dir / name, exclusive=False)
                 if not linked:
-                    # Another sender process may have won the same-id race
-                    # after preflight. Accept only an identical idempotent retry.
-                    raced = (
-                        _messages_with_id(inbox / "new", msg_id)
-                        + _messages_with_id(inbox / "cur", msg_id)
-                    )
-                    if (not retry or not raced
-                            or any(_message_payload_signature(env, () if dynamic_audience else env.to) != payload_signature
-                                   for env in raced)):
-                        raise InvalidMail(f"message id {msg_id!r} is already used for different content")
-                receipt.delivered.append(r)
-                if not self._recipient_alive(r):
-                    receipt.stale.append(r)
+                    raced = _messages_with_id(new_dir, msg_id) + _messages_with_id(inbox / "cur", msg_id)
+                    if (not retry or not raced or any(
+                        existing_env.to != targets or existing_env.sent != sent or existing_env.ttl != ttl
+                        or _message_payload_signature(existing_env, () if any(x in ("room", "*") for x in draft.to)
+                                                       else existing_env.to)
+                           != _message_payload_signature(draft, () if any(x in ("room", "*") for x in draft.to)
+                                                         else targets)
+                        for existing_env in raced
+                    )):
+                        raise InvalidMail(prompts.MAIL_ID_RACE_CONFLICT.format(message_id=msg_id))
+                receipt.delivered.append(recipient)
+                if not self._recipient_alive(recipient):
+                    receipt.stale.append(recipient)
         finally:
             _unlink(staging)
         return receipt
 
     def flush_outbox(self) -> List[Tuple[str, bool, str]]:
+        """Serialize and deliver every draft in this session's outbox."""
+        if self.office._session_dir(self.sid) is None:
+            logger.warning(prompts.LOG_MESSAGES['mail.unsafe_outbox_flush_refused'], self.sid)
+            return []
+        lock_path = self.dir / ".outbox.lock"
+        with process_lock(lock_path, DEFAULT_FILE_LOCK_TIMEOUT_S, create_parent=False) as held:
+            if not held:
+                logger.warning(prompts.LOG_MESSAGES['mail.outbox_lock_acquire_failed'], self.sid)
+                return []
+            return self._flush_outbox_locked()
+
+    def _flush_outbox_locked(self) -> List[Tuple[str, bool, str]]:
         """Deliver every draft the agent wrote into its outbox; report each outcome.
 
         The agent only needs file_write to send mail. A draft that fails validation is moved
         to outbox/rejected/ with the reason, so the agent gets an exact error to fix.
         """
+        # A crash can occur after inbox/new -> inbox/cur and before the automatic
+        # receipt draft is created. Recover those drafts before enumerating outbox.
+        self._recover_ack_receipts()
         results: List[Tuple[str, bool, str]] = []
         drafts = [p for p in _files(self.outbox) if p.name.endswith(".yaml")]
-        drafts.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+        def draft_order(path: Path) -> Tuple[int, str]:
+            try:
+                info = path.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return (2**63 - 1, path.name)
+                return (info.st_mtime_ns, path.name)
+            except OSError:
+                return (2**63 - 1, path.name)
+        drafts.sort(key=draft_order)
         # A draft that stays in the outbox (a full inbox, a failing disk) is tried again, and must go out
         # under the id of its first attempt: with a new one, everybody who already has the message would
         # get it again. The id is kept in the mail state, which survives the process, and is saved before
         # the first copy goes out. A draft is identified by its name and content, so one that the agent
         # has rewritten meanwhile is a new message.
-        stored: Dict[str, str] = dict(self._mail_state().get("pending") or {})
+        pending_raw = self._mail_state().get("pending")
+        stored: Dict[str, str] = {}
+        if isinstance(pending_raw, dict):
+            for key, value in pending_raw.items():
+                if (isinstance(key, str) and len(key) <= 512 and isinstance(value, str)
+                        and _MSGID_RE.fullmatch(value)):
+                    stored[key] = value
         contents: Dict[Path, Tuple[str, bytes]] = {}
         for p in drafts:
             try:
-                raw = p.read_bytes()
+                raw = _read_mail_bytes(p)
             except OSError:
+                continue
+            except InvalidMail as exc:
+                rejected = self.outbox / "rejected" / p.name
+                try:
+                    if not is_link_or_reparse_point(p) and not is_link_or_reparse_point(rejected):
+                        replace_file(p, rejected)
+                        _annotate(rejected, prompts.RUNTIME_NOTICES["mail.rejected_annotation"].format(error=exc))
+                except OSError:
+                    pass
+                results.append((p.name, False, str(exc)))
                 continue
             contents[p] = (f"{p.name}:{sha256_hex(raw)[:12]}", raw)
         # Only what is still in the outbox, exactly as it was written, can be a retry.
         pending = {k: v for k, v in stored.items() if k in {key for key, _ in contents.values()}}
-        sent_signatures: Set[str] = set()
-        sent_paths: Dict[str, Path] = {}
-        try:
-            for p in _files(self.outbox / "sent"):
-                if not p.name.endswith(".yaml"):
-                    continue
-                try:
-                    sent_signatures.add(_content_signature(parse_draft(p.read_bytes())))
-                except Exception:
-                    continue
-        except OSError:
-            pass
+        updates: List[Tuple[Receipt, Draft]] = []
         for p in drafts:
             if p not in contents:
                 continue
             key, raw = contents[p]
             try:
                 draft = parse_draft(raw)
-                signature = _content_signature(draft)
                 draft_re = draft.re
-                # Only suppress exact duplicates; partial deliveries keep their id.
-                # Dynamic groups may have changed; do not suppress without a recipient snapshot.
-                dynamic_audience = any(target in ("room", "*") for target in draft.to)
-                if signature in sent_signatures and key not in pending and not dynamic_audience:
-                    pending.pop(key, None)
-                    dup_dir = self.outbox / "duplicates"
-                    dup_dir.mkdir(parents=True, exist_ok=True)
-                    replace_file(p, self.outbox / "duplicates" / p.name)
-                    _annotate(self.outbox / "duplicates" / p.name, prompts.RUNTIME_NOTICES["mail.duplicate_annotation"])
-                    results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.duplicate_delivery"].format(
-                        signature=signature[:12])))
-                    continue
-                sent_signatures.add(signature)
+                # Distinct outbox files are distinct messages, even when their text
+                # is identical. Retries are deduplicated by the durable message id,
+                # never by content: repeated status lines can be meaningful events.
                 again = key in pending
                 if not again:
                     pending[key] = f"{self.sid}-{self._next_seq()}"
@@ -1540,7 +1858,7 @@ class Session:
             pending.pop(key, None)
             dest = self._sent_dest(p.name)
             replace_file(p, dest)
-            sent_paths[p.name] = dest
+            updates.append((receipt, draft))
             results.append((p.name, True, prompts.RUNTIME_NOTICES["mail.delivery_success"].format(
                 message_id=receipt.id, recipients=", ".join(receipt.delivered) or "nobody")))
             summary = " ".join(str(getattr(draft, "summary", "") or "").split())
@@ -1548,42 +1866,10 @@ class Session:
                 self._ack_by_id(draft_re)            # answering/resolving closes the thread for this session
         if pending != stored:
             self._save_pending(pending)
-        try:
-            state = self._mail_state()
-            awaits = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
-            changed = False
-            for name, ok, why in results:
-                if not ok or " -> " not in why:
-                    continue
-                msg_id = why.split(" -> ", 1)[0].strip()
-                sent_path = sent_paths.get(name) or (self.outbox / "sent" / name)
-                try:
-                    d = parse_draft(sent_path.read_bytes())
-                except Exception:
-                    continue
-                if getattr(d, "needs", "none") == "reply":
-                    tail = why.split("->", 1)[1] if "->" in why else ""
-                    delivered = [x.strip() for x in tail.split(",") if x.strip() and x.strip() != "nobody"]
-                    if delivered:
-                        awaits[msg_id] = {
-                            "id": msg_id,
-                            "to": delivered,
-                            "summary": str(getattr(d, "summary", "") or "")[:160],
-                            "sent": utc_iso(),
-                            "reminders": 0,
-                        }
-                        changed = True
-                if str(getattr(d, "summary", "") or "").upper().startswith("RESOLVED:") and getattr(d, "re", None):
-                    if awaits.pop(str(d.re), None) is not None:
-                        changed = True
-            if changed:
-                if awaits:
-                    state["awaiting"] = awaits
-                else:
-                    state.pop("awaiting", None)
-                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
-        except Exception as e:
-            logger.warning(prompts.LOG_MESSAGES['mail.not_update_awaiting_mail'], e)
+        # Register only completed deliveries. A partially full group stays in the
+        # outbox, so its awaiting contract is created only after every target has a copy.
+        for receipt, draft in updates:
+            self._register_awaiting(receipt, draft)
         return results
 
     def _sent_dest(self, name: str) -> Path:
@@ -1606,13 +1892,17 @@ class Session:
             stamp += 1
 
     def _save_pending(self, pending: Dict[str, str]) -> None:
-        """Remember the ids of the drafts that have been tried but are not finished (see flush_outbox)."""
-        state = self._mail_state()
-        if pending:
-            state["pending"] = pending
-        else:
-            state.pop("pending", None)
-        atomic_write(self.dir / "mail.yaml", dump_yaml(state))
+        """Remember tried outbox draft ids without clobbering concurrent awaiting updates."""
+        def update(state: Dict[str, Any]) -> bool:
+            if pending:
+                if state.get("pending") == pending:
+                    return False
+                state["pending"] = dict(pending)
+                return True
+            return state.pop("pending", None) is not None
+
+        if not self.update_mail_state(update):
+            raise TimeoutError(prompts.ERROR_MESSAGES['mail.could_not_acquire_mail_state_lock_while_saving_pending_dra'])
 
     def _ack_by_id(self, msg_id: str) -> None:
         suffix = f"-{msg_id}.yaml"
@@ -1623,163 +1913,489 @@ class Session:
         self.ack(names)
 
     # -- receiving ----------------------------------------------------------------
-    def receive(self, limit: Optional[int] = None, now: Optional[float] = None) -> List[Message]:
-        """Unread mail in delivery order. Does NOT consume: call ack() after acting on it,
-        so a crash in between means redelivery, never loss."""
-        now = time.time() if now is None else now
+    def _read_inbox_entry(self, folder: str, name: str, now: float) -> Optional[Message]:
+        """Read and validate one inbox entry; invalid files are quarantined in place."""
+        identity = _inbox_name_identity(name)
+        if identity is None:
+            return None
+        directory = self.new if folder == "new" else self.cur
+        path = directory / name
+        if is_link_or_reparse_point(path):
+            _unlink(path)
+            return None
+        if not _is_regular_file(path):
+            return None
         try:
-            names = sorted(e.name for e in os.scandir(self.new) if e.name.endswith(".yaml"))
-        except FileNotFoundError:
-            return []
-        out: List[Message] = []
-        seen: Set[str] = set()
-        # A copy already moved to cur/ (or shown under another id) is not news. This
-        # closes the loop for duplicates that slipped past the sender-side check.
-        # Only cur/ is seeded: adding new/ here would quarantine every letter as a
-        # duplicate of itself before any of them could be read.
-        try:
-            old_names = sorted(e.name for e in os.scandir(self.cur) if e.name.endswith(".yaml"))
+            env = parse_envelope(_read_mail_bytes(path))
         except OSError:
-            old_names = []
-        for old_name in old_names:
-            try:
-                old_env = parse_envelope((self.cur / old_name).read_bytes())
-                if now - parse_iso(old_env.sent) <= DEDUP_WINDOW_S:
-                    seen.add(_envelope_signature(old_env))
-            except Exception:
-                continue
-        for name in names:
-            if limit is not None and len(out) >= limit:
-                break
-            try:
-                raw = (self.new / name).read_bytes()
-            except OSError:
-                continue                          # consumed by a sweep, or busy for a moment: next poll
-            try:
-                ts = int(name.split("-", 1)[0])
-                env = parse_envelope(raw)
-            except (ValueError, InvalidMail) as e:
-                self._quarantine(name, str(e))
-                continue
-            if ts / 1e9 + env.ttl < now:
-                _unlink(self.new / name)
-                continue
-            sig = _envelope_signature(env)
-            if sig in seen:
-                self._quarantine(name, "duplicate content: exact copy already delivered")
-                continue
-            seen.add(sig)
-            out.append(Message(name=name, env=env))
-        return out
-
-    def _quarantine(self, name: str, why: str) -> None:
+            return None                         # another process may have consumed it
+        except InvalidMail as exc:
+            self._quarantine(name, str(exc), folder=folder)
+            return None
+        _stamp, filename_id = identity
+        if filename_id != env.id or not env.id.startswith(env.frm + "-"):
+            self._quarantine(name, prompts.MAIL_MESSAGE_FILENAME_MISMATCH.format(
+                filename_id=filename_id, message_id=env.id), folder=folder)
+            return None
         try:
-            replace_file(self.new / name, self.bad / name)
-            _annotate(self.bad / name, f"set aside: {why}")
-        except FileNotFoundError:
+            expired = env.expires_at <= now
+        except (TypeError, ValueError, OverflowError):
+            self._quarantine(name, prompts.MAIL_EXPIRY_TIMESTAMP_INVALID, folder=folder)
+            return None
+        if expired:
+            _unlink(path)
+            return None
+        return Message(name=name, env=env, folder=folder)
+
+    def _scan_inbox(
+        self, *, folders: Sequence[str] = ("new", "cur"), now: Optional[float] = None,
+        limit: Optional[int] = None,
+    ) -> List[Message]:
+        """Canonical bounded scanner shared by runtime, CLI wait and housekeeping.
+
+        ``cur`` is indexed before ``new`` so an already-consumed copy wins when a
+        duplicate id is found. Content equality is deliberately not deduplication:
+        independent messages may carry the same status text and still be distinct.
+        """
+        if self.office._session_dir(self.sid) is None:
+            raise InvalidMail(prompts.MAIL_INBOX_SESSION_UNSAFE)
+        timestamp = time.time() if now is None else _finite_float(now, float("nan"))
+        if not math.isfinite(timestamp):
+            raise ValueError(prompts.MAIL_SCAN_TIMESTAMP_INVALID)
+        selected = list(dict.fromkeys(folders))
+        if any(folder not in ("new", "cur") for folder in selected):
+            raise ValueError(prompts.MAIL_SCAN_FOLDERS_INVALID)
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+            raise ValueError(prompts.MAIL_SCAN_LIMIT_INVALID)
+
+        # Always index current mail first, even if the caller only requests unread
+        # messages. Otherwise a stale duplicate in new/ could be exposed again.
+        scan_order = ["cur", "new"] if "new" in selected else ["cur"]
+        seen: Dict[str, Envelope] = {}
+        found: List[Tuple[int, Message]] = []
+        for folder in scan_order:
+            directory = self.cur if folder == "cur" else self.new
+            try:
+                # Bound directory enumeration separately from the number of files
+                # opened and parsed. Sorting is limited to this bounded candidate set.
+                with os.scandir(directory) as entries:
+                    names = sorted(
+                        entry.name for entry in islice(entries, MAIL_INBOX_ENUMERATION_LIMIT)
+                        if _INBOX_NAME_RE.fullmatch(entry.name)
+                    )
+            except OSError:
+                continue
+            # Keep the oldest unread mail, but for read mail retain the newest
+            # identities among the bounded sample: only recent cur/ copies can
+            # suppress a still-live retry.
+            if len(names) > MAIL_INBOX_SCAN_LIMIT:
+                names = names[:MAIL_INBOX_SCAN_LIMIT] if folder == "new" else names[-MAIL_INBOX_SCAN_LIMIT:]
+            for name in names:
+                message = self._read_inbox_entry(folder, name, timestamp)
+                if message is None:
+                    continue
+                previous = seen.get(message.env.id)
+                if previous is not None:
+                    why = (
+                        prompts.MAIL_MESSAGE_ID_CONFLICT.format(message_id=message.env.id)
+                        if (previous.sent != message.env.sent
+                            or _message_payload_signature(previous, previous.to)
+                               != _message_payload_signature(message.env, message.env.to))
+                        else prompts.MAIL_DUPLICATE_MESSAGE_ID.format(message_id=message.env.id)
+                    )
+                    self._quarantine(name, why, folder=folder)
+                    continue
+                seen[message.env.id] = message.env
+                if folder in selected:
+                    stamp, _msg_id = _inbox_name_identity(name) or (0, "")
+                    found.append((stamp, message))
+        found.sort(key=lambda pair: (pair[0], pair[1].env.id))
+        messages = [message for _stamp, message in found]
+        if limit is not None:
+            messages = messages[:limit]
+        return messages
+
+    def scan_inbox(
+        self, *, folders: Sequence[str] = ("new", "cur"), now: Optional[float] = None,
+        limit: Optional[int] = None,
+    ) -> List[Message]:
+        """Return validated, unexpired mail from the requested folders in delivery order."""
+        return self._scan_inbox(folders=folders, now=now, limit=limit)
+
+    def purge_expired(self, now: Optional[float] = None) -> int:
+        """Remove expired new/cur mail using the same timestamp rule as every reader."""
+        timestamp = time.time() if now is None else _finite_float(now, float("nan"))
+        if not math.isfinite(timestamp):
+            raise ValueError(prompts.MAIL_SCAN_TIMESTAMP_INVALID)
+        removed = 0
+        for folder in ("new", "cur"):
+            directory = self.new if folder == "new" else self.cur
+            try:
+                with os.scandir(directory) as entries:
+                    names = sorted(
+                        entry.name for entry in islice(entries, MAIL_INBOX_ENUMERATION_LIMIT)
+                        if _INBOX_NAME_RE.fullmatch(entry.name)
+                    )
+            except OSError:
+                continue
+            for name in names[:MAIL_INBOX_SCAN_LIMIT]:
+                identity = _inbox_name_identity(name)
+                if identity is None:
+                    continue
+                path = directory / name
+                if is_link_or_reparse_point(path) or not _is_regular_file(path):
+                    continue
+                try:
+                    env = parse_envelope(_read_mail_bytes(path))
+                    if identity[1] != env.id:
+                        continue
+                    expired = env.expires_at <= timestamp
+                except (OSError, InvalidMail, TypeError, ValueError, OverflowError):
+                    continue
+                if expired:
+                    _unlink(path)
+                    removed += 1
+        return removed
+
+    def receive(self, limit: Optional[int] = None, now: Optional[float] = None) -> List[Message]:
+        """Return unread mail. Reading does not consume; call ack after acting on it."""
+        messages = self.scan_inbox(folders=("cur", "new"), now=now)
+        unread = [message for message in messages if message.folder == "new"]
+        if limit is None:
+            return unread
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(prompts.MAIL_SCAN_LIMIT_INVALID)
+        return unread[:max(0, limit)]
+
+    def _quarantine(self, name: str, why: str, folder: str = "new") -> None:
+        if folder not in ("new", "cur") or not isinstance(name, str) or not _INBOX_NAME_RE.fullmatch(name):
+            return
+        try:
+            source_dir = self.new if folder == "new" else self.cur
+            if (is_link_or_reparse_point(source_dir) or is_link_or_reparse_point(self.bad)
+                    or not source_dir.is_dir() or not self.bad.is_dir()):
+                return
+            source = source_dir / name
+            destination = self.bad / name
+            if is_link_or_reparse_point(source) or is_link_or_reparse_point(destination):
+                return
+            replace_file(source, destination)
+            _annotate(destination, f"set aside: {why}")
+        except OSError:
             pass
 
-    def ack(self, items: "Iterable[Message | str]") -> int:
-        """Mark messages read by moving them to inbox/cur. Returns how many this call moved."""
-        moved = 0
-        for it in items:
-            name = it.name if isinstance(it, Message) else it
+    def _receipt_draft_path(self, message_id: str) -> Path:
+        token = hashlib.sha256(message_id.encode("utf-8", "replace")).hexdigest()[:24]
+        return self.outbox / f"receipt-{token}.yaml"
+
+    def _queue_receipt(self, message: Message) -> bool:
+        """Create one durable outbox draft for a needs: ack message, idempotently."""
+        env = message.env
+        if env.needs != "ack":
+            return False
+        path = self._receipt_draft_path(env.id)
+        for folder in (self.outbox, self.outbox / "sent", self.outbox / "duplicates",
+                      self.outbox / "rejected"):
+            candidate = folder / path.name
+            if is_link_or_reparse_point(candidate):
+                raise InvalidMail(prompts.MAIL_RECEIPT_PATH_UNSAFE.format(name=candidate.name))
+            if candidate.exists():
+                try:
+                    draft = parse_draft(_read_mail_bytes(candidate))
+                except Exception as exc:
+                    raise InvalidMail(prompts.MAIL_RECEIPT_VERIFY_FAILED.format(name=candidate.name, error=exc)) from None
+                if draft.kind != "ack" or draft.re != env.id or draft.to != [env.frm]:
+                    raise InvalidMail(prompts.MAIL_RECEIPT_NAME_COLLISION.format(message_id=env.id))
+                return False
+        draft = Draft(
+            to=[env.frm], kind="ack",
+            summary=prompts.MAIL_RECEIPT_SUMMARY.format(message_id=env.id, recipient=self.sid),
+            re=env.id,
+            body={"receipt": "read", "recipient": self.sid, "message_id": env.id},
+        )
+        data = dump_yaml(draft.model_dump(exclude_none=True, exclude_defaults=True)).encode("utf-8")
+        try:
+            _write_new(path, data, self.office.fsync)
+            return True
+        except FileExistsError:
+            # Another editor may have acknowledged the same message at the same time.
+            return self._queue_receipt(message)
+
+    def _recover_ack_receipts(self) -> int:
+        """Repair the crash window between moving mail to cur/ and queuing its receipt."""
+        recovered = 0
+        # Scan a bounded window, but apply the recovery quota to newly recreated
+        # receipts, not to already-completed entries. Otherwise the same first N
+        # messages (whose receipts are already in sent/) would starve later gaps.
+        messages = self.scan_inbox(folders=("cur",), limit=MAIL_INBOX_SCAN_LIMIT)
+        for message in messages:
             try:
-                os.rename(self.new / name, self.cur / name)
-                moved += 1
-            except FileNotFoundError:
-                pass
+                if self._queue_receipt(message):
+                    recovered += 1
+                    if recovered >= MAIL_RECEIPT_RECOVERY_LIMIT:
+                        break
+            except (OSError, InvalidMail) as exc:
+                logger.warning(prompts.LOG_MESSAGES['mail.receipt_recovery_failed'], self.sid, message.env.id, exc)
+        return recovered
+
+    def ack(
+        self, items: "Iterable[Message | str]", *, receipt_errors: Optional[List[str]] = None,
+        receipt_status: Optional[Dict[str, int]] = None,
+    ) -> int:
+        """Commit inbox entries and durably queue any requested transport receipts.
+
+        Competing editor/CLI consumers serialize the rename. Each file is re-read
+        under that lock, so stale CLI snapshots cannot manufacture a receipt for a
+        changed or replaced inbox entry. Receipt drafts are idempotent and recoverable.
+        """
+        moved = 0
+        try:
+            lock = process_lock(self.dir / SESSION_INBOX_LOCK_NAME,
+                                DEFAULT_FILE_LOCK_TIMEOUT_S, create_parent=False)
+            with lock as held:
+                if not held:
+                    return 0
+                for item in items:
+                    name = item.name if isinstance(item, Message) else item
+                    if not isinstance(name, str) or not _INBOX_NAME_RE.fullmatch(name):
+                        continue
+                    source = self.new / name
+                    destination = self.cur / name
+                    if is_link_or_reparse_point(source) or is_link_or_reparse_point(destination):
+                        continue
+                    if source.exists():
+                        read_path, folder = source, "new"
+                    elif destination.exists():
+                        read_path, folder = destination, "cur"
+                    else:
+                        continue
+                    try:
+                        env = parse_envelope(_read_mail_bytes(read_path))
+                    except (OSError, InvalidMail):
+                        continue
+                    identity = _inbox_name_identity(name)
+                    if identity is None or identity[1] != env.id:
+                        self._quarantine(name, prompts.MAIL_MESSAGE_FILENAME_MISMATCH.format(
+                            filename_id=identity[1] if identity else "invalid",
+                            message_id=env.id), folder=folder)
+                        continue
+                    if isinstance(item, Message) and item.env.id != env.id:
+                        self._quarantine(name, prompts.MAIL_MESSAGE_ID_CONFLICT.format(
+                            message_id=env.id), folder=folder)
+                        continue
+                    message = Message(name=name, env=env, folder=folder)
+                    if folder == "new":
+                        try:
+                            os.rename(source, destination)
+                            moved += 1
+                            if receipt_status is not None:
+                                receipt_status["moved"] = receipt_status.get("moved", 0) + 1
+                            message.folder = "cur"
+                        except FileNotFoundError:
+                            # Another supported reader completed the same consume.
+                            if not destination.exists():
+                                continue
+                            try:
+                                current = parse_envelope(_read_mail_bytes(destination))
+                            except (OSError, InvalidMail):
+                                continue
+                            if current.id != env.id:
+                                continue
+                            message = Message(name=name, env=current, folder="cur")
+                        except OSError:
+                            continue
+                    if message.env.needs == "ack":
+                        try:
+                            queued = self._queue_receipt(message)
+                            if receipt_status is not None:
+                                key = "queued" if queued else "already_present"
+                                receipt_status[key] = receipt_status.get(key, 0) + 1
+                        except InvalidMail as exc:
+                            if receipt_errors is None and receipt_status is None:
+                                raise
+                            if receipt_errors is not None:
+                                receipt_errors.append(str(exc))
+                            if receipt_status is not None:
+                                receipt_status["failed"] = receipt_status.get("failed", 0) + 1
+        except (OSError, TimeoutError):
+            logger.warning(prompts.LOG_MESSAGES['mail.inbox_consume_lock_failed'], self.sid)
         return moved
 
     def _mail_state(self) -> Dict[str, Any]:
         try:
-            data = load_yaml((self.dir / "mail.yaml").read_text("utf-8", errors="replace")) or {}
+            path = self.dir / "mail.yaml"
+            if self.office._session_dir(self.sid) is None or is_link_or_reparse_point(path):
+                return {}
+            if path.exists() and not _is_regular_file(path):
+                return {}
+            data = load_yaml(_read_mail_bytes(path)) or {}
         except (OSError, InvalidMail):
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        awaiting = data.get("awaiting")
+        if isinstance(awaiting, dict):
+            data["awaiting"] = {key: value for key, value in awaiting.items()
+                                if isinstance(key, str) and _MSGID_RE.fullmatch(key)
+                                and isinstance(value, dict)}
+        else:
+            data.pop("awaiting", None)
+        pending = data.get("pending")
+        if isinstance(pending, dict):
+            data["pending"] = {key: value for key, value in pending.items()
+                               if isinstance(key, str) and len(key) <= 512
+                               and isinstance(value, str) and _MSGID_RE.fullmatch(value)}
+        else:
+            data.pop("pending", None)
+        return data
+
+    def update_mail_state(self, mutate: Callable[[Dict[str, Any]], bool]) -> bool:
+        """Serialize a mail.yaml read/modify/write across threads and processes.
+
+        Atomic replacement alone prevents torn YAML but not lost updates when
+        two independent send/wait paths modify ``awaiting`` or ``pending``.
+        The persistent lock is kept in the session directory and is validated
+        by the office layout check before it is used.
+        """
+        if self.office._session_dir(self.sid) is None:
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.cannot_update_mail_state_in_an_unsafe_session_directory'])
+        lock_path = self.dir / ".mail-state.lock"
+        if is_link_or_reparse_point(lock_path):
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.session_mail_state_lock_path_is_unsafe'])
+        with process_lock(lock_path, DEFAULT_FILE_LOCK_TIMEOUT_S, create_parent=False) as held:
+            if not held:
+                return False
+            path = self.dir / "mail.yaml"
+            if self.office._session_dir(self.sid) is None or is_link_or_reparse_point(path):
+                raise InvalidMail(prompts.ERROR_MESSAGES['mail.session_mail_state_path_is_unsafe'])
+            try:
+                state = load_yaml(_read_mail_bytes(path)) or {}
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                raise InvalidMail(prompts.ERROR_MESSAGES['mail.session_mail_state_must_be_a_yaml_mapping'])
+            repaired = False
+            for key in ("awaiting", "pending"):
+                if key in state and not isinstance(state[key], dict):
+                    state.pop(key, None)
+                    repaired = True
+            changed = bool(mutate(state)) or repaired
+            if changed:
+                atomic_write(path, dump_yaml(state), self.office.fsync)
+            return True
 
     def _reply_debt(self) -> Dict[str, Dict[str, Any]]:
+        """Asks still requiring agent work, including ones already filed under inbox/cur."""
         answered = self._answered_message_ids()
         debt: Dict[str, Dict[str, Any]] = {}
-        for folder in (self.new, self.cur):
-            try:
-                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-            except OSError:
+        for message in self.scan_inbox(folders=("cur", "new")):
+            env = message.env
+            if env.needs != "reply" or env.id in answered:
                 continue
-            for name in names:
-                try:
-                    env = parse_envelope((folder / name).read_bytes())
-                except Exception:
-                    continue
-                if getattr(env, "needs", "none") != "reply" or env.id in answered:
-                    continue
-                debt[env.id] = {"id": env.id, "from": env.frm, "kind": env.kind,
-                                "summary": str(env.summary)[:160], "folder": folder.name}
+            debt[env.id] = {
+                "id": env.id, "from": env.frm, "kind": env.kind,
+                "summary": str(env.summary)[:160], "folder": message.folder,
+            }
         return debt
 
     def _answered_message_ids(self) -> Set[str]:
         answered: Set[str] = set()
         try:
-            for p in _files(self.outbox / "sent"):
-                if not p.name.endswith(".yaml"):
+            for path in _files(self.outbox / "sent"):
+                if not path.name.endswith(".yaml"):
                     continue
                 try:
-                    d = parse_draft(p.read_bytes())
+                    draft = parse_draft(_read_mail_bytes(path))
                 except Exception:
                     continue
-                if d.kind in ("reply", "ack", "nack") and d.re:
-                    answered.add(str(d.re))
-                if str(getattr(d, "summary", "") or "").upper().startswith("RESOLVED:") and d.re:
-                    answered.add(str(d.re))
+                if draft.kind == "reply" and draft.re:
+                    answered.add(str(draft.re))
+                if draft.kind == "tell" and str(draft.summary or "").upper().startswith("RESOLVED:") and draft.re:
+                    answered.add(str(draft.re))
         except OSError:
             pass
-        for folder in (self.new, self.cur):
-            try:
-                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-            except OSError:
-                continue
-            for name in names:
-                try:
-                    env = parse_envelope((folder / name).read_bytes())
-                except Exception:
-                    continue
-                if str(getattr(env, "summary", "") or "").upper().startswith("RESOLVED:") and getattr(env, "re", None):
-                    answered.add(str(env.re))
+        for message in self.scan_inbox(folders=("cur", "new")):
+            env = message.env
+            if env.kind == "tell" and str(env.summary or "").upper().startswith("RESOLVED:") and env.re:
+                answered.add(str(env.re))
         return answered
 
+    @staticmethod
+    def _awaiting_targets(info: Dict[str, Any]) -> List[str]:
+        raw = info.get("to") if isinstance(info.get("to"), list) else []
+        return list(dict.fromkeys(
+            target for target in raw if isinstance(target, str) and _SID_RE.fullmatch(target)
+        ))
+
+    @staticmethod
+    def _transport_receipt_for(env: Envelope, message_id: str) -> bool:
+        """A needs:ack receipt must identify both the source message and the recipient."""
+        if env.re != message_id or env.kind not in ("ack", "nack"):
+            return False
+        if env.kind == "nack":
+            return True
+        body = env.body if isinstance(env.body, dict) else {}
+        return (body.get("receipt") == "read" and body.get("message_id") == message_id
+                and body.get("recipient") == env.frm)
+
     def _reconcile_awaiting(self) -> Dict[str, Any]:
-        state = self._mail_state()
-        awaiting = state.get("awaiting") if isinstance(state.get("awaiting"), dict) else {}
-        if not awaiting:
-            return awaiting
-        answered: Set[str] = set()
-        for folder in (self.new, self.cur):
-            try:
-                names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-            except OSError:
-                continue
-            for name in names:
-                try:
-                    env = parse_envelope((folder / name).read_bytes())
-                except Exception:
+        """Merge valid responses into mail.yaml without losing concurrent receipt progress.
+
+        A work-reply ask closes on the first substantive response from an intended recipient.
+        A transport-ack ask records each recipient independently and closes only when
+        the complete immutable target set has acknowledged (or explicitly nacked).
+        """
+        messages = self.scan_inbox(folders=("cur", "new"), limit=MAIL_INBOX_SCAN_LIMIT)
+        responses: Dict[str, List[Envelope]] = {}
+        for message in messages:
+            env = message.env
+            if env.re and closes_ask(env):
+                responses.setdefault(str(env.re), []).append(env)
+
+        def reconcile(state: Dict[str, Any]) -> bool:
+            awaiting = state.get("awaiting")
+            if not isinstance(awaiting, dict) or not awaiting:
+                return False
+            changed = False
+            for message_id, raw_info in list(awaiting.items()):
+                if not isinstance(raw_info, dict):
+                    awaiting.pop(message_id, None)
+                    changed = True
                     continue
-                if closes_ask(env):
-                    answered.add(str(getattr(env, "re", "") or ""))
-        changed = False
-        for mid in list(awaiting.keys()):
-            if mid in answered:
-                awaiting.pop(mid, None)
-                changed = True
-        if changed:
-            if awaiting:
-                state["awaiting"] = awaiting
-            else:
+                info = dict(raw_info)
+                targets = self._awaiting_targets(info)
+                expects = info.get("expects", "reply")
+                candidates = responses.get(message_id, [])
+                if expects == "ack":
+                    received_raw = info.get("received")
+                    received = dict(received_raw) if isinstance(received_raw, dict) else {}
+                    received = {sid: value for sid, value in received.items() if sid in targets}
+                    before = dict(received)
+                    for env in candidates:
+                        if env.frm not in targets or not self._transport_receipt_for(env, message_id):
+                            continue
+                        received[env.frm] = {"kind": env.kind, "id": env.id, "sent": env.sent}
+                    if received != before:
+                        info["received"] = received
+                        awaiting[message_id] = info
+                        changed = True
+                    if targets and all(target in received for target in targets):
+                        awaiting.pop(message_id, None)
+                        changed = True
+                else:
+                    if any(env.frm in targets and closes_work_ask(env) for env in candidates):
+                        awaiting.pop(message_id, None)
+                        changed = True
+            if changed and not awaiting:
                 state.pop("awaiting", None)
-            try:
-                atomic_write(self.dir / "mail.yaml", dump_yaml(state))
-            except Exception:
-                pass
-        return awaiting
+            return changed
+
+        try:
+            self.update_mail_state(reconcile)
+        except (OSError, InvalidMail, TimeoutError):
+            pass
+        latest = self._mail_state().get("awaiting")
+        return latest if isinstance(latest, dict) else {}
 
     def digest(
         self,
@@ -1854,6 +2470,7 @@ class Session:
         msgs.sort(key=lambda m: (m.env.needs == "none", m.name))
         unread: List[Dict[str, Any]] = []
         auto_ack: List[str] = []
+        receipts: List[Message] = []
         shown: List[str] = []
         for m in msgs[:limit]:
             e = m.env
@@ -1866,7 +2483,7 @@ class Session:
                     item["body"] = e.body
                 else:
                     # a message that asks nothing is filed under cur/ as soon as it has been shown
-                    folder = "cur" if e.needs == "none" else "new"
+                    folder = "cur" if e.needs in ("none", "ack") else "new"
                     item["file"] = self.office.path("sessions", self.sid, "inbox", folder, m.name)
             if e.refs:
                 # The checksum and the size are for the runtime that verifies a patch, not for the reader.
@@ -1876,6 +2493,8 @@ class Session:
             shown.append(m.name)
             if e.needs == "none":
                 auto_ack.append(m.name)
+            elif e.needs == "ack":
+                receipts.append(m)
         block: Dict[str, Any] = {"you": self.sid}
         intro = not state.get("intro")
         if intro:
@@ -1884,13 +2503,30 @@ class Session:
             block["reply_needed"] = list(reply_debt.values())[:5]
             block["reply_note"] = prompts.MAIL_REPLY_NOTE
         if awaiting:
-            items = []
-            for k,v in list(awaiting.items())[:5]:
-                if isinstance(v, dict):
-                    items.append({"id": v.get("id", k), "to": v.get("to", []), "summary": v.get("summary", ""), "sent": v.get("sent"), "reminders": v.get("reminders", 0)})
-            if items:
-                block["awaiting_reply"] = items
+            reply_items: List[Dict[str, Any]] = []
+            ack_items: List[Dict[str, Any]] = []
+            for message_id, value in list(awaiting.items())[:10]:
+                if not isinstance(value, dict):
+                    continue
+                targets = self._awaiting_targets(value)
+                item = {
+                    "id": value.get("id", message_id), "to": targets,
+                    "summary": value.get("summary", ""), "sent": value.get("sent"),
+                }
+                if value.get("expects", "reply") == "ack":
+                    received = value.get("received") if isinstance(value.get("received"), dict) else {}
+                    item["received"] = sorted(sid for sid in received if sid in targets)
+                    item["pending"] = [sid for sid in targets if sid not in received]
+                    ack_items.append(item)
+                else:
+                    item["reminders"] = value.get("reminders", 0)
+                    reply_items.append(item)
+            if reply_items:
+                block["awaiting_reply"] = reply_items[:5]
                 block["awaiting_note"] = prompts.MAIL_AWAITING_NOTE.format(cmd=self.office.cmd)
+            if ack_items:
+                block["awaiting_ack"] = ack_items[:5]
+                block["awaiting_ack_note"] = prompts.MAIL_AWAITING_ACK_NOTE
         known: Optional[Dict[str, Any]] = None        # what to remember as shown once the model has seen this
         if due:
             room = card.get("room") or self.sid
@@ -1921,12 +2557,12 @@ class Session:
             block["unread"] = unread
             if len(msgs) > limit:
                 block["more_unread"] = len(msgs) - limit
-        if due or news or intro or reply_debt or any(m.env.needs != "none" for m in msgs[:limit]):
+        if due or news or intro or reply_debt or awaiting or any(m.env.needs != "none" for m in msgs[:limit]):
             block["use"] = prompts.MAIL_USE.format(outbox=self.office.path("sessions", self.sid, "outbox"),
                                       limit=MAX_SUMMARY, cmd=self.office.cmd)
         return Digest(text=dump_yaml({"mail": block}), auto_ack=auto_ack, shown=shown,
                       unread=len(msgs), peers=len(peers), intro=intro, known=known,
-                      board_round=rnd if due else None)
+                      board_round=rnd if due else None, receipts=receipts)
 
     def _gone_line(self, sid: str) -> str:
         """'s7f3a finished; changed a.py, b.py': one line for a session that has left the board.
@@ -1944,42 +2580,45 @@ class Session:
         return prompts.MAIL_GONE_SESSION.format(session=sid, state=state, changed=changed)
 
     def commit_digest(self, d: Digest) -> None:
-        """Call once the digest has been put in front of the model.
+        """Commit what the model saw without clobbering concurrent mail-state updates."""
+        self.ack([*d.auto_ack, *d.receipts])
+        pending_names = {n for n in d.shown if n not in d.auto_ack and isinstance(n, str)}
+        expired: List[str] = []
 
-        Mail that asked for nothing is filed as read. Mail that asked for a reply stays unread
-        until it is answered, but is repeated at most MAX_SHOWN times: a message nobody answers
-        must not cost tokens in every request for the rest of the session.
-        """
-        self.ack(d.auto_ack)
-        pending = [n for n in d.shown if n not in d.auto_ack]
-        state = self._mail_state()
-        counts = {n: int(c) for n, c in (state.get("shown") or {}).items() if n in pending}
-        expired = []
-        for n in pending:
-            counts[n] = counts.get(n, 0) + 1
-            if counts[n] >= MAX_SHOWN:
-                expired.append(n)
-                counts.pop(n)
-        new: Dict[str, Any] = {"shown": counts, "intro": bool(state.get("intro")) or d.intro}
-        if state.get("awaiting"):
-            new["awaiting"] = state["awaiting"]
-        # What the board looked like when the model last saw it, and when (see digest()).
-        known = d.known if d.known is not None else state.get("known")
-        board_round = d.board_round if d.board_round is not None else state.get("board_round")
-        if known is not None:
-            new["known"] = known
-        if board_round is not None:
-            new["board_round"] = board_round
-        old = {"shown": dict(state.get("shown") or {}), "intro": bool(state.get("intro"))}
-        if state.get("awaiting"):
-            old["awaiting"] = state["awaiting"]
-        for k in ("known", "board_round"):
-            if state.get(k) is not None:
-                old[k] = state[k]
-        if state.get("pending"):                  # not this method's: the drafts flush_outbox has under way
-            new["pending"] = old["pending"] = state["pending"]
-        if new != old:
-            atomic_write(self.dir / "mail.yaml", dump_yaml(new))      # only when it changed
+        def commit(state: Dict[str, Any]) -> bool:
+            nonlocal expired
+            raw_shown = state.get("shown")
+            shown = raw_shown if isinstance(raw_shown, dict) else {}
+            counts: Dict[str, int] = {}
+            for name, count in shown.items():
+                if not isinstance(name, str) or not isinstance(count, int) or isinstance(count, bool):
+                    continue
+                if 0 <= count < MAX_SHOWN:
+                    counts[name] = count
+            expired = []
+            for name in pending_names:
+                counts[name] = counts.get(name, 0) + 1
+                if counts[name] >= MAX_SHOWN:
+                    expired.append(name)
+                    counts.pop(name, None)
+            old_shown = state.get("shown")
+            intro = bool(state.get("intro")) or d.intro
+            changed = not isinstance(old_shown, dict) or old_shown != counts or state.get("intro") != intro
+            state["shown"] = counts
+            state["intro"] = intro
+            if d.known is not None and state.get("known") != d.known:
+                state["known"] = d.known
+                changed = True
+            if d.board_round is not None and state.get("board_round") != d.board_round:
+                state["board_round"] = d.board_round
+                changed = True
+            return changed
+
+        try:
+            if not self.update_mail_state(commit):
+                logger.warning(prompts.LOG_MESSAGES['mail.digest_state_commit_failed'], self.sid)
+        except (OSError, InvalidMail, TimeoutError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['mail.digest_state_commit_exception'], self.sid, exc)
         self.ack(expired)
 
     # -- coordination claims --------------------------------------------------------
@@ -1991,17 +2630,22 @@ class Session:
     @staticmethod
     def _top_claim(d: Path) -> Optional[Tuple[int, Dict[str, Any]]]:
         """The latest generation of a coordination claim."""
+        if is_link_or_reparse_point(d) or not d.is_dir():
+            return None
         try:
             names = sorted(e.name for e in os.scandir(d) if _CLAIM_FILE_RE.match(e.name))
-        except FileNotFoundError:
+        except OSError:
             return None
         while names:
             name = names.pop()
+            path = d / name
+            if is_link_or_reparse_point(path) or not _is_regular_file(path):
+                continue
             try:
-                data = load_yaml((d / name).read_text("utf-8", errors="replace"))
+                data = load_yaml(_read_mail_bytes(path))
             except FileNotFoundError:
                 continue                      # pruned between listing and reading
-            except InvalidMail:
+            except (InvalidMail, OSError):
                 data = None
             if isinstance(data, dict):
                 return int(name[:8]), data
@@ -2019,6 +2663,8 @@ class Session:
         d = self.office.claims_dir / self._claim_key(p)
         for _ in range(100):
             d.mkdir(parents=True, exist_ok=True)
+            if is_link_or_reparse_point(d) or not d.is_dir():
+                raise MailError(prompts.ERROR_MESSAGES['mail.claim_directory_is_unsafe'])
             top = self._top_claim(d)
             nxt = 1
             if top:
@@ -2066,7 +2712,8 @@ class Session:
 
     def _remember_hold(self, path: str, gen: int) -> None:
         c = self.card()
-        holds = dict(c.get("holds") or {})
+        raw_holds = c.get("holds")
+        holds = dict(raw_holds) if isinstance(raw_holds, dict) else {}
         if holds.get(path) != gen:
             holds[path] = gen
             self.beat(holds=holds)
@@ -2090,7 +2737,8 @@ class Session:
             if released:
                 self._prune(d, nxt)
         c = self.card()
-        holds = dict(c.get("holds") or {})
+        raw_holds = c.get("holds")
+        holds = dict(raw_holds) if isinstance(raw_holds, dict) else {}
         if p in holds:
             holds.pop(p)
             self.beat(holds=holds)
@@ -2116,14 +2764,14 @@ def _messages_with_id(d: Path, msg_id: str) -> List[Envelope]:
         if not entry.name.endswith(suffix):
             continue
         path = d / entry.name
-        if is_link_or_reparse_point(path):
-            raise InvalidMail(f"message id {msg_id!r} points to an unsafe inbox entry")
+        if is_link_or_reparse_point(path) or not _is_regular_file(path):
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.message_id_msg_id_r_points_to_an_unsafe_inbox_entry'].format(msg_id=msg_id))
         try:
-            env = parse_envelope(path.read_bytes())
+            env = parse_envelope(_read_mail_bytes(path))
         except Exception as exc:
-            raise InvalidMail(f"existing message id {msg_id!r} cannot be verified: {exc}") from None
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.existing_message_id_msg_id_r_cannot_be_verified_error'].format(msg_id=msg_id, error=exc)) from None
         if env.id != msg_id:
-            raise InvalidMail(f"existing inbox entry does not match message id {msg_id!r}")
+            raise InvalidMail(prompts.ERROR_MESSAGES['mail.existing_inbox_entry_does_not_match_message_id_msg_id_r'].format(msg_id=msg_id))
         found.append(env)
     return found
 
@@ -2135,8 +2783,12 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
     # GIT_DIFF_OPTS (a person's `-u0` in their shell profile, say) is dropped for the same reason as diff.* settings
     # are overridden in round_diff: what a round records must not depend on whose machine it ran on.
     merged_env = {k: v for k, v in {**os.environ, **(env or {})}.items() if k != "GIT_DIFF_OPTS"}
-    r = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
-                       capture_output=True, env=merged_env, input=input)
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
+                           capture_output=True, env=merged_env, input=input,
+                           timeout=GIT_COMMAND_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise MailError(prompts.ERROR_MESSAGES['mail.git_command_timed_out_after_timeout_s_command'].format(timeout=GIT_COMMAND_TIMEOUT_S, command=' '.join(args[:3]))) from exc
     if check and r.returncode != 0:
         raise MailError(prompts.MAIL_GIT_COMMAND_FAILED.format(
             command=" ".join(args[:3]), error=r.stderr.decode(errors="replace").strip()[:300]
@@ -2248,8 +2900,11 @@ def split_mbox(data: bytes) -> Tuple[Dict[str, str], bytes]:
 def read_record(path: "str | Path") -> Dict[str, Any]:
     """The .yaml record of a round; {} when it is missing or cannot be read."""
     try:
-        data = load_yaml(Path(path).read_bytes(), limit=1_000_000)
-    except (OSError, InvalidMail):
+        target = Path(path)
+        if is_link_or_reparse_point(target) or not _is_regular_file(target):
+            return {}
+        data = load_yaml(read_bytes(target, 1_000_000), limit=1_000_000)
+    except (OSError, ValueError, InvalidMail):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -2274,6 +2929,10 @@ def write_round(session: "Session", repo: "str | Path", n: int, summary: str, t0
     closed = time.time()
     summary = clean_text(summary)
     mbox = make_round_mbox(session.sid, n, summary, closed, t1, diff, stat, flags)
+    if len(mbox) > MAIL_ROUND_MBOX_MAX_BYTES:
+        raise MailError(prompts.ERROR_MESSAGES['mail.round_mbox_exceeds_max_bytes'].format(
+            size=len(mbox), limit=MAIL_ROUND_MBOX_MAX_BYTES,
+        ))
     record: Dict[str, Any] = {
         "jinx": PROTOCOL, "kind": "round", "session": session.sid, "round": n, "closed": round(closed, 3),
         "summary": " ".join(summary.split())[:MAX_SUMMARY], "patch": f"{n:04d}.mbox",
@@ -2343,8 +3002,9 @@ def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[
         return None
     if not store:
         try:
-            return _file_mode(full), _blob_id(full.read_bytes())
-        except OSError:
+            data = read_bytes(full, MAIL_BLOB_MAX_BYTES)
+            return _file_mode(full), _blob_id(data)
+        except (OSError, ValueError):
             return None
     blob = _git(repo, "hash-object", "-w", "--no-filters", "--", rel).stdout.decode().strip()
     return _file_mode(full), blob
@@ -2409,8 +3069,11 @@ def tree_from_entries(repo: "str | Path", tmp_dir: "str | Path",
     env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
     records = b"".join(f"{e[0]} {e[1]}\t{path}\0".encode("utf-8") for path, e in sorted(entries.items()) if e)
     try:
-        r = subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], input=records,
-                           env=env, capture_output=True)
+        try:
+            r = subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], input=records,
+                               env=env, capture_output=True, timeout=GIT_COMMAND_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            raise MailError(prompts.ERROR_MESSAGES['mail.git_update_index_timed_out_after_timeout_s'].format(timeout=GIT_COMMAND_TIMEOUT_S)) from exc
         if r.returncode != 0:
             raise MailError(prompts.MAIL_GIT_UPDATE_INDEX_FAILED.format(error=r.stderr.decode(errors="replace").strip()[:300]))
         return _git(repo, "write-tree", env=env).stdout.decode().strip()
@@ -2437,7 +3100,7 @@ class Round:
         data: Dict[str, Any] = {}
         if self.file.exists():
             try:
-                data = load_yaml(self.file.read_text("utf-8", errors="replace")) or {}
+                data = load_yaml(_read_mail_bytes(self.file)) or {}
             except (OSError, InvalidMail):
                 data = {}
         self.base: Dict[str, Optional[List[str]]] = dict(data.get("base") or {})
@@ -2556,7 +3219,9 @@ class Round:
 
 def patch_ref(office: Office, mbox_file: Path) -> Dict[str, Any]:
     """The refs entry that points at a round's .mbox inside the office, with its checksum."""
-    data = mbox_file.read_bytes()
+    if is_link_or_reparse_point(mbox_file):
+        raise MailError(prompts.ERROR_MESSAGES['mail.round_patch_path_is_unsafe'])
+    data = read_bytes(mbox_file, MAIL_BLOB_MAX_BYTES)
     record = read_record(mbox_file.with_suffix(".yaml"))
     return {"patch": str(mbox_file.relative_to(office.root)).replace(os.sep, "/"), "sha256": checksum(data),
             "size": len(data), "round": record.get("round"),

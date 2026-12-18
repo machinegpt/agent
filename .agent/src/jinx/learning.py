@@ -42,11 +42,13 @@ from typing import Any, Callable, ContextManager, Dict, List, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
+from .fileops import read_bytes
+from .pathutil import is_link_or_reparse_point
 from . import prompts
 
 from .state import atomic_write_yaml
 from .config import (
-    LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
+    MAX_YAML_DOCUMENT_BYTES, LESSONS_PATH, LESSONS_ARCHIVE_PATH, LESSONS_CAP, LESSONS_INJECT_LIMIT,
     LESSONS_BUDGET_CHARS, DEFAULT_FILE_LOCK_TIMEOUT_S,
 )
 from .locking import process_lock
@@ -114,6 +116,8 @@ def counter_value(value: Any, default: int = 0) -> int:
     if value is None or value == "" or isinstance(value, bool):
         return fallback
     try:
+        if isinstance(value, float) and (not value.is_integer()):
+            return fallback
         number = int(value)
     except (TypeError, ValueError, OverflowError):
         return fallback
@@ -140,6 +144,8 @@ def add_lessons(
     round from growing the file without bound. New entries start with zero
     credit, so an unproven rule never outranks a proven one.
     """
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_cap_must_be_a_non_negative_integer'])
     out: List[Dict[str, Any]] = []
     index: Dict[str, Dict[str, Any]] = {}
     for raw in existing or []:
@@ -155,7 +161,16 @@ def add_lessons(
                 entry[field] = counter_value(entry[field], 1 if field == "seen" else 0)
         key = lesson_key(text)
         if key in index:
-            index[key]["seen"] = counter_value(index[key].get("seen", 1), 1) + 1
+            target = index[key]
+            target["seen"] = counter_value(target.get("seen", 1), 1) + 1
+            evidence = normalize_lesson_text(raw.get("evidence") or raw.get("why") or raw.get("detail")) if isinstance(raw, dict) else None
+            if evidence and not target.get("evidence"):
+                target["evidence"] = evidence
+            if isinstance(raw, dict):
+                for field in ("sources", "confirmed_by"):
+                    values = raw.get(field)
+                    if isinstance(values, list):
+                        target[field] = list(dict.fromkeys([*(target.get(field) or []), *values]))
             continue
         index[key] = entry
         out.append(entry)
@@ -316,15 +331,18 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
             return False
         ledger = load_ledger(strict_archive=True)
         ledger["lessons"] = change(ledger.get("lessons"))
-        save_ledger(ledger)
-        return True
+        return save_ledger(ledger)
 
 
 def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool = False) -> List[Dict[str, Any]]:
     """Load a YAML list of lesson dicts, distinguishing absence from unreadable data."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = load_yaml_document(f)
+        if is_link_or_reparse_point(path):
+            raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_ledger_must_not_be_a_symlink_or_reparse_point'])
+        if path.exists() and not path.is_file():
+            raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_ledger_must_be_a_regular_file'])
+        data = load_yaml_document(read_bytes(path, MAX_YAML_DOCUMENT_BYTES),
+                                  max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
         if missing_ok:
             return []
@@ -369,15 +387,15 @@ def load_ledger(*, strict_archive: bool = False) -> Dict[str, Any]:
     lessons = list(merged.values())
     meta: Dict[str, Any] = {"lessons": lessons}
     try:
-        if LESSONS_PATH.exists():
-            with open(LESSONS_PATH, "r", encoding="utf-8") as f:
-                data = load_yaml_document(f)
+        if LESSONS_PATH.exists() and not is_link_or_reparse_point(LESSONS_PATH):
+            data = load_yaml_document(read_bytes(LESSONS_PATH, MAX_YAML_DOCUMENT_BYTES),
+                                      max_bytes=MAX_YAML_DOCUMENT_BYTES)
             if isinstance(data, dict):
                 for k in ("schema", "last_delta", "last_rebuild"):
                     if k in data:
                         meta[k] = data[k]
-    except Exception:
-        pass
+    except (OSError, ValueError, yaml.YAMLError):
+        logger.warning(prompts.LOG_MESSAGES['learning.ledger_metadata_read_failed'], LESSONS_PATH)
     return meta
 
 
@@ -394,8 +412,14 @@ def _merge_lesson(merged: Dict[str, Dict[str, Any]], item: Dict[str, Any], force
             cur["state"] = force_state
         merged[key] = cur
         return
+    if force_state == "archived":
+        cur["state"] = "archived"
     for k, v in item.items():
-        if k == "text":
+        if k in ("text", "state"):
+            continue
+        if k in ("seen", "uses", "confirmed", "failed"):
+            cur[k] = max(counter_value(cur.get(k), 1 if k == "seen" else 0),
+                         counter_value(v, 1 if k == "seen" else 0))
             continue
         if k not in cur or cur.get(k) in (None, "", [], {}):
             cur[k] = v
@@ -421,7 +445,7 @@ def _compact_lesson_for_save(item: Dict[str, Any], archive: bool = False) -> Dic
     return out
 
 
-def save_ledger(data: Dict[str, Any]) -> None:
+def save_ledger(data: Dict[str, Any]) -> bool:
     """Persists the ledger atomically. Splits archived lessons to archive file.
 
     A write failure is logged, never raised: losing the learning store must not
@@ -438,13 +462,18 @@ def save_ledger(data: Dict[str, Any]) -> None:
             target.append(_compact_lesson_for_save(item, archive=(state == "archived")))
         active_doc: Dict[str, Any] = {k: v for k, v in data.items() if k != "lessons"}
         active_doc["lessons"] = active
-        atomic_write_yaml(LESSONS_PATH, active_doc)
+        # Publish the archive first. If the active file write then fails, the
+        # previous active file remains intact and the extra archived entries
+        # are harmless duplicates on the next merge.
         if archived:
             atomic_write_yaml(LESSONS_ARCHIVE_PATH, {"schema": active_doc.get("schema", 2), "lessons": archived})
-        elif LESSONS_ARCHIVE_PATH.exists():
+        atomic_write_yaml(LESSONS_PATH, active_doc)
+        if not archived and LESSONS_ARCHIVE_PATH.exists():
             try:
                 LESSONS_ARCHIVE_PATH.unlink()
             except OSError:
-                pass
-    except OSError as e:
+                logger.warning(prompts.LOG_MESSAGES['learning.remove_obsolete_archive_failed'], LESSONS_ARCHIVE_PATH)
+        return True
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as e:
         logger.error(prompts.LOG_MESSAGES['learning.persist_lessons_ledger_s'], e)
+        return False
