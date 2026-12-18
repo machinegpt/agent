@@ -6,19 +6,31 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import math
 from pathlib import Path
 from typing import Iterator, Optional, Union
 
 from filelock import FileLock, Timeout
 
 from .config import DEFAULT_FILE_LOCK_TIMEOUT_S, LOCK_POLL_INTERVAL_S as POLL_INTERVAL
+from . import prompts
 
 PathLike = Union[str, Path]
 
 
 def _timeout(value: Optional[float]) -> float:
     """filelock uses -1 for an unbounded wait; zero means one non-blocking attempt."""
-    return -1.0 if value is None else max(0.0, float(value))
+    if value is None:
+        return -1.0
+    if isinstance(value, bool):
+        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none']) from exc
+    if not math.isfinite(result):
+        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
+    return max(0.0, result)
 
 
 @contextmanager
@@ -41,7 +53,7 @@ def process_lock(path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TI
             raise FileNotFoundError(lock_path.parent)
         lock = FileLock(str(lock_path), timeout=_timeout(timeout), poll_interval=POLL_INTERVAL)
         lock.acquire()
-    except (Timeout, OSError):
+    except (Timeout, OSError, ValueError):
         yield False
         return
     try:

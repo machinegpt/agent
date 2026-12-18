@@ -11,23 +11,20 @@ Scoped mode (JINX_SCOPED_LESSONS=1, default): delegates to scoped_learning so ag
 get bounded relevant lessons (core+project+session) without scanning global lessons.yaml.
 Injected text omits timestamps/metadata; only actionable rule/skill/antipattern lines.
 """
-
-import copy
+import copyimport logging
 import math
-
-import os
-import time
-from datetime import datetime
+import osimport timefrom datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-
 from . import learning, prompts
-from .timeutil import utc_timestamp_iso
-
 from .config import (
     SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
     CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,
     LESSONS_REBUILD_INTERVAL_S,
 )
+from .timeutil import utc_timestamp_iso
+
+logger = logging.getLogger("jinx.memory")
+
 try:
     from . import scoped_learning as _scoped
 except Exception:
@@ -38,11 +35,16 @@ VALID_STATES = ("core", "signal", "candidate", "archived")
 def _timestamp(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        return None
     try:
         if isinstance(value, (int, float)):
             stamp = float(value)
         else:
-            stamp = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")).timestamp()
+            parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            stamp = parsed.astimezone(timezone.utc).timestamp()
     except (TypeError, ValueError, OverflowError):
         return None
     return stamp if math.isfinite(stamp) else None
@@ -57,7 +59,9 @@ def _iso(ts: Optional[float]) -> Optional[str]:
 def _as_list(value: Any) -> List[str]:
     if value is None or value == "":
         return []
-    if isinstance(value, (list, tuple, set)):
+    if isinstance(value, set):
+        return [str(x) for x in sorted(value, key=lambda item: str(item)) if str(x)]
+    if isinstance(value, (list, tuple)):
         return [str(x) for x in value if str(x)]
     return [str(value)]
 
@@ -72,7 +76,8 @@ def _with_lifecycle(raw: Dict[str, Any], now: float) -> Dict[str, Any]:
     sources = _as_list(entry.get("sources")) + _as_list(entry.get("source"))
     confirmed = _as_list(entry.get("confirmed_by"))
     state = _state(entry.get("state") or ("signal" if entry.get("scope") == "peer" else "candidate"))
-    last_seen = _timestamp(entry.get("last_seen")) or now
+    last_seen_value = _timestamp(entry.get("last_seen"))
+    last_seen = now if last_seen_value is None else last_seen_value
     expires = _timestamp(entry.get("expires_at"))
     if expires is None and state == "signal":
         expires = last_seen + SIGNAL_TTL_S
@@ -93,10 +98,20 @@ def _with_lifecycle(raw: Dict[str, Any], now: float) -> Dict[str, Any]:
 def _merge(target: Dict[str, Any], source: Dict[str, Any]) -> None:
     for field in ("sources", "confirmed_by"):
         target[field] = list(dict.fromkeys(_as_list(target.get(field)) + _as_list(source.get(field))))
-    target["seen"] = learning.counter_value(target.get("seen", 1), 1) + 1
-    incoming = _timestamp(source.get("last_seen")) or 0
-    current = _timestamp(target.get("last_seen")) or 0
-    target["last_seen"] = source.get("last_seen") if incoming > current else _iso(time.time())
+    for field in ("seen", "uses", "confirmed", "failed"):
+        left = learning.counter_value(target.get(field), 1 if field == "seen" else 0)
+        right = learning.counter_value(source.get(field), 1 if field == "seen" else 0)
+        # Active/archive files can overlap after a crash between their atomic
+        # publishes. These snapshots are cumulative, so summing would double-count.
+        target[field] = max(left, right)
+    incoming = _timestamp(source.get("last_seen"))
+    current = _timestamp(target.get("last_seen"))
+    if incoming is not None and (current is None or incoming > current):
+        target["last_seen"] = _iso(incoming)
+    for field in ("evidence", "topic"):
+        candidate = learning.normalize_lesson_text(source.get(field))
+        if candidate and not target.get(field):
+            target[field] = candidate
     if _state(source.get("state")) == "core" or _state(target.get("state")) == "core":
         target["state"] = "core"
 
@@ -105,6 +120,9 @@ def _compact_full(
     lessons: Optional[List[Dict[str, Any]]], now: Optional[float] = None
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     stamp = time.time() if now is None else now
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(float(stamp)):
+        raise ValueError(prompts.ERROR_MESSAGES['memory.memory_rebuild_time_must_be_a_finite_timestamp'])
+    stamp = float(stamp)
     entries = [_with_lifecycle(x, stamp) for x in (lessons or []) if isinstance(x, dict) and x.get("text")]
     index: Dict[str, Dict[str, Any]] = {}
     unique: List[Dict[str, Any]] = []
@@ -148,12 +166,18 @@ def _compact_full(
             if stamp - last >= ARCHIVE_AFTER_S:
                 entry["state"] = "archived"
                 delta.append(prompts.RUNTIME_NOTICES["memory.demoted"].format(label=label))
-        if state != "archived" and entry.get("supersedes"):
-            for old in _as_list(entry.get("supersedes")):
-                target = index.get(learning.lesson_key(old))
-                if target and target is not entry and _state(target.get("state")) != "archived":
-                    target["state"] = "archived"
-                    delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
+
+    # Resolve supersession only after every entry has been indexed. Applying it
+    # during the first pass made results depend on whether the superseded lesson
+    # happened to appear earlier or later in the YAML list.
+    for entry in unique:
+        if _state(entry.get("state")) == "archived":
+            continue
+        for old in _as_list(entry.get("supersedes")):
+            target = index.get(learning.lesson_key(old))
+            if target and target is not entry and _state(target.get("state")) != "archived":
+                target["state"] = "archived"
+                delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
 
     live = [x for x in unique if _state(x.get("state")) != "archived"]
     archived = [x for x in unique if _state(x.get("state")) == "archived"]
@@ -190,9 +214,11 @@ def _active(full: List[Dict[str, Any]], now: Optional[float] = None) -> List[Dic
 _REBUILD_CACHE: Dict[str, Any] = {"ts": 0.0, "active": [], "delta": [], "mtime": None, "archive_mtime": None}
 
 
-def _ledger_mtimes() -> Tuple[Optional[float], Optional[float]]:
+def _ledger_mtimes() -> Tuple[Any, Any]:
     def mt(p):
-        try: return p.stat().st_mtime if p.exists() else None
+        try:
+            info = p.stat()
+            return (info.st_mtime_ns, info.st_size, getattr(info, "st_ino", 0))
         except OSError: return None
     return mt(learning.LESSONS_PATH), mt(getattr(learning, 'LESSONS_ARCHIVE_PATH', learning.LESSONS_PATH.with_name('lessons.archive.yaml')))
 
@@ -200,18 +226,21 @@ def _ledger_mtimes() -> Tuple[Optional[float], Optional[float]]:
 def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Rebuild/compact ledger, but skip heavy work when unchanged and within interval."""
     stamp = time.time() if now is None else now
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(float(stamp)):
+        stamp = time.time()
+    stamp = float(stamp)
     mtime, amtime = _ledger_mtimes()
     interval = LESSONS_REBUILD_INTERVAL_S
     cache = _REBUILD_CACHE
     if not force and cache.get("mtime") == mtime and cache.get("archive_mtime") == amtime and (stamp - float(cache.get("ts") or 0)) < interval:
-        return list(cache.get("active") or []), list(cache.get("delta") or [])
+        return copy.deepcopy(cache.get("active") or []), list(cache.get("delta") or [])
 
     with learning.ledger_lock() as held:
         if not held:
-            return list(cache.get("active") or []), []
+            return copy.deepcopy(cache.get("active") or []), []
         mtime, amtime = _ledger_mtimes()
         if not force and cache.get("mtime") == mtime and cache.get("archive_mtime") == amtime and (stamp - float(cache.get("ts") or 0)) < interval:
-            return list(cache.get("active") or []), list(cache.get("delta") or [])
+            return copy.deepcopy(cache.get("active") or []), list(cache.get("delta") or [])
         ledger = learning.load_ledger()
         before = copy.deepcopy(ledger)
         full, delta = _compact_full(ledger.get("lessons"), stamp)
@@ -220,12 +249,13 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
         if delta:
             ledger["last_delta"] = delta
             ledger["last_rebuild"] = _iso(stamp)
-        if before != ledger:
-            learning.save_ledger(ledger)
+        if before != ledger and not learning.save_ledger(ledger):
+            logger.warning(prompts.LOG_MESSAGES['memory.lesson_rebuild_not_persisted'])
+            return _active(full, stamp), delta
         active = _active(full, stamp)
         mt2, amt2 = _ledger_mtimes()
-        _REBUILD_CACHE.update({"ts": stamp, "active": active, "delta": delta, "mtime": mt2, "archive_mtime": amt2})
-        return active, delta
+        _REBUILD_CACHE.update({"ts": stamp, "active": copy.deepcopy(active), "delta": list(delta), "mtime": mt2, "archive_mtime": amt2})
+        return copy.deepcopy(active), list(delta)
 
 
 def append_delta(text: str, delta: Optional[List[str]]) -> str:

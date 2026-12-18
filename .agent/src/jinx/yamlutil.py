@@ -17,6 +17,12 @@ from __future__ import annotations
 from typing import Any, Optional, Type
 
 from . import prompts
+from .config import (
+    MAX_YAML_COLLECTIONS,
+    MAX_YAML_DEPTH,
+    MAX_YAML_DOCUMENT_BYTES,
+    MAX_YAML_TOKENS,
+)
 
 import yaml
 
@@ -50,33 +56,98 @@ class StrictSafeLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _reject_nonempty_flow_collections(raw: str) -> None:
-    """Reject non-empty flow maps/sequences while permitting YAML's `{}` and `[]` empties."""
+def _reject_nonempty_flow_collections(raw: str, *, reject_flow: bool = True) -> None:
+    """Enforce the token budget and optionally reject non-empty flow collections."""
     tokens = iter(yaml.scan(raw))
-    for token in tokens:
-        if isinstance(token, yaml.tokens.FlowMappingStartToken):
-            end_type = yaml.tokens.FlowMappingEndToken
-        elif isinstance(token, yaml.tokens.FlowSequenceStartToken):
-            end_type = yaml.tokens.FlowSequenceEndToken
-        else:
+    token = next(tokens, None)
+    count = 0
+    while token is not None:
+        count += 1
+        if count > MAX_YAML_TOKENS:
+            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
+        if reject_flow and isinstance(token, (yaml.tokens.FlowMappingStartToken,
+                                              yaml.tokens.FlowSequenceStartToken)):
+            end_type = (yaml.tokens.FlowMappingEndToken
+                        if isinstance(token, yaml.tokens.FlowMappingStartToken)
+                        else yaml.tokens.FlowSequenceEndToken)
+            following = next(tokens, None)
+            if following is not None:
+                count += 1
+                if count > MAX_YAML_TOKENS:
+                    raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
+            if not isinstance(following, end_type):
+                raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.block_style_required'])
+            token = next(tokens, None)
             continue
-        following = next(tokens, None)
-        if not isinstance(following, end_type):
-            raise yaml.YAMLError(prompts.YAML_BLOCK_STYLE_REQUIRED)
+        token = next(tokens, None)
+
+
+def _reject_recursive_aliases(value: Any) -> None:
+    """Reject cyclic aliases and pathological collection graphs iteratively.
+
+    Ordinary YAML aliases remain supported. Shared subtrees are visited once,
+    while a back-edge into the active traversal path is rejected.
+    """
+    active: set[int] = set()
+    complete: set[int] = set()
+    stack: list[tuple[Any, bool, int]] = [(value, False, 0)]
+    visited = 0
+    collections = (dict, list, tuple, set, frozenset)
+    while stack:
+        current, leaving, depth = stack.pop()
+        if not isinstance(current, collections):
+            continue
+        identity = id(current)
+        if leaving:
+            active.discard(identity)
+            complete.add(identity)
+            continue
+        if identity in active:
+            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.recursive_alias'])
+        if identity in complete:
+            continue
+        if depth > MAX_YAML_DEPTH:
+            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.nesting_limit'].format(limit=MAX_YAML_DEPTH))
+        visited += 1
+        if visited > MAX_YAML_COLLECTIONS:
+            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.collection_limit'].format(limit=MAX_YAML_COLLECTIONS))
+        active.add(identity)
+        stack.append((current, True, depth))
+        if isinstance(current, dict):
+            children = [part for pair in current.items() for part in pair]
+        else:
+            children = list(current)
+        for child in reversed(children):
+            if isinstance(child, collections):
+                stack.append((child, False, depth + 1))
 
 
 def load_yaml_document(
     source: Any, *, Loader: Optional[Type[yaml.Loader]] = None, allow_flow: bool = False,
+    max_bytes: Optional[int] = MAX_YAML_DOCUMENT_BYTES,
 ) -> Any:
     """Load YAML; new protocol documents require block collections unless explicitly reading legacy data."""
-    raw = source.read() if hasattr(source, "read") else source
+    if max_bytes is not None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+            raise ValueError(prompts.ERROR_MESSAGES['yaml.max_bytes_invalid'])
+        if max_bytes < 0:
+            raise ValueError(prompts.ERROR_MESSAGES['yaml.max_bytes_invalid'])
+    raw = source.read(max_bytes + 1) if hasattr(source, "read") and max_bytes is not None else (
+        source.read() if hasattr(source, "read") else source
+    )
     if isinstance(raw, bytes):
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
         raw = raw.decode("utf-8-sig")
     elif isinstance(raw, str):
         raw = raw.lstrip("\ufeff")
     else:
-        raise TypeError(prompts.YAML_INPUT_TYPE_REQUIRED)
+        raise TypeError(prompts.ERROR_MESSAGES['yaml.input_type_required'])
 
-    if not allow_flow:
-        _reject_nonempty_flow_collections(raw)
-    return yaml.load(raw, Loader=Loader or StrictSafeLoader)
+    if max_bytes is not None and len(raw.encode("utf-8")) > max_bytes:
+        raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
+
+    _reject_nonempty_flow_collections(raw, reject_flow=not allow_flow)
+    value = yaml.load(raw, Loader=Loader or StrictSafeLoader)
+    _reject_recursive_aliases(value)
+    return value

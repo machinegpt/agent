@@ -139,9 +139,9 @@ class ScoreEntry(BaseModel):
         """Keep score evidence literal; bool coercion would turn 1/"yes" into a pass."""
         if isinstance(value, dict):
             if any(not isinstance(key, str) for key in value):
-                raise ValueError("requirement names must be strings")
+                raise ValueError(prompts.ERROR_MESSAGES['state.requirement_names_must_be_strings'])
             if any(type(result) is not bool for result in value.values()):
-                raise ValueError("requirement results must be literal booleans")
+                raise ValueError(prompts.ERROR_MESSAGES['state.requirement_results_must_be_literal_booleans'])
         return value
 
     pass_count: int = 0

@@ -61,16 +61,23 @@ import yaml
 from .yamlutil import load_yaml_document
 
 from . import mail, prompts
-from .config import LEASE_S, SESSIONS_ENABLED, SCOPE_REAP_AFTER_S as REAP_AFTER_S, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP
+from .config import (
+    LEASE_S,
+    SESSIONS_ENABLED,
+    SCOPE_REAP_AFTER_S as REAP_AFTER_S,
+    SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP,
+    TASK_KEY_MIN,
+    TASK_KEY_LEN,
+)
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point, relative_posix
+from .fileops import read_bytes
 
 logger = logging.getLogger("jinx.scope")
 
 # Legacy protocol.scope and card limit fields are ignored; admission enforces only
-# parent and ancestor-task rules.
-TASK_KEY_MIN = 12
-TASK_KEY_LEN = 60
+# parent and ancestor-task rules. The normalized task-key bounds are configurable
+# in config.py so all operational limits have one source of truth.
 LOCK_NAME = mail.SESSION_STEP_LOCK_NAME
 ADMIT_LOCK = ".admit.lock"
 
@@ -124,6 +131,8 @@ def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
 
 def _num(value: Any, default: float = 0.0) -> float:
     """``value`` as a number; ``default`` for what a card should never hold (a hand-edited or damaged card)."""
+    if isinstance(value, bool):
+        return default
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -150,8 +159,13 @@ def state_of(office: mail.Office, sid: str, card: Optional[Dict[str, Any]] = Non
 
 
 def depth_of(card: Dict[str, Any]) -> int:
+    value = card.get("depth")
+    if isinstance(value, bool):
+        return 0
     try:
-        return max(0, int(card.get("depth") or 0))
+        if isinstance(value, float) and not value.is_integer():
+            return 0
+        return max(0, int(value or 0))
     except (TypeError, ValueError, OverflowError):
         return 0
 
@@ -221,7 +235,6 @@ class Link(NamedTuple):
 _NOT_ALNUM = re.compile(r"[\W_]+")
 # What starts JINX from a shell: the entry point, the console script, the module.
 _LAUNCH = re.compile(r"jinx\.py\b|\bjinx-cli\b|\bjinx\.cli\b", re.I)
-_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def task_key(text: Any) -> str:
@@ -237,9 +250,10 @@ def _card_task(task: Any) -> str:
 def _load_capped(path: Path) -> Any:
     """A YAML file as data; None when it is missing, unreadable, malformed or larger than ``REQUEST_READ_CAP``."""
     try:
-        if path.stat().st_size > REQUEST_READ_CAP:
+        if is_link_or_reparse_point(path):
             return None
-        return load_yaml_document(path.read_text("utf-8", errors="replace"), Loader=_LOADER)
+        raw = read_bytes(path, REQUEST_READ_CAP)
+        return load_yaml_document(raw, max_bytes=REQUEST_READ_CAP)
     except (OSError, ValueError, RecursionError, yaml.YAMLError):
         return None
 
@@ -596,10 +610,13 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
     read deliberately remains backward-compatible while all newly written protocol files stay block-style YAML.
     """
     try:
+        if is_link_or_reparse_point(path):
+            return None, prompts.SCOPE_STATE_NOT_REGULAR_FILE
         # Open once and bound the read itself, not just a preceding stat(): a file can
         # be replaced or grow between stat() and read_text(), otherwise turning the
         # safety limit into a TOCTOU check that still permits an unbounded allocation.
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
         descriptor = os.open(path, flags)
         with os.fdopen(descriptor, "rb") as stream:
             before = os.fstat(stream.fileno())
@@ -610,6 +627,8 @@ def _read_shared_run_state(path: Path) -> Tuple[Optional[Dict[str, Any]], Option
             raw_bytes = stream.read(REQUEST_READ_CAP + 1)
             after_fd = os.fstat(stream.fileno())
             after_path = path.stat()
+            if is_link_or_reparse_point(path):
+                return None, prompts.SCOPE_STATE_CHANGED_DURING_READ
         if len(raw_bytes) > REQUEST_READ_CAP:
             return None, prompts.SCOPE_STATE_TOO_LARGE.format(limit=REQUEST_READ_CAP)
 

@@ -8,17 +8,21 @@
 import hashlib
 import logging
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
 from .yamlutil import load_yaml_document
+from .fileops import read_bytes
+from .pathutil import is_link_or_reparse_point
 
 from jinx.state import atomic_write_yaml
 from jinx import learning, prompts
 from jinx.locking import process_lock
 from .config import (
+    MAX_YAML_DOCUMENT_BYTES,
     SCOPED_LESSONS_DIR as ROOT, SCOPED_SESSION_CAP as SESSION_CAP,
     SCOPED_PROJECT_CAP as PROJECT_CAP, SCOPED_CORE_CAP as CORE_CAP,
     SCOPED_INDEX_SHARDS as INDEX_SHARDS, SCOPED_INDEX_ENTRY_CAP as INDEX_ENTRY_CAP,
@@ -59,16 +63,30 @@ def _index_path(key: str) -> Path:
     return ROOT / "index" / ("%03x.yaml" % bucket)
 
 
+@contextmanager
 def _lock(path: Path) -> Any:
-    return process_lock(path.with_name(path.name + ".lock"), 5.0)
+    """Acquire the store lock only when neither its directory nor lock is redirected."""
+    if is_link_or_reparse_point(path.parent):
+        yield False
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    if is_link_or_reparse_point(lock_path):
+        yield False
+        return
+    with process_lock(lock_path, 5.0) as held:
+        yield held
 
 
 def _read(path: Path) -> List[Dict[str, Any]]:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            # Existing lesson files may contain flow collections from older versions;
-            # reads remain compatible while all new writes use block-style YAML.
-            data = load_yaml_document(f, allow_flow=True)
+        if is_link_or_reparse_point(path):
+            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_a_symlink_or_reparse_point'])
+        if path.exists() and not path.is_file():
+            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_not_a_regular_file'])
+        # Existing lesson files may contain flow collections from older versions;
+        # reads remain compatible while retaining strict duplicate-key and size checks.
+        raw_bytes = read_bytes(path, MAX_YAML_DOCUMENT_BYTES)
+        data = load_yaml_document(raw_bytes, allow_flow=True, max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
         return []
     except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
@@ -81,8 +99,12 @@ def _read(path: Path) -> List[Dict[str, Any]]:
 
 def _read_index(path: Path) -> Dict[str, Any]:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = load_yaml_document(f, allow_flow=True)
+        if is_link_or_reparse_point(path):
+            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_a_symlink_or_reparse_point'])
+        if path.exists() and not path.is_file():
+            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_not_a_regular_file'])
+        raw = read_bytes(path, MAX_YAML_DOCUMENT_BYTES)
+        data = load_yaml_document(raw, allow_flow=True, max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
         return {}
     except (OSError, yaml.YAMLError, ValueError, UnicodeError) as exc:
@@ -90,7 +112,18 @@ def _read_index(path: Path) -> Dict[str, Any]:
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, dict):
         raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
-    return entries
+    if len(entries) > INDEX_ENTRY_CAP:
+        raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
+    normalized: Dict[str, Any] = {}
+    for key, item in entries.items():
+        if not isinstance(key, str) or not key or len(key) > 256 or not isinstance(item, dict):
+            raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
+        sessions = item.get("sessions", [])
+        if (not isinstance(sessions, list) or len(sessions) > 64
+                or any(not isinstance(sid, str) or not sid or len(sid) > 80 for sid in sessions)):
+            raise ScopedLearningError(prompts.SCOPED_LESSON_INDEX_SCHEMA_INVALID.format(path=path))
+        normalized[key] = dict(item, sessions=list(dict.fromkeys(sessions)))
+    return normalized
 
 
 def _write(path: Path, rows: List[Dict[str, Any]]) -> None:

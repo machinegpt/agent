@@ -23,7 +23,7 @@ def relative_posix(path: PathLike, root: PathLike) -> str:
     """
     try:
         return Path(os.path.relpath(path, root)).as_posix()
-    except ValueError:
+    except (ValueError, OSError):
         return str(path)
 
 

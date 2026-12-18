@@ -76,13 +76,15 @@ def _read_ps(pid: int) -> Optional[Tuple[int, int]]:
 
 def ancestors(pid: int) -> List[Tuple[int, int]]:
     """[(pid, start time)] of the ancestors of ``pid``, nearest first, stopping below init."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return []
     reader = _read_proc if os.path.isdir("/proc/self") else _read_ps
     out: List[Tuple[int, int]] = []
     seen = {pid}
     node = reader(pid)
-    while node is not None:
+    while node is not None and len(out) < 256:
         ppid = node[0]
-        if ppid <= 1 or ppid in seen:
+        if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 1 or ppid in seen:
             break
         seen.add(ppid)
         parent = reader(ppid)
@@ -101,7 +103,8 @@ def fingerprint(pid: Optional[int] = None) -> List[str]:
     token simply never matches again, which :func:`refine` drops after the second call.
     """
     try:
-        chain = ancestors(os.getpid() if pid is None else pid)
+        actual_pid = os.getpid() if pid is None else pid
+        chain = ancestors(actual_pid)
     except Exception:                                       # a fingerprint is a hint, never a reason to fail
         chain = []
     toks = [f"p{apid}.{start}" for apid, start in chain]

@@ -15,9 +15,9 @@ import time
 from pathlib import Path
 
 import yaml
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import mail, prompts
+from . import identity, mail, prompts
 from .pathutil import relative_posix
 from .config import (
     MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, AWAIT_TIMEOUT_S, AWAIT_POLL_S,
@@ -36,23 +36,28 @@ def _office(agent_dir: Path) -> mail.Office:
 
 
 def _target_session(office: mail.Office, explicit: Optional[str]) -> mail.Session:
+    """Resolve the CLI caller to the same editor-owned session as the main runner."""
     named = (explicit or os.environ.get("JINX_SESSION") or "").strip()
     if named:
         return office.session(named)
-    active = [s for s in office.session_ids() if office.alive(s)]
+    active = [sid for sid in office.session_ids() if office.alive(sid)]
     if len(active) == 1:
         return office.session(active[0])
+    marks = {sid: [str(token) for token in (office.card(sid).get("who") or [])] for sid in active}
+    if active and all(marks.values()):
+        sid, _matches = identity.identify(identity.fingerprint(), marks)
+        if sid:
+            return office.session(sid)
     raise ValueError(prompts.WAIT_SESSION_REQUIRED.format(candidates=(", ".join(active) or "none")))
 
 
-def _awaiting_ids(session: mail.Session) -> Set[str]:
-    state = session._mail_state()
-    value = state.get("awaiting")
-    return set(value) if isinstance(value, dict) else set()
+def _awaiting_ids(session: mail.Session) -> Dict[str, Any]:
+    """Return live pending contracts after reconciling any response already in the inbox."""
+    return session._reconcile_awaiting()
 
 
 def _is_reply(env: mail.Envelope) -> bool:
-    """A message that answers an ask: the same rule the digest uses (mail.closes_ask)."""
+    """Whether this message links to an ask with any protocol-level response."""
     return mail.closes_ask(env)
 
 
@@ -69,141 +74,218 @@ def _resolved_id(env: mail.Envelope) -> str:
     return ""
 
 
-def _matches(msg: mail.Message, args: argparse.Namespace, awaiting: Set[str]) -> bool:
+def _awaiting_match(env: mail.Envelope, message_id: str, info: Dict[str, Any]) -> bool:
+    targets = mail.Session._awaiting_targets(info)
+    if env.frm not in targets:
+        return False
+    expects = info.get("expects", "reply")
+    if expects == "ack":
+        received = info.get("received") if isinstance(info.get("received"), dict) else {}
+        if env.frm in received:
+            return False
+        return mail.Session._transport_receipt_for(env, message_id)
+    return mail.closes_work_ask(env)
+
+
+def _matches(msg: mail.Message, args: argparse.Namespace, awaiting: Dict[str, Any]) -> bool:
     env = msg.env
     if args.sender and env.frm != args.sender:
         return False
     if args.kind != "any" and env.kind != args.kind:
-        if not (args.kind == "reply" and mail.closes_ask(env)):
+        if not (args.kind == "reply" and mail.closes_work_ask(env)):
             return False
+    resolved = _resolved_id(env)
     if args.for_id:
-        return env.id == args.for_id or _resolved_id(env) == args.for_id
+        if env.id == args.for_id:
+            return True
+        if resolved != args.for_id:
+            return False
+        info = awaiting.get(args.for_id)
+        return _awaiting_match(env, args.for_id, info) if isinstance(info, dict) else True
     if awaiting:
-        return _resolved_id(env) in awaiting or env.id in awaiting
+        message_id = resolved or env.id
+        info = awaiting.get(message_id)
+        return _awaiting_match(env, message_id, info) if isinstance(info, dict) else False
     return True
 
 
 def _scan(session: mail.Session) -> List[Tuple[Path, mail.Message]]:
+    """Use the mailbox's canonical validator, expiry policy and id de-duplicator."""
     found: List[Tuple[Path, mail.Message]] = []
-    for folder in (session.new, session.cur):
-        try:
-            names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".yaml"))
-        except OSError:
-            continue
-        for name in names:
-            try:
-                int(name.split("-", 1)[0])
-                env = mail.parse_envelope((folder / name).read_bytes())
-                expired = env.expires_at <= time.time()
-            except (ValueError, OSError, mail.InvalidMail):
-                continue
-            if expired:
-                continue
-            found.append((folder, mail.Message(name=name, env=env)))
+    for message in session.scan_inbox(folders=("cur", "new")):
+        folder = session.new if message.folder == "new" else session.cur
+        found.append((folder, message))
     return found
 
 
 def _clear_await(session: mail.Session, matched: Sequence[Tuple[Path, mail.Message]]) -> List[str]:
-    from . import scope
-    with scope.step_lock(session.dir / scope.LOCK_NAME, timeout=1.0) as held:
-        if not held:
-            return []
-        return _clear_await_unlocked(session, matched)
-
-
-def _clear_await_unlocked(session: mail.Session, matched: Sequence[Tuple[Path, mail.Message]]) -> List[str]:
-    state = session._mail_state()          # re-read under the lock
-    awaiting = state.get("awaiting")
-    if not isinstance(awaiting, dict):
+    """Reconcile response contracts; never clear a group ack after only one receipt."""
+    before_raw = session._mail_state().get("awaiting")
+    before = before_raw if isinstance(before_raw, dict) else {}
+    candidates = {_resolved_id(message.env) for _folder, message in matched}
+    candidates.discard("")
+    if not candidates:
         return []
-    cleared: List[str] = []
-    for _folder, msg in matched:
-        mid = _resolved_id(msg.env) or msg.env.id
-        if mid in awaiting:
-            awaiting.pop(mid, None)
-            cleared.append(mid)
-    if not cleared:
-        return []
-    if awaiting:
-        state["awaiting"] = awaiting
-    else:
-        state.pop("awaiting", None)
-    mail.atomic_write(session.dir / "mail.yaml", mail.dump_yaml(state))
-    return cleared
+    after = session._reconcile_awaiting()
+    return sorted(mid for mid in candidates if mid in before and mid not in after)
 
+
+def _pending_targets(info: Dict[str, Any]) -> List[str]:
+    targets = mail.Session._awaiting_targets(info)
+    if info.get("expects", "reply") != "ack":
+        return targets
+    received = info.get("received") if isinstance(info.get("received"), dict) else {}
+    return [target for target in targets if target not in received]
 
 def _close_finished(session: mail.Session, office: mail.Office, ids: Iterable[str]) -> List[Dict[str, Any]]:
-    state = session._mail_state()
-    awaiting = state.get("awaiting")
-    if not isinstance(awaiting, dict):
-        return []
     closed: List[Dict[str, Any]] = []
-    for mid in ids:
-        info = awaiting.get(mid)
-        if not isinstance(info, dict):
-            continue
-        targets = [t for t in (info.get("to") or []) if isinstance(t, str)]
-        if not targets or any(office.alive(t) for t in targets):
-            continue
-        awaiting.pop(mid, None)
-        closed.append({"id": mid, "to": targets, "summary": str(info.get("summary") or ""),
-                       "closed": mail.utc_iso(), "outcome": "terminal_no_reply"})
-    if closed:
+    wanted = set(ids)
+
+    def update(state: Dict[str, Any]) -> bool:
+        awaiting = state.get("awaiting")
+        if not isinstance(awaiting, dict):
+            return False
+        for mid in wanted:
+            info = awaiting.get(mid)
+            if not isinstance(info, dict):
+                continue
+            targets = _pending_targets(info)
+            if not targets or any(office.alive(target) for target in targets):
+                continue
+            awaiting.pop(mid, None)
+            outcome = "terminal_no_receipt" if info.get("expects", "reply") == "ack" else "terminal_no_reply"
+            closed.append({"id": mid, "to": targets, "summary": str(info.get("summary") or ""),
+                           "closed": mail.utc_iso(), "outcome": outcome})
+        if not closed:
+            return False
         if awaiting:
             state["awaiting"] = awaiting
         else:
             state.pop("awaiting", None)
-        mail.atomic_write(session.dir / "mail.yaml", mail.dump_yaml(state))
+        return True
+
+    try:
+        if not session.update_mail_state(update):
+            return []
+    except (OSError, mail.InvalidMail, TimeoutError):
+        return []
     return closed
 
 
 def _remind(session: mail.Session, office: mail.Office, ids: Iterable[str]) -> List[str]:
-    state = session._mail_state()
-    awaiting = state.get("awaiting")
-    if not isinstance(awaiting, dict):
-        return []
     ttl = MAIL_NUDGE_TTL_S
     max_nudges = MAIL_NUDGE_MAX
     now = time.time()
     sent: List[str] = []
     for mid in ids:
-        info = awaiting.get(mid)
-        if not isinstance(info, dict):
+        if not isinstance(mid, str) or not mail._MSGID_RE.fullmatch(mid):
             continue
-        reminders = int(info.get("reminders") or 0)
-        if reminders >= max_nudges:
-            continue
-        since = info.get("sent")
+        reservation: Dict[str, Any] = {}
+        marker = mail.utc_iso(now)
+
+        def reserve(state_now: Dict[str, Any], message_id: str = mid) -> bool:
+            awaiting = state_now.get("awaiting")
+            info = awaiting.get(message_id) if isinstance(awaiting, dict) else None
+            if not isinstance(info, dict) or info.get("expects", "reply") == "ack":
+                return False
+            reminders = mail._safe_int(info.get("reminders"), 0)
+            if reminders >= max_nudges:
+                return False
+            # last_nudge, not the original ask's sent time, defines the next
+            # reminder interval. Claim it under the shared state lock so two
+            # independent `wait` processes cannot send the same reminder.
+            baseline = info.get("last_nudge") or info.get("sent")
+            try:
+                age = now - mail.parse_iso(baseline) if isinstance(baseline, str) else ttl
+            except (TypeError, ValueError, OverflowError):
+                age = ttl
+            if age < ttl:
+                return False
+            targets = _pending_targets(info)
+            if not targets:
+                return False
+            info = dict(info)
+            info["reminders"] = reminders + 1
+            info["last_nudge"] = marker
+            info["nudge_targets"] = targets
+            awaiting[message_id] = info
+            reservation.update(info)
+            return True
+
         try:
-            age = now - mail.parse_iso(since) if isinstance(since, str) else ttl
-        except Exception:
-            age = ttl
-        if age < ttl:
+            if not session.update_mail_state(reserve):
+                continue
+        except (OSError, mail.InvalidMail, TimeoutError):
             continue
-        targets = [t for t in (info.get("to") or []) if isinstance(t, str) and office.alive(t)]
+        targets = [target for target in reservation.get("nudge_targets", []) if office.alive(target)]
         if not targets:
+            # Release the reservation; all recipients may have closed since the
+            # initial awaiting snapshot was taken.
+            _release_reminder_reservation(session, mid, marker)
             continue
-        session.send(targets, "tell", prompts.MAIL_REMINDER_SUMMARY.format(mid=mid), re=mid, body={
-            "STATUS": "waiting",
-            "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(info.get("summary", ""))[:120]),
-            "NOW": prompts.MAIL_REMINDER_NOW,
-            "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
-            "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
-            "FILES": "none",
-            "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=since, reminders=reminders),
-        })
-        info["reminders"] = reminders + 1
-        info["last_nudge"] = mail.utc_iso()
-        awaiting[mid] = info
+        since = reservation.get("sent")
+        reminders = mail._safe_int(reservation.get("reminders"), 1)
+        try:
+            receipt = session.send(targets, "tell", prompts.MAIL_REMINDER_SUMMARY.format(mid=mid), re=mid, body={
+                "STATUS": "waiting",
+                "DONE": prompts.MAIL_REMINDER_DONE.format(message_id=mid, summary=str(reservation.get("summary", ""))[:120]),
+                "NOW": prompts.MAIL_REMINDER_NOW,
+                "BLOCKED": prompts.MAIL_REMINDER_BLOCKED,
+                "NEXT": prompts.MAIL_REMINDER_NEXT.format(mid=mid),
+                "FILES": "none",
+                "EVIDENCE": prompts.MAIL_REMINDER_EVIDENCE.format(sent=since, reminders=reminders - 1),
+            })
+            if not receipt.delivered:
+                _release_reminder_reservation(session, mid, marker)
+                continue
+        except (mail.MailError, OSError, TimeoutError):
+            _release_reminder_reservation(session, mid, marker)
+            continue
+
+        def clear_marker(state_now: Dict[str, Any], message_id: str = mid) -> bool:
+            awaiting = state_now.get("awaiting")
+            info = awaiting.get(message_id) if isinstance(awaiting, dict) else None
+            if not isinstance(info, dict) or info.get("last_nudge") != marker:
+                return False
+            info = dict(info)
+            info.pop("nudge_targets", None)
+            awaiting[message_id] = info
+            return True
+
+        try:
+            session.update_mail_state(clear_marker)
+        except (OSError, mail.InvalidMail, TimeoutError):
+            pass
         sent.append(mid)
-    if sent:
-        state["awaiting"] = awaiting
-        mail.atomic_write(session.dir / "mail.yaml", mail.dump_yaml(state))
     return sent
+
+
+def _release_reminder_reservation(session: mail.Session, mid: str, marker: str) -> None:
+    """Undo a failed reminder reservation only if this process still owns it."""
+    def update(state_now: Dict[str, Any]) -> bool:
+        awaiting = state_now.get("awaiting")
+        info = awaiting.get(mid) if isinstance(awaiting, dict) else None
+        if not isinstance(info, dict) or info.get("last_nudge") != marker:
+            return False
+        info = dict(info)
+        info["reminders"] = max(0, mail._safe_int(info.get("reminders"), 0) - 1)
+        info.pop("last_nudge", None)
+        info.pop("nudge_targets", None)
+        awaiting[mid] = info
+        return True
+
+    try:
+        session.update_mail_state(update)
+    except (OSError, mail.InvalidMail, TimeoutError):
+        pass
 
 
 def _record(session: mail.Session, folder: Path, msg: mail.Message) -> Dict[str, Any]:
     env = msg.env
+    # --ack may have moved a just-matched new/ entry before the result is rendered.
+    # Report its durable post-consume location rather than a path that has vanished.
+    if folder == session.new and not (session.new / msg.name).exists() and (session.cur / msg.name).exists():
+        folder = session.cur
     return {
         "id": env.id,
         "from": env.frm,
@@ -278,7 +360,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     timeout = float(timeout)
     interval = float(interval)
     if not math.isfinite(timeout) or not math.isfinite(interval):
-        print(prompts.CLI_REFUSED_PREFIX + "timeout and interval must be finite numbers", file=sys.stderr)
+        print(prompts.CLI_REFUSED_PREFIX + prompts.WAIT_TIMEOUT_INTERVAL_INVALID, file=sys.stderr)
         return 2
     interval = min(30.0, max(0.2, interval))
 
@@ -333,15 +415,16 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
     if found:
         if args.ack:
             session.ack([m for _folder, m in found])
+            session.flush_outbox()
         answered = {_resolved_id(m.env) or m.env.id for _folder, m in found}
         for attempt in range(3):
             cleared = _clear_await(session, found)
-            if cleared or not (answered & _awaiting_ids(session)):
+            if cleared or not (answered & set(_awaiting_ids(session))):
                 break                                  # cleared, or nothing was left to clear
             # Clearing takes the session's step lock; while another call holds it, _clear_await returns []
             # without saying why. Reading the state again is what tells "nothing to clear" from "not yet".
             time.sleep(0.1 * (attempt + 1))
-        cleared_pending = bool(answered & _awaiting_ids(session)) and not cleared
+        cleared_pending = bool(answered & set(_awaiting_ids(session))) and not cleared
 
     closed: List[Dict[str, Any]] = []
     escalated: List[Dict[str, Any]] = []
@@ -362,12 +445,13 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                     info = awaiting.get(mid)
                     if not isinstance(info, dict):
                         continue
-                    targets = [t for t in (info.get("to") or []) if isinstance(t, str)]
-                    alive = [t for t in targets if office.alive(t)]
-                    if not alive and targets:
+                    targets = mail.Session._awaiting_targets(info)
+                    pending_targets = _pending_targets(info)
+                    alive = [t for t in pending_targets if office.alive(t)]
+                    if not alive and pending_targets:
                         closed.extend(_close_finished(session, office, [mid]))
                         continue
-                    pending_host = _pending_host(office, targets)
+                    pending_host = _pending_host(office, pending_targets)
                     escalated.append({
                         "id": mid,
                         "to": targets,
