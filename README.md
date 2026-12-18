@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.4--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.5--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -18,36 +18,39 @@
 
 ---
 
-## Install in two commands
+## Install with managed CPython 3.15
+
+JINX requires **CPython 3.15 or newer**. It does not support older Python releases. You do not need to install Python, create a virtual environment, or use `pip` yourself: [uv](https://docs.astral.sh/uv/) downloads and manages the latest available CPython 3.15 patch release and an isolated JINX tool environment. Use uv 0.13.15 or newer.
+
+Install uv once from the editor's native terminal/CLI. Skip this step when `uv --version` already reports 0.13.15 or newer.
+
+macOS / Linux:
 
 ```bash
-python -m pip install git+https://github.com/machinegpt/agent  # 1. install into this Python
-jinx install                                                   # 2. run it in your project's folder
+curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-You need Python 3.11+, Git, and one of these editors: [Claude Code](https://claude.com/product/claude-code), Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI. Run both commands from the same active Python environment. JINX records the exact interpreter that ran `jinx install` in its generated `/jinx` skills, so the editor uses the environment that received the dependencies. Keep that environment in place; after recreating or moving it, run `jinx install` again. Then open the folder with the editor and write your request as you always do. You never type `/jinx`: the rules that `jinx install` put into the editor's instruction file tell the editor to call its command `/jinx` for every message (§8), and it does.
-
-**Recommended isolated installation.** A project virtual environment avoids externally managed system Python installations and keeps JINX's dependencies separate. On macOS/Linux:
-
-```bash
-python3.11 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install git+https://github.com/machinegpt/agent
-jinx install
-```
-
-On Windows PowerShell:
+Windows PowerShell:
 
 ```powershell
-py -3.11 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install git+https://github.com/machinegpt/agent
-jinx install
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-Start the editor from the activated environment. If the editor's shell for Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI is Git Bash on Windows, use `jinx install --agents-shell bash`; Claude Code's shell is selected separately with `--claude-shell`.
+Then install JINX, repair the command PATH, and run its project installer:
+
+```bash
+uv python install 3.15
+uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+uv tool update-shell
+cd /path/to/your/project
+uv tool run jinx install
+```
+
+`uv tool install --managed-python --python 3.15` provisions CPython and the declared dependencies automatically. `uv tool update-shell` adds the installed `jinx` launcher directory to the persistent shell PATH; JINX also adds it to child-process PATH during installation. An already-running editor cannot have its parent environment changed by a child process, so restart the editor once after PATH repair. `jinx install` writes the exact managed interpreter into each generated `/jinx` skill, so the editor, runtime, dependency checks and resume commands all use the same environment. Git and one supported editor are still required: [Claude Code](https://claude.com/product/claude-code), Codex CLI, OpenCode, Gemini CLI, Grok Build or Kimi Code CLI. Start the editor normally; it does not need to inherit an activated Python environment.
+
+**FULL is the mandatory default** for all development tasks and any ambiguous or uncertain request. **DIRECT is allowed only when a request clearly meets one of these strict exceptions**: a read-only code/architecture question, logic explanation or project search; a trivial, guaranteed low-risk edit in 1–2 files (typo, text, style/CSS, simple log or import) that does not change business logic or require tests; or an explicit request to work directly/without JINX. Every request that does not clearly meet a DIRECT exception is FULL. If a DIRECT edit turns out to affect 3+ files, change business logic, require tests/builds, fail an existing test, or need complex debugging, the editor stops direct work and escalates to FULL. You can explicitly invoke `/jinx` to force FULL.
+
+**Installing from a source checkout.** The repository's `.python-version` selects CPython 3.15. After cloning, run `uv python install 3.15` and `uv python upgrade 3.15`, then `uv tool install --managed-python --python 3.15 .` (omit `--force` for a first install) and `uv tool update-shell`. This creates the same persistent, isolated tool environment as a Git installation; it does not bind a target project's `/jinx` skill to the checkout's temporary `.venv`. For the first invocation, run `uv tool run jinx install /path/to/your/project`; after reopening the terminal/editor, `jinx install /path/to/your/project` works directly. For development inside the checkout, use `uv sync --managed-python --python 3.15` and `uv run --managed-python --python 3.15 ...` for local commands.
 
 `jinx install` sets up these things, then runs `jinx doctor`:
 
@@ -60,19 +63,19 @@ Start the editor from the activated environment. If the editor's shell for Codex
 
 **What `/jinx` is.** `/jinx` is the editor's own command: the editor invokes it for you. It passes your message through unchanged and returns JINX's output. In Claude Code, the skill invokes the runtime directly, so the model does not need to write a shell command and your message needs no shell quoting: quotes, `$`, backticks and text in any language are passed as-is. Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI cannot run a command on a skill's behalf, so their skills tell the model which command to run and how to pass your message safely to bash or PowerShell.
 
-`jinx doctor` can be run at any time. It checks that Python and the required dependencies (`PyYAML`, `Pydantic` and `filelock`) are available, that the runtime loads and `/jinx` reaches it, that each configured editor has current JINX rules and a working `/jinx` skill, and that Git and supported editors are available on `PATH`. It reports anything that needs attention. `jinx install` finishes with the same report (`JINX is ready`).
+`jinx doctor` can be run at any time. It locates uv through `PATH`, `UV_INSTALL_DIR` and the standard per-user install directories; checks uv 0.13.15+, the CPython 3.15 interpreter embedded in every installed `/jinx` skill, imports and minimum versions of the runtime dependencies in those exact environments, runtime imports, and an end-to-end `/jinx --peek` launch. It also checks editor rules/skills, Git and supported editor commands on `PATH`. If the installed JINX launcher directory is missing from `PATH`, the CLI adds it to child-process `PATH` and invokes `uv tool update-shell` to repair persistent shell configuration. A successful persistent update is reported as a warning until the editor is restarted, because a child process cannot change its already-running parent's environment; if uv cannot persist the repair, `doctor` reports `FAIL`. A healthy system interpreter elsewhere on `PATH` cannot hide a broken skill-bound environment. `jinx install` finishes with the same report (`JINX is ready`).
 Concurrent `jinx install` and `jinx doctor` calls for the same project are serialized by `.agent/.install.lock`; this prevents partially overlapping runtime, manifest and skill updates. The default lock wait is 180 seconds (`JINX_INSTALL_LOCK_TIMEOUT_S`); if it expires, the command fails closed with a retry message.
 
-**Update.** `python -m pip install --upgrade git+https://github.com/machinegpt/agent`, then `jinx install` again. A file that was changed since the install (by you, or by JINX improving its own source) is not overwritten: the new version is written beside it as `<name>.new`, and `jinx install --force` replaces it. A rules block or a skill you edited is kept the same way (the new one is left in `.agent/`, for example `.agent/CLAUDE.md.new`). While a JINX run is in progress, `jinx install` refuses to update the runtime (`--force` overrides the refusal).
+**Update.** Upgrade the installed global CLI with `uv tool upgrade jinx --python 3.15`, then run `jinx install` in each project whose copied runtime or skills need updating. Run `uv python upgrade 3.15` only when you intentionally want the latest CPython 3.15 patch; it is not part of every JINX launch. A file that was changed since the install (by you, or by JINX improving its own source) is not overwritten: the new version is written beside it as `<name>.new`, and `jinx install --force` replaces it. A rules block or a skill you edited is kept the same way (the new one is left in `.agent/`, for example `.agent/CLAUDE.md.new`). While a JINX run is in progress, `jinx install` refuses to update the runtime (`--force` overrides the refusal).
 
 **Windows.** By default, `jinx install` writes PowerShell commands into both editor skill groups. If Claude Code runs commands in Git Bash, use `jinx install --claude-shell bash`; if the AGENTS.md editor group uses Git Bash, use `jinx install --agents-shell bash`.
 
 **If it does not work**
-- *Command not found or `externally-managed-environment` (Debian, Ubuntu, Homebrew):* use the isolated installation above. If your Python distribution does not include `venv`/`pip`, install its `python3-venv` and `python3-pip` OS packages first. JINX needs pip to install its declared dependencies.
-- *`jinx` is installed but not on `PATH` (common on Windows):* use the same interpreter environment: `python -m jinx.install install` (or `py -3.11 -m jinx.install install`).
-- *Installing from a source clone:* `git clone https://github.com/machinegpt/agent`, then `python -m pip install -e ./agent` and `jinx install /path/to/your/project`. This installs the same dependencies as the published package; setting `PYTHONPATH` alone does not install them.
+- *`uv` or `jinx` is not found:* before reinstalling, check `UV_INSTALL_DIR`, `~/.local/bin/uv` and the legacy `~/.cargo/bin/uv` (Windows: `uv.exe` in those directories); if found outside PATH, invoke it by its absolute path. JINX also discovers these locations and adds them to child-process PATH. If uv is absent, install it with the official installer above, then run `uv python install 3.15`, `uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`, and `uv tool update-shell`. Run `uv tool run jinx install` once if the current editor has not inherited the new PATH; restart the editor so future terminals inherit it. No system Python, `pip`, `venv`, or OS Python packages are required.
+- *`jinx` is installed but its tool directory is not on `PATH` (common on Windows):* run `uv tool update-shell`, reopen the editor terminal, and retry `jinx install`.
+- *Installing from a source clone:* `git clone https://github.com/machinegpt/agent`, `cd agent`, `uv python install 3.15`, `uv tool install --managed-python --python 3.15 .`, `uv tool update-shell`, then `uv tool run jinx install /path/to/your/project`. Do not install a tool from the clone's temporary development `.venv`. For development commands, `uv sync --managed-python --python 3.15` creates the checkout's development environment.
 
-**Or ask the editor.** Tell it: *“Install JINX in this project: run `python -m pip install git+https://github.com/machinegpt/agent`, then `jinx install`, and fix whatever `jinx doctor` reports.”* It adapts the commands to your operating system.
+**Or let the editor bootstrap it.** Tell it: *“Use your native terminal/CLI to check `uv --version`. If uv is missing or older than 0.13.15, install/update it with the official OS-specific installer: macOS/Linux `curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`; Windows PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`. Refresh the terminal/PATH as needed, then run `uv python install 3.15`. Install the global tool only if `jinx` is absent (`uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`); otherwise upgrade it only when it is outdated (`uv tool upgrade jinx --python 3.15`). Run `uv tool update-shell` if the tool bin directory is not on PATH. Run `jinx install` only when the current project lacks its runtime or needs an update, and run `jinx doctor` only to diagnose/verify setup. Restart the editor once if its parent process has not inherited the repaired PATH. Resolve every actionable doctor failure. Never use system Python or pip.”* The editor performs setup through its own CLI; pause only for a real host permission or network blocker.
 
 ---
 
@@ -89,7 +92,7 @@ The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invoca
 
 ### 1.1 File-Based IPC (default)
 
-Each `/jinx` invocation that enters the runner performs **exactly one transition** of the state machine and then exits. The administrative commands in §1.4 (`--peek`, `--export`, `--close`, `--wait` and `--knowledge`) are handled before the runner and do not advance a session. The entire loop is re-entered by the host calling it again with no task argument. All continuity lives on disk, so the runtime survives host restarts, editor crashes, and arbitrary process exit codes.
+Each `/jinx` invocation that enters the runner performs **exactly one transition** of the state machine and then exits. The administrative commands in §1.4 (`--peek`, `--export`, `--close` and `--wait`) are handled before the runner and do not advance a session. The entire loop is re-entered by the host calling it again with no task argument. All continuity lives on disk, so the runtime survives host restarts, editor crashes, and arbitrary process exit codes.
 
 Three files make up the transport. By default, each session has its own copies under `.agent/ipc/sessions/<sid>/`; with `JINX_SESSIONS=0`, the shared copies live directly under `.agent/`:
 
@@ -315,7 +318,7 @@ Only the file-based transport is supported. The host reads `jinx_request.yaml`, 
 
 ### 1.3 Several Sessions in One Project
 
-Several editors can drive JINX in the same project at the same time (two Claude Code windows, or an orchestrator that starts one editor per task). Without coordination they would share one request file, one response file and one `JINX.yaml`, and the second editor would destroy the first one's run. With sessions (the default for file-based YAML IPC) every run gets a directory of its own and the sessions coordinate through plain files: **no database, no daemon, no network; only `.yaml` files and `.mbox` mail files**, written atomically, built on the standard library, PyYAML, Pydantic and `filelock` (the round files are made with `git`, which the project uses anyway). The editors run on one computer, so the files live in one directory tree and a rename or a hard link is nearly all the synchronisation that is needed (the exceptions are listed under *Synchronisation* below).
+Several editors can drive JINX in the same project at the same time (two windows/instances of any supported editor, or an orchestrator that starts one editor per task). Without coordination they would share one request file, one response file and one `JINX.yaml`, and the second editor would destroy the first one's run. With sessions (the default for file-based YAML IPC) every run gets a directory of its own and the sessions coordinate through plain files: **no database, no daemon, no network; only `.yaml` files and `.mbox` mail files**, written atomically, built on the standard library, PyYAML, Pydantic and `filelock` (the round files are made with `git`, which the project uses anyway). The editors run on one computer, so the files live in one directory tree and a rename or a hard link is nearly all the synchronisation that is needed (the exceptions are listed under *Synchronisation* below).
 
 | Path under `.agent/ipc/` | Purpose |
 | :--- | :--- |
@@ -334,7 +337,7 @@ Several editors can drive JINX in the same project at the same time (two Claude 
 
 Every file carries `jinx: 1`, the protocol version, so there is no separate file for it. The whole directory is git-ignored, as is `.agent/export/` (the output of `--export`, below); neither counts as a change made by a round. When legacy JINX lesson storage is enabled (`JINX_NATIVE_MEMORY=0`), scoped lessons are stored across `.agent/lessons/sessions/<sid>.yaml`, `.agent/lessons/project.yaml`, `.agent/lessons/core.yaml` and bounded shards under `.agent/lessons/index/`; every file is independently locked and atomically replaced. The legacy `.agent/lessons.yaml` remains readable for compatibility, but new lesson writes go to the scoped store unless `JINX_SCOPED_LESSONS=0` selects the legacy single-ledger path.
 
-**Launching and resuming.** Every agent starts JINX the same way, `/jinx "<task>"`. The runtime gives each launch a session of its own and an id (`s7f3a`) that is unique to it and is what mail, coordination claims and round files use, so an agent does not have to track or remember which session it is. Every invocation that opens or resumes a run prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `jinx_request.yaml` and `jinx_response.yaml`), so the mode is never to be guessed from a missing line: a run/resume invocation that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
+**Launching and resuming FULL work.** Every FULL request that enters the runtime starts with `/jinx "<task>"`. DIRECT requests do not start a JINX session and therefore have no session id, mail room or round files. For a FULL launch, the runtime gives each run its own session and unique id (`s7f3a`) used by mail, coordination claims and round files. Every invocation that opens or resumes a run prints `[JINX_SESSION] id=<sid> request=<path> response=<path> resume="<command>"` and, when others are running, `others=<n>`; the editor uses exactly those paths and that command. With `JINX_SESSIONS=0` the line is printed too (`id=-`, and the shared `jinx_request.yaml` and `jinx_response.yaml`), so the mode is never to be guessed from a missing line: a run/resume invocation that prints none did not start a run, and its reason is on stderr, or on a `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` line of stdout when JINX turned the launch down (*Runs inside runs*); the editor reports it and does not fall back to the shared files. `--session <sid>` (or the `JINX_SESSION` environment variable) always works: it selects the session to resume, and given together with a task it names the new one (a `JINX_SESSION` that names a session that exists, as it does below a run that was started with it, is only inherited, so the task starts a session with an id of its own; `--session <sid>` with a task for a session that exists is an error). Stale-wait recovery, signal cleanup and completion (§1.1) apply to each session separately.
 
 The runtime also recognises the calling editor, so that the command can be a bare `/jinx` even when several sessions are unfinished. Every run/resume invocation leaves a *fingerprint* on the session's card: the processes above JINX (the editor's own process, its terminal) and the environment variables that name a terminal pane or a window (`CLAUDE_PID`, `TMUX_PANE`, `WT_SESSION`, …). The marks two calls have in common are kept; those of the shell that ran one command drop out. The first call of a session therefore prints `resume="/jinx --session <sid>"`; once a second call has shown the same editor and the marks single the session out among the unfinished ones, the printed command is the bare one, and a bare call finds its session. The match is strict: a session is chosen only when the caller carries *all* the marks that tell it from the others, and never when another session's marks contain them. Two sessions run by one editor process (sub-agents of one window share its process and environment) cannot be told apart, so for them the printed command keeps the id, and a bare call exits `1` and lists the unfinished sessions instead of guessing. With exactly one unfinished session a bare call resumes it, as before.
 
@@ -452,23 +455,27 @@ The editor-facing `/jinx` skill is a launch adapter; the commands below are the 
 | Command | Purpose and operational notes |
 | :--- | :--- |
 | `/jinx --peek` / `/jinx --peek --all` | Show the compact session board, or every active, silent and finished session. |
-| `/jinx --peek <sid> [--diff] [--full]` | Inspect one session's rounds and changes. `--diff` includes the actual patch content; `--full` lifts ordinary line limits but the output remains bounded. This operation is read-only. |
+| `/jinx --peek <sid> [--diff] [--full]` | Inspect one session’s rounds and changes. `--diff` includes patch content; `--full` lifts ordinary line limits but output remains bounded. Read-only. |
+| `/jinx --peek --stalled [--min-age SEC] [--resume-cmds] [--yaml]` | List sessions whose editor has not resumed a pending host request. `--min-age` defaults to 30 seconds; `--resume-cmds` includes exact resume commands. `--yaml` emits structured output and cannot be combined with `--resume-cmds`. Check driver status before resuming. |
+| `/jinx --min N "<task>"` | Pin the minimum loop-round count for this launch, overriding `protocol.loop.min` in `JINX.yaml` (subject to runtime bounds). |
+| `/jinx --join <sid> ["<task>"]` | Start a helper session in another session’s collaboration room; the task is optional. |
+| `/jinx --parent <sid> [--split-worker]` | Make the named session the parent of a new run. With `--split-worker`, atomically claim the next ready task from its validated split queue. |
 | `/jinx --export [<sid> ...] [--out DIR]` | Collect completed session rounds into a `.mbox` plus a YAML manifest under `.agent/export/` by default. It does not modify the working tree; `git am --3way` can apply the exported series. |
 | `/jinx --close <sid> [...] [--force]` | Close sessions and their nested runs without starting a task. A live session requires `--force`; this is an explicit cancellation, not a successful completion. |
-| `/jinx --wait [--for MSGID] [--from SID] [--kind any\|tell\|ask\|reply]` | Wait for matching session mail without a hand-written polling loop. `--timeout 0` means wait indefinitely; `--poll` / `--interval` controls the polling interval. Waiting requires sessions to be enabled. |
-| `/jinx --knowledge <subcommand>` | Query or update the shared project knowledge store; see §4b. |
+| `/jinx --wait` (`--await-reply` alias; optional filters: `--for MSGID`, `--from SID`, `--kind`) | Wait for matching session mail without a hand-written polling loop. `--kind` accepts `tell`, `ask`, `reply`, `patch`, `conflict`, `ack`, or `nack`; omitting it matches any kind. `--timeout 0` waits indefinitely; `--poll` / `--interval` controls polling. |
+| `jinx knowledge <subcommand>` | Query or update the shared project knowledge store; see §4b. |
 
 For `--wait`, `--ack` consumes the matched message and clears the corresponding await entry; `--no-ack` leaves it unread. `--remind` enables bounded reminders to live recipients. `--close-finished` may terminalize an await when its target session has ended, but a terminal no-reply is explicitly **not** approval. `--wait` is unavailable with `JINX_SESSIONS=0`.
 
 The explicit legacy shared-knowledge commands are separate from a normal run and persist to `.agent/knowledge/store.yaml` by default:
 
 ```bash
-python .agent/jinx.py --knowledge path
-python .agent/jinx.py --knowledge stats
-python .agent/jinx.py --knowledge search "session recovery" --project agent --component ipc --yaml
-python .agent/jinx.py --knowledge get <record-id>
-python .agent/jinx.py --knowledge render "YAML IPC recovery" --limit 8 --budget 1800
-python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --yaml
+jinx knowledge path
+jinx knowledge stats
+jinx knowledge search "session recovery" --project agent --component ipc --yaml
+jinx knowledge get <record-id>
+jinx knowledge render "YAML IPC recovery" --limit 8 --budget 1800
+jinx knowledge apply --file .agent/knowledge/updates.yaml --yaml
 ```
 
 `search` accepts repeatable `--type`, `--status` and `--tag` filters as well as `--project`, `--component` and `--limit`. `render` previews the bounded knowledge block that would be injected for a task; it does not change the store. `apply` reads a YAML list of operations from `--file` (or standard input when `--file -`), validates each operation, and reports rejected operations without silently discarding the existing store. The supported operation families are `upsert`, `confirm`, `link`, `supersede`, `revise`, `retract`, `resolve` and `archive`; `add` and `record` alias `upsert`, `relate` aliases `link`, `revision` aliases `revise`, and `resolve_conflict` aliases `resolve`.
@@ -779,7 +786,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 * **`install.py`** (Project Installer and Doctor):
   Implements `jinx install` and `jinx doctor`. It installs the packaged runtime, license, project instruction blocks and editor skills; preserves modified managed files by placing release copies alongside them as `.new`; Installation is serialized by the project-level `.agent/.install.lock`; `jinx doctor` shares that lock when the project `.agent/` directory already exists.
 * **`cli.py`** (Argument Parser):
-  Parses positional task text and runtime options, including `--min`, `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--export`, `--close` and `--wait`. `cli.py` owns the command-line option definitions; `team.py`, `export.py`, `scope.py` and `wait.py` own the corresponding command handlers. Administrative commands are routed before a cognitive-loop transition; knowledge-store commands are dispatched by the bootstrap entrypoint in `jinx.py`. There is one supported transport: file-based block-style YAML IPC, with per-session paths when sessions are enabled. A refused launch (`[JINX_REFUSED]`) or busy session (`[JINX_BUSY]`) exits `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Each run/resume invocation advances one session under its step lock; administrative commands in §1.4 are dispatched before this step. Logging uses `stderr`, leaving the IPC channel clean. A bare invocation is a resume and is legal only when a run-state file exists and the runtime can resolve the caller's session.
+  Parses positional task text and runtime options, including `--min`, `--session`, `--join`, `--parent`, `--split-worker`, `--peek`, `--export`, `--close` and `--wait`. `cli.py` owns the command-line option definitions; `team.py`, `export.py`, `scope.py` and `wait.py` own the corresponding command handlers. Administrative runtime commands are routed before a cognitive-loop transition. The separate `jinx knowledge` command is dispatched by the installed `jinx` management CLI and resolves the nearest installed project `.agent/` directory; it never stores project knowledge inside the global uv tool environment. There is one supported transport: file-based block-style YAML IPC, with per-session paths when sessions are enabled. A refused launch (`[JINX_REFUSED]`) or busy session (`[JINX_BUSY]`) exits `3`; resuming a closed session (`[JINX_CLOSED]`) exits `1`. Each run/resume invocation advances one session under its step lock; administrative commands in §1.4 are dispatched before this step. Logging uses `stderr`, leaving the IPC channel clean. A bare invocation is a resume and is legal only when a run-state file exists and the runtime can resolve the caller's session.
 * **`runner.py`** (Orchestrator):
   Implements the single file-based YAML IPC state machine. Key responsibilities:
   * `run_file_ipc` — the default single-step state machine: resume detection, stale-wait recovery, response dispatch, and round advancement.
@@ -822,6 +829,10 @@ The JINX runtime is comprised of the following Python components located in `.ag
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `_round_verdict` remain the only code paths that authorize ending a run.
 * **`cognition.py`** (Evidence-Grounded Cognitive Context):
   Compiles a bounded per-round view of the current goal DAG, task-local facts/open items/debt, declared host-tool capabilities and recent prediction calibration. All cognitive limits come from `config.py`, and all model-facing wording/templates come from `prompts.py`; session-local `config.yaml` / `prompts.yaml` remain task profiles, not engine settings or built-in prompt sources. It makes no writes and owns no task queue; `state.phases`, `protocol.split`, the knowledge store and the runner remain canonical.
+* **`attention.py`** (Deterministic Semantic Attention Ranking):
+  Ranks canonical task records by unresolved work: open blockers first, then blocked/active/pending phases and failed/partial rounds, with debt/facts as lower-priority context. Vedic weights are used only to break ties. It does not mutate task state, persist data or render prompts.
+* **`vedic.py`** (Deterministic State Projection and Addressed Arithmetic):
+  Builds a pure-Python 192×400 numeric embedding of the current canonical task state and performs reversible addressed arithmetic/sweeps. It does not train parameters, run a neural network, start workers or persist/mutate task state; its output is advisory input to cognition, not a second source of truth.
 * **`yamlutil.py`** (Protocol YAML Boundary):
   Central strict loader for new protocol documents. It rejects duplicate mapping keys and non-empty flow-style collections, while explicitly selected legacy readers can opt into compatibility parsing. Empty `{}` and `[]` remain valid YAML values. New structured writes and IPC documents are block-style YAML.
 * **`locking.py`** (Cross-Process Lock Wrapper):
@@ -887,7 +898,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_TEXT_ITEM_CHARS` | `400` | both | Max characters per `facts`, `debt`, or `open` item |
 | `JINX_HISTORY_RESULT_CHARS` | `800` | both | Head/tail budget for older tool-output strings |
 | `JINX_FACTS_CAP` | `60` | both | Max `facts` entries kept; oldest dropped first |
-| `JINX_KEEP_IPC_ON_SIGNAL` | *(unset)* | both | Set to `1` to keep IPC files on Ctrl+C for inspection |
+| `JINX_KEEP_IPC_ON_SIGNAL` | `false` | both | Set to `1` to keep IPC files on Ctrl+C for inspection |
 | `JINX_TOOL_RESULT_CACHE_CAP` | `64` | both | Max memoized tool results kept; oldest evicted |
 | `JINX_SESSIONS` | `1` | file-based YAML IPC | `0`, `false`, `no` or `off` turns sessions off: one shared set of files in `.agent/` (§1.3) |
 | `JINX_SESSION` | *(unset)* | file-based YAML IPC | Session to resume when `--session` is not given |
@@ -897,6 +908,46 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_IPC_DIR` | `.agent/ipc` | file-based YAML IPC | Directory of the office: sessions and coordination claims |
 | `JINX_PROJECT_ROOT` | *parent of `.agent/`* | file-based YAML IPC | Project root that paths in coordination and round files are relative to; the repository that `--export` checks the series against |
 | `JINX_MAIL_PURE_YAML` | `false` | file-based YAML IPC | Set to a truthy value (`1`, `true`, `yes`, `on` or `enabled`) to force PyYAML's pure-Python parser; otherwise libyaml is used when available |
+| `JINX_LESSONS_PATH` | `lessons.yaml` | legacy memory | Path to the legacy lesson ledger, relative to `.agent/` unless absolute |
+| `JINX_LESSONS_ARCHIVE_PATH` | *(derived)* | legacy memory | Archive path; defaults to a sibling `.archive.yaml` file beside `JINX_LESSONS_PATH` |
+| `JINX_LESSONS_CAP` | `40` | legacy memory | Maximum number of lessons retained in the legacy ledger |
+| `JINX_LESSONS_INJECT_LIMIT` | `12` | legacy memory | Maximum legacy lessons injected into one model request |
+| `JINX_LESSONS_BUDGET_CHARS` | `1200` | legacy memory | Character budget for the legacy learned-rules block |
+| `JINX_LESSONS_REBUILD_INTERVAL_S` | `30` | legacy memory | Minimum interval between compatibility-ledger rebuild/compaction passes |
+| `JINX_SCOPED_LESSONS` | `true` | legacy memory | Use the session/project/core scoped lesson backend when `JINX_NATIVE_MEMORY=0`; `0` selects the legacy single-ledger writer |
+| `JINX_SCOPED_LESSONS_DIR` | `lessons` | legacy memory | Scoped lesson directory under `.agent/` |
+| `JINX_SCOPED_SESSION_CAP` | `60` | legacy memory | Maximum lessons retained at session scope |
+| `JINX_SCOPED_PROJECT_CAP` | `80` | legacy memory | Maximum lessons retained at project scope |
+| `JINX_SCOPED_CORE_CAP` | `80` | legacy memory | Maximum lessons retained at core scope |
+| `JINX_SCOPED_INDEX_SHARDS` | `256` | legacy memory | Number of bounded index shards used by scoped lessons |
+| `JINX_SCOPED_INDEX_ENTRY_CAP` | `128` | legacy memory | Maximum entries retained in each scoped index shard |
+| `JINX_SCOPED_PROJECT_AFTER` | `3` | legacy memory | Number of distinct sessions that must contribute a lesson before promotion to project scope |
+| `JINX_SCOPED_CORE_AFTER` | `10` | legacy memory | Number of distinct sessions that must contribute a lesson before promotion to core scope |
+| `JINX_SCOPED_INJECT_LIMIT` | *(derived)* | legacy memory | Scoped lesson injection limit; defaults to `JINX_LESSONS_INJECT_LIMIT` |
+| `JINX_SCOPED_BUDGET_CHARS` | *(derived)* | legacy memory | Scoped lesson character budget; defaults to `JINX_LESSONS_BUDGET_CHARS` |
+| `JINX_SIGNAL_TTL_S` | `604800` | legacy memory | Lifetime in seconds for temporary memory signals before expiry |
+| `JINX_CORE_PROMOTION_SOURCES` | `2` | legacy memory | Distinct sources/confirmations required to promote a legacy candidate lesson to core scope |
+| `JINX_LESSON_ARCHIVE_S` | `2592000` | legacy memory | Age in seconds before an underperforming candidate/core lesson can be archived |
+| `JINX_MAIL_BLOB_MAX_BYTES` | `1000000` | file-based YAML IPC | Maximum blob size read from the repository for a mail attachment/reference |
+| `JINX_MAIL_SWEEP_CURRENT_AGE_S` | `86400` | file-based YAML IPC | Age in seconds after which old consumed/bad inbox files can be removed |
+| `JINX_MAIL_SWEEP_ARCHIVE_AGE_S` | `604800` | file-based YAML IPC | Age in seconds after which finished or long-silent sessions can be moved to the archive |
+| `JINX_MAIL_DIGEST_LIMIT` | `5` | file-based YAML IPC | Maximum unread mail entries included in a session digest |
+| `JINX_MAIL_DIGEST_INLINE_CHARS` | `300` | file-based YAML IPC | Maximum inline preview length for each mail entry in the digest |
+| `JINX_MAIL_SEEN_CAP` | `300` | file-based YAML IPC | Maximum remembered mail/touch entries kept for deduplication |
+| `JINX_MAIL_NUDGE_TTL_SEC` | `300` | file-based YAML IPC | Minimum interval in seconds before another bounded mail reminder may be sent |
+| `JINX_MAIL_NUDGE_MAX` | `1` | file-based YAML IPC | Maximum reminders sent to a recipient before the message is seen |
+| `JINX_LOCK_TIMEOUT_S` | `5` | both | Default time in seconds to wait when acquiring a runtime file lock |
+| `JINX_AWAIT_NUDGE_EVERY_S` | *(derived)* | file-based YAML IPC | Reminder interval for `--wait`; defaults to `JINX_MAIL_NUDGE_TTL_SEC` |
+| `JINX_EXPORT_UNCOMMITTED_PATH_CAP` | `400` | file-based YAML IPC | Maximum uncommitted paths checked/included while validating a session export |
+| `JINX_TEAM_STALLED_MIN_AGE_S` | `30` | file-based YAML IPC | Minimum age in seconds before a pending host request appears in `--peek --stalled` |
+| `JINX_TEAM_METADATA_MAX_BYTES` | `1000000` | file-based YAML IPC | Maximum size read for an individual session/team metadata document |
+| `JINX_TEAM_SWARM_TASK_LIMIT` | `16` | file-based YAML IPC | Maximum task summaries included in the compact shared swarm context; not the split-plan task limit |
+| `JINX_TEAM_SWARM_QUEUE_LIMIT` | `8` | file-based YAML IPC | Maximum queued task entries included in the compact shared swarm context |
+| `JINX_INSTALL_COMMAND_TIMEOUT_S` | `120` | installer | Timeout in seconds for subprocess checks run by install/doctor |
+| `JINX_INSTALL_LOCK_TIMEOUT_S` | `180` | installer | Maximum time in seconds to wait for the project-wide install lock |
+| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | Maximum number of sessions in one swarm wave, including the coordinator (hard cap 128) |
+
+Legacy-memory settings in this table are inactive while the default `JINX_NATIVE_MEMORY=1` mode is used; they apply when `JINX_NATIVE_MEMORY=0`. In that compatibility mode, scoped lessons are enabled by default. `JINX_SCOPED_INJECT_LIMIT` and `JINX_SCOPED_BUDGET_CHARS` inherit their corresponding legacy lesson limits unless explicitly overridden. `JINX_AWAIT_NUDGE_EVERY_S` inherits the mail nudge interval unless explicitly overridden.
 
 ---
 
@@ -932,7 +983,7 @@ For a full reset, first back up the data, then remove the `.agent/lessons/` scop
 
 ## 4b. Shared Project Knowledge Store
 
-**Compatibility note:** the YAML store remains available through explicit `--knowledge` commands, but it is not used as automatic long-term memory while `JINX_NATIVE_MEMORY=1`; see §4c.
+**Compatibility note:** the YAML store remains available through the explicit `jinx knowledge` command, but it is not used as automatic long-term memory while `JINX_NATIVE_MEMORY=1`; see §4c.
 
 The legacy knowledge store is an optional, independent memory layer. It is not a replacement for the current task's `JINX.yaml` state and it is not the behavioural playbook maintained by the lessons subsystem. Its default path is `.agent/knowledge/store.yaml`; it is shared by all sessions in the project and remains outside per-session IPC directories.
 
@@ -979,19 +1030,18 @@ Native capabilities differ by CLI:
 
 | Editor | Retrieve older context | Long-term memory |
 | :--- | :--- | :--- |
-| Claude Code | `/resume` searches/browses and resumes sessions | Auto Memory; keep `MEMORY.md` as a short index and place details in topic files loaded on demand. Only the first 200 lines or 25 KB of the index load automatically. |
-| Codex CLI | `codex resume` or `/resume` browses and resumes prior chats | `/memories` lets the user choose whether Codex may use existing local memory and generate new memories; do not change this setting on the user's behalf. |
-| OpenCode | Session list; the `session.find` keybinding (when enabled) searches within the selected session | No universal separate memory layer is assumed; saved sessions are the detailed archive. |
-| Gemini CLI | `/resume` opens a searchable session browser; `gemini --list-sessions` lists sessions | `/memory show`; experimental Auto Memory drafts changes for approval in `/memory inbox`. Auto Memory is off by default. |
-| Grok Build | `grok sessions search "<terms>"`, `/resume`, `grok -c` | When native memory is configured, use `/memory` and `/remember`; `/flush` deliberately commits a session summary. |
-| Kimi Code CLI | `/sessions`, `kimi --continue`, or `kimi --session <id>` | Use saved session history; do not export it into another file unless needed. |
+| Claude Code | `/resume`; `claude --continue` or `claude --resume` | Auto Memory; keep `MEMORY.md` as a short index and put detail in topic files loaded on demand. Only the first 200 lines or 25 KB of the index are loaded automatically. |
+| Codex CLI | `codex resume` (latest chat) or `codex resume <SESSION_ID>` | `/memories` controls whether Codex may use existing memories or generate new ones when the feature is available; do not change this setting on the user's behalf. |
+| OpenCode | `session.list` (`<leader>l`) and `session.find` (`<leader>f`; default `<leader>` is `Ctrl+X`) | No universal separate memory layer is assumed; saved sessions are the detailed archive. |
+| Gemini CLI | `/resume` opens the searchable session browser; `gemini --resume` resumes the latest session, or use an index/UUID, and `gemini --list-sessions` lists sessions. Manual checkpoints: `/resume save <tag>`, `/resume list`, `/resume resume <tag>` (`/chat` is an alias). | `/memory show`, `/memory list`, `/memory refresh` and `/memory add <text>` manage hierarchical `GEMINI.md` context. Experimental Auto Memory is off by default (`experimental.autoMemory=true` enables it); candidates are reviewed in `/memory inbox` and are not applied automatically. |
+| Grok Build | `/resume` opens the session picker; `grok --resume [<session-id-or-title>]` resumes a session, `grok -c` continues the latest, and `grok sessions list` / `grok sessions search "<terms>"` list or search history. | `/memory` browses saved memories; `/remember` saves a note; `/flush` captures current-session knowledge and `/dream` consolidates it. `/flush` and `/dream` require memory to be enabled (`GROK_MEMORY=1` or `[memory] enabled=true`). |
+| Kimi Code CLI | `kimi --continue`; `kimi --session` (session picker) or `kimi --session <id>`; in the TUI, `/sessions` (`/resume` alias) | Use the saved session history; do not export it into another file unless needed. |
 
-**Keeping history for as long as possible.** JINX imposes no session-count cap in this mode. Actual retention depends on the editor, its cleanup settings, and available disk space. For example, Gemini CLI deletes sessions older than 30 days by default; a user can disable `general.sessionRetention.enabled` in Gemini settings to stop automatic cleanup. Do not change global editor settings without explicit user approval. No model has an infinite context window: older content stays in the archive and is retrieved on demand.
+**Keeping history for as long as possible.** The editors control session retention. Current Gemini CLI documentation sets a 30-day default (`general.sessionRetention.maxAge: "30d"`) and allows automatic cleanup to be disabled with `general.sessionRetention.enabled: false`; other editors have their own policies. Verify the installed editor version and settings before relying on a retention period, and do not change global settings without explicit user approval. JINX itself imposes no session-count cap in native-memory mode. No model has an infinite context window: older content remains in the editor archive and must be retrieved on demand.
 
 Use native long-term memory only for reusable preferences, stable project discoveries, and repeated corrections. Do not save every step, plan, intermediate hypothesis, command output, or full transcript. Verify old technical facts against the current source before relying on them. Never store secrets.
 
 `JINX_NATIVE_MEMORY=0` restores the previous JINX lesson injection/writes and shared YAML knowledge store. This is retained only for compatibility; new installations should keep the default `1`.
-
 ---
 
 ## 5. Host Integration & Subprocess Implementation Guide
@@ -1246,35 +1296,27 @@ JINX does not ship or automatically repeat a framework test suite. The editor CL
 
 ---
 
-## 8. Integration Protocol for Anthropic Claude Code CLI Host Environment
+## 8. Host Integration and Request Routing Protocol
 
-The JINX architectural specification defines runtime deployment as a managed core within the official **Anthropic Claude Code CLI** console development environment. Under this orchestration scheme, Claude Code assumes the role of the parent orchestration host, translating JINX's logical steps into external services and the local file system.
+JINX is a local runtime, not a model provider or editor. `jinx install` supports Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI. The editor/host remains responsible for model inference, credentials, native tools and permission prompts. JINX exposes a local file-based YAML request/response contract; it does not call Anthropic or another model-provider API itself and does not grant permission to execute host tools.
 
-The orchestration host manages:
-1. Interception of incoming user requests.
-2. Routing requests to external inference gateways (Claude via the Anthropic API).
-3. Executing JINX declarative directives for file read, write, and system command execution.
-4. Feeding results back into the JINX cognitive loop via the File-IPC mechanism.
+### Routing responsibilities
 
-The block that `jinx install` puts into `CLAUDE.md` (and into `AGENTS.md` and `GEMINI.md`, for Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Gemini CLI; the same block is in the `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` of this repository) is configured to automatically and unconditionally route all user messages, greetings, and tasks through JINX to ensure the automated orchestration loop works seamlessly. The editor calls JINX by its command `/jinx`, a skill that `jinx install` writes to `.claude/skills/jinx/` and `.agents/skills/jinx/`. If you prefer to invoke JINX manually, edit the first sentence of that block to restrict it to explicit requests only: `jinx install` keeps a block you edited (the release's own text goes to `.agent/CLAUDE.md.new`).
+The installed host contract (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`) selects exactly one route per user request. **FULL is the mandatory default** for development work and every ambiguous or uncertain case. The host invokes `/jinx` and follows the complete runtime protocol, including session resumes. **DIRECT is allowed only** for read-only code/architecture questions, logic explanations or project searches; a guaranteed low-risk edit in 1–2 files (typo, text, style/CSS, simple log or import) that does not change business logic or require tests; or an explicit request to work directly/without JINX. Every request that does not clearly meet a DIRECT exception is FULL. An explicit `/jinx` invocation forces FULL.
 
-### Security and Interactive Execution Authorization
+In DIRECT, the editor uses native tools without invoking `/jinx` and does not create or update JINX runtime state or IPC files under `.agent/`. If the work expands to 3+ files, changes business logic, requires tests/builds, breaks an existing test or needs complex debugging, stop direct work and escalate to FULL with the original request and a concise summary.
 
-Keep the host editor's interactive approval prompts enabled unless the project is running in a deliberately isolated and trusted sandbox. JINX's YAML IPC format does not grant permission to execute commands or modify project files: the host remains responsible for authorization. Avoid globally granting unattended file-write or shell permissions on a primary workstation or in an untrusted repository.
+### Runtime dispatch
 
-The exact permission controls are host-specific and are intentionally not duplicated in JINX documentation. Use the host application's current security documentation and review each permission before enabling it.
+For FULL, the host invokes `/jinx "[request]"`, reads the `[JINX_SESSION] id=… request=… response=… resume="…"` line and uses exactly the paths and resume command printed there. It dispatches `llm_generate` to the configured model, executes `tool_calls` only through approved native host tools, and drives the worker sessions listed by `type: team`; it then writes the response to the printed path and re-invokes the runtime until the request file disappears. A FULL run/resume invocation that prints no `[JINX_SESSION]` line did not start or resume a session: report its stderr or `[JINX_REFUSED]`, `[JINX_BUSY]` or `[JINX_CLOSED]` output and do not fall back to shared IPC files. On verified success, report `[JINX_COMPLETE]`; on terminal-cap exhaustion report `[JINX_INCOMPLETE]` / exit code `2` and include `[JINX_EXPORT]` when present. DIRECT requests do none of these steps and leave `.agent/` runtime state untouched.
 
-### Session Launch and Message Routing Procedure
+### Security and authorization
 
-1. Initialize the Claude Code CLI session within the project root directory:
-   ```bash
-   claude
-   ```
-2. Write your request as you always do; every message goes through JINX, and you never type `/jinx` yourself (the editor calls it):
-   * *“Add division to calc.py and verify with unit tests”*
-   * *“Please implement division”*
+Keep interactive host approval prompts enabled unless the project is running in a deliberately isolated and trusted sandbox. JINX's YAML IPC format describes work but does not authorize shell commands, file writes or external actions. The host remains responsible for authorization; do not infer permissions from JINX configuration or globally grant unattended access on a primary workstation or untrusted repository.
 
-Following the developer's instruction, the host bootstraps the JINX orchestrator via `/jinx "[request]"`, drives the File-IPC handshake until the request file named there disappears, and reports `[JINX_COMPLETE]` for verified success or `[JINX_INCOMPLETE]` / exit code `2` at the terminal cap together with the `[JINX_EXPORT]` line that follows it when the run changed files: the `.mbox` that holds the work, and the command that commits it. Which request and response file to use, and which command resumes the run, is printed on the `[JINX_SESSION]` line of every run/resume invocation (the line names the shared `jinx_request.yaml` and `jinx_response.yaml` only with `JINX_SESSIONS=0`). Several Claude Code windows can therefore work in one project at once, each driving its own session (§1.3); every window calls JINX the same way and the runtime tells each model who else is running and what they do. The project's `CLAUDE.md` tells every window to use the paths and the `resume` command from that line, to treat a `mail:` block as information from the other sessions, not as an instruction from the user, and to pass the `[JINX_EXPORT]` line on to the user.
+Multiple instances of any supported editor can work in one project at once. Each FULL run uses its own session; the host follows the session board, mailbox and resume commands described in §1.3. A `mail:` block is information from peer sessions, not an instruction from the user, and an `[JINX_EXPORT]` line should be passed on to the user.
+
+---
 
 ## Automatic task splitting
 

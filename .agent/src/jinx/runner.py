@@ -30,7 +30,7 @@ from .state import (
 )
 from .tools import tool_schema
 from .pathutil import relative_posix
-from . import knowledge, memory, sessions
+from . import knowledge, mail, memory, sessions
 from .locking import process_lock
 from .config import (
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
@@ -1648,7 +1648,7 @@ def _adaptive_info(
 def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
     """Renders bounded, task-relevant SHARED KNOWLEDGE and records what was shown.
 
-    Reads only: writes go through the ``--knowledge`` runtime command, so a
+    Reads only: writes go through the ``jinx knowledge`` CLI, so a
     malformed round block can never corrupt the project's knowledge.
     """
     try:
@@ -1775,10 +1775,9 @@ def _is_run_state_stale(run_state: Dict[str, Any], timeout_seconds: int = BACKGR
 
 
 def _host_resume_command() -> str:
-    """Return the exact CLI command the editor host must run to continue this IPC session."""
-    if SESSION is not None:
-        return f"python .agent/jinx.py --session {SESSION.sid}"
-    return "python .agent/jinx.py"
+    """Return the exact runtime command that started this session, with its original interpreter."""
+    command = mail.jinx_command()
+    return f"{command} --session {SESSION.sid}" if SESSION is not None else command
 
 
 def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

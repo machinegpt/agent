@@ -7,7 +7,7 @@ name = "jinx"
 dynamic = ["version"]
 description = "Enterprise Sovereign Agent Framework for Editor Integrations"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 # The JINX End User License Agreement (PEP 639): `LicenseRef-` names a license that has no SPDX identifier, and the
 # files below carry its text, in English, Russian and Chinese (the English one governs).
 license = "LicenseRef-JINX-EULA"
@@ -16,13 +16,13 @@ authors = [
     { name = "JINX Enterprise Team" }
 ]
 dependencies = [
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "pydantic>=2.14.4",
     "filelock>=4.3.3"
 ]
 
 [project.scripts]
-# `jinx install` puts JINX into a project, `jinx doctor` checks it. `jinx-cli` is the runtime itself (what `.agent/jinx.py` runs).
+# `jinx install` puts JINX into a project, `jinx doctor` checks it, and `jinx knowledge` manages shared project knowledge. `jinx-cli` is the runtime itself.
 jinx = "jinx.install:main"
 jinx-cli = "jinx.cli:main"
 
@@ -39,5 +39,8 @@ version = { attr = "jinx.__version__" }
 [tool.pyright]
 # JINX uses a src layout under .agent; expose it to Pylance/Pyright in a source checkout.
 extraPaths = [".agent/src"]
-pythonVersion = "3.11"
+pythonVersion = "3.15"
 typeCheckingMode = "basic"
+
+[tool.uv]
+required-version = ">=0.13.15"

@@ -9,16 +9,18 @@
 """
 Direct entry point for JINX.
 Designed to be executed when the repository is dropped into a project as a `.agent` folder
-(`pip install git+https://github.com/machinegpt/agent`, then `jinx install` in the project, does that for you).
+(`uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`, then
+`jinx install` in the project, does that for you).
 
 An editor calls it as its own command, `/jinx` (the skill that `jinx install` sets up for it).
 """
+import platform
 import re
 import sys
 from pathlib import Path
 
 # Insert the local src/ directory into sys.path so 'import jinx' resolves correctly
-# without needing a global pip installation.
+# without a separately installed runtime package; the skill uses the managed interpreter.
 src_path = Path(__file__).resolve().parent / "src"
 sys.path.insert(0, str(src_path))
 
@@ -73,7 +75,6 @@ _OPTIONS = {
 }
 _TASK_AFTER = ("--join", "--parent")    # `--join <id> ["task"]`, `--parent <id> "task"`: the calls of an editor with a message behind their options
 _WORD = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
-_KNOWLEDGE_COMMANDS = frozenset({"apply", "search", "get", "render", "stats", "path"})
 
 
 def _unquote(word):
@@ -100,9 +101,6 @@ def _split_words(text):
     if not text:
         return []
     words = [(m.group(), m.start()) for m in _WORD.finditer(text)]
-    # Knowledge commands have their own parser and accept a subcommand plus free-form arguments.
-    if len(words) >= 2 and words[0][0] == "--knowledge" and words[1][0] in _KNOWLEDGE_COMMANDS:
-        return ["--knowledge", *(_unquote(word) for word, _ in words[1:])]
     args, i, task_may_follow = [], 0, False
     while i < len(words):
         name, eq, value = words[i][0].partition("=")
@@ -133,6 +131,18 @@ def _split_words(text):
     return args
 
 
+def _consume_host_shell():
+    """Consume the shell selected by the installed skill and preserve it for resume commands."""
+    args = sys.argv[1:]
+    if args[:1] != ["--host-shell"]:
+        return
+    if len(args) < 2 or args[1] not in ("bash", "powershell"):
+        raise SystemExit("--host-shell must be bash or powershell")
+    import os
+    os.environ["JINX_SHELL"] = args[1]
+    sys.argv[1:] = args[2:]
+
+
 def _expand_call():
     """Rewrites ``sys.argv`` for a call made through the editor's command. True when it was one."""
     args = sys.argv[1:]
@@ -150,6 +160,7 @@ def _expand_call():
     return True
 
 
+_consume_host_shell()
 _VIA = _expand_call()
 
 
@@ -190,8 +201,14 @@ def _utf8_output():
 _utf8_output()
 
 # Dependencies are installed with the package in the interpreter recorded by the editor skill.
-if sys.version_info < (3, 11):
-    print("JINX requires Python 3.11 or newer.", file=sys.stderr)
+if platform.python_implementation() != "CPython" or sys.version_info < (3, 15):
+    print(
+        "JINX requires CPython 3.15 or newer. With uv 0.13.15+, run: "
+        "uv python install 3.15; then upgrade the existing JINX tool with "
+        "uv tool upgrade jinx --python 3.15, or install it without --force if absent; "
+        "run uv tool update-shell and jinx install",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
 # Looking at the other sessions (--peek) does not need the runner. Collecting the rounds
@@ -209,39 +226,6 @@ if "--close" in sys.argv[1:]:
 if "--wait" in sys.argv[1:] or "--await-reply" in sys.argv[1:]:
     from jinx.wait import wait_main
     sys.exit(_code(wait_main(sys.argv[1:], src_path.parent)))
-
-# The shared knowledge store is a runtime command of its own: it validates and persists
-# knowledge operations without starting a loop, so every session writes to one file.
-# Dispatch rules match the other runtime commands (--peek, --export, --wait):
-#   * only tokens before a bare `--` separator count as JINX options;
-#   * the editor may rewrite argv to the bare subcommand (apply/search/...);
-#   * task text after `--` must never trip this path.
-_KNOWLEDGE_SUBS = frozenset({"apply", "search", "get", "render", "stats", "path"})
-
-def _argv_before_separator(argv):
-    out = []
-    for a in argv:
-        if a == "--":
-            break
-        out.append(a)
-    return out
-
-_pre = _argv_before_separator(sys.argv[1:])
-_other_runtime = any(
-    flag in _pre
-    for flag in ("--peek", "--export", "--close", "--wait", "--await-reply", "--via", "--session", "--join")
-)
-if (
-    "--knowledge" in _pre
-    or (
-        _pre
-        and _pre[0] in _KNOWLEDGE_SUBS
-        and not _other_runtime
-    )
-):
-    from jinx.knowledge import main as knowledge_main
-    knowledge_argv = [arg for arg in _pre if arg != "--knowledge"]
-    sys.exit(_code(knowledge_main(knowledge_argv)))
 
 try:
     from jinx.cli import main

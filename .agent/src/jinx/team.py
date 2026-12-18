@@ -28,6 +28,7 @@ from __future__ import annotations
 import difflib
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -956,6 +957,9 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
     """List peer sessions, show one session, or inspect stalled host requests without changing anything."""
     from .cli import parse_peek_args
     args = parse_peek_args(argv)
+    if args.yaml and (not args.stalled or args.resume_cmds):
+        print("--yaml is supported only with --peek --stalled (without --resume-cmds)", file=sys.stderr)
+        return 2
     ipc = Path(os.environ.get("JINX_IPC_DIR") or (Path(agent_dir) / "ipc"))
     root = Path(os.environ.get("JINX_PROJECT_ROOT") or Path(agent_dir).parent).resolve()
     if not (ipc / "sessions").is_dir():
