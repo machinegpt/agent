@@ -9,16 +9,18 @@
 """
 Direct entry point for JINX.
 Designed to be executed when the repository is dropped into a project as a `.agent` folder
-(`pip install git+https://github.com/machinegpt/agent`, then `jinx install` in the project, does that for you).
+(`uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`, then
+`jinx install` in the project, does that for you).
 
 An editor calls it as its own command, `/jinx` (the skill that `jinx install` sets up for it).
 """
+import platform
 import re
 import sys
 from pathlib import Path
 
 # Insert the local src/ directory into sys.path so 'import jinx' resolves correctly
-# without needing a global pip installation.
+# without a separately installed runtime package; the skill uses the managed interpreter.
 src_path = Path(__file__).resolve().parent / "src"
 sys.path.insert(0, str(src_path))
 
@@ -190,8 +192,13 @@ def _utf8_output():
 _utf8_output()
 
 # Dependencies are installed with the package in the interpreter recorded by the editor skill.
-if sys.version_info < (3, 11):
-    print("JINX requires Python 3.11 or newer.", file=sys.stderr)
+if platform.python_implementation() != "CPython" or sys.version_info < (3, 15):
+    print(
+        "JINX requires CPython 3.15 or newer. With uv 0.13.15+, run: "
+        "uv python install 3.15 && uv python upgrade 3.15 && "
+        "uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent && jinx install",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
 # Looking at the other sessions (--peek) does not need the runner. Collecting the rounds

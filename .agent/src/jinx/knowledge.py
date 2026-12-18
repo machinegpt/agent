@@ -29,7 +29,7 @@ This module adds that third layer without replacing either:
 * the store is one project-level YAML file guarded by an OS file lock and an
   atomic replace, so every session sees the same knowledge.
 
-The model writes through ``python .agent/jinx.py --knowledge apply --file ...``
+The model writes through ``<jinx-python> .agent/jinx.py --knowledge apply --file ...``
 (or directly through :func:`apply_ops` from the runtime). The runtime validates
 every field; a malformed operation is rejected without losing the store.
 """
@@ -1835,7 +1835,7 @@ def stats() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# CLI: python .agent/jinx.py --knowledge ...
+# CLI: <jinx-python> .agent/jinx.py --knowledge ...
 # ---------------------------------------------------------------------------
 
 
@@ -1862,7 +1862,7 @@ def _print_yaml(value: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point for ``python .agent/jinx.py --knowledge ...``."""
+    """Entry point for ``<jinx-python> .agent/jinx.py --knowledge ...``."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")

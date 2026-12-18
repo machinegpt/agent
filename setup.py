@@ -9,7 +9,7 @@
 
 Everything else comes from ``pyproject.toml``. ``.agent/jinx.py`` is the entry point,
 ``.gitignore`` supplies runtime-state rules, and the license files are copied into
-``jinx/_kit/`` so ``pip install`` carries them.
+``jinx/_kit/`` so the published package includes the runtime kit.
 """
 import shutil
 from pathlib import Path

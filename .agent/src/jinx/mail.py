@@ -55,6 +55,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -726,26 +727,25 @@ class Digest:
 
 # --------------------------------------------------------------------------- the office
 _COMMAND_OK = re.compile(r'[^"\x00-\x1f\x7f]+')      # it is printed inside resume="..." on a single line
-_WORD_OK = re.compile(r"[A-Za-z0-9_.+/-]+")          # a word that a bash and a PowerShell line both take as it is
 
 
 def _interpreter() -> str:
-    """The word that starts this Python where JINX was started: ``python``, ``python3``, ``py`` or a path.
+    """Return this process's exact interpreter, quoted for the shell used by the editor CLI.
 
-    ``python`` is not there everywhere (Debian, Ubuntu and macOS have ``python3`` only), and a command that names the
-    wrong word fails with "command not found" for the editor that was told to run it. ``sys.orig_argv[0]`` is the word
-    this process was started with, so it is one that worked from where JINX was started. A word that cannot go into a
-    shell line as it is (the full path that ``py`` starts the interpreter by, with its backslashes) is not used: the
-    first of ``python``, ``python3`` and ``py`` that is on PATH is.
+    Never search PATH for another Python: the `/jinx` skill and the runtime must use the same uv-managed
+    CPython environment. On Windows, use the shell recorded by the host environment to format the path.
     """
-    argv = getattr(sys, "orig_argv", None) or []
-    word = str(argv[0]) if argv else ""
-    if word and _WORD_OK.fullmatch(word):
-        return word
-    for name in ("python", "python3", "py"):
-        if shutil.which(name):
-            return name
-    return "python"
+    executable = os.path.abspath(sys.executable)
+    if os.name == "nt":
+        shell = os.environ.get("JINX_SHELL", "").lower()
+        if not shell:
+            shell = "bash" if ("bash" in os.environ.get("SHELL", "").lower() or os.environ.get("MSYSTEM")) else "powershell"
+        if shell == "powershell":
+            return "& '" + executable.replace("'", "''") + "'"
+        drive, tail = os.path.splitdrive(executable)
+        if drive:
+            executable = f"/{drive[0].lower()}{tail.replace(chr(92), '/')}"
+    return shlex.quote(executable)
 
 
 def jinx_command(agent: str = ".agent") -> str:
@@ -754,9 +754,8 @@ def jinx_command(agent: str = ".agent") -> str:
     An editor that has JINX as a command of its own (Claude Code: the ``/jinx`` skill that ``jinx install`` writes)
     starts ``jinx.py`` with ``--via /jinx``, which sets ``JINX_CMD=/jinx`` for the process: the editor is then given
     its own command to resume a session, to look at another one (``--peek``) or to collect the rounds (``--export``).
-    A run that was started the long way (``python <agent>/jinx.py``, or ``python3`` where that is the one there is)
-    names that, so that every command the model is shown is one that works from where it was started. A ``JINX_CMD``
-    that cannot sit in such a line is ignored.
+    A run started directly names this exact CPython executable, rather than an arbitrary ``python`` found on PATH,
+    so a resume cannot jump into a different environment. A ``JINX_CMD`` that cannot sit in such a line is ignored.
     """
     cmd = (os.environ.get("JINX_CMD") or "").strip()
     if cmd and _COMMAND_OK.fullmatch(cmd):

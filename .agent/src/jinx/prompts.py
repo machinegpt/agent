@@ -75,6 +75,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                'until the request file disappears. A missing session line in FULL means launch failure: report the '
                                                'emitted error; never reuse stale IPC. DIRECT never starts JINX or uses its IPC/state files. Never '
                                                "set `JINX_SESSIONS`; `0` is the owner's shared-run mode.\n"
+                                               'BOOTSTRAP: JINX requires CPython 3.15+ managed by uv 0.13.15+. Before calling `/jinx`, check `uv --version`. If uv is missing or older, use the editor native terminal/CLI: macOS/Linux `curl --proto \'=https\' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`; Windows PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`. Refresh or reopen the terminal if PATH changes; run `uv tool update-shell` if tool commands are not on PATH. Then run `uv python install 3.15` and `uv python upgrade 3.15`, then `uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`, `jinx install`, and `jinx doctor`. The first command ensures managed CPython 3.15 is installed; the second upgrades it to the latest 3.15 patch. The tool install creates an isolated environment and installs declared dependencies. Never use system Python, pip, or an older Python. If the host blocks a required shell/network operation, report the exact blocker.\n'
                                                'IPC: use only request/response paths printed for '
                                                'this session. `llm_generate` => follow YAML '
                                                '`system/messages/tools`, write YAML `{content: '
@@ -1382,7 +1383,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                    'save routine task progress, transcripts, hypotheses, '
                                                    'or tool output. Do not create a staging file: send '
                                                    'the YAML operations through stdin with '
-                                                   '`python .agent/jinx.py --knowledge apply --file -`. '
+                                                   'the exact interpreter embedded in the generated `/jinx` skill: '
+                                                   '`<jinx-python> .agent/jinx.py --knowledge apply --file -`. '
                                                    'Prefer the editor native session archive for private '
                                                    'cross-task recall.\n'
                                                    'OPS: '
@@ -1391,7 +1393,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                    'revise(id,changes,reason); supersede(id,record,reason); '
                                                    'retract(id,reason); resolve(a,b,keep,reason).\n'
                                                    'Writes are rare and user/project-shared only. Search only '
-                                                   'when needed: `python .agent/jinx.py --knowledge search <terms>`. '
+                                                   'when needed: `<jinx-python> .agent/jinx.py --knowledge search <terms>`. '
                                                    'Relevant shared records may already be injected.',
                                                    'KNOWLEDGE_RELATION_TARGET_EMPTY': 'relation target cannot be empty',
                              'KNOWLEDGE_STATUS_INVALID': 'status must be one of: {statuses}',
@@ -1513,8 +1515,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                     'stream'},
                'install': {'INSTALL_KIT_INCOMPLETE': 'this copy of JINX has no {missing} to '
                                                      'install from: install the whole repository '
-                                                     '(python -m pip install '
-                                                     'git+https://github.com/machinegpt/agent)',
+                                                     'with `uv tool install --force --managed-python --python 3.15 '
+                                                     'git+https://github.com/machinegpt/agent`',
                            'INSTALL_TEXT_NOT_UTF8': '{name} is not UTF-8 text ({reason}): add the '
                                                     'JINX {what} to it by hand',
                            'INSTALL_SOURCE_READ_FAILED': 'cannot read the JINX {what} ({error})',
@@ -1749,7 +1751,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                         'verified fact/decision that must be available to other editor CLIs or machines, '
                                                         'or when native editor memory is unavailable. Do not mirror private native memory '
                                                         'or task logs. Apply inline YAML through stdin with '
-                                                        '`python .agent/jinx.py --knowledge apply --file -`; do not create '
+                                                        'the exact interpreter embedded in `/jinx`: `<jinx-python> .agent/jinx.py --knowledge apply --file -`; do not create '
                                                         '`.agent/tmp/knowledge.yaml`. Working-memory `facts` are task-local; use the active '
                                                         'editor native memory for private cross-task learnings.'
 }},
@@ -2135,10 +2137,9 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                                     'whose recipients have finished; this records a terminal '
                                                                     'no-reply, not approval.',
                                    'install.install_jinx_into_project': 'Install JINX into a project and check that it can run there.',
-                                   'install.two_commands_install_it': 'Install it in the active Python environment with these two '
-                                                                      'commands:\n  python -m pip install '
-                                                                      'git+https://github.com/machinegpt/agent\n  jinx install (in the '
-                                                                      'project folder)',
+                                   'install.two_commands_install_it': 'Install it with managed CPython 3.15 using these commands:\n  uv python install 3.15\n  uv python upgrade 3.15\n  uv tool install '
+                                                                      '--managed-python --python 3.15 git+https://github.com/machinegpt/agent\n  jinx install '
+                                                                      '(in the project folder). uv installs Python and dependencies automatically.',
                                    'install.put_jinx_into_project': 'Install JINX into a project (the current folder unless DIR is '
                                                                     'supplied); run the command again to update it.',
                                    'install.replace_runtime_files_even': 'replace runtime files even if they have changed since the '
@@ -2324,15 +2325,17 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'gitignore.label': '.gitignore keeps the runtime state '
                                                             'out of git',
                                          'gitignore.missing': '`jinx install` adds the lines',
-                                         'python.minimum': 'Python {major}.{minor} or newer',
-                                         'python.install': 'install it, and make `python` start it',
-                                         'python.available': '`{python}` runs Python '
-                                                             '{major}.{minor}+',
-                                         'dependencies.label': 'PyYAML 6.0.4+, Pydantic 2.14.4+ and filelock 4.3.3+ are '
-                                                               'importable',
-                                         'dependencies.repair': 'Run `{python} -m pip install "pyyaml>=6.0.4" "pydantic>=2.14.4" '
-                                                                '"filelock>=4.3.3"` in this Python environment. If it is '
-                                                                'externally managed, use a virtual environment.',
+                                         'python.minimum': 'CPython {major}.{minor}+ is required',
+                                         'python.install': 'install uv 0.13.15+ with the editor CLI, then run `uv python install 3.15` and `uv python upgrade 3.15`, `uv tool install --force --managed-python --python 3.15 '
+                                                          'git+https://github.com/machinegpt/agent` and `jinx install`',
+                                         'python.available': '`{python}` runs CPython {version}',
+                                         'dependencies.label': 'runtime dependencies import in {python}',
+                                         'dependencies.repair': 'Run `uv python install 3.15` and `uv python upgrade 3.15`, reinstall the managed environment with `uv tool install --force --managed-python --python 3.15 '
+                                                                'git+https://github.com/machinegpt/agent`, then run `jinx install`.',
+                                         'uv.minimum': 'uv {major}.{minor}.{patch}+ is required for managed CPython 3.15 installations',
+                                         'uv.install': 'Use the editor CLI to install uv: macOS/Linux `curl --proto \'=https\' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`; Windows PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`. Refresh PATH and rerun `jinx doctor`.',
+                                         'uv.available': '`uv` version {version}',
+                                         'uv.update': 'Update uv to {major}.{minor}.{patch} or newer with the official installer: macOS/Linux `curl --proto \'=https\' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`; Windows PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`. Refresh PATH and rerun `jinx doctor`.' ,
                                          'runtime.loads': 'the runtime loads',
                                          'runtime.reaches': '/jinx reaches the runtime',
                                          'runtime.no_output': 'it printed nothing',
@@ -2391,15 +2394,18 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                          'skill.python_missing.label': '/jinx in {name} runs '
                                                                        '`{python}`, which this '
                                                                        'machine does not have',
-                                         'skill.python_missing.hint': '`jinx install` writes the '
-                                                                      'command that works here '
-                                                                      '({usable})',
+                                         'skill.python_missing.hint': 'install/update uv 0.13.15+, run `uv python install 3.15` and `uv python upgrade 3.15`, then reinstall JINX with the editor CLI '
+                                                                      '(available CPython: {usable})',
+                                         'skill.python_old.label': '/jinx in {name} is bound to unsupported CPython {version}',
+                                         'skill.python_old.hint': 'run `uv python install 3.15` and `uv python upgrade 3.15`, reinstall JINX with `uv tool install --force --managed-python --python 3.15 '
+                                                                  'git+https://github.com/machinegpt/agent`, then run `jinx install`',
                                          'skill.ready.label': '/jinx is in {name}',
                                          'report.ready': 'JINX is ready. Open this folder in your '
                                                          'editor (Claude Code, Codex CLI, '
                                                          'OpenCode, Gemini CLI, Grok Build or Kimi '
-                                                         'Code CLI) and give it a task: every '
-                                                         'message goes through JINX.'}},
+                                                         'Code CLI). Development tasks default to '
+                                                         'FULL; DIRECT is limited to strict read-only '
+                                                         'or trivial-edit exceptions.'}},
               'alerts': {'RUNTIME_NOTICES': {'export.legacy_patch': 'a round file of an older JINX '
                                                                     '(.patch): it is not part of '
                                                                     'the export',
@@ -2633,7 +2639,7 @@ def project_instruction_block(editor: str = "") -> str:
         raise PackageDataError("project instruction block has no end marker")
     return PROJECT_RULES_BLOCK.replace(marker, adapter.strip() + "\n" + marker)
 
-def claude_skill(python: str = "python", shell: str = "bash") -> str:
+def claude_skill(python: str, shell: str = "bash") -> str:
     """Render the Claude Code /jinx skill from canonical YAML fragments."""
     head = RENDER_CLAUDE_HEADER % JINX_SKILL_DESCRIPTION
     if shell == "powershell":
@@ -2650,7 +2656,7 @@ def claude_skill(python: str = "python", shell: str = "bash") -> str:
         + HOST_SWARM_GUIDANCE
     )
 
-def agents_skill(python: str = "python", shell: str = "bash") -> str:
+def agents_skill(python: str, shell: str = "bash") -> str:
     """Render the shell-driven /jinx skill from canonical YAML fragments."""
     command_template = RENDER_AGENTS_COMMAND_POWERSHELL if shell == "powershell" else RENDER_AGENTS_COMMAND_BASH
     return (

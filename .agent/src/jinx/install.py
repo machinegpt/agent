@@ -7,15 +7,15 @@
 # ==============================================================================
 """Installs JINX into a project: ``jinx install`` and ``jinx doctor``.
 
-    python -m pip install git+https://github.com/machinegpt/agent  # 1. the `jinx` command
-    jinx install                                              # 2. in the project folder: set JINX up there
+    uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+    jinx install  # in the project folder; uv provisions CPython and package dependencies
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
 keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. Run it again after
-``pip install -U`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
+``uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`` and it brings the runtime up to date: a file that was changed since it was installed (by a person, or
 by JINX improving its own source) is left alone, and the new version is written beside it as ``<name>.new``.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
@@ -55,7 +55,8 @@ _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
 _LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
 _VERSION = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
-_PYTHON_MIN = (3, 11)
+_PYTHON_MIN = (3, 15)
+_UV_MIN = (0, 13, 15)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
 # AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md; Grok Build reads both files; Kimi Code CLI reads
@@ -102,7 +103,7 @@ def _licenses(folder: Path) -> Dict[str, Path]:
 
 
 def find_kit() -> Kit:
-    """The kit of this copy of JINX: packed next to the package by the build (``pip install``), or the checkout itself."""
+    """The kit of this copy of JINX: packed next to the package by the build (``uv tool install``), or the checkout itself."""
     packed = PKG / "_kit"
     if (packed / "jinx.py").is_file():
         kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed))
@@ -128,12 +129,12 @@ def read_version(init: Path) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- the /jinx skill
-def claude_skill(python: str = "python", shell: str = "bash") -> str:
+def claude_skill(python: str, shell: str = "bash") -> str:
     """Backward-compatible installer wrapper for the built-in Claude skill renderer."""
     return prompts.claude_skill(python, shell)
 
 
-def agents_skill(python: str = "python", shell: str = "bash") -> str:
+def agents_skill(python: str, shell: str = "bash") -> str:
     """Backward-compatible installer wrapper for the built-in Agents skill renderer."""
     return prompts.agents_skill(python, shell)
 
@@ -156,16 +157,39 @@ def skill_text(name: str, python: str, shell: str) -> str:
     return claude_skill(command, shell) if name == CLAUDE_SKILL else agents_skill(command, shell)
 
 
+def _source_skill_text(name: str) -> str:
+    """The portable skill checked into the source repository, before `jinx install` pins Python."""
+    command = "uv run --managed-python --python 3.15 python"
+    return claude_skill(command) if name == CLAUDE_SKILL else agents_skill(command)
+
+
 def default_shell() -> str:
     """The shell Claude Code runs the skill's command in: PowerShell on Windows (where it is there without Git Bash), else bash."""
     return "powershell" if os.name == "nt" else "bash"
 
 
 _SKILL_COMMAND = re.compile(r"^\s*(?P<command>.+?)\s+\.agent/jinx\.py(?:\s|$)")
+PythonCommand = Tuple[str, ...]
 
 
-def _skill_command(text: str) -> Optional[Tuple[str, str]]:
-    """Return (interpreter, shell) from the executable command in a generated skill."""
+def _absolute_interpreter(executable: str, shell: str) -> Optional[str]:
+    """Normalize an installed skill's interpreter path and reject PATH lookups."""
+    if os.name == "nt" and shell == "bash":
+        match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
+        if match:
+            executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
+    if os.path.isabs(executable) or re.match(r"^[a-zA-Z]:[\\/]", executable):
+        return executable
+    return None
+
+
+def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
+    """Return the exact executable prefix and shell used by an installed /jinx skill.
+
+    Installed skills call their pinned interpreter directly. Skills in a source checkout
+    use ``uv run --managed-python --python 3.15 python``; preserve that whole prefix so
+    doctor tests the same environment the editor will actually execute.
+    """
     for line in text.splitlines():
         if "allowed-tools:" in line:
             continue
@@ -174,9 +198,7 @@ def _skill_command(text: str) -> Optional[Tuple[str, str]]:
             continue
         command = match.group("command").strip()
         if command.startswith("&"):
-            # PowerShell single-quoted strings escape an apostrophe by doubling it (''),
-            # unlike POSIX shlex. Parse this generated form explicitly so a Windows
-            # user profile such as O'Neil is preserved by `jinx doctor`.
+            # PowerShell single-quoted strings escape apostrophes by doubling them.
             executable_text = command[1:].strip()
             if executable_text.startswith("'"):
                 chars: List[str] = []
@@ -190,7 +212,8 @@ def _skill_command(text: str) -> Optional[Tuple[str, str]]:
                             continue
                         if executable_text[index + 1:].strip():
                             return None
-                        return "".join(chars), "powershell"
+                        executable = _absolute_interpreter("".join(chars), "powershell")
+                        return ((executable,), "powershell") if executable else None
                     chars.append(char)
                     index += 1
                 return None
@@ -198,22 +221,41 @@ def _skill_command(text: str) -> Optional[Tuple[str, str]]:
                 words = shlex.split(executable_text, posix=False)
             except ValueError:
                 return None
-            return (words[0], "powershell") if len(words) == 1 else None
+            if len(words) != 1:
+                return None
+            executable = _absolute_interpreter(words[0], "powershell")
+            return ((executable,), "powershell") if executable else None
+
         try:
             words = shlex.split(command, posix=True)
         except ValueError:
             return None
-        if words:
-            executable = words[0]
-            if os.name == "nt":
-                match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
-                if match:
-                    executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
-            return executable, "bash"
+        if not words:
+            return None
+
+        # A checked-in source skill is intentionally portable: uv selects the exact
+        # managed CPython version from the command itself. Do not mistake `uv` for Python.
+        if Path(words[0]).name.lower() == "uv" and len(words) >= 2 and words[1] == "run":
+            if "--managed-python" not in words or "--python" not in words:
+                return None
+            try:
+                python_index = words.index("--python")
+                requested = words[python_index + 1]
+            except (ValueError, IndexError):
+                return None
+            if requested != "3.15" or words[-1] != "python":
+                return None
+            return tuple(words), "bash"
+
+        executable = words[0]
+        # Installed skills pin an absolute interpreter path. A bare `python` would
+        # silently depend on PATH and could differ from the environment JINX owns.
+        executable = _absolute_interpreter(executable, "bash")
+        return ((executable,), "bash") if executable else None
     return None
 
 
-def _skill_python(text: str) -> Optional[str]:
+def _skill_python(text: str) -> Optional[PythonCommand]:
     parsed = _skill_command(text)
     return parsed[0] if parsed else None
 
@@ -227,17 +269,11 @@ def _skill_shell(text: str) -> str:
 
 
 def _chosen_shell(root: Path) -> str:
-    """The shell the skill of Claude Code in the project is written for, so that `--claude-shell` is asked for once, not on every update."""
+    """The shell the Claude Code skill is written for, so it is not re-detected on every update."""
     try:
         return _skill_shell((root / CLAUDE_SKILL).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return default_shell()
-
-
-
-
-
-
 
 
 
@@ -645,8 +681,8 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 (agent / new_name).unlink()
         if "AGENTS.md" in created and _has_own_text(root / "CLAUDE.md"):
             out(prompts.INSTALL_TEXT["editor_rules_note"])
-        # Use the interpreter that ran `jinx install`, not the first `python` on PATH. This keeps the skill
-        # bound to the exact environment where pip installed JINX and its dependencies (including pipx/venv).
+        # Use the interpreter that ran `jinx install`, not the first `python` on PATH. The uv-managed
+        # tool environment owns both the runtime and its dependencies; the skill must launch that exact Python.
         python = os.path.abspath(sys.executable)
         shell = shell or _chosen_shell(root)
         agents_shell = agents_shell or default_shell()
@@ -726,22 +762,97 @@ def _run(cmd: Sequence[str], cwd: Path, timeout: int = INSTALL_COMMAND_TIMEOUT_S
     return code, (stderr or stdout)
 
 
-def _interpreters(cwd: Path) -> List[str]:
-    """Supported interpreters, preferring the exact interpreter running this installer."""
-    probe = "import sys; sys.exit(0 if sys.version_info >= %r else 1)" % (_PYTHON_MIN,)
-    candidates = [os.path.abspath(sys.executable)]
-    candidates.extend(path for name in ("python", "python3", "py") if (path := shutil.which(name)))
-    found: List[str] = []
+def _skill_interpreters(root: Path) -> List[PythonCommand]:
+    """Return runtime commands embedded in installed editor skills, in host priority order."""
+    found: List[PythonCommand] = []
+    for name, _editors in SKILLS:
+        try:
+            text = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        command = _skill_python(text)
+        if command and command not in found:
+            found.append(command)
+    return found
+
+
+def _python_version(command: Sequence[str], cwd: Path) -> Optional[Tuple[int, int, int]]:
+    """Return a version only when the exact skill command starts a working CPython."""
+    probe = (
+        "import json,platform,sys; "
+        "print(json.dumps({'implementation': platform.python_implementation(), "
+        "'version': list(sys.version_info[:3])}))"
+    )
+    code, stdout, _stderr = _run_full([*command, "-c", probe], cwd, 30)
+    if code != 0:
+        return None
+    try:
+        result = json.loads(stdout)
+        if not isinstance(result, dict) or result.get("implementation") != "CPython":
+            return None
+        version = result.get("version")
+        if not isinstance(version, list) or len(version) != 3:
+            return None
+        return tuple(int(part) for part in version)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include_fallback: bool = True) -> List[PythonCommand]:
+    """Find CPython 3.15+ commands; include this CLI only before a skill is installed."""
+    candidates = list(preferred)
+    if include_fallback:
+        candidates.append((os.path.abspath(sys.executable),))
+    found: List[PythonCommand] = []
     seen = set()
-    for candidate in candidates:
-        key = os.path.normcase(os.path.abspath(candidate))
+    for command in candidates:
+        key = tuple(os.path.normcase(os.path.realpath(part)) if index == 0 and len(command) == 1 else part
+                    for index, part in enumerate(command))
         if key in seen:
             continue
         seen.add(key)
-        if _run([candidate, "-c", probe], cwd, 30)[0] == 0:
-            found.append(candidate)
+        version = _python_version(command, cwd)
+        if version is not None and version >= _PYTHON_MIN:
+            found.append(command)
     return found
 
+
+def _uv_version(cwd: Path) -> Optional[Tuple[int, int, int]]:
+    """Return the installed uv version, or None when uv is absent or cannot be queried."""
+    executable = shutil.which("uv")
+    if not executable:
+        return None
+    code, stdout, stderr = _run_full([executable, "--version"], cwd, 15)
+    if code:
+        return None
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)(?![A-Za-z0-9.-])", stdout or stderr)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _dependency_probe() -> str:
+    """Build one import-and-version probe for the exact interpreter used by /jinx."""
+    return (
+        "import importlib.metadata as m, re, yaml, pydantic, filelock; "
+        "v=lambda n: tuple(int(x) for x in re.findall(r'\\d+', m.version(n))[:3]); "
+        "assert v('PyYAML') >= (6, 0, 5) and v('pydantic') >= (2, 14, 4) "
+        "and v('filelock') >= (4, 3, 3)"
+    )
+
+
+def _command_label(command: Sequence[str]) -> str:
+    """A readable shell-safe form of a runtime command for doctor output."""
+    return shlex.join(list(command))
+
+
+def _dependency_check(command: Sequence[str], cwd: Path) -> Check:
+    """Check imports and minimum versions inside the exact interpreter used by /jinx."""
+    code, detail = _run([*command, "-c", _dependency_probe()], cwd, 60)
+    if code == 0:
+        return "ok", _doctor("dependencies.label", python=_command_label(command)), ""
+
+    reason = (detail.splitlines() or ["dependency check failed"])[-1][:200]
+    repair = _doctor("dependencies.repair")
+    return "FAIL", _doctor("dependencies.label", python=_command_label(command)), f"{reason}; {repair}"
 
 def _doctor(key: str, **values: object) -> str:
     """Render a doctor diagnostic from the canonical prompt catalog."""
@@ -749,7 +860,7 @@ def _doctor(key: str, **values: object) -> str:
 
 
 def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
-    """Everything that decides whether JINX runs in ``root``, one line each."""
+    """Check the project against the exact Python environment that its editor skill launches."""
     out: List[Check] = []
     agent = root / AGENT_DIR
     runtime = (agent / "jinx.py").is_file() and (agent / "src" / "jinx" / "cli.py").is_file()
@@ -764,9 +875,26 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         licensed = (agent / LICENSE_FILES[0]).is_file() or (own and (root / LICENSE_FILES[0]).is_file())
         out.append(("ok" if licensed else "warn", _doctor("license.label"),
                     "" if licensed else _doctor("license.missing", license=LICENSE_FILES[0], agent=AGENT_DIR)))
-    works = _interpreters(root)
-    usable = works[0] if works else None
+
+    # The skill's interpreter is authoritative. Testing an arbitrary `python` from PATH can
+    # report green while the editor launches a different, broken environment.
+    bound = _skill_interpreters(root)
+    # When skills exist, only their embedded interpreters can prove the editor runtime works.
+    # The running CLI is a fallback only before a skill has been installed.
+    targets = _interpreters(root, bound, include_fallback=not bool(bound))
+    usable = _command_label(targets[0]) if targets else None
     out.extend(_check_editors(root, kit, usable))
+
+    uv_version = _uv_version(root)
+    if uv_version is None:
+        out.append(("FAIL", _doctor("uv.minimum", major=_UV_MIN[0], minor=_UV_MIN[1], patch=_UV_MIN[2]),
+                    _doctor("uv.install")))
+    elif uv_version < _UV_MIN:
+        out.append(("FAIL", _doctor("uv.available", version=".".join(map(str, uv_version))),
+                    _doctor("uv.update", major=_UV_MIN[0], minor=_UV_MIN[1], patch=_UV_MIN[2])))
+    else:
+        out.append(("ok", _doctor("uv.available", version=".".join(map(str, uv_version))), ""))
+
     ignore_ok = False
     try:
         ignore_ok = bool(_IGNORE.search((root / ".gitignore").read_text(encoding="utf-8")))
@@ -774,29 +902,27 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
         pass
     out.append(("ok" if ignore_ok else "warn", _doctor("gitignore.label"),
                 "" if ignore_ok else _doctor("gitignore.missing")))
-    if usable is None:
+
+    if not targets:
         out.append(("FAIL", _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]),
                     _doctor("python.install")))
-    else:
-        out.append(("ok", _doctor("python.available", python=usable, major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]), ""))
-        probe = (
-            "from importlib.metadata import version; import re; "
-            "v=lambda name: tuple(int(n) for n in re.findall(r'\\d+', version(name))[:3]); "
-            "assert v('pyyaml') >= (6, 0, 4) and v('pydantic') >= (2, 14, 4) and v('filelock') >= (4, 3, 3)"
-        )
-        code, why = _run([usable, "-c", probe], root, 60)
-        out.append(("ok" if code == 0 else "FAIL", _doctor("dependencies.label"),
-                    "" if code == 0 else _doctor("dependencies.repair", python=usable)))
-        if runtime and code == 0:
-            code, why = _run([usable, "-c", "import sys; sys.path.insert(0, '.agent/src'); "
-                                            "import jinx.cli, jinx.runner, jinx.sessions"], root, 60)
+    for python in targets:
+        version = _python_version(python, root)
+        out.append(("ok", _doctor("python.available", python=_command_label(python),
+                                  version=".".join(map(str, version or _PYTHON_MIN))), ""))
+        dependency = _dependency_check(python, root)
+        out.append(dependency)
+        if runtime and dependency[0] == "ok":
+            code, runtime_error = _run([*python, "-c", "import sys; sys.path.insert(0, '.agent/src'); "
+                                                       "import jinx.cli, jinx.runner, jinx.sessions, jinx.mail"], root, 60)
             out.append(("ok" if code == 0 else "FAIL", _doctor("runtime.loads"),
-                        "" if code == 0 else (why.splitlines() or [_doctor("runtime.no_output")])[-1][:200]))
-            code, stdout, stderr = _run_full([usable, f"{AGENT_DIR}/jinx.py", "--via", "/jinx", "--args", "--peek"], root, 60)
+                        "" if code == 0 else (runtime_error.splitlines() or [_doctor("runtime.no_output")])[-1][:200]))
+            code, stdout, stderr = _run_full([*python, f"{AGENT_DIR}/jinx.py", "--via", "/jinx", "--args", "--peek"], root, 60)
             reached = code == 0 and not re.search(r"^\[JINX_EXIT\]", stdout, re.M)
             said = [line for line in (stderr or stdout).splitlines() if line.strip()]
             out.append(("ok" if reached else "FAIL", _doctor("runtime.reaches"),
                         "" if reached else (said or [_doctor("runtime.no_output")])[-1][:200]))
+
     code, top = _run(["git", "rev-parse", "--show-toplevel"], root, 30)
     if code != 0:
         out.append(("warn", _doctor("git.label"), _doctor("git.unavailable")))
@@ -852,21 +978,29 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
             out.append(("FAIL" if needed else "warn", _doctor("skill.missing.label", name=name),
                         _doctor(hint_key, editors=editors, fix=fix)))
             continue
-        python = _skill_python(text)
+        runtime_command = _skill_python(text)
         shell = _skill_shell(text)
         release_path = f"{AGENT_DIR}/{_new_name(name)}"
-        if python is None:
-            out.append(("warn", _doctor("skill.no_command.label", name=name),
+        if runtime_command is None:
+            out.append(("FAIL" if needed else "warn", _doctor("skill.no_command.label", name=name),
                         _doctor("skill.no_command.hint", path=release_path)))
-        elif text != skill_text(name, python, shell):
-            out.append(("warn", _doctor("skill.outdated.label", name=name),
-                        _doctor("skill.outdated.hint", editors=editors, path=release_path)))
-        elif shutil.which(python) is None:
-            out.append(("FAIL", _doctor("skill.python_missing.label", name=name, python=python),
-                        _doctor("skill.python_missing.hint", usable=usable or "no Python 3.11+ found")))
         else:
-            label = _doctor("skill.ready.label", name=name)
-            out.append(("ok", label, editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell" else "")))
+            version = _python_version(runtime_command, root)
+            if version is None:
+                out.append(("FAIL", _doctor("skill.python_missing.label", name=name, python=_command_label(runtime_command)),
+                            _doctor("skill.python_missing.hint", usable=usable or "no CPython 3.15+ found")))
+            elif version < _PYTHON_MIN:
+                out.append(("FAIL", _doctor("skill.python_old.label", name=name,
+                                             version=".".join(map(str, version))),
+                            _doctor("skill.python_old.hint", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1])))
+            else:
+                expected = skill_text(name, runtime_command[0], shell) if len(runtime_command) == 1 else _source_skill_text(name)
+                if text != expected:
+                    out.append(("warn", _doctor("skill.outdated.label", name=name),
+                                _doctor("skill.outdated.hint", editors=editors, path=release_path)))
+                else:
+                    label = _doctor("skill.ready.label", name=name)
+                    out.append(("ok", label, editors + (" (runs in PowerShell)" if name == CLAUDE_SKILL and shell == "powershell" else "")))
     return out
 
 

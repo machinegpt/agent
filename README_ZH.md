@@ -18,36 +18,39 @@
 
 ---
 
-## 两条命令完成安装
+## 使用托管的 CPython 3.15 安装
+
+JINX 需要 **CPython 3.15 或更高版本**，不再支持旧版 Python。无需预先安装 Python、创建虚拟环境或手动运行 `pip`：[uv](https://docs.astral.sh/uv/) 会自动下载并管理当前可用的最新 CPython 3.15 补丁版本，以及隔离的 JINX 工具环境。需要 uv 0.13.15 或更高版本。
+
+通过编辑器自带的终端/CLI 一次性安装 uv。如果 `uv --version` 已显示 0.13.15 或更高版本，可跳过此步骤。
+
+macOS / Linux：
 
 ```bash
-python -m pip install git+https://github.com/machinegpt/agent  # 1. 安装到当前 Python 环境
-jinx install                                                   # 2. 在项目文件夹中运行
-```
-
-需要 Python 3.11+、Git 和以下编辑器之一：[Claude Code](https://claude.com/product/claude-code)、Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI。两条命令必须在同一个已激活的 Python 环境中执行。JINX 会把运行 `jinx install` 的确切解释器写入生成的 `/jinx` 技能，因此编辑器会使用安装依赖的同一环境。请保留该环境；移动或重建后请重新运行 `jinx install`。然后用编辑器打开文件夹，像往常一样写下请求。你无需自己输入 `/jinx`：`jinx install` 写入编辑器指令文件的规则会让编辑器对每条消息都调用它自己的命令 `/jinx`（§8），它也确实这样做。
-
-**推荐的隔离安装。** 项目虚拟环境可避免系统 Python 的受管环境限制，并隔离 JINX 依赖。macOS/Linux：
-
-```bash
-python3.11 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install git+https://github.com/machinegpt/agent
-jinx install
+curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
 Windows PowerShell：
 
 ```powershell
-py -3.11 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install git+https://github.com/machinegpt/agent
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+然后安装 JINX 并在项目中运行安装程序：
+
+```bash
+uv python install 3.15
+uv python upgrade 3.15
+uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+cd /path/to/your/project
 jinx install
 ```
 
-请从已激活的环境启动编辑器。如果在 Windows 上使用 AGENTS.md 指令的编辑器（Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI）通过 Git Bash 运行，请执行 `jinx install --agents-shell bash`；Claude Code 的 shell 可通过 `--claude-shell` 单独选择。
+`uv tool install --managed-python --python 3.15` 会自动安装 CPython 和项目声明的全部依赖。`jinx install` 会把托管解释器的准确路径写入每个生成的 `/jinx` 技能，因此编辑器、运行时、依赖检查和会话恢复命令始终使用同一个环境。仍然需要 Git 和以下任一编辑器：[Claude Code](https://claude.com/product/claude-code)、Codex CLI、OpenCode、Gemini CLI、Grok Build 或 Kimi Code CLI。正常启动编辑器即可，无需先激活 Python 环境。
+
+**FULL 是所有开发任务以及任何含糊或不确定请求的强制默认模式**。**只有当请求明确符合以下严格例外之一时，才允许使用 DIRECT**：不修改文件的代码/架构问题、逻辑解释或项目搜索；保证不改变业务逻辑且无需测试的 1–2 个文件内微小低风险修改（例如修正拼写、调整文本或 CSS 样式、添加简单日志或导入）；或者用户明确要求直接处理/不使用 JINX。任何无法明确满足 DIRECT 例外条件的请求都属于 FULL。如果 DIRECT 修改后来发现涉及 3 个或更多文件、改变业务逻辑、需要测试/构建、导致现有测试失败或需要复杂调试，编辑器必须停止直接修改并升级到 FULL。用户显式调用 `/jinx` 时也会强制选择 FULL。
+
+**从源码仓库安装。** `.python-version` 选择 CPython 3.15。克隆仓库后运行 `uv python install 3.15`，然后运行 `uv python upgrade 3.15`，然后运行 `uv tool install --force --managed-python --python 3.15 .`。这会创建与 Git 安装相同的持久隔离工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。随后运行 `jinx install /path/to/your/project`。在克隆仓库中开发时，再运行 `uv sync --managed-python --python 3.15`，并通过 `uv run --managed-python --python 3.15 ...` 执行本地命令。
 
 `jinx install` 会设置以下内容，然后运行 `jinx doctor`：
 
@@ -58,21 +61,21 @@ jinx install
 | `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）位于两个编辑器技能目录中；旧的内置辅助技能不再安装。Claude Code 读取第一个文件夹；Gemini CLI、Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取第二个 |
 | `.gitignore` | 让运行状态不进入 git 的几行，位于 `# >>> JINX >>>` 与 `# <<< JINX <<<` 之间 |
 
-**`/jinx` 是什么。** `/jinx` 是编辑器提供的命令，由编辑器代你调用。它会原样传递你的消息并返回 JINX 的输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，你的消息也无需进行 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 无法代替技能执行命令，因此相应的技能会告诉模型要运行哪条命令，以及如何通过 bash 或 PowerShell 传递消息。
+**`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能；宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
 
-`jinx doctor` 可随时运行：它会检查 Python、`PyYAML`、`Pydantic` 和 `filelock`，确认运行时可加载且 `/jinx` 可正常调用，检查每个编辑器的规则与 `/jinx` 命令是否为当前版本，并检查 Git 及 `PATH` 中的受支持编辑器。它会指出需要修复的内容。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`；结束时也会给出同样的报告（`JINX is ready`）。
+`jinx doctor` 可随时运行：它会检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.15 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`；结束时也会给出同样的报告（`JINX is ready`）。
 同一项目中的并发 `jinx install` 和 `jinx doctor` 会通过 `.agent/.install.lock` 串行执行，避免 runtime、manifest 和技能文件更新互相覆盖。默认等待 180 秒，可通过 `JINX_INSTALL_LOCK_TIMEOUT_S` 调整；超时后命令会安全退出并提示重试。
 
-**更新。** `python -m pip install --upgrade git+https://github.com/machinegpt/agent`，然后再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
+**更新。** 首先运行 `uv python install 3.15`，然后运行 `uv python upgrade 3.15`，将托管解释器安装或升级到最新 CPython 3.15 补丁版本。然后运行 `uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`，从最新源码重新创建 JINX 工具环境，再次运行 `jinx install`。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
 
 **Windows。** 默认情况下，`jinx install` 会为两个编辑器技能组生成 PowerShell 命令。若 Claude Code 使用 Git Bash，请使用 `jinx install --claude-shell bash`；若 AGENTS.md 编辑器组使用 Git Bash，请使用 `jinx install --agents-shell bash`。
 
 **如果行不通**
-- *找不到命令、出现 `externally-managed-environment`（Debian、Ubuntu、Homebrew），或没有 `python`（macOS）：* 使用上面的虚拟环境安装步骤。如果你的 Python 发行版没有包含 `venv` 或 `pip`，请先安装系统包 `python3-venv` 和 `python3-pip`。确保从同一个激活环境启动编辑器。
-- *`jinx` 已安装但不在 `PATH` 中（Windows 上常见）：* `python -m jinx.install install`（或 `py -m jinx.install install`）。
-- *从源码克隆安装：* `git clone https://github.com/machinegpt/agent`，然后使用同一个 Python 执行 `python -m pip install -e ./agent` 和 `jinx install /你的/项目路径`。仅设置 `PYTHONPATH` 不会安装 JINX 所需的 PyYAML、Pydantic 和 filelock。
+- *找不到 `uv` 或 `jinx`：* 使用上面的官方安装程序安装/更新 uv；如果 `PATH` 发生变化，请重新打开编辑器终端。执行 `uv python install 3.15`，然后运行 `uv python upgrade 3.15`、`uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`，然后运行 `jinx install`。无需系统 Python、`pip`、`venv` 或操作系统 Python 软件包。
+- *`jinx` 已安装但 uv 工具目录不在 `PATH` 中（Windows 上常见）：* 执行 `uv tool update-shell`，重新打开编辑器终端，然后再次运行 `jinx install`。
+- *从源码克隆安装：* 执行 `git clone https://github.com/machinegpt/agent`、`cd agent`、`uv python install 3.15`，然后运行 `uv python upgrade 3.15`、`uv tool install --force --managed-python --python 3.15 .`，然后运行 `jinx install /你的/项目路径`。如需在克隆仓库中开发，再运行 `uv sync --managed-python --python 3.15` 创建开发环境。
 
-**或者让编辑器来做。** 告诉它：*“在这个项目里安装 JINX：运行 `python -m pip install git+https://github.com/machinegpt/agent`，然后运行 `jinx install`，并修复 `jinx doctor` 报告的所有问题。”* 它会按你的操作系统调整这些命令。
+**或者让编辑器自动完成初始化。** 告诉它：*“使用自己的终端/CLI 检查 `uv --version`。如果 uv 不存在或低于 0.13.15，请使用该操作系统的官方安装程序安装/更新：macOS/Linux — `curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`；Windows PowerShell — `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`。必要时刷新 PATH 或重启终端，然后运行 `uv python install 3.15`，然后运行 `uv python upgrade 3.15`、`uv tool install --force --managed-python --python 3.15 git+https://github.com/machinegpt/agent`、`jinx install` 和 `jinx doctor`，并修复 doctor 报告的所有错误。不要使用系统 Python 或 pip。”* 编辑器通过自己的 CLI 完成安装；只有遇到真实的 shell 或网络权限阻止时才请求许可。
 
 ---
 
@@ -294,7 +297,7 @@ history:                       # 最近消息的有界窗口
 
 ### 1.3 同一项目中的多个会话
 
-多个编辑器可以同时在同一个项目里驱动 JINX（两个 Claude Code 窗口，或为每个任务各启动一个编辑器的编排器）。若没有协调，它们会共用同一个请求文件、同一个响应文件和同一个 `JINX.yaml`，后启动的编辑器会毁掉先启动者的运行。启用会话（file-based YAML IPC 的默认行为）后，每次运行都有自己的目录，各会话通过普通文件相互协调：**没有数据库、没有守护进程、没有网络；只有 `.yaml` 文件和 `.mbox` 邮件文件**，原子写入，依赖标准库、PyYAML、Pydantic 和 `filelock`（轮次文件由项目本来就在使用的 `git` 生成）。这些编辑器运行在同一台计算机上，文件位于同一目录树中，几乎所有需要的同步都靠重命名或硬链接完成（例外情况见下文的 *同步* 一段）。
+多个编辑器可以同时在同一个项目里驱动 JINX（两个受支持编辑器的窗口/实例，或为每个任务各启动一个编辑器的编排器）。若没有协调，它们会共用同一个请求文件、同一个响应文件和同一个 `JINX.yaml`，后启动的编辑器会毁掉先启动者的运行。启用会话（file-based YAML IPC 的默认行为）后，每次运行都有自己的目录，各会话通过普通文件相互协调：**没有数据库、没有守护进程、没有网络；只有 `.yaml` 文件和 `.mbox` 邮件文件**，原子写入，依赖标准库、PyYAML、Pydantic 和 `filelock`（轮次文件由项目本来就在使用的 `git` 生成）。这些编辑器运行在同一台计算机上，文件位于同一目录树中，几乎所有需要的同步都靠重命名或硬链接完成（例外情况见下文的 *同步* 一段）。
 
 | `.agent/ipc/` 下的路径 | 用途 |
 | :--- | :--- |
@@ -313,7 +316,7 @@ history:                       # 最近消息的有界窗口
 
 每个文件都带有 `jinx: 1`，即协议版本，因此不再需要单独的版本文件。整个目录都被 git 忽略，`.agent/export/`（`--export` 的输出，见下文）也是如此；它们都不算作某一轮所做的改动。启用 JINX 旧版经验存储（`JINX_NATIVE_MEMORY=0`）时，scoped 经验会分散保存在 `.agent/lessons/sessions/<sid>.yaml`、`.agent/lessons/project.yaml`、`.agent/lessons/core.yaml` 以及 `.agent/lessons/index/` 下的有界分片中；每个文件都通过原子替换写入。旧版 `.agent/lessons.yaml` 仍作为兼容来源供读取，但除非设置 `JINX_SCOPED_LESSONS=0` 切换到旧版单账本路径，否则新经验不会写入该文件。
 
-**启动与恢复。** 每个智能体都以同样的方式启动 JINX：`/jinx "<任务>"`。运行时为每次启动分配独立的会话和唯一的 ID（`s7f3a`），邮件、协调记录和轮次文件都以它为准，因此智能体无需追踪或记住自己是哪个会话。每次启动或恢复运行的调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `jinx_request.yaml` 和 `jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的启动/恢复调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
+**FULL 任务的启动与恢复。** 每个进入 runtime 的 FULL 请求都通过 `/jinx "<任务>"` 启动。DIRECT 请求不会启动 JINX 会话，因此没有会话 ID、邮件空间或轮次文件。对于 FULL 启动，运行时会为每次运行分配独立会话和唯一 ID（例如 `s7f3a`），邮件、协调声明和轮次文件都使用该 ID。每次启动或恢复运行的调用都会打印 `[JINX_SESSION] id=<sid> request=<路径> response=<路径> resume="<命令>"`，在有其他会话运行时还会带上 `others=<n>`；编辑器应当原样使用这些路径和这条命令。`JINX_SESSIONS=0` 时同样会打印该行（`id=-`，以及共享的 `jinx_request.yaml` 和 `jinx_response.yaml`），因此不必根据缺少该行去猜测模式：没有该行的启动/恢复调用没有启动运行，原因在 stderr 中，或者（JINX 拒绝该次启动时）在 stdout 的 `[JINX_REFUSED]`、`[JINX_BUSY]` 或 `[JINX_CLOSED]` 行里（见「嵌套运行」）；编辑器应报告它，而不是退回到共享文件。`--session <sid>`（或环境变量 `JINX_SESSION`）始终有效：它选择要恢复的会话，与任务同时给出时则为新会话命名（若 `JINX_SESSION` 指向一个已存在的会话——例如在以它启动的运行之内——它只是被继承下来，任务会以自己的 ID 启动一个新会话；`--session <sid>` 加任务指向已存在的会话仍是错误）。等待超时恢复、信号清理和完成（§1.1）分别适用于每个会话。
 
 运行时还能识别调用方编辑器，因此即使有多个未完成的会话，命令也可以是不带参数的 `/jinx`。每次启动或恢复运行的调用都会在会话的卡片上留下一个*指纹*：JINX 之上的进程（编辑器自身的进程、它的终端），以及标明终端窗格或窗口的环境变量（`CLAUDE_PID`、`TMUX_PANE`、`WT_SESSION` 等）。两次调用共有的标记会被保留；仅属于执行某条命令的 shell 的标记则被剔除。因此会话的第一次调用会打印 `resume="/jinx --session <sid>"`；当第二次调用显示出同一个编辑器、且这些标记足以在未完成的会话中唯一确定该会话时，打印出的命令就变成不带参数的形式，不带参数的调用即可找到自己的会话。匹配是严格的：只有调用方带有区分该会话与其他会话的*全部*标记时才会选中该会话，若其他会话的标记包含了这些标记则绝不选中。由同一个编辑器进程运行的两个会话（同一窗口的子智能体共用其进程和环境）无法区分，因此对它们打印出的命令保留 ID，不带参数的调用会以退出码 `1` 结束并列出未完成的会话，而不是去猜测。恰有一个未完成会话时，不带参数的调用会像以前一样恢复它。
 
@@ -431,10 +434,14 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 | 命令 | 用途与运行说明 |
 | :--- | :--- |
 | `/jinx --peek` / `/jinx --peek --all` | 显示精简会话看板，或列出所有活动、静默和已结束会话。 |
-| `/jinx --peek <sid> [--diff] [--full]` | 检查某个会话的轮次与变更。`--diff` 包含实际补丁内容；`--full` 取消常规行数限制，但输出仍有总量上限。此操作只读。 |
+| `/jinx --peek <sid> [--diff] [--full] [--yaml]` | 检查某个会话的轮次与变更。`--diff` 包含实际补丁内容；`--full` 取消常规行数限制，但输出仍有总量上限；`--yaml` 输出结构化数据。此操作只读。 |
+| `/jinx --peek --stalled [--min-age SEC] [--resume-cmds] [--yaml]` | 列出编辑器尚未恢复待处理宿主请求的会话。`--min-age` 默认 30 秒；`--resume-cmds` 附带精确恢复命令。恢复前应检查输出中的驱动进程状态。 |
+| `/jinx --min N "<任务>"` | 为本次启动固定最小循环轮数，覆盖 `JINX.yaml` 中的 `protocol.loop.min`（仍受 runtime 上下限约束）。 |
+| `/jinx --join <sid> ["<任务>"]` | 在另一个会话的协作房间中启动辅助会话；任务可选。 |
+| `/jinx --parent <sid> [--split-worker]` | 将指定会话设为新运行的父会话。使用 `--split-worker` 时，会原子领取父会话经验证 split 队列中的下一项就绪任务。 |
 | `/jinx --export [<sid> ...] [--out DIR]` | 将已结束会话的轮次汇总为 `.mbox` 与 YAML 清单，默认写入 `.agent/export/`。不会修改工作树；可使用 `git am --3way` 应用导出的提交序列。 |
 | `/jinx --close <sid> [...] [--force]` | 关闭指定会话及其嵌套运行，不启动任务。活动会话需要 `--force`；这是明确取消，而不是成功完成。 |
-| `/jinx --wait [--for MSGID] [--from SID] [--kind any\|tell\|ask\|reply]` | 等待符合条件的会话邮件，无需自行编写轮询循环。`--timeout 0` 表示无限等待；`--poll` / `--interval` 控制轮询间隔。必须启用会话。 |
+| `/jinx --wait`（别名 `--await-reply`；可选过滤项：`--for MSGID`、`--from SID`、`--kind`） | 等待符合条件的会话邮件，无需自行编写轮询循环。`--kind` 可选 `tell`、`ask`、`reply`、`patch`、`conflict`、`ack` 或 `nack`；省略时匹配所有类型。`--timeout 0` 表示无限等待；`--poll` / `--interval` 控制轮询间隔。必须启用会话。 |
 | `/jinx --knowledge <subcommand>` | 查询或更新共享项目知识库；参见 §4b。 |
 
 对于 `--wait`，`--ack` 会消费匹配的消息并清除相应的等待记录；`--no-ack` 会保留未读状态。`--remind` 会向仍存活的接收方发送次数受限的提醒。若目标会话已经结束，`--close-finished` 可以将等待终结化；但终结状态下的无回复**不代表批准**。当 `JINX_SESSIONS=0` 时，`--wait` 不可用。
@@ -442,12 +449,12 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 共享知识库命令独立于普通运行，默认持久化到 `.agent/knowledge/store.yaml`：
 
 ```bash
-python .agent/jinx.py --knowledge path
-python .agent/jinx.py --knowledge stats
-python .agent/jinx.py --knowledge search "session recovery" --project agent --component ipc --yaml
-python .agent/jinx.py --knowledge get <record-id>
-python .agent/jinx.py --knowledge render "YAML IPC recovery" --limit 8 --budget 1800
-python .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --yaml
+<jinx-python> .agent/jinx.py --knowledge path
+<jinx-python> .agent/jinx.py --knowledge stats
+<jinx-python> .agent/jinx.py --knowledge search "session recovery" --project agent --component ipc --yaml
+<jinx-python> .agent/jinx.py --knowledge get <record-id>
+<jinx-python> .agent/jinx.py --knowledge render "YAML IPC recovery" --limit 8 --budget 1800
+<jinx-python> .agent/jinx.py --knowledge apply --file .agent/knowledge/updates.yaml --yaml
 ```
 
 `search` 支持可重复的 `--type`、`--status`、`--tag` 筛选项，以及 `--project`、`--component` 和 `--limit`。`render` 预览针对某项任务将注入的有界知识块，不修改存储。`apply` 从 `--file` 读取 YAML 操作列表（`--file -` 表示标准输入），逐项验证操作；被拒绝的操作会被报告，不会因此悄悄丢弃已有知识库。支持的操作类别包括 `upsert`、`confirm`、`link`、`supersede`、`revise`、`retract`、`resolve` 和 `archive`；`add`、`record` 是 `upsert` 的别名，`relate` 是 `link` 的别名，`revision` 是 `revise` 的别名，`resolve_conflict` 是 `resolve` 的别名。
@@ -800,6 +807,10 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   从模型自己写下的评分中推导出建议性提示，并汇成一个有界的块放进该轮提示词（`render_notes`）：预测是否成立（`classify_prediction`、`prediction_stats`）、失败是否换了名字重复出现、为什么看似已完成的运行不被允许退出（`exit_blockers`）、被改名的需求键、回归、同一轮自身说法之间的矛盾、针对文件系统的计划与引用检查，以及核对这些提示仍然与它们所描述的闸门逻辑一致。它不增加状态，也不做决定：终止运行的仍然只有 `check_exit` 和 `_round_verdict`。
 * **`cognition.py`**（基于证据的认知上下文）：
   为每轮生成有界视图，包含当前目标 DAG、任务级事实／未解决事项／技术债、已声明的宿主工具能力以及近期预测校准。所有认知上下文限制均来自 `config.py`，所有面向模型的文案与模板均来自 `prompts.py`；会话级 `config.yaml` / `prompts.yaml` 仍然只是任务配置文件，不是引擎设置或内置提示词来源。它不写入数据，也不拥有任务队列；规范来源仍是 `state.phases`、`protocol.split`、知识库和 runner。
+* **`attention.py`**（确定性语义注意力排序）：
+  按未完成工作为规范任务记录排序：优先处理 open 阻塞项，其次是 blocked/active/pending 阶段与失败/部分成功轮次；debt/facts 的优先级较低。Vedic 权重仅用于优先级相同时的排序。该模块不会修改任务状态、持久化数据或渲染提示词。
+* **`vedic.py`**（确定性状态投影与寻址算术）：
+  使用纯 Python 为当前规范任务状态构建 192×400 数值 embedding，并执行可逆的寻址算术/扫描。它不会训练参数、运行神经网络、启动 worker，也不会持久化或修改任务状态；其输出只是 cognition 的辅助信号，并非第二个事实来源。
 * **`yamlutil.py`**（协议 YAML 边界）：
   新协议文档共用的严格加载器。它会拒绝重复映射键和非空 flow 风格集合；明确指定的旧版读取路径可以启用兼容解析。空 `{}` 与 `[]` 仍是有效 YAML 值。新的结构化写入与 IPC 文档均采用 block-style YAML。
 * **`locking.py`**（跨进程锁封装）：
@@ -864,7 +875,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_FINAL_HARD_CAP` | `120` | 两者 | 终止轮数上限的基准值；`HARD_CAP=40` 仍是第一个滚动检查点，最低轮数与恢复预留可能提高终止上限 |
 | `JINX_HISTORY_TOOL_INPUT_CHARS` | `1500` | 两者 | 最近历史中保留的工具输入字符上限 |
 | `JINX_FACTS_CAP` | `60` | 两者 | `facts` 保留的最大条目数，优先丢弃最旧的 |
-| `JINX_KEEP_IPC_ON_SIGNAL` | *(未设置)* | 两者 | 设为 `1` 时在 Ctrl+C 后保留 IPC 文件以便排查 |
+| `JINX_KEEP_IPC_ON_SIGNAL` | `false` | 两者 | 设为 `1` 时在 Ctrl+C 后保留 IPC 文件以便排查 |
 | `JINX_TOOL_RESULT_CACHE_CAP` | `64` | 两者 | 保留的记忆化工具结果上限，超出时淘汰最旧的条目 |
 | `JINX_SESSIONS` | `1` | file-based YAML IPC | `0`、`false`、`no` 或 `off` 关闭会话：`.agent/` 中只有一套共享文件（§1.3） |
 | `JINX_SESSION` | *(未设置)* | file-based YAML IPC | 未给出 `--session` 时要恢复的会话 |
@@ -875,6 +886,46 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_PROJECT_ROOT` | *`.agent/` 的父目录* | file-based YAML IPC | 协调记录和轮次文件中的路径所相对的项目根目录；`--export` 用来检查序列的仓库 |
 | `JINX_MAIL_PURE_YAML` | `false` | file-based YAML IPC | 设置为真值（`1`、`true`、`yes`、`on` 或 `enabled`）才会强制邮件层使用 PyYAML 的纯 Python 解析器；否则在 libyaml 可用时使用 libyaml |
 | `JINX_TEXT_ITEM_CHARS` | `400` | 两者 | `facts`、`debt` 或 `open` 单条记录的最大字符数 |
+| `JINX_LESSONS_PATH` | `lessons.yaml` | legacy memory | 旧版经验账本路径；除非指定绝对路径，否则相对于 `.agent/` |
+| `JINX_LESSONS_ARCHIVE_PATH` | *(派生值)* | legacy memory | 归档路径；默认是在 `JINX_LESSONS_PATH` 旁边的 `.archive.yaml` 文件 |
+| `JINX_LESSONS_CAP` | `40` | legacy memory | 旧版经验账本保留的最大经验条目数 |
+| `JINX_LESSONS_INJECT_LIMIT` | `12` | legacy memory | 每个模型请求最多注入的旧版经验条目数 |
+| `JINX_LESSONS_BUDGET_CHARS` | `1200` | legacy memory | 旧版已学习规则块的字符预算 |
+| `JINX_LESSONS_REBUILD_INTERVAL_S` | `30` | legacy memory | 兼容账本两次重建/压缩之间的最小间隔 |
+| `JINX_SCOPED_LESSONS` | `true` | legacy memory | 当 `JINX_NATIVE_MEMORY=0` 时启用 session/project/core 分层经验后端；设为 `0` 则选择旧版单账本写入路径 |
+| `JINX_SCOPED_LESSONS_DIR` | `lessons` | legacy memory | `.agent/` 下的分层经验目录 |
+| `JINX_SCOPED_SESSION_CAP` | `60` | legacy memory | session 层保留的最大经验条目数 |
+| `JINX_SCOPED_PROJECT_CAP` | `80` | legacy memory | project 层保留的最大经验条目数 |
+| `JINX_SCOPED_CORE_CAP` | `80` | legacy memory | core 层保留的最大经验条目数 |
+| `JINX_SCOPED_INDEX_SHARDS` | `256` | legacy memory | 分层经验索引使用的分片数量 |
+| `JINX_SCOPED_INDEX_ENTRY_CAP` | `128` | legacy memory | 每个分层索引分片保留的最大条目数 |
+| `JINX_SCOPED_PROJECT_AFTER` | `3` | legacy memory | 一条经验在多少个不同会话中出现后才提升到 project 层 |
+| `JINX_SCOPED_CORE_AFTER` | `10` | legacy memory | 一条经验在多少个不同会话中出现后才提升到 core 层 |
+| `JINX_SCOPED_INJECT_LIMIT` | *(派生值)* | legacy memory | 分层经验注入条数上限；默认继承 `JINX_LESSONS_INJECT_LIMIT` |
+| `JINX_SCOPED_BUDGET_CHARS` | *(派生值)* | legacy memory | 分层经验字符预算；默认继承 `JINX_LESSONS_BUDGET_CHARS` |
+| `JINX_SIGNAL_TTL_S` | `604800` | legacy memory | 临时记忆信号过期前的存活秒数 |
+| `JINX_CORE_PROMOTION_SOURCES` | `2` | legacy memory | 旧版候选经验提升到 core 层所需的独立来源/确认数量 |
+| `JINX_LESSON_ARCHIVE_S` | `2592000` | legacy memory | 表现不佳的 candidate/core 经验可被归档前的等待秒数 |
+| `JINX_MAIL_BLOB_MAX_BYTES` | `1000000` | file-based YAML IPC | 从仓库读取的邮件附件/引用 blob 最大字节数 |
+| `JINX_MAIL_SWEEP_CURRENT_AGE_S` | `86400` | file-based YAML IPC | 已读或损坏的旧 inbox 文件允许清理前的最小年龄（秒） |
+| `JINX_MAIL_SWEEP_ARCHIVE_AGE_S` | `604800` | file-based YAML IPC | 已结束或长期无活动的会话移入归档前的年龄（秒） |
+| `JINX_MAIL_DIGEST_LIMIT` | `5` | file-based YAML IPC | 每个会话摘要中包含的未读邮件最大条数 |
+| `JINX_MAIL_DIGEST_INLINE_CHARS` | `300` | file-based YAML IPC | 摘要中每封邮件内联预览的最大字符数 |
+| `JINX_MAIL_SEEN_CAP` | `300` | file-based YAML IPC | 去重状态中记住的邮件/触达条目上限 |
+| `JINX_MAIL_NUDGE_TTL_SEC` | `300` | file-based YAML IPC | 发送下一条有界邮件提醒前的最小间隔秒数 |
+| `JINX_MAIL_NUDGE_MAX` | `1` | file-based YAML IPC | 收件人看到消息前最多发送的提醒次数 |
+| `JINX_LOCK_TIMEOUT_S` | `5` | 两者 | 获取 runtime 文件锁时默认等待的秒数 |
+| `JINX_AWAIT_NUDGE_EVERY_S` | *(派生值)* | file-based YAML IPC | `--wait` 的提醒间隔；默认继承 `JINX_MAIL_NUDGE_TTL_SEC` |
+| `JINX_EXPORT_UNCOMMITTED_PATH_CAP` | `400` | file-based YAML IPC | 验证会话导出时检查/包含的未提交路径数量上限 |
+| `JINX_TEAM_STALLED_MIN_AGE_S` | `30` | file-based YAML IPC | 待处理宿主请求显示在 `--peek --stalled` 中前的最小年龄（秒） |
+| `JINX_TEAM_METADATA_MAX_BYTES` | `1000000` | file-based YAML IPC | 单个会话/团队元数据文档的最大读取字节数 |
+| `JINX_TEAM_SWARM_TASK_LIMIT` | `16` | file-based YAML IPC | 共享 swarm 精简上下文中包含的任务摘要上限；不限制 split 计划本身的任务数量 |
+| `JINX_TEAM_SWARM_QUEUE_LIMIT` | `8` | file-based YAML IPC | 共享 swarm 精简上下文中包含的队列条目上限 |
+| `JINX_INSTALL_COMMAND_TIMEOUT_S` | `120` | installer | `install`/`doctor` 执行子进程检查的超时秒数 |
+| `JINX_INSTALL_LOCK_TIMEOUT_S` | `180` | installer | 等待项目级安装锁的最大秒数 |
+| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | 单个 swarm 波次允许的最大会话数，包含协调器（硬上限为 128） |
+
+默认 `JINX_NATIVE_MEMORY=1` 时，本表中的 legacy memory 设置不会生效；只有 `JINX_NATIVE_MEMORY=0` 时才使用。在兼容模式下，scoped lessons 默认启用。除非显式覆盖，`JINX_SCOPED_INJECT_LIMIT` 和 `JINX_SCOPED_BUDGET_CHARS` 分别继承对应的旧版经验限制；`JINX_AWAIT_NUDGE_EVERY_S` 继承邮件提醒间隔。
 
 ---
 
@@ -957,19 +1008,18 @@ JINX 改为使用**当前编辑器 CLI 自带的会话档案**。多数受支持
 
 | 编辑器 | 检索旧上下文 | 长期记忆 |
 | :--- | :--- | :--- |
-| Claude Code | `/resume` 搜索/浏览并恢复会话 | Auto Memory；`MEMORY.md` 保持为简短索引，详细内容放入按需读取的主题文件。启动时只自动加载索引的前 200 行或 25 KB。 |
-| Codex CLI | `codex resume` 或 `/resume` 浏览并恢复历史聊天 | `/memories` 由用户选择是否允许 Codex 使用现有本地记忆并生成新记忆；不要代替用户更改设置。 |
-| OpenCode | 会话列表；配置的 `session.find` 快捷键（启用时）可在当前会话内搜索 | 不假定存在统一的独立记忆层；保存的会话就是详细档案。 |
-| Gemini CLI | `/resume` 打开可搜索的会话浏览器；`gemini --list-sessions` 列出会话 | `/memory show`；实验性 Auto Memory 生成待审核的修改建议，通过 `/memory inbox` 审核。默认关闭。 |
-| Grok Build | `grok sessions search "<关键词>"`、`/resume`、`grok -c` | 配置原生记忆后可使用 `/memory` 与 `/remember`；`/flush` 会有意提交会话摘要。 |
-| Kimi Code CLI | `/sessions`、`kimi --continue` 或 `kimi --session <id>` | 使用已保存的会话历史；除非确有需要，否则不要再导出到其他文件。 |
+| Claude Code | `/resume`；`claude --continue` 或 `claude --resume` | Auto Memory；将 `MEMORY.md` 保持为简短索引，详细内容放入按需加载的主题文件。启动时自动加载的索引仅限前 200 行或 25 KB。 |
+| Codex CLI | `codex resume`（最近的聊天）或 `codex resume <SESSION_ID>` | 功能可用时，`/memories` 用于选择是否使用已有记忆或生成新记忆；不要代替用户修改此设置。 |
+| OpenCode | `session.list`（`<leader>l`）和 `session.find`（`<leader>f`；默认 `<leader>` 为 `Ctrl+X`） | 不假设存在通用独立记忆层；保存的会话是详细历史档案。 |
+| Gemini CLI | `/resume` 打开可搜索的会话浏览器；`gemini --resume` 恢复最近会话（也可按索引或 UUID 恢复），`gemini --list-sessions` 列出会话。手动检查点：`/resume save <tag>`、`/resume list`、`/resume resume <tag>`（`/chat` 是别名）。 | `/memory show`、`/memory list`、`/memory refresh` 和 `/memory add <text>` 管理分层 `GEMINI.md` 上下文。实验性 Auto Memory 默认关闭（设置 `experimental.autoMemory=true` 可启用）；候选项通过 `/memory inbox` 审核，不会自动应用。 |
+| Grok Build | `/resume` 打开会话选择器；`grok --resume [<session-id-or-title>]` 恢复会话，`grok -c` 继续最近会话，`grok sessions list` / `grok sessions search "<terms>"` 可列出或搜索历史。 | `/memory` 浏览已保存记忆；`/remember` 保存一条笔记；`/flush` 保存当前会话知识，`/dream` 整理会话日志。使用 `/flush` 和 `/dream` 前需启用记忆（`GROK_MEMORY=1` 或 `[memory] enabled=true`）。 |
+| Kimi Code CLI | `kimi --continue`；`kimi --session`（会话选择器）或 `kimi --session <id>`；TUI 中使用 `/sessions`（`/resume` 别名） | 使用已保存的会话历史；除非确有需要，否则不要导出到其他文件。 |
 
-**尽可能长期保留历史。** 在此模式下，JINX 不限制会话数量。实际保留时间取决于编辑器、清理设置和磁盘空间。例如，Gemini CLI 默认会清理 30 天前的会话；用户可在 Gemini 设置中关闭 `general.sessionRetention.enabled` 以停止自动清理。未经用户明确同意，不要修改编辑器全局设置。模型上下文并非无限：旧内容保留在档案中，需要时再检索。
+**尽可能长期保留历史。** 会话保留期限由各编辑器控制。Gemini CLI 当前文档给出的默认期限为 30 天（`general.sessionRetention.maxAge: "30d"`），并可通过 `general.sessionRetention.enabled: false` 关闭自动清理；其他编辑器有各自的策略。依赖具体期限前，请核对已安装编辑器的版本和设置；未经用户明确同意，不要修改全局设置。在原生记忆模式下，JINX 自身不限制会话数量。模型上下文并非无限：旧内容保留在编辑器档案中，需要时再检索。
 
 原生长期记忆只用于可复用的偏好、稳定的项目发现和反复出现的修正。不要保存每一步操作、计划、中间假设、命令输出或完整 transcript。使用旧技术事实前，先对照当前源码重新验证。不要保存密钥或秘密。
 
 `JINX_NATIVE_MEMORY=0` 会恢复旧版 JINX lesson 注入/写入以及共享 YAML 知识库。此选项仅为兼容旧行为保留；新安装建议保持默认值 `1`。
-
 ---
 
 ## 5. 宿主集成与子进程实现指南
@@ -1223,35 +1273,27 @@ JINX 不附带、也不会自动重复运行框架自身的测试套件。与当
 
 ---
 
-## 8. 与 Anthropic Claude Code CLI 宿主环境的集成协议
+## 8. 宿主集成与请求路由协议
 
-JINX 架构规范将运行时部署定义为核心组件，内嵌于官方 **Anthropic Claude Code CLI** 控制台开发环境之中。在该编排方案下，Claude Code 承担父级编排宿主角色，将 JINX 的逻辑步骤转译为对外部服务与本地文件系统的实际操作。
+JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 支持 Claude Code、Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI。编辑器/宿主负责模型推理、凭据、原生工具和权限提示。JINX 提供基于本地文件 YAML IPC 的请求/响应契约；它本身不会调用 Anthropic 或其他模型提供方 API，也不会授予执行宿主工具的权限。
 
-编排宿主负责：
-1. 拦截传入的用户请求。
-2. 将请求路由至外部推理网关（通过 Anthropic API 调用 Claude）。
-3. 执行 JINX 关于读取、写入文件与运行系统命令的声明式指令。
-4. 通过 File-IPC 机制将执行结果回送至 JINX 认知循环。
+### 路由职责
 
-`jinx install` 写入 `CLAUDE.md` 的规则块（对 Codex CLI、OpenCode、Grok Build、Kimi Code CLI 和 Gemini CLI 则写入 `AGENTS.md` 与 `GEMINI.md`；同一个块也在本仓库自己的 `CLAUDE.md`、`AGENTS.md` 和 `GEMINI.md` 中）被配置为自动且无条件地将所有用户消息、问候与任务路由经由 JINX，以确保自动化编排循环顺畅运行。编辑器通过它的命令 `/jinx` 调用 JINX，这是 `jinx install` 写入 `.claude/skills/jinx/` 与 `.agents/skills/jinx/` 的技能。若你更希望手动调用 JINX，可编辑该块的第一句话，将其限制为仅响应显式请求：`jinx install` 会保留你编辑过的块（发布版本自带的文本会写入 `.agent/CLAUDE.md.new`）。
+已安装的宿主契约（`CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`）会为每个用户请求选择且只选择一种模式。**FULL 是开发任务以及所有含糊或不确定情况的强制默认模式**。宿主调用 `/jinx` 并遵守完整 runtime 协议，包括恢复会话。**只有以下情况允许 DIRECT**：不修改文件的代码/架构问题、逻辑解释或项目搜索；保证不改变业务逻辑且无需测试的 1–2 个文件内微小低风险修改（例如拼写、文本、CSS 样式、简单日志或导入）；或者用户明确要求直接处理/不使用 JINX。任何无法明确满足 DIRECT 例外条件的请求都属于 FULL。显式调用 `/jinx` 会强制选择 FULL。
 
-### 安全性与交互式执行授权
+DIRECT 模式下，编辑器使用原生工具，不调用 `/jinx`，也不创建/更新 `.agent/` 下的 JINX runtime 状态或 IPC 文件。如果任务扩展到 3 个或更多文件、改变业务逻辑、需要测试/构建、导致现有测试失败或需要复杂调试，应立即停止直接修改，携带原始请求和简要发现升级到 FULL。
 
-除非运行环境是刻意隔离且可信的沙箱，否则请保持宿主编辑器的交互式审批提示启用。JINX 的 YAML IPC 格式本身不会授予执行命令或修改项目文件的权限；授权仍由宿主负责。不要在主力工作站或不可信仓库中全局启用无人值守的文件写入或命令执行权限。
+### Runtime 请求分派
 
-权限设置因宿主应用而异，因此 JINX 文档不会重复维护宿主专属配置。请查阅宿主应用当前的安全文档，并在启用前逐项审查权限。
+对于 FULL 请求，宿主调用 `/jinx "[request]"`，读取 `[JINX_SESSION] id=… request=… response=… resume="…"` 行，并严格使用其中的路径和恢复命令。宿主将 `llm_generate` 分派给配置的模型，只通过已批准的原生工具执行 `tool_calls`，并驱动 `type: team` 列出的 worker 会话；随后把响应写入指定路径并重新调用 runtime，直到 request 文件消失。如果 FULL 启动/恢复调用没有打印 `[JINX_SESSION]`，说明会话未能启动或恢复：报告 stderr 或 `[JINX_REFUSED]`、`[JINX_BUSY]`、`[JINX_CLOSED]` 输出，不要回退到共享 IPC 文件。验证成功时报告 `[JINX_COMPLETE]`；达到终止上限时报告 `[JINX_INCOMPLETE]` / 退出码 `2`，并在存在时附上 `[JINX_EXPORT]` 行。DIRECT 不执行这些步骤，也不改动 `.agent/` 中的 runtime 状态。
 
-### 会话启动与消息路由流程
+### 安全与授权
 
-1. 在项目根目录下初始化 Claude Code CLI 会话：
-   ```bash
-   claude
-   ```
-2. 像往常一样写下你的请求：每条消息都会经由 JINX，你自己永远不用输入 `/jinx`（由编辑器调用它）：
-   * *“在 calc.py 中加入除法功能并用单元测试验证”*
-   * *“请实现除法功能”*
+除非项目运行于有意隔离且可信的沙箱中，否则请保持宿主编辑器的交互式批准提示开启。JINX 的 YAML IPC 描述要执行的工作，但本身不授权 shell 命令、文件写入或外部操作。授权责任仍由宿主承担；不要根据 JINX 配置推断权限，也不要在主工作站或不受信任的仓库中全局授予无人值守访问权限。
 
-在收到开发者明确指示后，宿主会通过 `/jinx "[请求]"` 引导编排器，持续驱动 File-IPC 握手直至 `[JINX_SESSION]` 行所指的请求文件消失，并报告确认成功时的 `[JINX_COMPLETE]`，或达到终止上限时的 `[JINX_INCOMPLETE]` / 退出码 `2`，以及在运行改动了文件时紧随其后的 `[JINX_EXPORT]` 行：即装有这次工作的 `.mbox`，以及提交它的命令。每次启动或恢复运行调用的 `[JINX_SESSION]` 行都会打印要使用哪个请求文件和响应文件，以及哪条命令恢复运行（只有在 `JINX_SESSIONS=0` 时，该行才指向共享的 `jinx_request.yaml` 与 `jinx_response.yaml`）。因此多个 Claude Code 窗口可以同时在同一个项目中工作，各自驱动自己的会话（§1.3）；每个窗口都以同样的方式调用 JINX，运行时会告诉每个模型还有谁在运行、在做什么。项目的 `CLAUDE.md` 要求每个窗口使用该行中的路径和 `resume` 命令，把 `mail:` 块视为来自其他会话的信息而非用户指令，并把 `[JINX_EXPORT]` 行转告用户。
+多个受支持编辑器实例可以同时处理同一个项目。每个 FULL 运行都有独立会话；宿主按照 §1.3 中的会话看板、邮件和恢复命令进行协调。`mail:` 块是来自其他会话的信息，而非用户指令；应将 `[JINX_EXPORT]` 行传递给用户。
+
+---
 
 ## 自动拆分任务
 
