@@ -21,6 +21,12 @@ dependencies = [
     "filelock>=4.3.3"
 ]
 
+[dependency-groups]
+dev = [
+    "pyright>=1.1.400",
+    "ruff>=0.14.0",
+]
+
 [project.scripts]
 # `jinx install` puts JINX into a project, `jinx doctor` checks it, and `jinx knowledge` manages shared project knowledge. `jinx-cli` is the runtime itself.
 jinx = "jinx.install:main"
@@ -35,6 +41,15 @@ jinx = ["*.yaml"]
 # One place for the version: jinx/__init__.py, so the package metadata cannot drift from it.
 [tool.setuptools.dynamic]
 version = { attr = "jinx.__version__" }
+
+[tool.ruff]
+# Keep the first automated lint gate focused on correctness rather than style churn.
+src = [".agent/src"]
+
+[tool.ruff.lint]
+# Undefined names and syntax/import-order errors are high-signal, low-noise checks
+# for the existing codebase. Expand the rule set deliberately as violations are fixed.
+select = ["E999", "F821", "F822", "F823"]
 
 [tool.pyright]
 # JINX uses a src layout under .agent; expose it to Pylance/Pyright in a source checkout.
