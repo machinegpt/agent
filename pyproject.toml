@@ -47,9 +47,9 @@ version = { attr = "jinx.__version__" }
 src = [".agent/src"]
 
 [tool.ruff.lint]
-# Undefined names and syntax/import-order errors are high-signal, low-noise checks
-# for the existing codebase. Expand the rule set deliberately as violations are fixed.
-select = ["E999", "F821", "F822", "F823"]
+# Ruff reports syntax errors unconditionally; select only undefined-name checks here.
+# Expand the rule set deliberately as the existing codebase is cleaned up.
+select = ["F821", "F822", "F823"]
 
 [tool.pyright]
 # JINX uses a src layout under .agent; expose it to Pylance/Pyright in a source checkout.
