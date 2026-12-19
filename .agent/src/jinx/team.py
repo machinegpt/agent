@@ -893,8 +893,19 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
                 item["review_required"] = True
                 # Give the root a bounded review packet in the live context. The
                 # complete canonical report remains in split.yaml for re-reading.
+                files_changed, files_changed_total, files_changed_omitted = split._bounded_path_sample(
+                    report.get("files_changed"), config.TEAM_SWARM_REVIEW_FILES,
+                )
+                artifacts, artifacts_total, artifacts_omitted = split._bounded_path_sample(
+                    report.get("artifacts"), config.TEAM_SWARM_REVIEW_ARTIFACTS,
+                )
+                scope_violations, scope_violations_total, scope_violations_omitted = split._bounded_path_sample(
+                    report.get("scope_violations"), config.TEAM_SWARM_REVIEW_SCOPE_VIOLATIONS,
+                )
                 item["review_packet"] = {
-                    "files_changed": [str(path)[:config.SPLIT_DEPENDENCY_PATH_CHARS] for path in (report.get("files_changed") or [])[:config.TEAM_SWARM_REVIEW_FILES]],
+                    "files_changed": files_changed,
+                    "files_changed_total": files_changed_total,
+                    "files_changed_omitted": files_changed_omitted,
                     "acceptance": [
                         {"criterion": mail._short(entry.get("criterion"), config.TEAM_SWARM_REVIEW_CRITERION_CHARS),
                          "status": str(entry.get("status") or "unknown"),
@@ -909,8 +920,12 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
                     ],
                     "decisions": [mail._short(value, config.TEAM_SWARM_REVIEW_TEXT_CHARS) for value in (report.get("decisions") or [])[:config.TEAM_SWARM_REVIEW_DECISIONS]],
                     "unresolved": [mail._short(value, config.TEAM_SWARM_REVIEW_TEXT_CHARS) for value in (report.get("unresolved") or [])[:config.TEAM_SWARM_REVIEW_UNRESOLVED]],
-                    "artifacts": [str(path)[:config.SPLIT_DEPENDENCY_PATH_CHARS] for path in (report.get("artifacts") or [])[:config.TEAM_SWARM_REVIEW_ARTIFACTS]],
-                    "scope_violations": [str(path)[:config.SPLIT_DEPENDENCY_PATH_CHARS] for path in (report.get("scope_violations") or [])[:config.TEAM_SWARM_REVIEW_SCOPE_VIOLATIONS]],
+                    "artifacts": artifacts,
+                    "artifacts_total": artifacts_total,
+                    "artifacts_omitted": artifacts_omitted,
+                    "scope_violations": scope_violations,
+                    "scope_violations_total": scope_violations_total,
+                    "scope_violations_omitted": scope_violations_omitted,
                     "git_branch": mail._short(report.get("git_branch"), config.SPLIT_REPORT_BRANCH_CHARS),
                     "git_commit": mail._short(report.get("git_commit"), config.TEAM_SWARM_REVIEW_COMMIT_CHARS),
                     "workspace_root": mail._short(state.get("workspace_root"), config.TEAM_SWARM_REVIEW_WORKSPACE_CHARS),

@@ -1275,6 +1275,18 @@ def _refresh_status(state: Dict[str, Any], *, now: Optional[float] = None) -> fl
     return now
 
 
+def _bounded_path_sample(value: Any, limit: int) -> tuple[List[str], int, int]:
+    """Return complete, readable paths and counts without publishing clipped paths."""
+    if not isinstance(value, list):
+        return [], 0, 0
+    readable = [
+        item for item in value
+        if isinstance(item, str) and len(item) <= SPLIT_DEPENDENCY_PATH_CHARS
+    ]
+    sample = readable[:max(0, limit)]
+    return sample, len(value), max(0, len(value) - len(sample))
+
+
 def _compact_dependency_report(report: Any) -> Dict[str, Any]:
     """Keep dependency handoffs useful without copying a worker transcript into every child."""
     if not isinstance(report, Mapping):
@@ -1286,7 +1298,10 @@ def _compact_dependency_report(report: Any) -> Dict[str, Any]:
         if field in ("summary", "git_branch", "git_commit") and isinstance(value, str):
             out[field] = value[:SPLIT_REPORT_SUMMARY_CHARS if field == "summary" else SPLIT_REPORT_BRANCH_CHARS]
         elif field in ("files_changed", "artifacts") and isinstance(value, list):
-            out[field] = [str(item)[:SPLIT_DEPENDENCY_PATH_CHARS] for item in value[:SPLIT_DEPENDENCY_PATH_LIMIT]]
+            sample, total, omitted = _bounded_path_sample(value, SPLIT_DEPENDENCY_PATH_LIMIT)
+            out[field] = sample
+            out[field + "_total"] = total
+            out[field + "_omitted"] = omitted
         elif field in ("decisions", "unresolved") and isinstance(value, list):
             out[field] = [str(item)[:SPLIT_DEPENDENCY_NOTE_CHARS] for item in value[:SPLIT_DEPENDENCY_NOTE_LIMIT]]
         elif field in ("acceptance", "tests") and isinstance(value, list):
