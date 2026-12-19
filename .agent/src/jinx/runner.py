@@ -50,6 +50,7 @@ from .config import (
     RUN_TOOL_RESULT_CACHE_CAP as TOOL_RESULT_CACHE_CAP, KEEP_IPC_ON_SIGNAL, AGENT_DIR,
     APPROACH_GRAPH_SIMILARITY_THRESHOLD, APPROACH_TEXT_SIMILARITY_THRESHOLD,
     GATE_ACTIVE_TTL_S, EVIDENCE_CHARS, EVIDENCE_FAILED, NATIVE_MEMORY_ENABLED,
+    SPLIT_DEPENDENCY_RESULT_CHARS,
 )
 
 logger = logging.getLogger("jinx.runner")
@@ -1002,10 +1003,34 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         context = str(assignment.get("context") or "").strip()
         acceptance = assignment.get("acceptance") if isinstance(assignment.get("acceptance"), list) else []
         files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
+        reads = assignment.get("reads") if isinstance(assignment.get("reads"), list) else files
+        writes = assignment.get("writes") if isinstance(assignment.get("writes"), list) else []
         if context:
             facts.append(prompts.SPLIT_CONTEXT_FACT.format(context=context))
         facts.extend(prompts.SPLIT_ACCEPTANCE_FACT.format(criterion=item) for item in acceptance if isinstance(item, str))
-        facts.append(prompts.SPLIT_PERMITTED_FILES_FACT.format(files=", ".join(str(path) for path in files) or "(none)"))
+        facts.append(prompts.SPLIT_READS_FACT.format(
+            paths=", ".join(str(path) for path in reads) or prompts.SPLIT_READS_UNDECLARED,
+        ))
+        facts.append(prompts.SPLIT_WRITES_FACT.format(
+            paths=", ".join(str(path) for path in writes) or prompts.SPLIT_WRITES_UNDECLARED,
+        ))
+        profile = str(assignment.get("profile") or "general")
+        profile_instructions = str(assignment.get("profile_instructions") or "")
+        facts.append(prompts.SPLIT_PROFILE_FACT.format(
+            profile=profile, instructions=profile_instructions,
+        ).strip())
+        model_hint = str(assignment.get("model_hint") or "").strip()
+        if model_hint:
+            facts.append(prompts.SPLIT_MODEL_HINT_FACT.format(model_hint=model_hint))
+        if assignment.get("workspace_mode") == "worktree":
+            facts.append(prompts.SPLIT_WORKTREE_FACT)
+        dependency_results = assignment.get("dependency_results")
+        if isinstance(dependency_results, list) and dependency_results:
+            facts.append(prompts.SPLIT_DEPENDENCY_HANDOFF_FACT.format(
+                results=yaml.safe_dump(dependency_results, allow_unicode=True, sort_keys=False)[:SPLIT_DEPENDENCY_RESULT_CHARS],
+            ))
+        if assignment.get("dependency_results_omitted"):
+            facts.append(prompts.SPLIT_DEPENDENCY_HANDOFF_OMITTED)
         retry_context = str(assignment.get("retry_context") or "").strip()
         if retry_context:
             facts.append(prompts.SPLIT_RETRY_CONTEXT_FACT.format(
@@ -2772,12 +2797,26 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         sys.exit(1)
 
 
+def _record_swarm_usage(response_data: Any) -> None:
+    """Delegate optional host usage metadata to the single telemetry normalizer."""
+    if SESSION is None or not isinstance(response_data, dict):
+        return
+    try:
+        from .swarm_metrics import record_usage
+        parent_sid = SESSION.split_team or SESSION.sid
+        record_usage(SESSION.office, parent_sid, SESSION.sid, response_data)
+    except Exception:
+        # Observability must never break an otherwise valid model response.
+        return
+
+
 def _handle_llm_response(
     response_data: Dict[str, Any], history: List[Dict[str, Any]],
     rnd: int, tool_depth: int, min_rounds: int,
     run_state: Dict[str, Any]
 ) -> None:
     """Handles the response from an LLM generation request."""
+    _record_swarm_usage(response_data)
     # The reply is a file the editor wrote by hand: a bare string or a list of blocks, with no mapping around
     # it, is still the reply, and so is a block whose text YAML read as a number, a boolean or nothing.
     raw_content = response_data.get("content") if isinstance(response_data, dict) else response_data

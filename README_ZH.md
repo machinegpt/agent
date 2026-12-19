@@ -1297,6 +1297,12 @@ DIRECT 模式下，编辑器使用原生工具，不调用 `/jinx`，也不创�
 
 ## 自动拆分任务
 
-对于包含独立部分的大型任务，JINX 可接受经过验证的 protocol.split 计划：最多 128 个任务，包含依赖关系、验收条件和相对于项目根目录的文件提示。状态块合并后会保存计划。就绪且相互独立的任务可启动 worker，直到达到配置的团队成员容量；旧版 max_workers 字段会被忽略。并行任务可以列出相同文件；若编辑必须按顺序进行，请使用 depends_on。
+对于确实包含独立工作流的大型任务，JINX 接受最多 128 个任务的 DAG `protocol.split`。计划可以设置 `max_concurrency`、`max_attempts`（1–3）、`workspace_mode`（`shared` 或由宿主管理的 `worktree`），以及每个任务的 `profile`、`model_hint`、`estimated_seconds`、`reads`、`writes`、`artifacts`、依赖项和验收标准。旧字段 `files` 仍是读取/上下文提示，不是写入权限。调度器会检查路径重叠（包括父目录），推迟无依赖关系的读写或写写冲突，并在任务运行和等待审核期间保留资源。该协调是协作式机制，不是操作系统权限边界；宿主仍负责实际文件权限。
 
-在多会话文件 IPC 模式下，父会话会发送 type: team 请求，其中包含 worker_command、workers、resume_sessions、计划和队列状态。宿主启动 `workers` 指定数量的工作会话，或恢复列出的会话，逐一处理子会话的常规 JINX 文件 IPC 请求，直到子会话退出，然后返回可带 summary 的团队响应。worker 并发数量受 `JINX_TEAM_SWARM_MEMBER_LIMIT` 限制（默认 16，包含协调者），并受宿主/编辑器与模型提供商可用槽位影响。工作会话使用 --parent <session> --split-worker "split worker" 启动，并原子领取下一项就绪任务。它可以读取和写入宿主原生权限允许的任何文件；文件列表仅供参考。父会话根据持久化队列继续处理，并在依赖完成后调度下一批任务。没有有效拆分计划时，仍使用常规的 llm_generate 或 tool_calls 请求。
+每个 worker 通过原子操作领取一项就绪任务。调度器根据预计耗时对加权关键路径排序；`max_concurrency` 同时限制运行中和等待审核的任务数量。worker 结束后首先进入 `submitted`，不会自动变成 `completed`。Root 必须检查 diff、独立验证每项验收标准，然后写入 `protocol.split_review`，明确给出已提交 assignment 的 `generation`、`accept` 或 `revise`、原因以及逐项证据。generation 绑定使队列/清单确认可安全重放，并防止旧审核应用到新的重试。只有通过审核的任务才能解锁依赖任务。worker 报告包含变更文件、测试、决策、未解决问题和产物；下游任务获得已验收依赖项的精简报告与产物，而不是私人对话记录。重试保留上一次报告，并递增 assignment generation，以拒绝旧尝试的迟到完成消息。
+
+确定性的计划预检会报告过度拆分、implementation 任务未声明 `writes`、产物与写入路径不匹配以及未排序的路径冲突。`research`、`implementation`、`verification`、`architecture`、`general` 等配置用于调整角色指令；`model_hint` 只是建议，因为模型路由由宿主决定。现有队列已经支持动态原子领取：任何 worker 结束后，宿主都应重新驱动父会话 handoff，让空闲 worker 领取下一项任务，而不是等待固定批次。房间、编辑器和模型提供商的容量仍是硬限制。
+
+在多会话文件 IPC 模式下，父会话发送 `type: team` 请求，其中包含 `worker_command`、`workers`、`resume_sessions`、计划、队列状态、诊断信息、`max_concurrency` 和共享 IPC 目录。宿主仅启动/恢复请求数量的 worker，并并行处理其 `llm_generate` / `tool_calls` 循环。如果选择 `workspace_mode: worktree`，宿主必须为每个新 worker 创建唯一 worktree/分支，将 `JINX_PROJECT_ROOT` 指向对应 checkout，并将 `JINX_IPC_DIR` 指向相同的绝对共享 IPC 目录；恢复时必须使用存储的确切 worktree 路径，报告分支/commit，并在解锁依赖任务前集成已接受的 commit。直到最终验证完成前，不得删除 worktree。JINX 本身不会创建 worktree，也不会拦截宿主的文件写入；若宿主无法保证该生命周期，请使用 `workspace_mode: shared`。没有有效拆分计划时，继续使用常规 `llm_generate` 或 `tool_calls` 请求。
+
+操作事件保存在父会话有大小上限的 `swarm_events.jsonl` 中。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。仓库包含确定性行为回归测试以及由宿主驱动的评估方案；真实模型质量比较需要在受支持的编辑器和 provider 中运行相同任务。
