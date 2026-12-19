@@ -1011,7 +1011,7 @@ class Office:
             s = Session(self, cand)
             try:
                 s._make_dirs()
-                s.beat(task=" ".join(str(task).split())[:200], editor=str(editor)[:160], lease_s=lease_s, state="working",
+                s.beat(task=" ".join(str(task).split()), editor=str(editor)[:160], lease_s=lease_s, state="working",
                        round=0, holds={}, seq=0, pid=os.getpid(), started=utc_iso(), room=room or cand,
                        who=who_values[:32], who_n=1 if who_values else 0, **extra)
                 return s

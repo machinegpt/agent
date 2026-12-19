@@ -244,7 +244,7 @@ def task_key(text: Any) -> str:
 
 def _card_task(task: Any) -> str:
     """The task as a card keeps it (see ``mail.Office.new_session``)."""
-    return " ".join(str(task or "").split())[:200]
+    return " ".join(str(task or "").split())
 
 
 def _load_capped(path: Path) -> Any:
@@ -366,9 +366,11 @@ def admit(cards: Dict[str, Dict[str, Any]], task: str, link: Optional[Link]) -> 
         parent = cards[link.parent]
         ancestors = chain(cards, link.parent)
         key = task_key(_card_task(task))
+        legacy_key = task_key(" ".join(str(task or "").split())[:200])
         if key:
             for anc in ancestors:
-                if task_key(cards[anc].get("task")) == key:
+                anc_key = task_key(cards[anc].get("task"))
+                if anc_key == key or (legacy_key and anc_key == legacy_key):
                     raise Refused(prompts.SCOPE_RECURSIVE_TASK.format(parent=anc))
         depth = depth_of(parent) + 1
         fields = {"parent": link.parent, "root": ancestors[-1], "depth": depth, "via": link.via}
