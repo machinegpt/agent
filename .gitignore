@@ -74,6 +74,8 @@ Thumbs.db
 .agent/export/
 # Per-session subtree (JINX_SESSION). Claims, bus notes, manifests and IPC live here.
 .agent/ipc/
+# Optional host-managed isolated worker checkouts (never project source).
+.agent/worktrees/
 # Shared skill-readiness registry: runtime-owned; all local agents read the same approval state.
 # Durable cross-run lesson ledger: accumulated knowledge, regenerated as the
 # agent learns. Delete it to reset what JINX believes it has learned.
