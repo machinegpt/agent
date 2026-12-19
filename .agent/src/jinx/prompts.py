@@ -128,6 +128,7 @@ SPLIT_DEPENDENCY_HANDOFF_FACT: Any = _PROMPT_EXPORT_UNSET
 SPLIT_DEPENDENCY_HANDOFF_OMITTED: Any = _PROMPT_EXPORT_UNSET
 SPLIT_READS_UNDECLARED: Any = _PROMPT_EXPORT_UNSET
 SPLIT_WRITES_UNDECLARED: Any = _PROMPT_EXPORT_UNSET
+SPLIT_LEGACY_WRITES_FACT: Any = _PROMPT_EXPORT_UNSET
 SPLIT_WARNING_NO_VERIFICATION: Any = _PROMPT_EXPORT_UNSET
 SPLIT_WARNING_TOO_FRAGMENTED: Any = _PROMPT_EXPORT_UNSET
 SPLIT_WARNING_NO_WRITES: Any = _PROMPT_EXPORT_UNSET
@@ -184,7 +185,10 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                'session IPC and transcripts; use shared room mail for concise decisions, '
                                                'blockers and handoffs. Treat `reads` as context and `writes` as cooperative '
                                                'reservations: never intentionally edit outside `writes`, and defer if another '
-                                               'active/submitted task overlaps. This is coordination, not an OS security '
+                                               'active/submitted task overlaps. For a replayed legacy v1 assignment where '
+                                               '`write_scope_declared` is false, preserve its prior behavior; an absent '
+                                               '`writes` field is not an empty write allowlist. Still report all changed '
+                                               'files for coordinator review. This is coordination, not an OS security '
                                                'boundary; native host permissions still govern tools. Each worker owns private '
                                                'session-local config.yaml/prompts.yaml; never co-write profiles. A worker '
                                                'completion is only `submitted`, not accepted: the root coordinator must inspect '
@@ -1448,7 +1452,11 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                     'for coordination. Respect task `reads` and '
                                                     '`writes`; avoid editing files outside the declared '
                                                     'write set and never run overlapping writers on '
-                                                    'the same path. This is cooperative scheduling, '
+                                                    'the same path. If `write_scope_declared` is false, '
+                                                    'the assignment is a replayed legacy v1 task: preserve '
+                                                    'its prior behavior instead of treating absent `writes` '
+                                                    'as an empty allowlist, and report every changed file '
+                                                    'for coordinator review. This is cooperative scheduling, '
                                                     'not a host security sandbox: keep native '
                                                     'permissions enabled. A worker result is '
                                                     '`submitted`; only the root may accept it after '
@@ -1488,6 +1496,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                          'SPLIT_WRITES_FACT': 'Cooperative write reservation: {paths}',
                          'SPLIT_READS_UNDECLARED': '(none declared)',
                          'SPLIT_WRITES_UNDECLARED': '(no exclusive write paths declared)',
+                         'SPLIT_LEGACY_WRITES_FACT': 'This task comes from a legacy split plan without a write-set declaration. Preserve its historical behavior; do not infer a write allowlist from files. The coordinator must still review every changed path.',
                          'SPLIT_PROFILE_FACT': 'Worker profile: {profile}. {instructions}',
                          'SPLIT_MODEL_HINT_FACT': 'Advisory model-selection hint for the host (not a model/API instruction): {model_hint}',
                          'SPLIT_WORKTREE_FACT': 'Workspace mode: isolated Git worktree. Keep edits and commits in this assigned worktree; do not use the shared coordinator checkout.',
@@ -1520,33 +1529,47 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                            '`protocol.split` DAG with cohesive component-sized tasks. '
                                            'Example (fields are optional unless stated):\n'
                                            '```yaml\n'
-                                           'split:\n'
-                                           '  version: 1\n'
-                                           '  max_attempts: 2\n'
-                                           '  max_concurrency: 3\n'
-                                           '  workspace_mode: shared # or worktree when host supports it\n'
-                                           '  tasks:\n'
-                                           '    - id: auth_core\n'
-                                           '      description: Implement authentication service and focused tests\n'
-                                           '      profile: implementation # general/research/implementation/verification/architecture\n'
-                                           '      estimated_seconds: 600\n'
-                                           '      reads: [src/config.py, src/database.py]\n'
-                                           '      writes: [src/auth/service.py, src/auth/token.py, tests/test_auth.py]\n'
-                                           '      artifacts: [src/auth/service.py]\n'
-                                           '      acceptance:\n'
-                                           '        - Token validation rejects expired tokens\n'
-                                           '        - Service follows the existing repository contract\n'
-                                           '      depends_on: []\n'
-                                           '      context: <constraints/interfaces/decisions>\n'
-                                           '    - id: auth_api\n'
-                                           '      description: Implement the authentication API\n'
-                                           '      reads: [src/auth/service.py]\n'
-                                           '      writes: [src/api/auth.py]\n'
-                                           '      acceptance: [Login endpoint uses the service]\n'
-                                           '      depends_on: [auth_core]\n'
+                                           'protocol:\n'
+                                           '  split:\n'
+                                           '    version: 1\n'
+                                           '    max_attempts: 2\n'
+                                           '    max_concurrency: 3\n'
+                                           '    workspace_mode: shared # or worktree when host supports it\n'
+                                           '    tasks:\n'
+                                           '      - id: auth_core\n'
+                                           '        description: Implement authentication service and focused tests\n'
+                                           '        profile: implementation # general/research/implementation/verification/architecture\n'
+                                           '        estimated_seconds: 600\n'
+                                           '        reads:\n'
+                                           '          - src/config.py\n'
+                                           '          - src/database.py\n'
+                                           '        writes:\n'
+                                           '          - src/auth/service.py\n'
+                                           '          - src/auth/token.py\n'
+                                           '          - tests/test_auth.py\n'
+                                           '        artifacts:\n'
+                                           '          - src/auth/service.py\n'
+                                           '        acceptance:\n'
+                                           '          - Token validation rejects expired tokens\n'
+                                           '          - Service follows the existing repository contract\n'
+                                           '        depends_on: []\n'
+                                           '        context: <constraints/interfaces/decisions>\n'
+                                           '      - id: auth_api\n'
+                                           '        description: Implement the authentication API\n'
+                                           '        reads:\n'
+                                           '          - src/auth/service.py\n'
+                                           '        writes:\n'
+                                           '          - src/api/auth.py\n'
+                                           '        acceptance:\n'
+                                           '          - Login endpoint uses the service\n'
+                                           '        depends_on:\n'
+                                           '          - auth_core\n'
                                            '```\n'
-                                           'Every task needs a meaningful description and 1–20 observable '
-                                           'acceptance criteria. Keep 2–16 cohesive tasks by default; '
+                                           'Every new task must explicitly declare `writes`; use `writes: []` '
+                                           'for a read-only task. Previously published v1 queues without '
+                                           '`writes` retain legacy behavior and are not retroactively given '
+                                           'an empty write allowlist. Every task needs a meaningful description '
+                                           'and 1–20 observable acceptance criteria. Keep 2–16 cohesive tasks by default; '
                                            'hard limit 128 tasks and 128 paths per list. `reads` are '
                                            'context/coordination declarations; `writes` reserve paths '
                                            'against overlapping active or submitted tasks. Declare '
@@ -2564,6 +2587,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                             'split.max_concurrency_invalid': 'max_concurrency must be between 1 and {maximum}',
                                             'split.workspace_mode_invalid': 'workspace_mode must be shared or worktree',
                                             'split.acceptance_duplicate': '{task_id}.acceptance contains duplicate criteria',
+                                            'split.write_scope_required': 'every new split task must declare writes (use an empty list for a read-only task)',
                                             'split.profile_invalid': '{task_id}.profile must be one of {profiles}',
                                             'split.model_hint_invalid': '{task_id}.model_hint must be a short provider/model identifier, not free-form instructions',
                                             'split.estimate_invalid': '{task_id}.estimated_seconds must be a positive finite number',
@@ -2603,6 +2627,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                             'split.review_not_pending': 'task {task_id} is not awaiting review',
                                             'split.accept_missing_evidence': 'cannot accept task; missing passing evidence for: {criteria}',
                                             'split.accept_scope_violations': 'cannot accept task with declared write-scope violations',
+                                            'split.accept_unresolved_items': 'cannot accept task while the worker report contains unresolved items',
                                             'split.accept_worktree_commit_required': 'worktree result must include git_branch and git_commit before acceptance',
                                             'split.accept_failed_tests': 'cannot accept task while the submitted report contains failed tests',
                                             'split.review_evidence_incomplete': 'review evidence must cover every acceptance criterion exactly once',
@@ -2610,6 +2635,11 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                             'sessions.split_result_summary_fallback': 'Worker exited without a summary',
                                             'sessions.split_result_invalid_fallback': 'Worker submitted an invalid structured report',
                                             'sessions.split_result_rejected': 'Structured split_result rejected: {error}',
+                                            'sessions.split_result_invalid_path_value': 'Worker report contains a non-text file path',
+                                            'sessions.split_result_invalid_path': 'Worker report contains an invalid project-relative file path',
+                                            'sessions.split_worker_failed': 'Worker did not provide a failure reason',
+                                            'sessions.split_scope_invalid_observation': 'Worker observed an invalid changed-file path',
+                                            'sessions.split_scope_history_overflow': 'The complete write-scope violation history exceeded the configured retention limit',
                                             'prompts.project_instruction_block_missing_end_marker': 'project instruction block has no end marker',
                                             **_BOOTSTRAP_ERROR_MESSAGES,
                                             'config.config_defaults_contain_an_unknown_reference_or_cycle_s': 'config defaults contain an unknown reference or cycle: %s',

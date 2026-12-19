@@ -31,7 +31,7 @@ from .state import (
 )
 from .tools import tool_schema
 from .pathutil import is_link_or_reparse_point, relative_posix
-from . import knowledge, mail, memory, sessions
+from . import knowledge, mail, memory, sessions, split
 from .locking import process_lock
 from .fileops import read_bytes
 from .config import (
@@ -989,10 +989,13 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     assignment: Dict[str, Any] = {}
     if SESSION is not None:
         try:
-            card = SESSION.session.card()
-            raw_assignment = card.get("split_assignment")
-            if isinstance(raw_assignment, dict):
-                assignment = raw_assignment
+            if isinstance(SESSION.split_assignment, dict) and SESSION.split_assignment:
+                assignment = SESSION.split_assignment
+            else:
+                card = SESSION.session.card()
+                raw_assignment = card.get("split_assignment")
+                if isinstance(raw_assignment, dict):
+                    assignment = raw_assignment
         except (OSError, ValueError):
             assignment = {}
     facts: List[str] = []
@@ -1014,6 +1017,8 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         facts.append(prompts.SPLIT_WRITES_FACT.format(
             paths=", ".join(str(path) for path in writes) or prompts.SPLIT_WRITES_UNDECLARED,
         ))
+        if not assignment.get("write_scope_declared", False):
+            facts.append(prompts.SPLIT_LEGACY_WRITES_FACT)
         profile = str(assignment.get("profile") or "general")
         profile_instructions = str(assignment.get("profile_instructions") or "")
         facts.append(prompts.SPLIT_PROFILE_FACT.format(
@@ -1025,11 +1030,16 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         if assignment.get("workspace_mode") == "worktree":
             facts.append(prompts.SPLIT_WORKTREE_FACT)
         dependency_results = assignment.get("dependency_results")
+        locally_omitted = False
         if isinstance(dependency_results, list) and dependency_results:
-            facts.append(prompts.SPLIT_DEPENDENCY_HANDOFF_FACT.format(
-                results=yaml.safe_dump(dependency_results, allow_unicode=True, sort_keys=False)[:SPLIT_DEPENDENCY_RESULT_CHARS],
-            ))
-        if assignment.get("dependency_results_omitted"):
+            handoff, locally_omitted = split.dependency_handoff_text(
+                dependency_results, SPLIT_DEPENDENCY_RESULT_CHARS,
+            )
+            facts.append(prompts.SPLIT_DEPENDENCY_HANDOFF_FACT.format(results=handoff))
+        if assignment.get("dependency_results_omitted") or locally_omitted:
+            # `dependency_results_omitted` counts whole records. The local flag
+            # also covers detail fields dropped from a record to fit the YAML
+            # budget, so do not inflate the missing-record count by one.
             facts.append(prompts.SPLIT_DEPENDENCY_HANDOFF_OMITTED)
         retry_context = str(assignment.get("retry_context") or "").strip()
         if retry_context:

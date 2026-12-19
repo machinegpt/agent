@@ -466,6 +466,15 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
             ctx.split_generation = 0
         assignment = card.get("split_assignment")
         ctx.split_assignment = assignment if isinstance(assignment, dict) else {}
+        if not fresh and ctx.split_team and ctx.split_task:
+            # Presence cards intentionally hold only a bounded assignment sample.
+            # Rehydrate the full canonical assignment from the durable queue on resume.
+            try:
+                restored = split.claim_next(ctx.office, ctx.split_team, ctx.session)
+                if isinstance(restored, dict):
+                    ctx.split_assignment = restored
+            except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
+                logger.warning(prompts.LOG_MESSAGES['sessions.not_restore_split_assignment'], ctx.sid, exc)
         if not fresh:
             old, n = [str(t) for t in (card.get("who") or [])], int(card.get("who_n") or 0)
             tokens, seen = identity.refine(old, who, n)
@@ -719,7 +728,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
             return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
         if declared_plan is not None:
             try:
-                split.validate_plan(declared_plan)
+                split.validate_plan(declared_plan, allow_legacy_duplicates=True)
             except split.SplitError as exc:
                 return prompts.SPLIT_PLAN_NOT_PERSISTED_EXIT_HOLD % exc
             if not state:
@@ -1275,7 +1284,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                             ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
                         ))
                     else:
-                        split.create_plan(ctx.office, ctx.session, plan)
+                        split.create_plan(ctx.office, ctx.session, raw_plan)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)
@@ -1443,6 +1452,31 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
                     observed.remove(path)
                 observed.append(path)
             fields["split_changed_files"] = observed[-min(SPLIT_MAX_REPORT_FILES, MAX_TOUCHED * 4):]
+
+            assignment = ctx.split_assignment if isinstance(ctx.split_assignment, dict) else {}
+            if assignment.get("write_scope_declared", False):
+                allowed = assignment.get("writes") if isinstance(assignment.get("writes"), list) else []
+                allowed_keys = [split._path_key(split._path(path)) for path in allowed]
+                saved_violations = card.get("split_scope_violations")
+                violations = [path for path in saved_violations if isinstance(path, str)] if isinstance(saved_violations, list) else []
+                seen_violations = {split._path_key(path) for path in violations}
+                overflow = bool(card.get("split_scope_violations_overflow", False))
+                for changed in ctx.round.last_touched:
+                    try:
+                        normalized = split._path(changed)
+                        key = split._path_key(normalized)
+                    except (TypeError, ValueError, split.SplitError):
+                        normalized = prompts.ERROR_MESSAGES["sessions.split_scope_invalid_observation"]
+                        key = normalized
+                    if not any(key == root or key.startswith(root.rstrip("/") + "/")
+                               for root in allowed_keys):
+                        if key not in seen_violations:
+                            seen_violations.add(key)
+                            violations.append(normalized)
+                if len(violations) > SPLIT_MAX_REPORT_FILES:
+                    overflow = True
+                fields["split_scope_violations"] = violations[:SPLIT_MAX_REPORT_FILES]
+                fields["split_scope_violations_overflow"] = overflow
         if summary:
             fields["doing"] = mail._short(summary, 100)
         ctx.session.beat(**fields)
@@ -1451,12 +1485,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
 
 
 def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
-    """Read the worker's structured handoff and attach runtime-observed file changes.
-
-    The report is evidence for coordinator review, not a self-authorizing claim of
-    completion. Invalid optional fields degrade to a reviewable minimal report
-    instead of leaving a dead worker's queue entry permanently in ``running``.
-    """
+    """Build a bounded report and check every observed path before display truncation."""
     report: Dict[str, Any] = {"summary": mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS)}
     try:
         if not is_link_or_reparse_point(ctx.manifest):
@@ -1470,31 +1499,102 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     if not isinstance(report.get("summary"), str) or not report.get("summary", "").strip():
         report["summary"] = mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or prompts.ERROR_MESSAGES["sessions.split_result_summary_fallback"]
 
-    observed = ctx.session.card().get("split_changed_files") or []
-    if isinstance(observed, list):
-        report["observed_files"] = observed[:SPLIT_MAX_REPORT_FILES]
-        reported = report.get("files_changed")
-        reported = reported if isinstance(reported, list) else []
-        report["files_changed"] = list(dict.fromkeys([*reported, *observed]))[:SPLIT_MAX_REPORT_FILES]
+    card = ctx.session.card()
+    observed_raw = card.get("split_changed_files") or []
+    observed_raw = observed_raw if isinstance(observed_raw, list) else []
+    reported_raw = report.get("files_changed")
+    if reported_raw is None:
+        reported_raw = []
+    elif not isinstance(reported_raw, list):
+        reported_raw = []
+        unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
+        report["unresolved"] = [*unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"]]
 
-    assignment = ctx.split_assignment
-    writes = assignment.get("writes") if isinstance(assignment, dict) else []
-    if isinstance(writes, list):
-        violations = list(report.get("scope_violations") or []) if isinstance(report.get("scope_violations"), list) else []
-        write_keys = [split._path_key(split._path(path)) for path in writes]
-        for path in report.get("files_changed", []):
-            try:
-                key = split._path_key(split._path(path))
-            except (TypeError, ValueError, split.SplitError):
-                violations.append(str(path)[:SPLIT_REPORT_ITEM_CHARS])
+    normalized_observed: List[str] = []
+    normalized_all: List[str] = []
+    invalid_paths: List[str] = []
+    seen_paths: set[str] = set()
+    seen_observed: set[str] = set()
+
+    def collect(values: List[Any], destination: Optional[List[str]] = None) -> None:
+        for value in values:
+            if not isinstance(value, str):
+                diagnostic = prompts.ERROR_MESSAGES["sessions.split_result_invalid_path_value"]
+                invalid_paths.append(diagnostic)
                 continue
-            if not write_keys or not any(
-                key == allowed or key.startswith(allowed.rstrip("/") + "/")
-                for allowed in write_keys
-            ):
-                violations.append(str(path)[:SPLIT_REPORT_ITEM_CHARS])
-        if violations:
-            report["scope_violations"] = list(dict.fromkeys(violations))[:SPLIT_MAX_REPORT_FILES]
+            try:
+                normalized = split._path(value)
+            except (TypeError, ValueError, split.SplitError):
+                diagnostic = prompts.ERROR_MESSAGES["sessions.split_result_invalid_path"]
+                invalid_paths.append(diagnostic)
+                continue
+            key = split._path_key(normalized)
+            if destination is not None and key not in seen_observed:
+                seen_observed.add(key)
+                destination.append(normalized)
+            if key not in seen_paths:
+                seen_paths.add(key)
+                normalized_all.append(normalized)
+
+    collect(observed_raw, normalized_observed)
+    collect(reported_raw)
+    if invalid_paths:
+        unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
+        report["unresolved"] = [*unresolved, *invalid_paths]
+    report["observed_files"] = normalized_observed[:SPLIT_MAX_REPORT_FILES]
+    report["files_changed"] = normalized_all[:SPLIT_MAX_REPORT_FILES]
+
+    assignment = ctx.split_assignment if isinstance(ctx.split_assignment, dict) else {}
+    raw_scope_violations = report.get("scope_violations")
+    if raw_scope_violations is not None and not isinstance(raw_scope_violations, list):
+        unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
+        report["unresolved"] = [
+            *unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
+        ]
+    violations: List[Any] = (
+        list(raw_scope_violations) if isinstance(raw_scope_violations, list) else []
+    )
+    if assignment.get("write_scope_declared", False):
+        raw_writes = assignment.get("writes")
+        writes = raw_writes if isinstance(raw_writes, list) else []
+        write_keys = [split._path_key(split._path(path)) for path in writes]
+        persisted_violations = card.get("split_scope_violations")
+        if isinstance(persisted_violations, list):
+            violations.extend(persisted_violations)
+        if card.get("split_scope_violations_overflow"):
+            violations.append(prompts.ERROR_MESSAGES["sessions.split_scope_history_overflow"])
+        # Invalid paths are recorded in `unresolved` below. Do not copy their
+        # diagnostic text into the path-only scope_violations field.
+        for path in normalized_all:
+            key = split._path_key(path)
+            if not any(key == allowed or key.startswith(allowed.rstrip("/") + "/")
+                       for allowed in write_keys):
+                violations.append(path)
+    # Scope evidence is untrusted even for a legacy task without a declared
+    # write set. Validate every entry before handing it to the path normalizer.
+    unique_violations: List[str] = []
+    seen_violations: set[str] = set()
+    invalid_scope_evidence = False
+    for violation in violations:
+        if not isinstance(violation, str):
+            invalid_scope_evidence = True
+            continue
+        try:
+            safe = split._path(violation)
+        except (TypeError, ValueError, split.SplitError):
+            invalid_scope_evidence = True
+            continue
+        safe = safe[:SPLIT_REPORT_ITEM_CHARS]
+        if safe and safe not in seen_violations:
+            seen_violations.add(safe)
+            unique_violations.append(safe)
+    if unique_violations or raw_scope_violations is not None:
+        report["scope_violations"] = unique_violations[:SPLIT_MAX_REPORT_FILES]
+    if invalid_scope_evidence:
+        unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
+        report["unresolved"] = [
+            *unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
+        ]
     try:
         return split._normalize_report(report, fallback=mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS))
     except split.SplitError as exc:
@@ -1502,7 +1602,8 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
         # see the malformed report as an unresolved issue and must not accept it.
         return split._normalize_report({
             "summary": mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
-            "observed_files": observed[:SPLIT_MAX_REPORT_FILES] if isinstance(observed, list) else [],
+            "observed_files": normalized_observed[:SPLIT_MAX_REPORT_FILES],
+            "scope_violations": report.get("scope_violations", []),
             "unresolved": [prompts.ERROR_MESSAGES["sessions.split_result_rejected"].format(error=exc)],
         })
 
@@ -1534,11 +1635,17 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             logger.warning(prompts.LOG_MESSAGES['sessions.team_handoff_s_s'], ctx.sid, e)
     if ctx.split_team and ctx.split_task:
         try:
+            failed = not completed or status != "exit"
             result_summary = mail._short(ctx.session.card().get("doing") or status, 1_000)
-            result = _worker_split_report(ctx, result_summary)
+            # Failed/aborted workers report a concise failure reason, not a
+            # structured success report that the queue would stringify as an error.
+            result = (
+                mail._short(f"{status}: {result_summary or prompts.ERROR_MESSAGES['sessions.split_worker_failed']}", SPLIT_REPORT_SUMMARY_CHARS)
+                if failed else _worker_split_report(ctx, result_summary)
+            )
             split.complete_task(
                 ctx.office, ctx.split_team, ctx.session, ctx.split_task, result,
-                failed=(not completed or status != "exit"),
+                failed=failed,
                 expected_generation=ctx.split_generation or None,
             )
         except (OSError, ValueError, mail.MailError, split.SplitError) as e:

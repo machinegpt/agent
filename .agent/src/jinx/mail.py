@@ -78,7 +78,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 import yaml
 from . import prompts
 from .config import (
-    PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
+    AGENT_DIR, PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
     DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN, DEDUP_WINDOW_S,
     BOARD_REFRESH_ROUNDS, MAX_BOARD, DOING_CHARS,
     MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
@@ -856,7 +856,25 @@ def jinx_command(agent: str = ".agent") -> str:
     cmd = (os.environ.get("JINX_CMD") or "").strip()
     if cmd and _COMMAND_OK.fullmatch(cmd):
         return cmd
-    return f"{_interpreter()} {agent}/jinx.py --host-shell {_host_shell()}"
+    # A worktree may not contain the install-generated `.agent/jinx.py` launcher.
+    # Resolve it while the parent runtime is still in its installed project tree
+    # and preserve that absolute path in host handoffs and resumed commands.
+    agent_dir = Path(agent).expanduser()
+    if not agent_dir.is_absolute():
+        project_root = Path(os.environ.get("JINX_PROJECT_ROOT") or AGENT_DIR.parent).expanduser().resolve()
+        agent_dir = project_root / agent_dir
+    launcher = (agent_dir / "jinx.py").resolve(strict=False)
+    launcher_text = str(launcher)
+    shell = _host_shell()
+    if shell == "powershell":
+        quoted_launcher = "'" + launcher_text.replace("'", "''") + "'"
+    else:
+        if os.name == "nt":
+            drive, tail = os.path.splitdrive(launcher_text)
+            if drive:
+                launcher_text = f"/{drive[0].lower()}{tail.replace(chr(92), '/')}"
+        quoted_launcher = shlex.quote(launcher_text)
+    return f"{_interpreter()} {quoted_launcher} --host-shell {_host_shell()}"
 
 
 class Office:

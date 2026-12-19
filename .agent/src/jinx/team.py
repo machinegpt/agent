@@ -500,7 +500,7 @@ def _bound_swarm_context(
             tasks = queue.get("active_tasks")
             if isinstance(tasks, list) and len(tasks) > config.TEAM_SWARM_ACTIVE_TASKS_INITIAL:
                 queue["active_tasks"] = tasks[:config.TEAM_SWARM_ACTIVE_TASKS_INITIAL]
-                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - 4
+                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - len(queue["active_tasks"])
             outcomes = queue.get("recent_outcomes")
             if isinstance(outcomes, list) and len(outcomes) > config.TEAM_SWARM_RECENT_OUTCOMES_COMPACT:
                 queue["recent_outcomes"] = outcomes[:config.TEAM_SWARM_RECENT_OUTCOMES_COMPACT]
@@ -512,7 +512,7 @@ def _bound_swarm_context(
             tasks = queue.get("active_tasks")
             if isinstance(tasks, list) and len(tasks) > config.TEAM_SWARM_ACTIVE_TASKS_COMPACT:
                 queue["active_tasks"] = tasks[:config.TEAM_SWARM_ACTIVE_TASKS_COMPACT]
-                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - 2
+                queue["more_tasks"] = int(queue.get("more_tasks") or 0) + len(tasks) - len(queue["active_tasks"])
             queue.pop("recent_outcomes", None)
     if size() <= budget:
         return result
@@ -549,33 +549,57 @@ def _bound_swarm_context(
     if size() <= budget:
         return result
 
-    # Task file lists are context hints. Do not copy thousands of paths into every
-    # model request: carry a small sample and a pointer to the authoritative plan.
+    # Task path lists are context hints. Preserve original totals across repeated
+    # compaction and retain a bounded sample for every declared path class.
     assignment = you.get("assignment") if isinstance(you.get("assignment"), dict) else None
     if assignment is not None:
-        files = assignment.get("files") if isinstance(assignment.get("files"), list) else []
-        assignment.setdefault("files_total", len(files))
-        assignment.setdefault("files_omitted", max(0, int(assignment.get("files_total") or 0) - len(files)))
-        long_paths = any(not isinstance(path, str) or len(path) > config.SPLIT_DEPENDENCY_PATH_CHARS for path in files)
-        if len(files) > config.TEAM_SWARM_FILE_SAMPLE_PATHS or long_paths:
-            exact_sample = [path for path in files[:config.TEAM_SWARM_FILE_SAMPLE_PATHS] if isinstance(path, str) and len(path) <= config.SPLIT_DEPENDENCY_PATH_CHARS]
-            assignment["files"] = exact_sample
-            assignment["files_total"] = len(files)
-            assignment["files_omitted"] = max(0, len(files) - len(exact_sample))
-            if files_source:
-                assignment["files_source"] = files_source
-            assignment["files_note"] = (
-                "Only a sample is shown. Read the referenced shared split plan for the complete "
-                "file list when it helps understand the task; native editor permissions govern access."
+        for path_field in ("files", "reads", "writes", "artifacts"):
+            paths = assignment.get(path_field) if isinstance(assignment.get(path_field), list) else []
+            prior_omitted = max(0, int(assignment.get(path_field + "_omitted") or 0))
+            prior_total = assignment.get(path_field + "_total")
+            total = max(
+                len(paths) + prior_omitted,
+                int(prior_total) if isinstance(prior_total, int) and not isinstance(prior_total, bool) else 0,
             )
+            sample = [
+                path for path in paths[:config.TEAM_SWARM_FILE_SAMPLE_PATHS]
+                if isinstance(path, str) and len(path) <= config.SPLIT_DEPENDENCY_PATH_CHARS
+            ]
+            if len(sample) != len(paths) or len(paths) > config.TEAM_SWARM_FILE_SAMPLE_PATHS:
+                assignment[path_field] = sample
+                assignment[path_field + "_total"] = total
+                assignment[path_field + "_omitted"] = max(0, total - len(sample))
+                if files_source:
+                    assignment.setdefault(path_field + "_source", files_source)
+                assignment.setdefault(path_field + "_note", (
+                    "Only a sample is shown. Read the referenced shared split plan for the complete "
+                    "list when it helps understand the task; native editor permissions govern access."
+                ))
         dependencies = assignment.get("depends_on")
         if isinstance(dependencies, list) and len(dependencies) > config.TEAM_SWARM_DEPENDENCY_DISPLAY:
-            assignment["depends_on_total"] = len(dependencies)
+            assignment.setdefault("depends_on_total", len(dependencies))
             assignment["depends_on"] = dependencies[:config.TEAM_SWARM_DEPENDENCY_DISPLAY]
+            assignment["depends_on_omitted"] = max(
+                0, int(assignment.get("depends_on_total") or len(dependencies)) - len(assignment["depends_on"]),
+            )
         acceptance = assignment.get("acceptance")
         if isinstance(acceptance, list) and len(acceptance) > config.TEAM_SWARM_ACCEPTANCE_COMPACT:
-            assignment["acceptance_total"] = len(acceptance)
+            assignment.setdefault("acceptance_total", len(acceptance))
             assignment["acceptance"] = acceptance[:config.TEAM_SWARM_ACCEPTANCE_COMPACT]
+            assignment["acceptance_omitted"] = max(
+                0, int(assignment.get("acceptance_total") or len(acceptance)) - len(assignment["acceptance"]),
+            )
+        dependency_results = assignment.get("dependency_results")
+        if isinstance(dependency_results, list):
+            prior_omitted = max(0, int(assignment.get("dependency_results_omitted") or 0))
+            prior_total = assignment.get("dependency_results_total")
+            total = max(
+                len(dependency_results) + prior_omitted,
+                int(prior_total) if isinstance(prior_total, int) and not isinstance(prior_total, bool) else 0,
+            )
+            assignment["dependency_results"] = dependency_results[:config.TEAM_SWARM_DEPENDENCY_HANDOFFS]
+            assignment["dependency_results_total"] = total
+            assignment["dependency_results_omitted"] = max(0, total - len(assignment["dependency_results"]))
         if isinstance(assignment.get("context"), str):
             assignment["context"] = mail._short(assignment["context"], config.TEAM_SWARM_ASSIGNMENT_CONTEXT_COMPACT_CHARS)
         if isinstance(assignment.get("retry_context"), str):
@@ -601,14 +625,19 @@ def _bound_swarm_context(
     if assignment is not None:
         for path_field in ("files", "reads", "writes", "artifacts"):
             paths = assignment.get(path_field) if isinstance(assignment.get(path_field), list) else []
-            assignment[path_field + "_total"] = len(paths)
-            assignment[path_field] = paths[:config.TEAM_SWARM_ASSIGNMENT_PATHS]
-            assignment[path_field + "_omitted"] = max(0, len(paths) - len(assignment[path_field]))
+            prior_omitted = max(0, int(assignment.get(path_field + "_omitted") or 0))
+            prior_total = assignment.get(path_field + "_total")
+            total = max(len(paths) + prior_omitted, int(prior_total) if isinstance(prior_total, int) and not isinstance(prior_total, bool) else 0)
+            sample = paths[:config.TEAM_SWARM_ASSIGNMENT_PATHS]
+            assignment[path_field] = sample
+            assignment[path_field + "_total"] = total
+            assignment[path_field + "_omitted"] = max(0, total - len(sample))
         dependencies = assignment.get("dependency_results")
         if isinstance(dependencies, list):
             assignment["dependency_results"] = dependencies[:config.TEAM_SWARM_DEPENDENCY_RESULTS]
-            assignment["dependency_results_omitted"] = max(
-                int(assignment.get("dependency_results_omitted") or 0), len(dependencies) - config.TEAM_SWARM_DEPENDENCY_RESULTS,
+            assignment["dependency_results_omitted"] = (
+                max(0, int(assignment.get("dependency_results_omitted") or 0))
+                + max(0, len(dependencies) - len(assignment["dependency_results"]))
             )
         if isinstance(assignment.get("profile_instructions"), str):
             assignment["profile_instructions"] = mail._short(assignment["profile_instructions"], config.TEAM_SWARM_PROFILE_CHARS)
@@ -628,7 +657,9 @@ def _bound_swarm_context(
         if assignment is not None:
             minimal_assignment = {
                 key: assignment.get(key) for key in (
-                    "id", "attempt", "files_total", "files_omitted", "files_source", "files_note",
+                    "id", "attempt", "files_total", "files_omitted", "reads_total", "reads_omitted",
+                    "writes_total", "writes_omitted", "artifacts_total", "artifacts_omitted",
+                    "files_source", "files_note", "dependency_results_total", "dependency_results_omitted",
                 )
                 if assignment.get(key) is not None
             }
@@ -665,7 +696,27 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
     room = str(card.get("room") or session_id)
     peers = office.teammates(session_id, card)
     if not peers:
-        return None
+        # A submitted result still needs the coordinator's attention after its
+        # worker closes. Keep a queue-only briefing alive until the DAG is terminal.
+        owners = {room}
+        split_team = str(card.get("split_team") or "")
+        if split_team:
+            owners.add(split_team)
+        active_queue = False
+        for owner in owners:
+            try:
+                queue = split.read_plan(office, owner)
+            except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
+                continue
+            statuses = [item.get("status") for item in (queue.get("tasks") or {}).values()
+                        if isinstance(item, dict)] if isinstance(queue, dict) else []
+            if isinstance(queue, dict) and queue.get("status") == "active" and any(
+                status in ("pending", "running", "submitted") for status in statuses
+            ):
+                active_queue = True
+                break
+        if not active_queue:
+            return None
 
     root_card = office.card(room)
     root_dir = session_dir(office, room)
@@ -716,8 +767,16 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
         "task": mail._short(own_assignment.get("description") or card.get("task"), config.TEAM_SWARM_OWN_TASK_CHARS),
     }
     if card.get("split_task"):
-        read_paths = list(card.get("split_reads") or own_assignment.get("reads") or own_assignment.get("files") or [])
-        write_paths = list(card.get("split_writes") or own_assignment.get("writes") or [])
+        if isinstance(card.get("split_reads"), list):
+            read_paths = list(card["split_reads"])
+        elif isinstance(own_assignment.get("reads"), list):
+            read_paths = list(own_assignment["reads"])
+        else:
+            read_paths = list(own_assignment.get("files") or [])
+        if isinstance(card.get("split_writes"), list):
+            write_paths = list(card["split_writes"])
+        else:
+            write_paths = list(own_assignment.get("writes") or [])
         own_context["assignment"] = {
             "id": str(card.get("split_task")),
             "context": mail._short(own_assignment.get("context"), config.TEAM_SWARM_OWN_CONTEXT_CHARS),
@@ -734,9 +793,24 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             "generation": int(own_assignment.get("generation") or card.get("split_generation") or 0),
             "workspace_mode": str(own_assignment.get("workspace_mode") or card.get("workspace_mode") or "shared"),
             "dependency_results": list(own_assignment.get("dependency_results") or [])[:config.TEAM_SWARM_DEPENDENCY_HANDOFFS],
-            "dependency_results_omitted": int(own_assignment.get("dependency_results_omitted") or 0),
-            "files_total": len(list(own_assignment.get("files") or [])),
-            "files_omitted": 0,
+            "dependency_results_total": int(own_assignment.get("dependency_results_total") or (
+                len(list(own_assignment.get("dependency_results") or []))
+                + int(own_assignment.get("dependency_results_omitted") or 0)
+            )),
+            "dependency_results_omitted": max(
+                0,
+                int(own_assignment.get("dependency_results_omitted") or 0)
+                + len(list(own_assignment.get("dependency_results") or []))
+                - min(len(list(own_assignment.get("dependency_results") or [])), config.TEAM_SWARM_DEPENDENCY_HANDOFFS),
+            ),
+            "files_total": int(own_assignment.get("files_total") or (len(list(own_assignment.get("files") or [])) + int(own_assignment.get("files_omitted") or 0))),
+            "files_omitted": int(own_assignment.get("files_omitted") or 0),
+            "reads_total": int(own_assignment.get("reads_total") or (len(read_paths) + int(own_assignment.get("reads_omitted") or 0))),
+            "reads_omitted": int(own_assignment.get("reads_omitted") or 0),
+            "writes_total": int(own_assignment.get("writes_total") or (len(write_paths) + int(own_assignment.get("writes_omitted") or 0))),
+            "writes_omitted": int(own_assignment.get("writes_omitted") or 0),
+            "artifacts_total": int(own_assignment.get("artifacts_total") or (len(list(own_assignment.get("artifacts") or [])) + int(own_assignment.get("artifacts_omitted") or 0))),
+            "artifacts_omitted": int(own_assignment.get("artifacts_omitted") or 0),
             "attempt": int(own_assignment.get("attempt") or 1),
         }
         retry_context = mail._short(own_assignment.get("retry_context"), config.TEAM_SWARM_RETRY_CONTEXT_CHARS)
@@ -845,7 +919,7 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             if task.get("profile"):
                 item["profile"] = str(task.get("profile"))
             writes = list(task.get("writes") or [])
-            reads = list(task.get("reads") or task.get("files") or [])
+            reads = list(task.get("reads", task.get("files", [])) or [])
             if writes:
                 item["writes"] = mail._names(writes, config.TEAM_SWARM_MEMBER_WRITE_PATHS)
             if reads:

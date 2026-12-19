@@ -26,6 +26,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 import yaml
 
 from .yamlutil import load_yaml_document
+from .pathutil import is_link_or_reparse_point
 
 from . import mail, prompts
 from .config import (
@@ -167,7 +168,7 @@ def _queue_time(state: Mapping[str, Any], candidate: Optional[float] = None) -> 
     return max(float(previous), float(current))
 
 
-def validate_plan(raw: Any) -> Dict[str, Any]:
+def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_internal_fields: bool = False) -> Dict[str, Any]:
     """Validate and normalize a complete split plan before any task is created.
 
     Plan shape: v1 plus optional scheduling and handoff metadata. Legacy
@@ -213,10 +214,13 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
     for index, item in enumerate(tasks_raw):
         if not isinstance(item, Mapping):
             raise SplitError(prompts.SPLIT_TASK_MAPPING.format(number=index + 1))
-        unknown_task_fields = set(item) - {
+        allowed_task_fields = {
             "id", "description", "acceptance", "depends_on", "files", "context",
             "reads", "writes", "artifacts", "profile", "model_hint", "estimated_seconds",
         }
+        if allow_internal_fields:
+            allowed_task_fields.add("_write_scope_declared")
+        unknown_task_fields = set(item) - allowed_task_fields
         if unknown_task_fields:
             raise SplitError(prompts.SPLIT_UNKNOWN_FIELDS.format(
                 scope="task %d" % (index + 1),
@@ -234,7 +238,11 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
             raise SplitError(prompts.SPLIT_ACCEPTANCE_COUNT.format(task_id=task_id, maximum=MAX_CRITERIA))
         criteria = [_text(x, f"{task_id}.acceptance item", SPLIT_ACCEPTANCE_ITEM_CHARS) for x in acceptance]
         if len(set(criteria)) != len(criteria):
-            raise SplitError(prompts.ERROR_MESSAGES["split.acceptance_duplicate"].format(task_id=task_id))
+            if not allow_legacy_duplicates:
+                raise SplitError(prompts.ERROR_MESSAGES["split.acceptance_duplicate"].format(task_id=task_id))
+            # Earlier v1 queues allowed duplicates. Normalize them in first-seen
+            # order so existing work remains readable and reviewable.
+            criteria = list(dict.fromkeys(criteria))
 
         dependencies = item.get("depends_on", [])
         if (not isinstance(dependencies, list)
@@ -286,8 +294,12 @@ def validate_plan(raw: Any) -> Dict[str, Any]:
         context = item.get("context", "")
         if not isinstance(context, str) or len(context) > MAX_TEXT:
             raise SplitError(prompts.SPLIT_CONTEXT_LENGTH.format(task_id=task_id, maximum=MAX_TEXT))
+        declared_write_scope = item.get("_write_scope_declared", "writes" in item)
+        if type(declared_write_scope) is not bool:
+            raise SplitError(prompts.SPLIT_PLAN_INVALID.format(error="invalid internal write-scope marker"))
         tasks.append({
             "id": task_id,
+            "_write_scope_declared": declared_write_scope,
             "description": _text(item.get("description"), f"{task_id}.description"),
             "acceptance": criteria,
             "depends_on": list(dependencies),
@@ -390,21 +402,69 @@ def plan_diagnostics(plan: Mapping[str, Any]) -> List[str]:
                     task_id=task_id, artifact=artifact,
                 ))
 
-    for left_index, left in enumerate(tasks):
-        if not isinstance(left, Mapping):
+    # Index path ancestors/descendants once. A pairwise task scan multiplied
+    # by every path was O(tasks^2 * paths^2), which made large valid plans slow.
+    # The trie finds overlaps in path depth plus the number of actual conflicts.
+    trie: Dict[str, Any] = {
+        "children": {}, "exact_reads": set(), "exact_writes": set(),
+        "subtree_reads": set(), "subtree_writes": set(),
+    }
+    conflict_pairs: set[tuple[str, str]] = set()
+
+    def query_path(path: str, role: str, task_id: str) -> None:
+        components = _path_key(path).strip("/").split("/")
+        node = trie
+        matching: set[str] = set()
+        # A shorter registered path is an ancestor of this one.
+        exact_keys = ("exact_reads", "exact_writes") if role == "write" else ("exact_writes",)
+        for component in components:
+            for key in exact_keys:
+                matching.update(node[key])
+            child = node["children"].get(component)
+            if child is None:
+                node = None
+                break
+            node = child
+        if node is not None:
+            subtree_keys = ("subtree_reads", "subtree_writes") if role == "write" else ("subtree_writes",)
+            for key in subtree_keys:
+                matching.update(node[key])
+        for other_id in matching:
+            if other_id != task_id:
+                conflict_pairs.add(tuple(sorted((task_id, other_id))))
+
+    def insert_path(path: str, role: str, task_id: str) -> None:
+        components = _path_key(path).strip("/").split("/")
+        node = trie
+        exact_key = "exact_writes" if role == "write" else "exact_reads"
+        subtree_key = "subtree_writes" if role == "write" else "subtree_reads"
+        node[subtree_key].add(task_id)
+        for component in components:
+            node = node["children"].setdefault(component, {
+                "children": {}, "exact_reads": set(), "exact_writes": set(),
+                "subtree_reads": set(), "subtree_writes": set(),
+            })
+            node[subtree_key].add(task_id)
+        node[exact_key].add(task_id)
+
+    for task_id, task in by_id.items():
+        reads = list(task.get("reads", task.get("files", [])) or [])
+        writes = list(task.get("writes") or [])
+        for resource in writes:
+            query_path(str(resource), "write", task_id)
+            insert_path(str(resource), "write", task_id)
+        for resource in reads:
+            query_path(str(resource), "read", task_id)
+            insert_path(str(resource), "read", task_id)
+
+    for left_id, right_id in sorted(conflict_pairs):
+        if right_id in ancestors.get(left_id, set()) or left_id in ancestors.get(right_id, set()):
             continue
-        left_id = str(left.get("id"))
-        for right in tasks[left_index + 1:]:
-            if not isinstance(right, Mapping):
-                continue
-            right_id = str(right.get("id"))
-            ordered = right_id in ancestors.get(left_id, set()) or left_id in ancestors.get(right_id, set())
-            if ordered:
-                continue
-            if _active_task_conflicts(left, right):
-                warnings.append(prompts.SPLIT_WARNING_OVERLAPPING_PATHS.format(
-                    left_id=left_id, right_id=right_id,
-                ))
+        warnings.append(prompts.SPLIT_WARNING_OVERLAPPING_PATHS.format(
+            left_id=left_id, right_id=right_id,
+        ))
+        if len(warnings) >= SPLIT_PLAN_DIAGNOSTICS_LIMIT:
+            break
     return warnings[:SPLIT_PLAN_DIAGNOSTICS_LIMIT]
 
 
@@ -583,7 +643,7 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
         evidence = entry.get("evidence", [])
         if not isinstance(evidence, list) or len(evidence) > SPLIT_REPORT_EVIDENCE_PER_CRITERION:
             raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_evidence"].format(index=index))
-        criterion = _text(entry.get("criterion"), f"result.acceptance[{index}].criterion", SPLIT_REPORT_ITEM_CHARS)
+        criterion = _text(entry.get("criterion"), f"result.acceptance[{index}].criterion", SPLIT_ACCEPTANCE_ITEM_CHARS)
         if any(existing["criterion"] == criterion for existing in acceptance):
             raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_duplicate"])
         acceptance.append({
@@ -704,7 +764,10 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
     return changed
 
 
-def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
+def _validate_queue_state(
+    state: Dict[str, Any], parent_sid: str,
+    legacy_write_scopes: Optional[Mapping[str, bool]] = None,
+) -> None:
     """Validate durable task state before it is allowed to grant or release work."""
     if not state:
         return
@@ -725,8 +788,24 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
     plan_raw, tasks = state.get("plan"), state.get("tasks")
     if not isinstance(plan_raw, dict) or not isinstance(tasks, dict):
         raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
+    # The previous runtime normalized every task to include ``writes: []``.
+    # Therefore the durable queue alone cannot distinguish an old writable
+    # task (no declaration) from an explicitly read-only task. Recover that
+    # distinction from the parent's original JINX.yaml protocol.split. If the
+    # manifest is unavailable, fail open for legacy compatibility: the root
+    # still reviews every observed path, but we must not silently turn old
+    # writable tasks into read-only tasks.
+    if isinstance(legacy_write_scopes, Mapping):
+        raw_tasks = plan_raw.get("tasks")
+        if isinstance(raw_tasks, list):
+            for raw_task in raw_tasks:
+                if not isinstance(raw_task, dict) or "_write_scope_declared" in raw_task:
+                    continue
+                task_id = raw_task.get("id")
+                if isinstance(task_id, str):
+                    raw_task["_write_scope_declared"] = bool(legacy_write_scopes.get(task_id, False))
     try:
-        plan = validate_plan(plan_raw)
+        plan = validate_plan(plan_raw, allow_legacy_duplicates=True, allow_internal_fields=True)
     except SplitError as exc:
         raise SplitError(prompts.SPLIT_STATE_INVALID + ": " + str(exc)) from None
     # Old v1 queues may omit optional task.context. Persist the normalized plan
@@ -736,7 +815,8 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
     if "max_attempts" not in plan_raw:
         plan.pop("max_attempts", None)
     state["plan"] = plan
-    state.setdefault("root_workspace", _workspace_root())
+    if "root_workspace" not in state:
+        state["root_workspace"] = _workspace_root()
     root_workspace = state.get("root_workspace")
     if (not isinstance(root_workspace, str) or not root_workspace or len(root_workspace) > SPLIT_WORKSPACE_ROOT_CHARS
             or not os.path.isabs(root_workspace) or any(ord(ch) < 32 for ch in root_workspace)):
@@ -755,7 +835,7 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
         allowed_task_fields = {
             "status", "worker", "attempts", "started_at", "finished_at",
             "result", "last_error", "generation", "report", "last_report",
-            "review", "last_review", "duration_seconds", "workspace_root", "last_workspace_root",
+            "review", "last_review", "review_history", "duration_seconds", "workspace_root", "last_workspace_root",
         }
         if (
             not isinstance(item, dict)
@@ -773,6 +853,9 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
         item.setdefault("workspace_root", None)
         item.setdefault("last_workspace_root", None)
         item.setdefault("last_review", None)
+        item.setdefault("review_history", [])
+        if not isinstance(item["review_history"], list) or len(item["review_history"]) > MAX_ATTEMPTS:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
 
         attempts = item.get("attempts", 0)
         if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= max_attempts:
@@ -797,8 +880,12 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
                 except SplitError as exc:
                     raise SplitError(prompts.SPLIT_STATE_INVALID + ": " + str(exc)) from None
         review = item.get("review")
-        for review_value in (review, item.get("last_review")):
-            if review_value is not None and (
+        for review_value in (review, item.get("last_review"), *item.get("review_history", [])):
+            if review_value is None:
+                continue
+            if isinstance(review_value, dict):
+                review_value.setdefault("generation", max(1, generation))
+            if (
                 not isinstance(review_value, dict)
                 or set(review_value) - {"decision", "reviewer", "reviewed_at", "reason", "evidence", "generation"}
                 or review_value.get("decision") not in ("accept", "revise")
@@ -807,22 +894,18 @@ def _validate_queue_state(state: Dict[str, Any], parent_sid: str) -> None:
                 or not _valid_timestamp(review_value.get("reviewed_at"))
                 or not isinstance(review_value.get("reason"), str)
                 or len(review_value.get("reason", "")) > MAX_TEXT
-                or ("generation" in review_value and (
-                    isinstance(review_value.get("generation"), bool)
-                    or not isinstance(review_value.get("generation"), int)
-                    or review_value.get("generation") < 1
-                ))
-                or not isinstance(review_value.get("evidence"), list)
-                or len(review_value.get("evidence", [])) > MAX_CRITERIA
-                or any(not isinstance(entry, dict) or set(entry) != {"criterion", "evidence"}
-                       or entry.get("criterion") not in task.get("acceptance", [])
-                       or not isinstance(entry.get("evidence"), str) or not entry.get("evidence", "").strip()
-                       or len(entry.get("evidence", "")) > 1_000
-                       for entry in review_value.get("evidence", []))
-                or len({entry.get("criterion") for entry in review_value.get("evidence", []) if isinstance(entry, dict)})
-                   != len(review_value.get("evidence", []))
+                or isinstance(review_value.get("generation"), bool)
+                or not isinstance(review_value.get("generation"), int)
+                or review_value.get("generation") < 1
             ):
                 raise SplitError(prompts.SPLIT_STATE_INVALID)
+            try:
+                review_value["evidence"] = _normalize_review_evidence(task, review_value.get("evidence"))
+            except SplitError as exc:
+                raise SplitError(prompts.SPLIT_STATE_INVALID + ": " + str(exc)) from None
+        review_generations = [entry.get("generation") for entry in item["review_history"]]
+        if len(set(review_generations)) != len(review_generations):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
         for workspace_field in ("workspace_root", "last_workspace_root"):
             workspace_value = item.get(workspace_field)
             if workspace_value is not None and (
@@ -990,9 +1073,47 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
         owner.release(lock_name)
 
 
+def _legacy_write_scope_markers(path: Path, plan_raw: Any) -> Dict[str, bool]:
+    """Recover original ``writes`` declarations for pre-marker durable queues.
+
+    The queue written by the previous release already contained normalized
+    ``writes: []`` on every task. Only the original parent manifest can tell
+    whether that empty list was explicit or synthesized during normalization.
+    Missing/unreadable manifests retain legacy writable behavior.
+    """
+    if not isinstance(plan_raw, dict):
+        return {}
+    raw_tasks = plan_raw.get("tasks")
+    if not isinstance(raw_tasks, list) or not any(
+        isinstance(item, dict) and "_write_scope_declared" not in item for item in raw_tasks
+    ):
+        return {}
+    manifest_path = path.parent / "JINX.yaml"
+    try:
+        if is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
+            return {}
+        with manifest_path.open("rb") as stream:
+            payload = stream.read(mail.MAX_YAML_BYTES + 1)
+        if len(payload) > mail.MAX_YAML_BYTES:
+            return {}
+        manifest = load_yaml_document(payload.decode("utf-8"), max_bytes=mail.MAX_YAML_BYTES)
+        protocol = manifest.get("protocol") if isinstance(manifest, dict) else None
+        declared_plan = protocol.get("split") if isinstance(protocol, dict) else None
+        declared_tasks = declared_plan.get("tasks") if isinstance(declared_plan, dict) else None
+        if not isinstance(declared_tasks, list):
+            return {}
+        markers: Dict[str, bool] = {}
+        for item in declared_tasks:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                markers[item["id"]] = "writes" in item
+        return markers
+    except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError, RecursionError):
+        return {}
+
+
 def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
     try:
-        if path.is_symlink():
+        if is_link_or_reparse_point(path):
             raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
         with path.open("rb") as stream:
             payload = stream.read(MAX_QUEUE_BYTES + 1)
@@ -1013,7 +1134,9 @@ def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
         or data.get("version") != PROTOCOL_VERSION
     ):
         raise SplitError(prompts.SPLIT_STATE_INVALID)
-    _validate_queue_state(data, _session_id(parent_sid))
+    sid = _session_id(parent_sid)
+    legacy_markers = _legacy_write_scope_markers(path, data.get("plan"))
+    _validate_queue_state(data, sid, legacy_markers)
     return data
 
 
@@ -1043,7 +1166,10 @@ def plans_equivalent(stored: Any, declared: Any) -> bool:
     if not isinstance(stored, Mapping):
         return False
     try:
-        expected = validate_plan(declared)
+        # Published v1 plans may contain duplicate acceptance labels from older
+        # releases. Normalize them only while comparing against a durable queue;
+        # create_plan still applies strict validation before publishing new work.
+        expected = validate_plan(declared, allow_legacy_duplicates=True)
     except SplitError:
         return False
     if dict(stored) == expected:
@@ -1059,7 +1185,15 @@ def plans_equivalent(stored: Any, declared: Any) -> bool:
 
 def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str, Any]:
     """Validate the entire plan, then atomically publish it; repeated identical setup is safe."""
-    plan = validate_plan(raw)
+    strict_error: Optional[SplitError] = None
+    try:
+        plan = validate_plan(raw)
+    except SplitError as exc:
+        # A coordinator may replay the declaration for an already-published v1
+        # plan. Permit legacy normalization solely for an exact existing-plan
+        # match; never use the fallback to create a new queue.
+        strict_error = exc
+        plan = validate_plan(raw, allow_legacy_duplicates=True)
     with _locked(office, parent.sid, parent) as path:
         if path.is_symlink():
             raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
@@ -1069,6 +1203,10 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
             if plans_equivalent(previous, raw):
                 return existing
             raise SplitError(prompts.SPLIT_PARENT_PLAN_EXISTS)
+        if strict_error is not None:
+            raise strict_error
+        if any(not task.get("_write_scope_declared", False) for task in plan["tasks"]):
+            raise SplitError(prompts.ERROR_MESSAGES["split.write_scope_required"])
         now = time.time()
         state = {
             "version": PROTOCOL_VERSION,
@@ -1156,6 +1294,56 @@ def _compact_dependency_report(report: Any) -> Dict[str, Any]:
     return out
 
 
+def dependency_handoff_text(results: Any, limit: int) -> tuple[str, bool]:
+    """Serialize complete dependency records within a character budget.
+
+    Optional report fields are dropped before a whole record is omitted. The
+    YAML serialization is never cut mid-scalar or mid-record.
+    """
+    if not isinstance(results, list) or not results or isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return "[]", bool(results)
+    output: List[Dict[str, Any]] = []
+    omitted = False
+
+    def encoded(items: List[Dict[str, Any]]) -> str:
+        return mail.dump_yaml(items)
+
+    for source in results:
+        if not isinstance(source, Mapping):
+            omitted = True
+            continue
+        record = dict(source)
+        candidate = output + [record]
+        if len(encoded(candidate)) <= limit:
+            output.append(record)
+            continue
+        omitted = True
+        # Preserve the stable identity and outcome first, then add the most
+        # useful compact fields as whole YAML values while they fit.
+        minimal: Dict[str, Any] = {
+            key: record[key] for key in ("task_id", "status") if key in record
+        }
+        summary = record.get("summary")
+        if isinstance(summary, str) and summary:
+            # Preserve complete scalar values. If the summary does not fit,
+            # omit that field rather than cutting it mid-value.
+            trial = dict(minimal)
+            trial["summary"] = summary
+            if len(encoded(output + [trial])) <= limit:
+                minimal = trial
+        for optional in ("report", "review"):
+            value = record.get(optional)
+            if value is not None:
+                trial = dict(minimal)
+                trial[optional] = value
+                if len(encoded(output + [trial])) <= limit:
+                    minimal = trial
+        if len(encoded(output + [minimal])) <= limit:
+            output.append(minimal)
+    text = encoded(output)
+    return (text, omitted or len(output) < len(results)) if len(text) <= limit else ("[]", True)
+
+
 def _assignment(
     plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any],
     task_states: Optional[Mapping[str, Any]] = None,
@@ -1182,8 +1370,9 @@ def _assignment(
         "acceptance": list(task["acceptance"]),
         "depends_on": list(task["depends_on"]),
         "files": list(task["files"]),
-        "reads": list(task.get("reads") or task["files"]),
+        "reads": list(task.get("reads", task["files"])),
         "writes": list(task.get("writes") or []),
+        "write_scope_declared": bool(task.get("_write_scope_declared", "writes" in task)),
         "artifacts": list(task.get("artifacts") or []),
         "profile": str(task.get("profile") or "general"),
         "model_hint": str(task.get("model_hint") or ""),
@@ -1203,6 +1392,30 @@ def _assignment(
         "previous_workspace_root": item.get("last_workspace_root") or "",
     }
     return assignment
+
+
+def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a bounded presence-card copy; full assignments are rebuilt from the queue."""
+    card = {key: value for key, value in assignment.items()
+            if key not in ("files", "reads", "writes", "artifacts", "acceptance", "dependency_results")}
+    for field in ("files", "reads", "writes", "artifacts"):
+        values = assignment.get(field) if isinstance(assignment.get(field), list) else []
+        sample = [
+            value for value in values[:SPLIT_DEPENDENCY_PATH_LIMIT]
+            if isinstance(value, str) and len(value) <= SPLIT_DEPENDENCY_PATH_CHARS
+        ]
+        card[field] = sample
+        card[field + "_total"] = len(values)
+        card[field + "_omitted"] = max(0, len(values) - len(sample))
+    acceptance = assignment.get("acceptance") if isinstance(assignment.get("acceptance"), list) else []
+    card["acceptance"] = acceptance[:MAX_CRITERIA]
+    dependencies = assignment.get("dependency_results")
+    dependencies = dependencies if isinstance(dependencies, list) else []
+    card["dependency_results"] = dependencies[:SPLIT_DEPENDENCY_RESULTS_LIMIT]
+    card["dependency_results_omitted"] = int(assignment.get("dependency_results_omitted") or 0) + max(
+        0, len(dependencies) - len(card["dependency_results"]),
+    )
+    return card
 
 
 def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
@@ -1239,10 +1452,10 @@ def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
 
 def _active_task_conflicts(candidate: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
     """True when two concurrently active tasks declare read/write overlap."""
-    candidate_reads = list(candidate.get("reads") or candidate.get("files") or [])
-    candidate_writes = list(candidate.get("writes") or [])
-    active_reads = list(active.get("reads") or active.get("files") or [])
-    active_writes = list(active.get("writes") or [])
+    candidate_reads = list(candidate.get("reads", candidate.get("files", [])) or [])
+    candidate_writes = list(candidate.get("writes", []) or [])
+    active_reads = list(active.get("reads", active.get("files", [])) or [])
+    active_writes = list(active.get("writes", []) or [])
     for left in candidate_writes:
         for right in active_writes + active_reads:
             if _paths_overlap(str(left), str(right)):
@@ -1293,9 +1506,11 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                     assignment["workspace_root"] = workspace_root
                 worker.beat(task=assignment["description"], doing=assignment["description"],
                             split_team=parent_sid, split_task=task_id,
-                            split_files=list(assignment["files"]), split_reads=list(assignment["reads"]),
-                            split_writes=list(assignment["writes"]), split_generation=assignment["generation"],
-                            split_profile=assignment["profile"], split_assignment=assignment,
+                            split_files=list(assignment["files"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
+                            split_reads=list(assignment["reads"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
+                            split_writes=list(assignment["writes"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
+                            split_generation=assignment["generation"],
+                            split_profile=assignment["profile"], split_assignment=_card_assignment(assignment),
                             workspace_mode=assignment["workspace_mode"],
                             workspace_root=workspace_root)
                 return assignment
@@ -1401,10 +1616,14 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             _save(office, path, state)
             try:
                 worker.beat(task=assignment["description"], doing=assignment["description"],
-                            split_team=parent_sid, split_task=task["id"], split_files=list(task["files"]),
-                            split_reads=list(assignment["reads"]), split_writes=list(assignment["writes"]),
+                            split_team=parent_sid, split_task=task["id"],
+                            split_files=list(task["files"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
+                            split_reads=list(assignment["reads"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
+                            split_writes=list(assignment["writes"][:SPLIT_DEPENDENCY_PATH_LIMIT]),
                             split_generation=assignment["generation"], split_profile=assignment["profile"],
-                            split_assignment=assignment,
+                            split_assignment=_card_assignment(assignment),
+                            split_changed_files=[], split_scope_violations=[],
+                            split_scope_violations_overflow=False,
                             workspace_mode=assignment["workspace_mode"],
                             workspace_root=workspace_root)
             except (OSError, mail.MailError) as exc:
@@ -1482,7 +1701,9 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
         try:
             worker.beat(split_team=None, split_task=None, split_files=None, split_reads=None,
                         split_writes=None, split_generation=None, split_profile=None,
-                        split_assignment=None, workspace_mode=None, workspace_root=None)
+                        split_assignment=None, split_changed_files=None,
+                        split_scope_violations=None, split_scope_violations_overflow=None,
+                        workspace_mode=None, workspace_root=None)
         except (OSError, mail.MailError):
             pass
         return outcome
@@ -1533,7 +1754,9 @@ def review_task(
             "evidence": checked_evidence, "generation": expected_generation,
         }
         if decision == "revise":
-            for previous in (item.get("review"), item.get("last_review")):
+            previous_reviews = list(item.get("review_history") or [])
+            previous_reviews.extend((item.get("review"), item.get("last_review")))
+            for previous in previous_reviews:
                 if isinstance(previous, dict) and all(previous.get(key) == value for key, value in review_identity.items()):
                     # The same revision may be replayed after its queue write but
                     # before its manifest acknowledgement. A newer generation may
@@ -1549,10 +1772,12 @@ def review_task(
                         # replay only acknowledges it and must never mutate the
                         # newer generation or leave the manifest request wedged.
                         return str(item.get("status") or "unknown")
-        if (decision == "accept" and item.get("status") == "completed"
-                and isinstance(item.get("review"), dict)
-                and all(item["review"].get(key) == value for key, value in review_identity.items())):
-            return "completed"
+        if decision == "accept" and item.get("status") == "completed":
+            previous_reviews = list(item.get("review_history") or [])
+            previous_reviews.extend((item.get("review"), item.get("last_review")))
+            if any(isinstance(previous, dict) and all(previous.get(key) == value for key, value in review_identity.items())
+                   for previous in previous_reviews):
+                return "completed"
         if current_generation != expected_generation:
             raise SplitError(prompts.ERROR_MESSAGES["split.review_generation_stale"].format(
                 task_id=task_id, expected=expected_generation, current=current_generation,
@@ -1573,6 +1798,8 @@ def review_task(
                 raise SplitError(prompts.ERROR_MESSAGES["split.accept_missing_evidence"].format(
                     criteria="; ".join(missing[:SPLIT_DEPENDENCY_NOTE_LIMIT] or task_spec["acceptance"][:SPLIT_DEPENDENCY_NOTE_LIMIT]),
                 ))
+            if report.get("unresolved"):
+                raise SplitError(prompts.ERROR_MESSAGES["split.accept_unresolved_items"])
             if report.get("scope_violations"):
                 raise SplitError(prompts.ERROR_MESSAGES["split.accept_scope_violations"])
             if plan.get("workspace_mode") == "worktree" and (not report.get("git_branch") or not report.get("git_commit")):
@@ -1592,6 +1819,9 @@ def review_task(
             "evidence": checked_evidence,
         }
         item["review"] = review
+        history = item.setdefault("review_history", [])
+        history.append(review)
+        item["review_history"] = history[-MAX_ATTEMPTS:]
         if decision == "accept":
             item.update(status="completed", last_error="", finished_at=transition_at)
             outcome = "completed"
@@ -1764,7 +1994,11 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             else len(ready)
         )
         workers = min(len(schedulable), available_members, plan_slots)
-        if not force and not workers and not running:
+        # A review-only queue needs a normal coordinator LLM turn, not an empty
+        # `team` dispatch with zero workers. digest_message() carries the durable
+        # submitted review packets through team.swarm_context(). The legacy
+        # `force` flag cannot manufacture work when no worker needs starting/resuming.
+        if not workers and not running:
             return None
         worker_workspaces: Dict[str, Dict[str, str]] = {}
         task_workspaces: List[Dict[str, str]] = []

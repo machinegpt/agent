@@ -175,7 +175,7 @@ def record_usage(
 
 
 def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
-    """Return counters from the newest bounded events; ignore a truncated tail."""
+    """Return a consistent bounded view of rotated event generations."""
     result: dict[str, Any] = {
         "events": 0, "claims": 0, "submitted": 0, "accepted": 0,
         "revisions": 0, "recoveries": 0, "recovery_deferred": 0,
@@ -185,6 +185,15 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
     }
     try:
         path = _path(office, parent_sid)
+    except (OSError, ValueError, TypeError):
+        return result
+
+    # record() rotates and appends while holding this same lock. Read all
+    # generations under it so one summary cannot double-count or miss events
+    # while a rotation renames files between the candidate scan and read.
+    with process_lock(path.with_suffix(".lock"), SWARM_METRICS_LOCK_TIMEOUT_S, create_parent=False) as held:
+        if not held:
+            return result
         candidates = [path] + [
             _backup_path(path, generation)
             for generation in range(1, SWARM_METRICS_BACKUP_COUNT + 1)
@@ -199,9 +208,14 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
         for candidate in candidates:
             if seen >= SWARM_METRICS_SUMMARY_MAX_EVENTS:
                 break
-            if not candidate.exists() or is_link_or_reparse_point(candidate):
+            try:
+                if not candidate.exists() or is_link_or_reparse_point(candidate):
+                    continue
+                raw = read_bytes(candidate, SWARM_METRICS_LOG_MAX_BYTES)
+            except (OSError, ValueError, TypeError):
+                # A corrupt/oversized backup must not discard valid events
+                # already read from the active generation or other backups.
                 continue
-            raw = read_bytes(candidate, SWARM_METRICS_LOG_MAX_BYTES)
             remaining = SWARM_METRICS_SUMMARY_MAX_EVENTS - seen
             for line in raw.splitlines()[-remaining:]:
                 if len(line) > SWARM_METRICS_EVENT_MAX_BYTES:
@@ -245,6 +259,4 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
             "provider_duration_ms": round(provider_duration_ms, 1),
             "worker_seconds": round(worker_seconds, 1),
         })
-    except (OSError, ValueError, TypeError, OverflowError):
-        return result
     return result
