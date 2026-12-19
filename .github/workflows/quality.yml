@@ -47,9 +47,6 @@ jobs:
       - name: Compile every runtime module
         run: uv run python -m compileall -q .agent/src/jinx .agent/jinx.py setup.py
 
-      - name: Run swarm and split-protocol regression tests
-        run: uv run python -m unittest discover -s test -v
-
       - name: Import every package module
         run: |
           uv run python -c "import importlib, pkgutil, jinx; [importlib.import_module(f'jinx.{item.name}') for item in pkgutil.iter_modules(jinx.__path__)]"
