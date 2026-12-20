@@ -9,13 +9,14 @@
 
     uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
     uv tool update-shell  # add the tool directory to the persistent shell PATH
-    uv tool run jinx install  # first call, before the current shell reloads PATH
+    uv tool run --python 3.15 jinx install  # first call; does not depend on shell PATH
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
-keep the runtime state out of git into ``.gitignore``, then runs ``doctor``. To update the global CLI, use
+keep JINX's runtime payload and local state out of git into ``.gitignore``. In other projects, the installed runtime, copied licenses and JINX-only
+skill folders and instruction files created solely by JINX are ignored; mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
 ``uv tool upgrade jinx --python 3.15``; then run ``jinx install`` in a project when its copied runtime or skills need updating.
 A file changed since it was installed (by a person, or by JINX improving its own source) is left alone, and the new
 release is written beside it as ``<name>.new``. Never reinstall or run ``jinx install`` before every task/resume.
@@ -55,6 +56,28 @@ MANIFEST = ".installed.yaml"                        # under .agent/: what an ins
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
+_RUNTIME_IGNORE = re.compile(r"# >>> JINX RUNTIME >>>.*?# <<< JINX RUNTIME <<<", re.S)
+_RUNTIME_IGNORE_KEY = ".gitignore.runtime"  # digest key in .agent/.installed.yaml, not a filesystem path
+_RUNTIME_IGNORE_NEW = "gitignore-runtime.new"
+_RUNTIME_TRACKED_PATHS = (
+    ".agent/jinx.py", ".agent/src/jinx",
+    ".agent/LICENSE.md", ".agent/LICENSE_RU.md", ".agent/LICENSE_ZH.md",
+    ".claude/skills/jinx", ".agents/skills/jinx",
+)
+# These files are a local editor runtime, not part of the application being edited. Keep this
+# separate from the normal JINX block so hand-edited project/runtime rules do not disable it.
+_RUNTIME_IGNORE_LINES = (
+    "# >>> JINX RUNTIME >>>",
+    "# The editor runtime is installed locally; do not ship it with the application.",
+    "/.agent/jinx.py",
+    "/.agent/src/jinx/",
+    "/.agent/LICENSE.md",
+    "/.agent/LICENSE_RU.md",
+    "/.agent/LICENSE_ZH.md",
+    "/.claude/skills/jinx/",
+    "/.agents/skills/jinx/",
+    "# <<< JINX RUNTIME <<<",
+)
 _LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
 _VERSION = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
 _PYTHON_MIN = (3, 15)
@@ -122,12 +145,19 @@ def find_kit() -> Kit:
 
 
 def _is_jinx_project(root: Path) -> bool:
-    """True when ``root`` is the JINX source checkout, not a project with an unrelated license."""
+    """True for the JINX source repository, not an unrelated project named ``jinx``."""
     try:
         text = (root / "pyproject.toml").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    return bool(re.search(r"(?m)^\s*name\s*=\s*['\"]jinx['\"]\s*$", text))
+    if not re.search(r"(?m)^\s*name\s*=\s*['\"]jinx['\"]\s*$", text):
+        return False
+    # The package name alone is not enough: a user may have an unrelated project
+    # with the same distribution name. These files identify the JINX source tree,
+    # including source archives without a configured Git remote.
+    return all((root / rel).is_file() for rel in (
+        ".agent/jinx.py", ".agent/src/jinx/install.py", "setup.py", "MANIFEST.in", "LICENSE.md",
+    ))
 
 
 def read_version(init: Path) -> Optional[str]:
@@ -610,6 +640,28 @@ def _block(source: Path, pattern: "re.Pattern[str]", what: str) -> str:
     return m.group(0)
 
 
+def _runtime_ignore_block(root: Path) -> Optional[str]:
+    """Return the separate runtime-ignore block for consuming projects only.
+
+    The JINX source checkout is exempt: its source tree is identified by the
+    project metadata and checked-in build/runtime files, not by the location of
+    the Python package that happens to execute the installer. A consuming
+    project may itself run the copied installer module from ``.agent/src/jinx``;
+    that must not accidentally exempt its JINX runtime from Git ignores.
+    """
+    if _is_jinx_project(root):
+        return None
+    lines = list(_RUNTIME_IGNORE_LINES)
+    # An instruction file created by JINX alone is also a local editor asset,
+    # not application source. If it contains any text outside the managed JINX
+    # block, it belongs to the project and must remain visible to Git.
+    for name, _editor in INSTRUCTION_FILES:
+        target, _note = _write_target(root, name)
+        if target is not None and target.is_file() and not _has_own_text(target):
+            lines.insert(-1, f"/{name}")
+    return "\n".join(lines)
+
+
 def _new_name(name: str) -> str:
     """The name, under .agent/, that this release's version of the project's file ``name`` is left under when the file stays."""
     return _NEW_NAME.get(name, f"{name}.new")
@@ -706,6 +758,28 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                     force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
             elif (agent / new_name).exists():
                 (agent / new_name).unlink()
+        runtime_ignore = _runtime_ignore_block(root)
+        if runtime_ignore is not None:
+            target, note = _write_target(root, ".gitignore")
+            if target is None:
+                _write(agent / _RUNTIME_IGNORE_NEW, (runtime_ignore + "\n").encode("utf-8"))
+                out(prompts.INSTALL_TEXT["runtime_ignore_shared"].format(
+                    note=note, agent=AGENT_DIR, new_name=_RUNTIME_IGNORE_NEW))
+            else:
+                status, runtime_digest = merge_block(
+                    target, runtime_ignore, _RUNTIME_IGNORE, "JINX runtime exclusions",
+                    blocks.get(_RUNTIME_IGNORE_KEY), force)
+                if runtime_digest:
+                    blocks[_RUNTIME_IGNORE_KEY] = runtime_digest
+                out(prompts.INSTALL_TEXT["runtime_ignore_status"].format(
+                    status=status, note=f" ({note})" if note else ""))
+                if status == "kept":
+                    _write(agent / _RUNTIME_IGNORE_NEW, (runtime_ignore + "\n").encode("utf-8"))
+                    out(prompts.INSTALL_TEXT["runtime_ignore_kept"].format(
+                        agent=AGENT_DIR, new_name=_RUNTIME_IGNORE_NEW,
+                        force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
+                elif (agent / _RUNTIME_IGNORE_NEW).exists():
+                    (agent / _RUNTIME_IGNORE_NEW).unlink()
         if "AGENTS.md" in created and _has_own_text(root / "CLAUDE.md"):
             out(prompts.INSTALL_TEXT["editor_rules_note"])
         # Use the interpreter that ran `jinx install`, not the first `python` on PATH. The uv-managed
@@ -996,6 +1070,70 @@ def _doctor(key: str, **values: object) -> str:
     return prompts.DOCTOR_TEXT[key].format(**values)
 
 
+def _gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
+    """Verify that the base JINX run-state ignore block is present and current.
+
+    This block is separate from the required runtime-code block checked by
+    ``_runtime_gitignore_check``. Preserve a hand-edited block, but report it
+    as stale and point at the release copy.
+    """
+    label = _doctor("gitignore.label")
+    try:
+        text = (root / ".gitignore").read_text(encoding="utf-8").replace("\r\n", "\n")
+    except (OSError, UnicodeDecodeError):
+        return "warn", label, _doctor("gitignore.missing")
+
+    actual = _IGNORE.search(text)
+    if actual is None:
+        return "warn", label, _doctor("gitignore.missing")
+
+    if kit is not None:
+        try:
+            expected = _block(kit.ignore, _IGNORE, ".gitignore lines")
+        except InstallError:
+            expected = ""
+        if expected and actual.group(0).strip() != expected.replace("\r\n", "\n").strip():
+            return "warn", label, _doctor("gitignore.outdated", path=f"{AGENT_DIR}/gitignore.new")
+
+    return "ok", label, ""
+
+
+def _runtime_gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
+    """Require a separate, intact ignore block for JINX-owned editor assets in consumers."""
+    label = _doctor("gitignore.runtime.label")
+    expected = _runtime_ignore_block(root)
+    if expected is None:
+        return "ok", label, _doctor("gitignore.runtime.source")
+    try:
+        text = (root / ".gitignore").read_text(encoding="utf-8").replace("\r\n", "\n")
+    except (OSError, UnicodeDecodeError):
+        return "FAIL", label, _doctor("gitignore.runtime.missing", path=f"{AGENT_DIR}/{_RUNTIME_IGNORE_NEW}")
+    actual = _RUNTIME_IGNORE.search(text)
+    if actual is None:
+        return "FAIL", label, _doctor("gitignore.runtime.missing", path=f"{AGENT_DIR}/{_RUNTIME_IGNORE_NEW}")
+    if actual.group(0).strip() != expected.strip():
+        return "FAIL", label, _doctor("gitignore.runtime.outdated", path=f"{AGENT_DIR}/{_RUNTIME_IGNORE_NEW}")
+
+    # .gitignore cannot untrack files already present in the index. Report those
+    # separately instead of claiming the runtime is safe to keep out of releases.
+    tracked_candidates = list(_RUNTIME_TRACKED_PATHS)
+    for name, _editor in INSTRUCTION_FILES:
+        target, _note = _write_target(root, name)
+        if target is not None and target.is_file() and not _has_own_text(target):
+            tracked_candidates.append(name)
+    code, tracked, _error = _run_full(
+        ["git", "ls-files", "-z", "--", *tracked_candidates], root, 30)
+    if code == 0:
+        paths = [item for item in tracked.split("\0") if item]
+        if paths:
+            shown = ", ".join(paths[:5])
+            if len(paths) > 5:
+                shown += f", +{len(paths) - 5} more"
+            command = " ".join(shlex.quote(path) for path in tracked_candidates)
+            return "FAIL", label, _doctor("gitignore.runtime.tracked", paths=shown, command=command)
+    return "ok", label, ""
+
+
 def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     """Check the project against the exact Python environment that its editor skill launches."""
     out: List[Check] = []
@@ -1041,13 +1179,8 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
     else:
         out.append(("ok", _doctor("uv.available", version=".".join(map(str, uv_version))), ""))
 
-    ignore_ok = False
-    try:
-        ignore_ok = bool(_IGNORE.search((root / ".gitignore").read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError):
-        pass
-    out.append(("ok" if ignore_ok else "warn", _doctor("gitignore.label"),
-                "" if ignore_ok else _doctor("gitignore.missing")))
+    out.append(_gitignore_check(root, kit))
+    out.append(_runtime_gitignore_check(root, kit))
 
     if not targets:
         out.append(("FAIL", _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]),
