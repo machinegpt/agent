@@ -57,33 +57,46 @@ Thumbs.db
 # --- Test Caches & Diagnostic Reports ---
 .pytest_cache/
 *.log
+/test/
 /tests/
 .agent/tests/
 
-# --- Temporary verification artifacts ---
-.agent/tmp/
-
 # >>> JINX >>> (kept up to date by `jinx install`; write your own lines outside these markers)
 # --- JINX Runtime State ---
-# Per-run IPC files and the run manifest are session state, not source.
+# Project-local configuration and per-run IPC state.
 .agent/JINX.yaml
 .agent/jinx_request.yaml
 .agent/jinx_response.yaml
 .agent/jinx_run_state.yaml
+# Installer bookkeeping is local state, not project source.
+.agent/.installed.yaml
+.agent/.installed.json
+# A release copy is kept here when a person has edited a managed file.
+.agent/*.new
+.agent/**/*.new
+# Atomic-write leftovers and temporary installer files.
+.agent/*.tmp
+.agent/**/*.tmp
+.agent/*.jinx-tmp
+.agent/**/*.jinx-tmp
 # The rounds of a finished run collected into one .mbox and .yaml (jinx.py --export): a copy, never source.
 .agent/export/
 # Per-session subtree (JINX_SESSION). Claims, bus notes, manifests and IPC live here.
 .agent/ipc/
 # Optional host-managed isolated worker checkouts (never project source).
 .agent/worktrees/
-# Shared skill-readiness registry: runtime-owned; all local agents read the same approval state.
-# Durable cross-run lesson ledger: accumulated knowledge, regenerated as the
-# agent learns. Delete it to reset what JINX believes it has learned.
-.agent/lessons.yaml
-# Lock files of the cross-process locks (lesson ledger and shared runtime state).
-.agent/*.lock
-# Bytecode of the runtime itself.
-.agent/**/__pycache__/
-# <<< JINX <<<
+# Agent-local scratch files.
+.agent/tmp/
+# Shared skill-readiness registry and durable cross-run lesson ledger.
 .agent/lessons/
 .agent/knowledge/
+.agent/lessons.yaml
+.agent/lessons.archive.yaml
+# Shared project knowledge store.
+# Lock files of the cross-process locks (installer, lessons, knowledge and runtime state).
+.agent/*.lock
+.agent/**/*.lock
+# Bytecode of the runtime itself.
+.agent/**/__pycache__/
+.agent/**/*.py[cod]
+# <<< JINX <<<
