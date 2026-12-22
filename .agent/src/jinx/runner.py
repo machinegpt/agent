@@ -718,7 +718,7 @@ def _quality_review_pending(
     return not _quality_review_ready(jinx, scores, rnd, ledger)
 
 def _required_swarm_queue_completed(queue_state: Any) -> bool:
-    """Return true only after every root task is accepted and the initial worker pair really ran."""
+    """Require the primary, verifier and all three observer roles to have run separately."""
     if not isinstance(queue_state, dict) or queue_state.get("status") != "completed":
         return False
     contract = queue_state.get("parent_preflight_contract")
@@ -730,30 +730,31 @@ def _required_swarm_queue_completed(queue_state: Any) -> bool:
     plan = queue_state.get("plan")
     task_states = queue_state.get("tasks")
     plan_tasks = plan.get("tasks") if isinstance(plan, dict) else None
-    if not isinstance(plan_tasks, list) or not isinstance(task_states, dict):
+    if not isinstance(plan_tasks, list) or not isinstance(task_states, dict) or not plan_tasks:
         return False
-    if not plan_tasks or any(
+    if any(
         not isinstance(task, dict)
         or not isinstance(task_states.get(task.get("id")), dict)
         or task_states[task.get("id")].get("status") != "completed"
         for task in plan_tasks
     ):
         return False
-    initially_ready = [task for task in plan_tasks if not task.get("depends_on")]
-    for index, left in enumerate(initially_ready):
-        for right in initially_ready[index + 1:]:
-            profiles = {str(left.get("profile") or "general"), str(right.get("profile") or "general")}
-            if "verification" not in profiles or len(profiles) < 2:
-                continue
-            left_state = task_states.get(left.get("id"), {})
-            right_state = task_states.get(right.get("id"), {})
-            left_worker = left_state.get("worker")
-            right_worker = right_state.get("worker")
-            if (isinstance(left_worker, str) and left_worker
-                    and isinstance(right_worker, str) and right_worker
-                    and left_worker != right_worker):
-                return True
-    return False
+    primaries = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") in
+                 ("general", "research", "implementation", "architecture", "recovery")]
+    verifiers = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") == "verification"]
+    observers = {task.get("observer_kind"): task for task in plan_tasks
+                 if not task.get("depends_on") and task.get("profile") == "observer"}
+    if not primaries or not verifiers or set(observers) != {"liveness", "loop", "communication"}:
+        return False
+    required = [primaries[0], verifiers[0], observers["liveness"], observers["loop"], observers["communication"]]
+    workers = []
+    for task in required:
+        state = task_states.get(task.get("id"), {})
+        worker = state.get("worker") if isinstance(state, dict) else None
+        if not isinstance(worker, str) or not worker:
+            return False
+        workers.append(worker)
+    return len(set(workers)) == 5
 
 
 def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool:
@@ -948,10 +949,13 @@ def _write_jinx_gate(waiting_state: str) -> None:
                     atomic_write(token_path, _JINX_GATE_TOKEN, fsync=True)
             except (OSError, ValueError):
                 pass
+        from . import supervision
+        process_birth = supervision.process_birth_token(os.getpid())
         marker = {
             "version": 2,
             "updated_at": time.time(),
             "pid": os.getpid(),
+            "process_birth": process_birth,
             "session": sid,
             "state": "active",
             "waiting_for": waiting_state,
@@ -990,6 +994,10 @@ def _write_jinx_gate(waiting_state: str) -> None:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             Yaml.safe_atomic_write(marker_path, marker)
+            if SESSION is not None and SESSION.sid == sid:
+                SESSION.session.beat(runner_pid=os.getpid(), runner_birth=process_birth,
+                                     runner_gate_token=_JINX_GATE_TOKEN, runner_gate_updated_at=marker["updated_at"],
+                                     runner_waiting_for=waiting_state)
     except Exception as e:
         logger.warning(prompts.LOG_MESSAGES['runner.not_write_jinx_gate'], e)
 
@@ -2919,6 +2927,20 @@ def _compact_run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
     return stored
 
 
+def _supervisor_guard_or_exit() -> None:
+    """Abort this runner transition when its assignment generation was revoked."""
+    if SESSION is None:
+        return
+    from . import supervision
+    parent_sid = str(getattr(SESSION, "split_team", "") or "")
+    task_id = str(getattr(SESSION, "split_task", "") or "")
+    generation = int(getattr(SESSION, "split_generation", 0) or 0)
+    if supervision.guard_session(SESSION.office, SESSION.sid, parent_sid, task_id, generation):
+        _clear_jinx_gate()
+        print(prompts.SUPERVISOR_FENCED_NOTICE, flush=True)
+        raise SystemExit(76)
+
+
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
@@ -2944,6 +2966,7 @@ def write_llm_request(
     from an explicit key list like everything else here, so a caller that has
     updated the ledger in memory has to hand it over; None keeps the stored one.
     """
+    _supervisor_guard_or_exit()
     carried: Dict[str, Any] = {}
     try:
         if RUN_STATE_PATH.exists():
@@ -3074,6 +3097,15 @@ def write_llm_request(
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     """Orchestrates JINX loop using a stateless File-based IPC protocol."""
     _install_signal_handlers()
+    _supervisor_guard_or_exit()
+    if SESSION is not None:
+        from . import supervision
+        room = str(getattr(SESSION, "split_team", "") or SESSION.sid)
+        try:
+            supervision.ensure_watchdog_daemon(SESSION.office, room)
+            supervision.watchdog_tick(SESSION.office, room, SESSION.sid)
+        except Exception:
+            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_tick_failed"], exc_info=True)
     # Claimed here rather than at each write site: the IPC files are written by
     # four different helpers (write_llm_request, _write_tool_request,
     # _write_llm_request_no_tools and _handle_tool_response), and a run that
@@ -3214,6 +3246,16 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     rnd = run_state["rnd"]
     tool_depth = run_state["tool_depth"]
     history = run_state["history"]
+    if SESSION is not None:
+        try:
+            from . import supervision
+            supervisor_notice = supervision.consume_notice(SESSION.office, SESSION.sid)
+            if supervisor_notice:
+                history.append({"role": "user", "content": supervisor_notice})
+                run_state["history"] = history
+                Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+        except Exception:
+            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_notice_failed"], exc_info=True)
     waiting_for = run_state["waiting_for"]
     min_rounds = 0  # legacy run-state field; no fixed cycle floor is enforced
     if SESSION is not None:
@@ -3749,6 +3791,7 @@ def _write_tool_request(
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""
+    _supervisor_guard_or_exit()
     if run_state.get("recovery_blocked") is True and any(call.get("name") == "file_write" for call in tool_calls):
         raise IPCError(prompts.ERROR_MESSAGES['runner.validation.jinx_recovery_integrity_is_blocked_refusing_file_write_until_recovery_is_repaired'])
     persisted_history = _persist_window(history)

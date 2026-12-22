@@ -112,6 +112,11 @@ def build_runtime_parser() -> argparse.ArgumentParser:
                         help=prompts.CLI_TEXT["cli.start_new_session_as_2"])
     parser.add_argument("--split-worker", action="store_true",
                         help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
+    parser.add_argument("--supervise", action="store_true", help=prompts.CLI_TEXT["cli.supervise_team_state"])
+    parser.add_argument("--supervise-worker", default=None, metavar="SESSION", help=prompts.CLI_TEXT["cli.supervise_worker_session"])
+    parser.add_argument("--supervise-action", choices=("inspect", "recover", "promote-observer", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
+    parser.add_argument("--observer-kind", choices=("liveness", "loop", "communication"), default=None, help=prompts.CLI_TEXT["cli.supervise_observer_kind"])
+    parser.add_argument("--supervise-reason", default="", help=prompts.CLI_TEXT["cli.supervise_reason"])
     add_peek_arguments(parser)
     add_close_arguments(parser)
     add_export_arguments(parser)
@@ -264,6 +269,19 @@ def main() -> None:
             logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)
         sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
+    if args.supervise:
+        if not args.parent:
+            logger.error(prompts.CLI_SUPERVISE_PARENT_REQUIRED)
+            sys.exit(2)
+        from . import supervision
+        office = sessions._office()
+        if args.supervise_action == "watch":
+            sys.exit(supervision.run_watchdog_daemon(office, args.parent))
+        sys.exit(supervision.command_main(
+            office, args.parent, args.supervise_worker, args.supervise_action,
+            actor_sid=args.session or args.parent, observer_kind=args.observer_kind,
+            reason=args.supervise_reason,
+        ))
 
     task_str: str = " ".join(args.task).strip()
 

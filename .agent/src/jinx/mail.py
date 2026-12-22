@@ -933,8 +933,8 @@ class Office:
                 "inbox", "inbox/new", "inbox/cur", "inbox/bad", "inbox/tmp",
                 "outbox", "outbox/sent", "outbox/rejected", "outbox/duplicates", "outbox/.tmp",
                 "rounds", ".mail-ids",
-                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml",
-                "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
+                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml", "gate.yaml", "jinx_gate.token",
+                "supervisor-control.yaml", "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
                 ".card.lock", ".mail-state.lock", ".outbox.lock", SESSION_STEP_LOCK_NAME,
                 SESSION_SEQUENCE_LOCK_NAME, SESSION_INBOX_LOCK_NAME,
             )
@@ -946,8 +946,8 @@ class Office:
                 "rounds", ".mail-ids",
             }
             file_children = {
-                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml",
-                "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
+                "card.yaml", "mail.yaml", "round.yaml", "JINX.yaml", "gate.yaml", "jinx_gate.token",
+                "supervisor-control.yaml", "jinx_request.yaml", "jinx_response.yaml", "jinx_run_state.yaml",
                 ".card.lock", ".mail-state.lock", ".outbox.lock", SESSION_STEP_LOCK_NAME,
                 SESSION_SEQUENCE_LOCK_NAME, SESSION_INBOX_LOCK_NAME,
             }
@@ -1067,7 +1067,7 @@ class Office:
             # No card at all means no such session. A card that exists but could not be read (a
             # transient error) must not make a live session look dead and lose its claims.
             return (self.sessions_dir / sid / "card.yaml").exists()
-        if c.get("state") == "done":
+        if c.get("state") in ("done", "fenced", "revoked"):
             return False
         now = time.time() if now is None else now
         heartbeat = _finite_float(c.get("hb", 0))

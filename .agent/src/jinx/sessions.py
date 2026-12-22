@@ -705,6 +705,46 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     their own queue.
     """
     if getattr(ctx, "split_task", ""):
+        card = ctx.session.card()
+        profile = str(card.get("split_profile") or "")
+        if profile != "observer":
+            return None
+        parent_sid = str(card.get("split_team") or "")
+        if not parent_sid:
+            return None
+        try:
+            queue = split.read_plan(ctx.office, parent_sid)
+        except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], parent_sid, exc)
+            return prompts.SUPERVISOR_OBSERVER_QUEUE_UNAVAILABLE % exc
+        tasks = queue.get("tasks") if isinstance(queue, dict) else {}
+        plan = queue.get("plan") if isinstance(queue, dict) else {}
+        plan_tasks = plan.get("tasks") if isinstance(plan, dict) else []
+        own_assignment = card.get("split_assignment") if isinstance(card.get("split_assignment"), dict) else {}
+        own_kind = str(own_assignment.get("observer_kind") or "")
+        replacement_active = False
+        if own_kind and isinstance(plan_tasks, list) and isinstance(tasks, dict):
+            for candidate in plan_tasks:
+                if not isinstance(candidate, dict) or candidate.get("profile") != "observer":
+                    continue
+                if candidate.get("observer_kind") != own_kind or candidate.get("id") == card.get("split_task"):
+                    continue
+                candidate_state = tasks.get(candidate.get("id"), {})
+                candidate_worker = candidate_state.get("worker") if isinstance(candidate_state, dict) else ""
+                if (isinstance(candidate_state, dict) and candidate_state.get("status") == "running"
+                        and candidate_worker and candidate_worker != ctx.sid
+                        and ctx.office.alive(candidate_worker, ctx.office.card(candidate_worker))):
+                    replacement_active = True
+                    break
+        unfinished = []
+        for task in plan_tasks if isinstance(plan_tasks, list) else []:
+            if not isinstance(task, dict) or task.get("profile") == "observer":
+                continue
+            item = tasks.get(task.get("id"), {}) if isinstance(tasks, dict) else {}
+            if item.get("status") not in ("completed", "failed", "blocked", "cancelled"):
+                unfinished.append(str(task.get("id") or "unknown"))
+        if unfinished and not replacement_active:
+            return prompts.SUPERVISOR_OBSERVER_HOLD.format(tasks=", ".join(unfinished[:10]), count=len(unfinished))
         return None
     try:
         state = split.read_plan(ctx.office, ctx.sid)
@@ -1281,7 +1321,7 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             if existing_phases:
                 add_note(prompts.SESSION_SPLIT_MODE_CONFLICT)
-            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 3:
+            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 6:
                 add_note(prompts.SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION)
             else:
                 try:
@@ -1300,7 +1340,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                         add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
                     ancestors = _waiting_split_ancestor_count(ctx)
                     free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
-                    if free_slots < 2:
+                    if free_slots < 5:
                         add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
                             ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
                         ))
@@ -1325,6 +1365,11 @@ def _prepare_split_plan(ctx: Context) -> None:
                                 parent_evidence_ledger=parent_evidence,
                                 parent_host_capabilities=parent_capabilities,
                             )
+                            try:
+                                from . import supervision
+                                supervision.ensure_watchdog_daemon(ctx.office, ctx.sid, known_active=True)
+                            except Exception:
+                                logger.warning(prompts.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)
@@ -1333,7 +1378,7 @@ def _prepare_split_plan(ctx: Context) -> None:
         manifest_changed = False
         requests = protocol.get("split_cancel")
         if requests is not None:
-            if not isinstance(requests, list) or len(requests) > split.MAX_TASKS:
+            if not isinstance(requests, list):
                 add_note(prompts.SESSION_SPLIT_CANCEL_INVALID)
             else:
                 remaining = []
@@ -1362,7 +1407,7 @@ def _prepare_split_plan(ctx: Context) -> None:
 
         reviews = protocol.get("split_review")
         if reviews is not None:
-            if not isinstance(reviews, list) or len(reviews) > split.MAX_TASKS:
+            if not isinstance(reviews, list):
                 add_note(prompts.SESSION_SPLIT_REVIEW_INVALID)
             else:
                 remaining_reviews = []

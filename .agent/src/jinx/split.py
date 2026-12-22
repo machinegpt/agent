@@ -31,7 +31,6 @@ from . import mail, prompts
 from .config import (
     SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
     SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS,
-    SPLIT_MAX_TASKS as MAX_TASKS,
     SPLIT_MAX_FILES_PER_TASK as MAX_FILES_PER_TASK,
     SPLIT_MAX_PLAN_BYTES as MAX_PLAN_BYTES,
     SPLIT_MAX_QUEUE_BYTES as MAX_QUEUE_BYTES,
@@ -67,7 +66,8 @@ from .config import (
 PROTOCOL_VERSION = 1  # additive fields keep existing v1 queue files readable
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
-_PROFILES = frozenset(("general", "research", "implementation", "verification", "architecture"))
+_PROFILES = frozenset(("general", "research", "implementation", "verification", "architecture", "observer", "recovery"))
+_OBSERVER_KINDS = frozenset(("liveness", "loop", "communication"))
 
 
 class SplitError(ValueError):
@@ -187,9 +187,6 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
     tasks_raw = raw.get("tasks")
     if not isinstance(tasks_raw, list) or len(tasks_raw) < 2:
         raise SplitError(prompts.SPLIT_TASK_COUNT)
-    if len(tasks_raw) > MAX_TASKS:
-        raise SplitError(prompts.SPLIT_TASK_LIMIT.format(maximum=MAX_TASKS))
-
     # ``max_workers`` remains a tolerated legacy field. New plans may cap their
     # concurrency, but can never exceed room/provider capacity.
     max_concurrency = raw.get("max_concurrency")
@@ -216,7 +213,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         allowed_task_fields = {
             "id", "description", "acceptance", "depends_on", "files", "context",
             "reads", "writes", "artifacts", "profile", "model_hint", "estimated_seconds",
-            "milestone_ids",
+            "milestone_ids", "observer_kind",
         }
         if allow_internal_fields:
             allowed_task_fields.add("_write_scope_declared")
@@ -272,6 +269,12 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
             raise SplitError(prompts.ERROR_MESSAGES["split.profile_invalid"].format(
                 task_id=task_id, profiles=", ".join(sorted(_PROFILES)),
             ))
+        observer_kind = item.get("observer_kind")
+        if profile == "observer":
+            if observer_kind not in _OBSERVER_KINDS or writes or artifacts:
+                raise SplitError(prompts.ERROR_MESSAGES["split.observer_contract_invalid"].format(task_id=task_id))
+        elif observer_kind is not None:
+            raise SplitError(prompts.ERROR_MESSAGES["split.observer_kind_for_non_observer"].format(task_id=task_id))
         model_hint = item.get("model_hint", "")
         if (not isinstance(model_hint, str)
                 or (model_hint and (
@@ -317,6 +320,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
             "estimated_seconds": estimate,
             "context": context.strip(),
             "milestone_ids": list(milestone_ids),
+            **({"observer_kind": observer_kind} if profile == "observer" else {}),
         })
 
     by_id = {task["id"]: task for task in tasks}
@@ -365,43 +369,39 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
 
 
 def validate_required_swarm_plan(raw: Any) -> Dict[str, Any]:
-    """Validate the mandatory root-swarm shape for a session-backed task.
-
-    A root plan must expose two initially runnable, non-overlapping assignments:
-    one primary role and one independent verification role. This validates
-    declared structure only; it does not infer semantic independence from prose.
-    """
+    """Validate a root swarm with primary, independent verifier and three observers."""
     plan = validate_plan(raw)
     tasks = list(plan.get("tasks") or [])
     concurrency = plan.get("max_concurrency")
-    if (not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency < 2):
+    if (not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency < 5):
         raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_parallel_capacity"])
+    if plan.get("workspace_mode") != "worktree":
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_worktree_isolation"])
 
     initially_ready = [task for task in tasks if not task.get("depends_on")]
-    if len(initially_ready) < 2:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_two_ready_tasks"])
-
-    for index, left in enumerate(initially_ready):
-        for right in initially_ready[index + 1:]:
-            profiles = {str(left.get("profile") or "general"), str(right.get("profile") or "general")}
-            if "verification" not in profiles or len(profiles) < 2:
-                continue
-            left_description = str(left.get("description") or "").strip().casefold()
-            right_description = str(right.get("description") or "").strip().casefold()
-            if not left_description or left_description == right_description:
-                continue
-            if left.get("acceptance") == right.get("acceptance"):
-                continue
-            if _active_task_conflicts(left, right):
-                continue
-            return plan
-
-    has_distinct_verifier = any(task.get("profile") == "verification" for task in initially_ready) and any(
-        task.get("profile") != "verification" for task in initially_ready
-    )
-    if not has_distinct_verifier:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_verification_profile"])
-    raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_independent_scopes"])
+    if len(initially_ready) < 5:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_five_initial_workers"])
+    observer_kinds = {
+        task.get("observer_kind") for task in initially_ready if task.get("profile") == "observer"
+    }
+    if observer_kinds != _OBSERVER_KINDS:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_three_observers"])
+    primary = [task for task in initially_ready if task.get("profile") in (
+        "general", "research", "implementation", "architecture", "recovery"
+    )]
+    verifiers = [task for task in initially_ready if task.get("profile") == "verification"]
+    observers = [task for task in initially_ready if task.get("profile") == "observer"]
+    if not primary or not verifiers or len(observers) != 3:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_primary_verifier_and_observers"])
+    primary_task, verifier = primary[0], verifiers[0]
+    if (not primary_task.get("description") or not verifier.get("description")
+            or primary_task.get("description", "").casefold() == verifier.get("description", "").casefold()
+            or primary_task.get("acceptance") == verifier.get("acceptance")
+            or _active_task_conflicts(primary_task, verifier)):
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_independent_scopes"])
+    if any(task.get("writes") or task.get("artifacts") for task in observers):
+        raise SplitError(prompts.ERROR_MESSAGES["split.observers_must_be_read_only"])
+    return plan
 
 
 def plan_diagnostics(plan: Mapping[str, Any]) -> List[str]:
@@ -817,7 +817,7 @@ def _validate_queue_state(
     """Validate durable task state before it is allowed to grant or release work."""
     if not state:
         return
-    allowed_state_fields = {"version", "parent", "status", "created_at", "updated_at", "plan", "tasks", "root_workspace"}
+    allowed_state_fields = {"version", "parent", "status", "created_at", "updated_at", "plan", "tasks", "root_workspace", "parent_preflight_contract"}
     if set(state) - allowed_state_fields:
         raise SplitError(prompts.SPLIT_STATE_INVALID)
     if (
@@ -882,6 +882,7 @@ def _validate_queue_state(
             "status", "worker", "attempts", "started_at", "finished_at",
             "result", "last_error", "generation", "report", "last_report",
             "review", "last_review", "review_history", "duration_seconds", "workspace_root", "last_workspace_root",
+            "recovery_count", "next_retry_at", "supervisor_fenced", "supervisor_reason", "supervisor_signals", "recovery_history",
         }
         if (
             not isinstance(item, dict)
@@ -900,6 +901,22 @@ def _validate_queue_state(
         item.setdefault("last_workspace_root", None)
         item.setdefault("last_review", None)
         item.setdefault("review_history", [])
+        item.setdefault("recovery_count", 0)
+        item.setdefault("next_retry_at", 0.0)
+        item.setdefault("supervisor_fenced", False)
+        item.setdefault("supervisor_reason", "")
+        item.setdefault("supervisor_signals", [])
+        item.setdefault("recovery_history", [])
+        if not isinstance(item["recovery_history"], list) or len(item["recovery_history"]) > 32:
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
+        if (isinstance(item["recovery_count"], bool) or not isinstance(item["recovery_count"], int)
+                or item["recovery_count"] < 0 or not _valid_timestamp(item["next_retry_at"])
+                or type(item["supervisor_fenced"]) is not bool
+                or not isinstance(item["supervisor_reason"], str) or len(item["supervisor_reason"]) > MAX_TEXT
+                or not isinstance(item["supervisor_signals"], list) or len(item["supervisor_signals"]) > 16
+                or any(not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+                       for code in item["supervisor_signals"])):
+            raise SplitError(prompts.SPLIT_STATE_INVALID)
         if not isinstance(item["review_history"], list) or len(item["review_history"]) > MAX_ATTEMPTS:
             raise SplitError(prompts.SPLIT_STATE_INVALID)
 
@@ -988,8 +1005,8 @@ def _validate_queue_state(
             # but it must still have budget left and a concrete reason for retry.
             if (
                 worker or started_at is not None or finished_at is not None or result
-                or attempts >= max_attempts
-                or (attempts == 0 and last_error)
+                or (attempts >= max_attempts and item.get("recovery_count", 0) == 0)
+                or (attempts == 0 and last_error and item.get("recovery_count", 0) == 0)
                 or (attempts > 0 and not last_error)
             ):
                 raise SplitError(prompts.SPLIT_STATE_INVALID)
@@ -1202,6 +1219,17 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
             actual=size, maximum=MAX_QUEUE_BYTES
         ))
     mail.atomic_write(path, payload, office.fsync)
+    # A separate, digest-verified last-good copy lets observers restore a queue
+    # damaged by an interrupted write or filesystem/IPC fault. Snapshot failure
+    # must not roll back a successfully persisted live queue.
+    try:
+        from . import supervision
+        supervision.persist_queue_snapshot(office, parent_sid, payload)
+    except Exception as exc:
+        import logging
+        logging.getLogger("jinx.split").warning(
+            prompts.LOG_MESSAGES["split.queue_snapshot_write_failed"], parent_sid, exc
+        )
 
 
 def plans_equivalent(stored: Any, declared: Any) -> bool:
@@ -1314,6 +1342,24 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
     return canonical | {"digest": digest}
 
 
+def _plan_is_append_only(previous: Any, current: Mapping[str, Any]) -> bool:
+    """Only allow a coordinator to extend a durable DAG; never rewrite accepted work."""
+    if not isinstance(previous, Mapping):
+        return False
+    old_tasks, new_tasks = previous.get("tasks"), current.get("tasks")
+    if not isinstance(old_tasks, list) or not isinstance(new_tasks, list) or len(new_tasks) <= len(old_tasks):
+        return False
+    if previous.get("max_attempts", DEFAULT_MAX_ATTEMPTS) != current.get("max_attempts", DEFAULT_MAX_ATTEMPTS):
+        return False
+    if previous.get("workspace_mode", "shared") != current.get("workspace_mode", "shared"):
+        return False
+    old_concurrency = previous.get("max_concurrency", 1)
+    new_concurrency = current.get("max_concurrency", old_concurrency)
+    if not isinstance(old_concurrency, int) or not isinstance(new_concurrency, int) or new_concurrency < old_concurrency:
+        return False
+    return all(old == new for old, new in zip(old_tasks, new_tasks[:len(old_tasks)]))
+
+
 def create_plan(
     office: mail.Office, parent: mail.Session, raw: Any,
     *, parent_preflight: Any = None, parent_evidence_ledger: Any = None,
@@ -1336,7 +1382,25 @@ def create_plan(
         contract = _preflight_contract(parent_preflight, parent_evidence_ledger, parent_host_capabilities)
         if existing:
             previous = existing.get("plan")
-            if plans_equivalent(previous, raw) and existing.get("parent_preflight_contract", {}) == contract:
+            if plans_equivalent(previous, plan) and existing.get("parent_preflight_contract", {}) == contract:
+                return existing
+            if (strict_error is None and existing.get("parent_preflight_contract", {}) == contract
+                    and _plan_is_append_only(previous, plan)):
+                old_ids = {task["id"] for task in (previous.get("tasks") or [])}
+                added = [task for task in plan["tasks"] if task["id"] not in old_ids]
+                if not added or any(not task.get("_write_scope_declared", False) for task in added):
+                    raise SplitError(prompts.ERROR_MESSAGES["split.plan_extension_requires_declared_write_scopes"])
+                for task in added:
+                    existing.setdefault("tasks", {})[task["id"]] = {
+                        "status": "pending", "worker": "", "attempts": 0,
+                        "started_at": None, "finished_at": None, "result": "",
+                        "generation": 0, "workspace_root": None, "last_workspace_root": None,
+                        "recovery_count": 0, "next_retry_at": 0.0, "supervisor_signals": [],
+                    }
+                existing["plan"] = plan
+                existing["status"] = "active"
+                _refresh_status(existing)
+                _save(office, path, existing)
                 return existing
             raise SplitError(prompts.SPLIT_PARENT_PLAN_EXISTS)
         if strict_error is not None:
@@ -1360,6 +1424,9 @@ def create_plan(
                     "generation": 0,
                     "workspace_root": None,
                     "last_workspace_root": None,
+                    "recovery_count": 0,
+                    "next_retry_at": 0.0,
+                    "supervisor_signals": [],
                 }
                 for task in plan["tasks"]
             },
@@ -1530,6 +1597,7 @@ def _assignment(
         "write_scope_declared": bool(task.get("_write_scope_declared", "writes" in task)),
         "artifacts": list(task.get("artifacts") or []),
         "profile": str(task.get("profile") or "general"),
+        "observer_kind": str(task.get("observer_kind") or ""),
         "model_hint": str(task.get("model_hint") or ""),
         "estimated_seconds": float(task.get("estimated_seconds") or SPLIT_DEFAULT_ESTIMATED_SECONDS),
         "attempt": int(item.get("attempts", 0)),
@@ -1709,6 +1777,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         pending_ready = [
             task for task in plan["tasks"]
             if tasks[task["id"]].get("status") == "pending"
+            and float(tasks[task["id"]].get("next_retry_at") or 0.0) <= time.time()
             and all(tasks[dep].get("status") == "completed" for dep in task["depends_on"])
         ]
         plan_by_id = {entry["id"]: entry for entry in plan["tasks"]}
@@ -1734,7 +1803,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 except Exception:
                     pass
                 continue
-            previous_attempts = _attempt_count(item)
+            previous_attempts = min(_attempt_count(item), max(0, _attempt_budget(plan) - 1))
             previous_generation = int(item.get("generation") or 0)
             previous_workspace_root = item.get("workspace_root")
             previous_review = item.get("review")
@@ -1744,7 +1813,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             item.update(
                 status="running", worker=worker.sid, attempts=previous_attempts + 1,
                 started_at=transition_at, generation=previous_generation + 1,
-                result="", report=None, review=None,
+                result="", report=None, review=None, supervisor_fenced=False, supervisor_reason="",
             )
             # Build the complete worker payload before committing the running
             # transition. A malformed legacy item must not consume an attempt.
@@ -1810,6 +1879,64 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         return None
 
 
+def requeue_fenced_task(
+    office: mail.Office, parent_sid: str, coordinator: mail.Session, task_id: str,
+    worker_sid: str, expected_generation: int, reason: str,
+    *, isolated_workspace: bool, process_stopped: bool,
+    signal_codes: Optional[Sequence[str]] = None,
+) -> str:
+    """Requeue a fenced task only after the old writer is stopped or isolated in its own worktree."""
+    parent_sid = _session_id(parent_sid)
+    if coordinator.sid != parent_sid:
+        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+    reason = _text(reason, "recovery reason", MAX_TEXT)
+    with _locked(office, parent_sid, coordinator) as path:
+        state = _load(path, parent_sid)
+        tasks = state.get("tasks") or {}
+        item = tasks.get(task_id)
+        if not isinstance(item, dict) or item.get("status") != "running":
+            return "not_running"
+        if item.get("worker") != worker_sid or item.get("generation") != expected_generation:
+            return "stale_assignment"
+        if not (isolated_workspace or process_stopped):
+            item["supervisor_fenced"] = True
+            item["supervisor_reason"] = reason
+            _save(office, path, state)
+            return "quarantined"
+        old_workspace = item.get("workspace_root")
+        if isinstance(old_workspace, str) and old_workspace:
+            item["last_workspace_root"] = old_workspace
+        prior_report = item.get("report")
+        if isinstance(prior_report, dict):
+            item["last_report"] = prior_report
+        recoveries = int(item.get("recovery_count") or 0) + 1
+        normalized_signals = sorted({
+            code for code in (signal_codes or [])
+            if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+        })[:16]
+        now = _queue_time(state)
+        delay = min(300.0, 2.0 ** min(recoveries, 8))
+        item.update(
+            status="pending", worker="", attempts=max(0, _attempt_budget(state.get("plan") or {}) - 1),
+            started_at=None, finished_at=None, result="", report=None, review=None,
+            generation=int(expected_generation) + 1, workspace_root=None,
+            recovery_count=recoveries, next_retry_at=now + delay,
+            last_error=reason, supervisor_fenced=False, supervisor_reason="",
+            supervisor_signals=normalized_signals,
+        )
+        item.setdefault("recovery_history", [])
+        # The history is deliberately compact and bounded; full worker transcripts stay private.
+        history = item["recovery_history"]
+        if isinstance(history, list):
+            history.append({"at": now, "worker": worker_sid, "generation": expected_generation,
+                            "reason": reason[:800], "process_stopped": bool(process_stopped),
+                            "isolated_workspace": bool(isolated_workspace)})
+            item["recovery_history"] = history[-32:]
+        _refresh_status(state, now=now)
+        _save(office, path, state)
+        return "requeued"
+
+
 def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, task_id: str,
                   result: Any = "", *, failed: bool = False,
                   expected_generation: Optional[int] = None) -> str:
@@ -1827,6 +1954,24 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
         if not isinstance(tasks, dict) or task_id not in tasks:
             raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=task_id))
         item = tasks[task_id]
+        task_spec = next((entry for entry in (state.get("plan", {}).get("tasks") or [])
+                          if isinstance(entry, dict) and entry.get("id") == task_id), {})
+        if task_spec.get("profile") == "observer":
+            observer_kind = task_spec.get("observer_kind")
+            unfinished_regular = any(
+                spec.get("profile") != "observer"
+                and (tasks.get(spec.get("id"), {}).get("status") not in _TERMINAL)
+                for spec in (state.get("plan", {}).get("tasks") or []) if isinstance(spec, dict)
+            )
+            replacement = any(
+                spec.get("profile") == "observer" and spec.get("observer_kind") == observer_kind
+                and spec.get("id") != task_id
+                and tasks.get(spec.get("id"), {}).get("status") == "running"
+                and tasks.get(spec.get("id"), {}).get("worker") != worker.sid
+                for spec in (state.get("plan", {}).get("tasks") or []) if isinstance(spec, dict)
+            )
+            if unfinished_regular and not replacement:
+                raise SplitError(prompts.ERROR_MESSAGES["split.observer_cannot_exit_without_replacement"])
         generation = item.get("generation", 0)
         if expected_generation is not None and expected_generation != generation:
             raise SplitError(prompts.ERROR_MESSAGES["split.assignment_generation_stale"].format(task_id=task_id, expected=expected_generation, current=generation))
@@ -2144,6 +2289,29 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         # Pending tasks remain durable and are dispatched in later waves; no
         # work is discarded merely because the provider/editor has fewer slots.
         configured_limit = TEAM_SWARM_MEMBER_LIMIT
+        parent_contract = state.get("parent_preflight_contract")
+        contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
+        required_root_swarm = bool(
+            isinstance(contract_preflight, dict)
+            and contract_preflight.get("schema_version") == 3
+            and contract_preflight.get("stage") == "ready"
+        )
+        # The initial plan's concurrency is a floor, not a lifetime throttle.
+        # For a V3 root swarm, grow the durable dispatch window to the number of
+        # independent ready assignments, bounded only by the configured live
+        # team capacity. Subsequent waves keep this expanded window.
+        plan_limit = plan.get("max_concurrency")
+        active_count = len(active_assignments)
+        if required_root_swarm and isinstance(plan_limit, int) and not isinstance(plan_limit, bool):
+            desired_plan_limit = min(
+                max(1, configured_limit - 1),
+                max(5, active_count + len(schedulable)),
+            )
+            if desired_plan_limit > plan_limit:
+                plan["max_concurrency"] = desired_plan_limit
+                state["plan"] = plan
+                _save(office, path, state)
+                plan_limit = desired_plan_limit
         live_teammates = _team_peers(office, parent_sid)
         # Count both current room members and live sessions that still own a
         # running assignment from this room. A running assignment continues to occupy a worker slot even if its
@@ -2157,21 +2325,14 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             else len(ready)
         )
         workers = min(len(schedulable), available_members, plan_slots)
-        parent_contract = state.get("parent_preflight_contract")
-        contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
-        required_root_swarm = bool(
-            isinstance(contract_preflight, dict)
-            and contract_preflight.get("schema_version") == 3
-            and contract_preflight.get("stage") == "ready"
-        )
         initial_worker_dispatch = not any(
             isinstance(item.get("worker"), str) and item.get("worker")
             for item in tasks.values()
         )
-        if required_root_swarm and initial_worker_dispatch and len(ready) >= 2 and workers < 2:
+        if required_root_swarm and initial_worker_dispatch and len(ready) >= 5 and workers < 5:
             raise SplitError(
                 prompts.ERROR_MESSAGES["split.root_swarm_runtime_capacity"].format(
-                    available=available_members, required=2, configured=configured_limit,
+                    available=available_members, required=5, configured=configured_limit,
                 )
             )
         # A review-only queue needs a normal coordinator LLM turn, not an empty
