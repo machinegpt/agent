@@ -1,6 +1,6 @@
 ---
 name: jinx
-description: Runs every request about the project or its codebase through JINX in FULL mode, including read-only questions, explanations, searches and trivial edits. DIRECT is allowed only when the user explicitly instructs the editor to work without JINX; unrelated general conversation does not need project routing. Continue an in-progress JINX run.
+description: Runs requests routed to JINX in FULL mode. The host may choose DIRECT automatically for self-contained, low-risk tasks, but must escalate to FULL if analysis or execution reveals substantial discovery, risk, dependencies or coordination needs. Explicit /jinx invocation always selects FULL. Continue an in-progress JINX run.
 argument-hint: '<request> | --session <id>'
 allowed-tools: Bash(uv run --managed-python --python 3.15 python .agent/jinx.py *)
 ---

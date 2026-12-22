@@ -84,7 +84,7 @@ jinx doctor
 确保运行用户的 `$HOME/.local/bin` 保留在运行时 `PATH` 中（若在 Dockerfile 构建镜像时安装，应将 PATH 持久化到最终镜像环境）。请将项目工作区、`.agent/` 运行状态、会话 IPC 和宿主管理的 worker worktree 放在可写的持久化存储上。容器重启后应保持相同的绝对挂载路径；路径改变可能使保存的项目/worktree 路径失效，并导致会话难以恢复。容器运行用户的 UID/GID 必须能写入项目 volume；只读 volume 或由其他 UID 所有的 volume 会导致 `jinx install` 失败。不要在目标项目 volume 尚未挂载时、于 Docker 镜像构建阶段执行 `jinx install`：安装器会将 runtime 和编辑器集成文件写入该项目。
 
 容器 shell、`docker exec`、终端、tmux 面板或后台进程**不属于编辑器原生子代理 API**。只有当实际运行任务的编辑器提供可调用的原生 spawn/resume API，并能让每个子上下文访问同一挂载项目和共享 IPC 根目录时，宿主才可以声明 `host_team.available: true`。否则必须报告该能力不可用，JINX 将使用单会话 `state.phases` 流程。仓库没有 Docker 构建配置，因此这里没有可运行的仓库自带镜像构建流程。
-**所有涉及项目或代码库的请求都必须使用 FULL**，包括实现、调试、测试、构建、架构设计、代码问题、解释、搜索以及看似简单的微小修改。不存在自动的只读问题或小改动例外。`light` 预检深度会按任务规模控制调研和设计的深度，但不会跳过任务接收、代码库发现和设计阶段。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**；与该项目无关的一般对话无需项目路由。显式调用 `/jinx` 始终使用 FULL。
+**FULL 是项目/代码库工作的默认模式，但路由会自适应选择**：宿主会语义化评估每项任务，并在原生工具/现有上下文足以可靠完成、JINX 编排没有实质收益时，为独立、低风险、简单明确的问题或局部修改自动选择 **DIRECT**。例如解释明确指出的函数、检查已知设置、修正拼写或更改一个明确的值。当任务需要深入探索、原因不明的调试、跨组件修改、架构/设计、代理协调、复杂规划/依赖关系、广泛验证或涉及较高风险时，应选择 **FULL**。只读请求或较小的 diff 本身并不意味着 DIRECT；应根据范围、不确定性、风险和协调需求判断，而不是根据关键词、正则表达式或文件数量。无法确定时选择 FULL。显式调用 `/jinx` 始终使用 FULL；用户明确要求绕过 JINX 时选择 DIRECT。与项目无关的一般对话无需项目路由。
 
 **从源码仓库安装。** `.python-version` 选择 CPython 3.15。克隆仓库后运行 `uv tool install --managed-python --python 3.15 .`（首次安装时不要使用 `--force`），然后运行 `uv tool update-shell`。如果尚未安装托管 Python 3.15，uv 会自动下载。首次安装到另一个项目时，运行 `uv tool run --python 3.15 jinx install /path/to/your/project`；重启终端/编辑器后即可直接运行 `jinx install /path/to/your/project`。这会创建持久隔离的 CLI 工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。在克隆仓库中开发时，使用 `uv sync --managed-python --python 3.15` 和 `uv run --managed-python --python 3.15 ...` 执行本地命令。
 
@@ -1405,13 +1405,13 @@ JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 
 
 ### 路由职责
 
-已安装的宿主契约（`CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`）会为每个用户请求选择且只选择一种模式。**所有项目/代码库请求都必须使用 FULL**，包括只读代码问题、解释、搜索和微小修改，以及实现、调试、测试、构建和架构设计。宿主调用 `/jinx` 并遵守完整 runtime 协议，包括分阶段预检和恢复会话。没有自动的只读或小改动绕过。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**。与项目无关的一般对话无需项目路由；显式调用 `/jinx` 始终强制使用 FULL。
+已安装的宿主契约（`CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`）会为每个项目请求选择初始模式，并在分析和执行过程中持续重新评估。**FULL 是项目/代码库工作的默认模式，简单任务会自动路由到 DIRECT。**宿主根据范围、不确定性、风险和协调需求评估任务：对于原生工具/现有上下文可以可靠完成、且 JINX 编排没有实质收益的独立低风险问题或局部修改，选择 DIRECT；当需要深入探索、原因不明的调试、跨组件修改、架构/设计、代理协调、复杂规划/依赖关系、广泛验证或涉及较高风险时，选择 FULL。只读请求或较小 diff 并不自动属于 DIRECT；不要依据关键词、正则表达式或文件数量路由。无法确定时选择 FULL。显式调用 `/jinx` 始终强制使用 FULL；用户明确要求绕过 JINX 时选择 DIRECT。
 
-DIRECT 模式下，只有用户明确要求绕过 JINX 时，编辑器才使用原生工具而不调用 `/jinx`，也不创建/更新 `.agent/` 下的 JINX runtime 状态或 IPC 文件。如果用户随后要求改由 JINX 继续，应传递完整原始请求以及此前直接修改/发现的简要摘要；不得声称此前的直接修改已经经过预检。
+DIRECT 模式下，编辑器使用原生工具而不调用 `/jinx`，也不创建/更新 `.agent/` 下的 JINX runtime 状态或 IPC 文件。如果分析或执行过程中发现自动路由到 DIRECT 的任务实际需要深入探索、复杂调试、依赖处理、跨组件修改、代理协调、广泛验证或更高风险控制，编辑器必须立即自主升级到 FULL：调用 `/jinx`，并传入完整原始请求以及已核实发现、已完成修改、变更路径、验证结果和剩余工作的简明交接。无需询问用户，也不要等待下一条消息。JINX 会话必须检查当前工作树，并将此前 DIRECT 修改视为未经预检；不要重复或覆盖已完成的工作。若用户明确要求绕过 JINX，则不得自动升级。升级后，本次请求剩余阶段保持 FULL。
 
 ### Runtime 请求分派
 
-对于 FULL 请求，宿主调用 `/jinx "[request]"`，读取 `[JINX_SESSION] id=… request=… response=… resume="…"` 行，并严格使用其中的路径和恢复命令。宿主将 `llm_generate` 分派给配置的模型，只通过已批准的原生工具执行 `tool_calls`，并驱动 `type: team` 列出的 worker 会话；随后把响应写入指定路径并重新调用 runtime，直到 request 文件消失。如果 FULL 启动/恢复调用没有打印 `[JINX_SESSION]`，说明会话未能启动或恢复：报告 stderr 或 `[JINX_REFUSED]`、`[JINX_BUSY]`、`[JINX_CLOSED]` 输出，不要回退到共享 IPC 文件。验证成功时报告 `[JINX_COMPLETE]`；达到终止上限时报告 `[JINX_INCOMPLETE]` / 退出码 `2`，并在存在时附上 `[JINX_EXPORT]` 行。DIRECT 不执行这些步骤，也不改动 `.agent/` 中的 runtime 状态。
+对于 FULL 请求，宿主调用 `/jinx "[request]"`，读取 `[JINX_SESSION] id=… request=… response=… resume="…"` 行，并严格使用其中的路径和恢复命令。宿主将 `llm_generate` 分派给配置的模型，只通过已批准的原生工具执行 `tool_calls`，并驱动 `type: team` 列出的 worker 会话；随后把响应写入指定路径并重新调用 runtime，直到 request 文件消失。如果 FULL 启动/恢复调用没有打印 `[JINX_SESSION]`，说明会话未能启动或恢复：报告 stderr 或 `[JINX_REFUSED]`、`[JINX_BUSY]`、`[JINX_CLOSED]` 输出，不要回退到共享 IPC 文件。验证成功时报告 `[JINX_COMPLETE]`；达到终止上限时报告 `[JINX_INCOMPLETE]` / 退出码 `2`，并在存在时附上 `[JINX_EXPORT]` 行。保持在 DIRECT 的请求不会执行这些步骤，也不会改动 `.agent/` 中的 runtime 状态；自动升级后，该请求将遵循 FULL 分派协议。
 
 ### 安全与授权
 
