@@ -515,9 +515,13 @@ jobs:
           for name in ('CLAUDE.md', 'AGENTS.md', 'GEMINI.md'):
               text = (project / name).read_text(encoding='utf-8')
               assert '<!-- JINX:BEGIN' in text and '<!-- JINX:END -->' in text
-              assert 'FULL is mandatory' in text
+              assert 'FULL is the default for project/codebase work' in text
+              assert 'Automatically choose DIRECT' in text
+              assert 'immediately and autonomously escalate to FULL' in text
           for name in ('.claude/skills/jinx/SKILL.md', '.agents/skills/jinx/SKILL.md'):
-              assert (project / name).is_file(), f'missing installed editor skill: {name}'
+              skill = project / name
+              assert skill.is_file(), f'missing installed editor skill: {name}'
+              assert 'must escalate to FULL' in skill.read_text(encoding='utf-8')
           print('complete runtime, prompt catalog, editor rules and skills installed')
           PY
           done
