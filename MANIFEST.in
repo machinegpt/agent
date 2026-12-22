@@ -1,15 +1,16 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ================================================================================
-# Read by `setup.py` when it builds the kit of `jinx install` (a source distribution has to carry them too).
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
+# Read by setup.py when it builds the installer kit; include repository-facing documentation in the source archive.
 include CLAUDE.md .gitignore .agent/jinx.py LICENSE.md LICENSE_RU.md LICENSE_ZH.md
+include AGENTS.md GEMINI.md HOST_CAPABILITY_PROTOCOL.md CONTRIBUTING.md README.md README_RU.md README_ZH.md
 recursive-include .claude/skills *
 recursive-include .agents/skills *
+# Never ship repository test trees in source distributions.
+prune test
 prune tests
+prune .agent/test
 prune .agent/tests
 global-exclude *.pyc
 prune __pycache__

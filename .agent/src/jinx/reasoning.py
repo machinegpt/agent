@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ================================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Reasoning signals derived from the score history.
 
 The loop protocol tells the model to deduce structure from the previous rounds'
@@ -662,10 +659,14 @@ def render_requirement_note(scores: List[Any]) -> str:
 
 
 def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
+    """Render a bounded state view without exposing historical cycle counters.
+
+    Runtime score rows retain their numeric linkage in persisted state, but all
+    score/review identifiers are removed from the model-facing view. Their order
+    remains chronological; the runner attaches trusted identifiers on merge.
+    """
     keep = max(0, keep)
     if isinstance(state_dump, dict):
-        # Never compact the caller's live state in place: the same object may be
-        # used by the exit/ladder probes later in this request.
         data = copy.deepcopy(state_dump)
     else:
         try:
@@ -674,74 +675,23 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
             return str(state_dump)
     if not isinstance(data, dict):
         return str(state_dump)
-    wrapper = isinstance(data.get("state"), dict)
-    state = data["state"] if wrapper else data
+    state = data["state"] if isinstance(data.get("state"), dict) else data
     scores = state.get("scores")
-    omitted = 0
-    history_note = ""
-    if isinstance(scores, list) and len(scores) > keep:
-        omitted = len(scores) - keep
-        # The runner merges score entries by round and preserves omitted rounds.
-        # The protocol asks the model to send only this round's entry, so copying
-        # one abridged dictionary per historical round adds tokens without adding
-        # writable state or useful reasoning (the bounded reasoning notes below
-        # already summarize the full durable score history).
-        # Keep any `abridged: true` marker on a retained row: merge_scores uses
-        # it to prevent a historical summary from being promoted into real state.
-        state["scores"] = copy.deepcopy(scores[-keep:]) if keep else []
-        # Preserve a compact overview of the recent historical attempts as a
-        # YAML comment. Comments are not parsed back into state, so this cannot
-        # overwrite durable score rows when the model echoes the current entry.
-        summary_rows = []
-        for entry in scores[:omitted][-8:]:
-            if not isinstance(entry, dict):
-                continue
-            number = entry.get("round")
-            approach = " ".join(str(entry.get("approach") or "unspecified").split())[:36]
-            passed = entry.get("pass_count", 0)
-            requirements = entry.get("requirements")
-            total = len(requirements) if isinstance(requirements, dict) else None
-            score = "%s/%s" % (passed, total) if total is not None else "%sp" % passed
-            verdict = (
-                "+" if entry.get("all_pass") is True
-                else "!" if entry.get("all_pass") is False else "?"
-            )
-            summary_rows.append((number, approach, score, verdict))
-
-        # Consecutive rounds that repeat the same approach and score can share a
-        # single range label (e.g. r6-7 stable-no-edit 5/5+).
-        grouped = []
-        for number, approach, score, verdict in summary_rows:
-            signature = (approach, score, verdict)
-            if (
-                grouped and isinstance(number, int) and not isinstance(number, bool)
-                and isinstance(grouped[-1]["end"], int)
-                and number == grouped[-1]["end"] + 1
-                and grouped[-1]["signature"] == signature
-            ):
-                grouped[-1]["end"] = number
-            else:
-                grouped.append({
-                    "start": number, "end": number, "signature": signature,
-                })
-        summaries = []
-        for item in grouped:
-            start, end = item["start"], item["end"]
-            round_label = "r%s" % start if start == end else "r%s-%s" % (start, end)
-            approach, score, verdict = item["signature"]
-            summaries.append("%s %s %s%s" % (round_label, approach, score, verdict))
-        older_hidden = max(0, omitted - min(8, omitted))
-        prefix = ("%d earlier round(s) hidden; " % older_hidden) if older_hidden else ""
-        history_note = prefix + "; ".join(summaries)
-    compact = yaml.dump(
+    if isinstance(scores, list):
+        visible_scores = copy.deepcopy(scores[-keep:]) if keep else []
+        for entry in visible_scores:
+            if isinstance(entry, dict):
+                entry.pop("round", None)
+        state["scores"] = visible_scores
+    review = state.get("quality_review")
+    if isinstance(review, dict):
+        review = dict(review)
+        for key in ("iteration", "basis_round", "reviewed_round"):
+            review.pop(key, None)
+        state["quality_review"] = review
+    return yaml.dump(
         data, allow_unicode=True, sort_keys=False, width=1000, default_flow_style=False
     ).strip()
-    if omitted:
-        text = _prompts()
-        if text is not None:
-            detail = history_note or ("%d earlier entries retained" % omitted)
-            compact = text.SCORES_HISTORY_MARK % detail + "\n" + compact
-    return compact
 
 
 
@@ -770,8 +720,8 @@ def exit_blockers(
     if text is None:
         return []
     blockers: List[str] = []
-    if rnd < min_rounds:
-        blockers.append(text.exit_blocker_min_rounds(min_rounds, rnd))
+    # The protected runtime floor is deliberately private. It is user/runtime
+    # policy, not a target for the model to plan toward or manipulate.
     if confirmation_pending:
         blockers.append(text.exit_blocker_confirmation_pending(
             confirmation_failed_round, confirmation_pass_round,
@@ -1301,12 +1251,14 @@ def _compare_exit(
     can confirm.
     """
     try:
+        # The advisory mirror explains task evidence, not the private user-configured
+        # floor. Protected runner.check_exit still enforces that floor separately.
         allowed = bool(check_exit(
-            scores, min_rounds, rnd, last_round_had_command=last_round_had_command,
+            scores, 0, rnd, last_round_had_command=last_round_had_command,
             confirmation_pending=confirmation_pending,
         ))
         mirrored = not bool(exit_blockers(
-            scores, min_rounds, rnd, last_round_had_command,
+            scores, 0, rnd, last_round_had_command,
             confirmation_pending, confirmation_failed_round, confirmation_pass_round,
         ))
     except Exception:

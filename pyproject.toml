@@ -1,3 +1,7 @@
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 [build-system]
 requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
@@ -12,6 +16,7 @@ requires-python = ">=3.15"
 # files below carry its text, in English, Russian and Chinese (the English one governs).
 license = "LicenseRef-JINX-EULA"
 license-files = ["LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md"]
+
 authors = [
     { name = "JINX Enterprise Team" }
 ]
@@ -20,6 +25,9 @@ dependencies = [
     "pydantic>=2.14.4",
     "filelock>=4.3.3"
 ]
+
+[project.urls]
+License = "https://github.com/machinegpt/agent/blob/main/LICENSE.md"
 
 [dependency-groups]
 dev = [
@@ -36,7 +44,7 @@ jinx-cli = "jinx.cli:main"
 where = [".agent/src"]
 
 [tool.setuptools.package-data]
-jinx = ["*.yaml"]
+jinx = ["*.yaml", "**/*.yaml"]
 
 # One place for the version: jinx/__init__.py, so the package metadata cannot drift from it.
 [tool.setuptools.dynamic]

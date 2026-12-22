@@ -4,11 +4,13 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.5--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.6--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
 </p>
+
+<p align="center"><strong>许可协议：</strong><a href="LICENSE.md">JINX 最终用户许可协议（英文正式文本）</a> · <a href="LICENSE_RU.md">Русский</a> · <a href="LICENSE_ZH.md">中文</a></p>
 
 <h1 align="center">JINX — 企业级主权智能体运行时规范</h1>
 
@@ -44,7 +46,7 @@ uv tool update-shell
 cd /path/to/your/project
 uv tool run --python 3.15 jinx install
 ```
-**FULL 是所有开发任务以及任何含糊或不确定请求的强制默认模式**。**只有当请求明确符合以下严格例外之一时，才允许使用 DIRECT**：不修改文件的代码/架构问题、逻辑解释或项目搜索；保证不改变业务逻辑且无需测试的 1–2 个文件内微小低风险修改（例如修正拼写、调整文本或 CSS 样式、添加简单日志或导入）；或者用户明确要求直接处理/不使用 JINX。任何无法明确满足 DIRECT 例外条件的请求都属于 FULL。如果 DIRECT 修改后来发现涉及 3 个或更多文件、改变业务逻辑、需要测试/构建、导致现有测试失败或需要复杂调试，编辑器必须停止直接修改并升级到 FULL。用户显式调用 `/jinx` 时也会强制选择 FULL。
+**所有涉及项目或代码库的请求都必须使用 FULL**，包括实现、调试、测试、构建、架构设计、代码问题、解释、搜索以及看似简单的微小修改。不存在自动的只读问题或小改动例外。`light` 预检深度会按任务规模控制调研和设计的深度，但不会跳过任务接收、代码库发现和设计阶段。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**；与该项目无关的一般对话无需项目路由。显式调用 `/jinx` 始终使用 FULL。
 
 **从源码仓库安装。** `.python-version` 选择 CPython 3.15。克隆仓库后运行 `uv tool install --managed-python --python 3.15 .`（首次安装时不要使用 `--force`），然后运行 `uv tool update-shell`。如果尚未安装托管 Python 3.15，uv 会自动下载。首次安装到另一个项目时，运行 `uv tool run --python 3.15 jinx install /path/to/your/project`；重启终端/编辑器后即可直接运行 `jinx install /path/to/your/project`。这会创建持久隔离的 CLI 工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。在克隆仓库中开发时，使用 `uv sync --managed-python --python 3.15` 和 `uv run --managed-python --python 3.15 ...` 执行本地命令。
 
@@ -59,7 +61,9 @@ uv tool run --python 3.15 jinx install
 
 **`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能；宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
 
-`jinx doctor` 可随时运行：它会通过 `PATH`、`UV_INSTALL_DIR` 和标准用户安装目录查找 uv；检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.15 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。它还会将 `.gitignore` 中由 JINX 管理的两个区块与当前版本进行比较；如果区块过时，会发出提示但不会覆盖手动修改，并将新版本分别保存在 `.agent/gitignore.new` 或 `.agent/gitignore-runtime.new`。JINX 还会报告已被 Git 跟踪的 runtime 文件，因为 ignore 规则不会自动取消索引中已有的文件。如果已安装的 JINX 启动器目录不在 `PATH` 中，CLI 会将其加入子进程 `PATH`，并调用 `uv tool update-shell` 修复持久 shell 配置。由于子进程无法修改已运行的父进程环境，持久更新成功后会先显示警告，直到重启编辑器；如果 uv 无法持久保存修复，则 `doctor` 会报告 `FAIL`。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`；结束时也会给出同样的报告（`JINX is ready`）。
+发布 wheel 还包含构建时生成的 `runtime-manifest.json`，其中记录完整的 Python/YAML 模块清单及每个文件的 SHA-256。安装或诊断前，安装器会将该清单与软件包中的实际字节逐项核对；缺失、多余或被修改的运行时模块会使 release kit 被判定为不完整，而不会静默地产生部分安装。
+
+`jinx doctor` 可随时运行：它会通过 `PATH`、`UV_INSTALL_DIR` 和标准用户安装目录查找 uv；检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.15 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。`doctor` 还会将每个已安装的 runtime 模块/资源以及全部三份许可证与当前 release kit 逐项核对：缺失或不安全的 runtime 路径会报告 `FAIL`，本地修改过的文件则会保留并报告警告。它还会将 `.gitignore` 中由 JINX 管理的两个区块与当前版本进行比较；如果区块过时，会发出提示但不会覆盖手动修改，并将新版本分别保存在 `.agent/gitignore.new` 或 `.agent/gitignore-runtime.new`。JINX 还会报告已被 Git 跟踪的 runtime 文件，因为 ignore 规则不会自动取消索引中已有的文件。如果已安装的 JINX 启动器目录不在 `PATH` 中，CLI 会将其加入子进程 `PATH`，并调用 `uv tool update-shell` 修复持久 shell 配置。由于子进程无法修改已运行的父进程环境，持久更新成功后会先显示警告，直到重启编辑器；如果 uv 无法持久保存修复，则 `doctor` 会报告 `FAIL`。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`；结束时也会给出同样的报告（`JINX is ready`）。
 同一项目中的并发 `jinx install` 和 `jinx doctor` 会通过 `.agent/.install.lock` 串行执行，避免 runtime、manifest 和技能文件更新互相覆盖。默认等待 180 秒，可通过 `JINX_INSTALL_LOCK_TIMEOUT_S` 调整；超时后命令会安全退出并提示重试。
 
 **更新。** 使用 `uv tool upgrade jinx --python 3.15` 更新全局 CLI，然后在需要更新已复制 runtime 或技能的项目中运行 `jinx install`。只有在确实需要最新 CPython 3.15 补丁版本时才运行 `uv python upgrade 3.15`；不要在每次 JINX 启动时运行它。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
@@ -148,7 +152,7 @@ type: llm_generate
 system: "You are JINX, a single-agent cognitive loop..."   # prompts.SYSTEM_PROMPT
 messages:                                                   # 已裁剪的历史记录，详见下文
   - role: user
-    content: "ROUND 1 (at least 2 rounds required before exit is considered)\nCURRENT STATE:\n..."
+    content: "WORK PASS — advance the task with purposeful work and evidence\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema()；触发深度上限恢复时为 []
   - name: file_read
     description: Read the contents of a file.
@@ -247,9 +251,9 @@ results:
 rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
-min_rounds: 10
-rounds:  # 可选的自适应轮数账本，见阶段 IV
-  declared: 2
+min_rounds: 0       # 仅为旧版兼容保留；不限制任务完成
+rounds:  # runtime 进度与恢复账本
+  declared: 0
   dead: 1
   last_fail: 3
 updated_at: 1758901234.5       # epoch 秒，每次状态变更都会更新
@@ -258,25 +262,25 @@ processed_tool_use_ids:  # 可选字段，详见下文
   - call_01
 history:                       # 最近消息的有界窗口
   - role: user
-    content: "ROUND 7 ..."
+    content: "WORK PASS — continue with evidence-backed task work ..."
   - role: assistant
     content:
       - type: text
         text: "..."
 ```
 
-恢复运行时，运行器恰好要求五个键 —— `rnd`、`tool_depth`、`history`、`waiting_for` 与 `min_rounds` ——
-缺少其中任何一个都会被判定为无效的运行状态。`updated_at` 在每次写入时都会打上时间戳，并用于判定
-等待是否超时。`rounds` 是可选的自适应轮数账本（几个整数加上最多 48 条的调用记忆，因此无论任务运行
-多久，运行状态都保持固定大小）。它在读取时会被校验：旧的、被截断的或手工编辑过的运行状态只会得到
-一个空账本，而不会崩溃。
+恢复运行时，运行器仍要求五个兼容字段 —— `rnd`、`tool_depth`、`history`、`waiting_for` 与 `min_rounds` ——
+缺少其中任何一个都会被判定为无效状态。`min_rounds` 始终规范化为 `0`；旧值会自动迁移，固定执行轮数不再延迟任务完成。
+`updated_at` 在每次写入时都会打上时间戳，并用于判定等待是否超时。`rounds` 是可选的 runtime 进度与恢复账本，
+包含有界调用记忆，因此任务持续多久都不会无限增长。它记录已验证的实质进展、恢复状态和内部安全窗口，
+不作为模型的工作目标。读取时会进行校验：旧的、被截断或手工编辑的状态只会得到一个空账本，而不会崩溃。
 
 `processed_tool_use_ids` 是**可选且临时**的字段。运行器在处理工具结果后，会把每个已执行的
 `tool_use_id` 追加到该字段，并在构建下一个请求时将其读回；但新的 `llm_generate` 请求会在不包含该
 字段的情况下重写运行状态。因此宿主应把请求中的 `processed_tool_use_ids` 视为权威来源，而运行状态中
 的副本仅用于在等待超时时重新下发请求的场景下恢复上下文。
 
-`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载该窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个独立的窗口大小：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**），每个 `llm_generate` 请求发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **10**）。如果最新的 `ROUND` / `CURRENT STATE` 锚点位于该尾部窗口之前，运行时会额外保留这一条锚点；最近消息尾部仍受原上限约束，因此窗口最多只增加一条锚点。这可防止工具密集型轮次只剩工具结果、却丢失解释这些结果的当前任务。其他被丢弃的消息不会重新读回：退出与死锁检测使用 `JINX.yaml` 中的评分历史，工具分发只需要最近的调用，因此 run state 保持有界，不会随着轮数增长。窗口被截断时，提示词会附上一行说明省略的消息数量，避免模型误把窗口当成完整会话。
+`history` 是一个**有界窗口**，而不是完整记录。循环能够跨越进程边界，是因为每一轮都会重新加载该窗口；窗口会跳过开头的 `tool_result` 块，并裁掉结尾悬空的 `tool_use` 块，因此模型不会收到孤立的工具结果（`compact_history_for_request`）。这里有两个独立的窗口大小：run state 保留最新的 `JINX_HISTORY_PERSIST_WINDOW` 条消息（默认 **16**），每个 `llm_generate` 请求发送最新的 `JINX_HISTORY_WINDOW` 条（默认 **10**）。如果最新的执行上下文 / `CURRENT STATE` 锚点位于该尾部窗口之前，运行时会额外保留这一条锚点；最近消息尾部仍受原上限约束，因此窗口最多只增加一条锚点。这可防止工具密集型工作过程只剩工具结果、却丢失解释这些结果的当前任务。其他被丢弃的消息不会重新读回：退出与死锁检测使用 `JINX.yaml` 中的评分历史，工具分发只需要最近的调用，因此 run state 保持有界，不会随着轮数增长。窗口被截断时，提示词会附上一行说明省略的消息数量，避免模型误把窗口当成完整会话。
 每个请求还受 `JINX_CONTEXT_BUDGET_CHARS`（默认 **28,000**）的完整序列化消息预算限制，其中包括最新的 swarm/mail runtime 数据。运行时保留最新轮次锚点，优先删除最旧的完整交互，然后压缩过大的工具输入/结果及叙述文本块。压缩同样覆盖结构化列表和映射，包括数字数组与短字符串数组；系统保留有界的头尾样本，并添加明确的 `__jinx_omitted_*` 标记。此类样本**不代表完整证据集**：若省略的细节会影响结论，Agent 必须检查源文件或重新运行工具。`tool_result` 不会脱离对应的 `tool_use` 单独发送；面向模型的压缩不会改写持久任务状态、源文件或重试缓存。
 
 #### 等待超时后的恢复机制
@@ -397,7 +401,7 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 * `.agent/export/jinx-<sid>.mbox`：序列文件，每个轮次一封邮件，每个 `From ` 之前有一个空行，这是 mbox 格式的要求。`git am --3way` 应用它并为每个轮次生成一次提交（当仓库按原样保存 CRLF 文件时，打印出的命令会加上 `--keep-cr`，见下文）；
 * `.agent/export/jinx-<sid>.yaml`：它的记录：涉及的会话、序列的校验和、是否可应用、应用它的命令，以及每个轮次的记录（摘要、文件、标记、evidence）。
 
-按自身节奏结束运行的会话（`[JINX_COMPLETE]`，或触达终止上限并输出 `[JINX_INCOMPLETE]`）会被自动导出，无需请求，运行器会打印一行供编辑器转告用户：
+正常完成的会话（`[JINX_COMPLETE]`，或因无进展窗口耗尽而输出 `[JINX_INCOMPLETE]`）会被自动导出，无需请求，运行器会打印一行供编辑器转告用户：
 
 ```
 [JINX_EXPORT] rounds=4 mbox=.agent/export/jinx-s7f3a.mbox yaml=.agent/export/jinx-s7f3a.yaml apply="git am --3way /home/me/project/.agent/export/jinx-s7f3a.mbox" head=5480bcecc9
@@ -432,7 +436,7 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 | `/jinx --peek` / `/jinx --peek --all` | 显示精简会话看板，或列出所有活动、静默和已结束会话。 |
 | `/jinx --peek <sid> [--diff] [--full]` | 检查某个会话的轮次与变更。`--diff` 包含实际补丁内容；`--full` 取消常规行数限制，但输出仍有总量上限。此操作只读。 |
 | `/jinx --peek --stalled [--min-age SEC] [--resume-cmds] [--yaml]` | 列出编辑器尚未恢复待处理宿主请求的会话。`--min-age` 默认 30 秒；`--resume-cmds` 附带精确恢复命令。`--yaml` 输出结构化数据，不能与 `--resume-cmds` 同时使用。恢复前应检查输出中的驱动进程状态。 |
-| `/jinx --min N "<任务>"` | 为本次启动固定最小循环轮数，覆盖 `JINX.yaml` 中的 `protocol.loop.min`（仍受 runtime 上下限约束）。 |
+| `/jinx --min N "<任务>"` | 旧版兼容参数；仍可解析，但会被忽略。任务完成由验证证据和质量审查决定，不再等待固定执行轮数。 |
 | `/jinx --join <sid> ["<任务>"]` | 在另一个会话的协作房间中启动辅助会话；任务可选。 |
 | `/jinx --parent <sid> [--split-worker]` | 将指定会话设为新运行的父会话。使用 `--split-worker` 时，会原子领取父会话经验证 split 队列中的下一项就绪任务。 |
 | `/jinx --export [<sid> ...] [--out DIR]` | 将已结束会话的轮次汇总为 `.mbox` 与 YAML 清单，默认写入 `.agent/export/`。不会修改工作树；可使用 `git am --3way` 应用导出的提交序列。 |
@@ -506,11 +510,31 @@ flowchart TD
     T --> AA["检查无进展恢复条件<br/>（即使状态更新未被接受也会检查）"]:::process
     X --> AA
     Z --> AA
-    AA --> AB{"是否达到不可变的最终轮次上限？"}:::decision
+    AA --> AB{"无实质进展窗口是否已耗尽？"}:::decision
     AB -->|"是"| AC["标记为未完成，清理 IPC，退出码 2"]:::danger
     AB -->|"否"| AD["准备下一轮"]:::process
     AD --> C
 ```
+
+### 强制任务预检（研究 → 设计 → 执行）
+
+每个新任务都会获得由 JINX 运行时写入的清单标志 `preflight_required: true`。在开始规范文件写入或把根 split DAG 派发给团队之前，JINX 必须先保存通过校验的 `state.preflight` 报告。这是对现有状态机、阶段 DAG 和 split 调度器的扩展，而不是第二个规划器、队列或独立自治服务。
+
+每个新任务使用 preflight schema v3；此前已保存的 v1/v2 报告仍按各自原始 schema 读取，不会被静默重新解释。所有任务（包括 `light`）都必须经过 `intake → discovery → design → ready`；需要外部研究时，会在 discovery 与 design 之间增加 `research`。Light 可按任务规模控制分析深度，但不能跳过仓库发现、宿主能力协商和设计。类型化报告记录目标、范围、约束、验收标准、带来源信息的仓库发现、当前宿主明确声明的能力、研究问题/状态/限制、带日期和结构化结果 ID 的 HTTP(S) 来源、备选方案及其收益/取舍/风险、选定方案、架构、资源、里程碑 DAG、风险和估算。每个 v3 任务都必须按规模提供乐观/最可能/保守的人时和实际墙钟时间估算，并说明置信度及证据依据。`standard` 还要求至少比较两个备选方案并给出架构；`deep` 要求至少两个方案、对每个方案按至少三个类型化加权标准评分（每个方案均须给出 1–5 分及逐项理由），并尽可能提供里程碑级估算。
+
+这些是经过校验的检查点，而不只是阶段标签：`intake` 要求目标和验收标准；`discovery` 要求实际仓库发现和已观察到的宿主能力；`research` 要求关键研究问题和明确状态；`design` 要求选定方案和依赖感知工作计划，`standard/deep` 还要求架构和备选比较。必须先单独持久化设计，然后才能进入 `ready`。在同一个 ready 检查点还必须持久化现有执行 DAG：单会话使用 `state.phases`，swarm 使用 `protocol.split`，两者只能选一个。每个里程碑必须且只能有一个执行节点负责；该节点的验收标准必须逐字包含里程碑的全部验收标准。存在依赖关系的里程碑必须分配给不同且有序的节点，跨节点依赖必须反映在执行 DAG 中。若所有权、验收标准或依赖映射缺失、含糊或被弱化，运行时将拒绝 ready。Ready 只能确认已保存的设计，不能悄悄改变架构、备选方案、估算或工作计划。
+
+* **Intake：**保留用户真正想要的结果并定义可观察验收标准；区分最终目标和第一个有价值的里程碑，不得仅因任务困难就把大型请求缩减成玩具演示。
+* **Discovery：**检查适用的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 和贡献指南、目录结构、入口、依赖/锁文件、相关调用方与契约、测试、CI、资源、当前差异以及已有 JINX 能力。将观察事实、推断和未知事项分开。优先复用现有能力和编辑器原生接口，避免新增重复规划器、代理或包装层。
+* **Research：**当外部或当前事实可能影响设计时，研究一手官方文档、发布说明、标准、原始论文、项目仓库和可信的市场/平台方案。记录来源 URL、发布方、可用时的发布日期和更新日期、访问日期及具体发现；同时比较文章发布日期与底层发布/事件日期。搜索仅用于发现候选页面：凡是用于支持事实或设计决策的来源，都必须通过成功的 `web_fetch` 实际读取；运行时会核对 URL 和结构化元数据。只使用编辑器实际提供且获准的浏览器、搜索、MCP 或联网 shell 能力。若研究不可用，设置 `research_status: unavailable` 并记录具体限制；不得伪造浏览、引用、版本或市场事实。仅在给出明确理由时才可设为 `not_needed`。如果 intake 已将研究标记为必需，discovery 阶段不得降低该要求；若仓库证据发现新的外部依赖，可以把 `false` 升级为 `true`，而 design 开始后该决定将被冻结。
+* **Design：**比较可信的备选方案并论证所选架构；按需明确接口、数据/控制流、依赖、资源、工具、安全、故障/回滚、测试和可观测性。把大目标分解为纵向、可独立验证的里程碑，标明依赖、负责人、并行分支及集成/审查节点。不要拒绝雄心勃勃的目标，而应从最有价值且获准的里程碑开始。
+* **Execution：**报告进入 `ready` 后，使用现有 `state.phases` DAG 或 `protocol.split` DAG（二者不可并用）、现有任务配置文件及 swarm review。如果新证据推翻原设计，则填写具体 `reopen_reason`，将报告退回 design，更新尚未开始的工作并继续。
+
+运行器会校验阶段推进，并在新任务报告有效且达到 ready 前拒绝 `exit_ready`。在 ready 前，规范 `file_write` 操作会从宿主工具 schema 中移除，并会拒绝通过过期 IPC 返回的调用；根团队 handoff 也会被延后。认知视图会显示当前预检阶段和受 gate 限制的工具集合。这不是安全沙箱：`bash_exec` 仍由编辑器执行并继承宿主授予的权限，因此 ready 前只运行只读 shell 命令是协议要求，而非 JINX 强制执行的安全保证。没有新代码所有标志的旧会话/清单保持原有行为。
+
+JINX 的核心工具契约仍为 `file_read`、`bash_exec` 和受 gate 控制的 `file_write`。可选的 `web_search`、`web_fetch`、`project_search`、`asset_search`、`integration_search`、`asset_inspect`、`user_approval`、`asset_download` 和 `integration_install` 会按编辑器会话协商：JINX 只向模型公开宿主明确声明且确实能够执行的能力。缺失的握手不能解释为空能力列表。研究来源必须与成功 `web_fetch` 返回的结构化 URL 和可用元数据一致（仅有 `web_search` 不足以证明已阅读）；仓库发现必须追溯到成功的 `file_read`，并包含结构化的 `file.path`、`read_success: true` 和与实际返回文本一致的 SHA-256；仅仅调用工具或返回错误不能作为证据。已批准资产的许可证及已批准集成的版本也必须与结构化来源记录一致。协议还规定真实的宿主 UI 暂停/恢复审批，以及下载或安装前对确切资源的单独审批。系统不会假定存在通用浏览器、网络访问、UI 或包管理器。完整宿主适配器契约见 [HOST_CAPABILITY_PROTOCOL.md](HOST_CAPABILITY_PROTOCOL.md)。
+
+人时与实际墙钟时间是不同指标；两者都不承诺持续后台执行。对于新的 v3 任务，只要预计人时或预计墙钟时间任一达到 8 小时（一个常规工作日），进入 `ready` 前就必须通过原生 `user_approval` 提交 `approval_type: execution_estimate`；宿主必须展示两项估算，并返回用户决定及批准额度，运行时会根据准确请求参数和工具调用 ID 进行核验。若用户拒绝或宿主不支持真实暂停/恢复，任务不得进入实现阶段；可以重新设计范围，但不得通过低估时间绕过审批。下载/安装具体资产或集成仍须另行使用 `approval_type: resource` 审批。模型自行写出的文本问题不构成原生审批。
 
 ### 运行阶段
 
@@ -522,20 +546,24 @@ flowchart TD
 
 
 4. **轮次评估、恢复与退出**
-   每轮结束后，JINX 会更新各项计数。只有当响应提供的状态更新通过验证时，`_round_verdict()` 才会检查退出与 deadlock；没有状态块或状态块被拒绝时，会跳过基于状态的退出 / deadlock 判断。无进展恢复检查与终止上限检查仍会照常执行：
-   * **退出条件**（`check_exit`）：当前轮次必须达到任务设定的最低轮数（默认 **2 个已评分轮次**），至少存在 2 条评分记录；最新记录必须属于当前轮次，包含非空需求映射、准确的 `pass_count`、`all_pass: true`，且所有需求都为真。失败或文件修改后的通过必须在后续无写入的 shell 检查中重新验证。分数继续上升或可选的润色不会延迟已验证的结果。运行器还要求所有阶段均为终态、`open` 中没有未解决阻塞项，并且没有仍在运行的子会话。
-   * **Deadlock 恢复**：从轮数下限开始，当某项失败需求累计至少 **3 个语义不同的策略簇** 且形成新签名时，运行器会触发恢复。模型声明也只有在达到轮数下限且包含非空、不同于先前声明的方案时才会被接受。运行器会清除已接受的 `deadlock` 标志、加入恢复指导并继续会话；deadlock 不是终止状态，也不会单独结束运行。
-   * **滚动检查点与终止上限。** `HARD_CAP=40` 是第一个滚动检查点，并非最终终止上限。如果到达检查点时工作尚未完成，运行器会将下一个检查点增加 `max(10, checkpoint // 4)`，但不会移动不可变的终止上限。默认终止上限为 `FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）；如果配置的最低轮数加上有界的 dead-round 与通过确认轮次预留空间后仍需要更多轮次，运行器可以进一步提高该上限。达到终止上限后，进程会在清理 IPC 后以状态码 `2` 退出。检查点延长不是运行失败，也不会单独结束会话。
+   每个工作周期结束后，JINX 会更新内部状态账本。只有当响应提供的状态更新通过验证时，`_round_verdict()` 才会检查退出与 deadlock；没有状态块或状态块被拒绝时，会跳过基于状态的退出 / deadlock 判断。无进展恢复检查与无进展窗口检查仍会照常执行：
+   * **退出条件**（`check_exit`）：最新评分必须关联到当前 runtime 评估，包含非空需求映射、准确的 `pass_count`、`all_pass: true`，且所有需求都为真。新任务还需要有证据支持的 `state.quality_review`，其 `verdict` 必须为 `no_material_gap`，并关联当前通过评分及此前的通过基线。artifact/mixed 输出还必须进行无写入的最终审查，并通过新鲜读取或可执行检查验证确切的最终产物。失败或文件修改后的通过必须在之后的无写入 shell 检查中重新验证。运行器还要求 `state.preflight.stage=ready`、已声明阶段均为终态、`open` 中没有未解决阻塞项，并且没有仍在运行的子会话。完成条件不依赖用户配置的最少执行轮数；runtime 只保留基于失败和文件变更的证据确认。
+   * **Deadlock 恢复**：当某项失败需求累计至少 **3 个语义不同的策略簇** 且形成新签名时，运行器会按内部保护策略触发恢复。模型声明只有在内部资格检查通过且包含非空、不同于先前声明的方案时才会被接受；这些门槛不会作为模型的任务目标。运行器会清除已接受的 `deadlock` 标志、加入恢复指导并继续会话；deadlock 不是终止状态，也不会单独结束运行。
+   * **滚动执行窗口。** `HARD_CAP=40` 是内部检查点。`FINAL_HARD_CAP=120`（由 `JINX_FINAL_HARD_CAP` 配置）是初始无进展窗口，而不是生命周期总轮次限制。只有在确认存在实质进展时才会延长：文件内容实际变化、交付物验证、preflight 阶段推进或经验证的研究/仓库证据。新的工具调用、状态文字和重复读取本身不会延长窗口。完整窗口内没有实质进展时，运行会以状态码 `2` 结束并标记未完成，绝不会报告成功。
    * **工具深度上限**：运行器统计每轮的 `tool_use` 调用批次（`tool_depth`），而非批次中的单个工具调用。达到 `TOOL_DEPTH_CAP`（默认 20）后，运行器会先处理返回结果，再发出一次 `tools: []` 的最终 `llm_generate`，要求模型更新状态且不再调用工具。
 
-   `loop.min` 取自 `JINX.yaml` 中的 `protocol.loop.min`（默认 **2**)，或由 `--min` 命令行参数覆盖；并且在每一轮下都会在每一轮之后重新解析，因此模型输出的协议变更可以在会话中途即时生效 —— 但只能向上调整，详见下文。`protocol` 段只有在整个状态块通过校验之后才会合并进清单，而新任务会丢弃上一个任务中模型写入的估算值（人工配置的值会保留），因此为某个问题估出的轮数不会泄漏到下一个任务。旧清单中的 `protocol.scope` 值仍可读取，但会被忽略；运行时不会根据模型声明限制子会话数量、项目会话总数或嵌套深度。
+   **不再设置最少执行轮数。** 旧版 `protocol.loop.min`、`RUN_DEFAULT_MIN_ROUNDS`、`RUN_SIZING_ROUNDS` 与 CLI `--min` 仅为兼容而保留，不再影响退出。旧运行状态会迁移为 `min_rounds: 0`。退出由已验证的验收结果、必需的质量审查，以及失败或文件变更后的新验证决定，而不是由固定计数决定。
 
-   **自适应轮数。** 默认采用较小的轮数下限；运行器只会因无进展轮次、写入/失败后的强制确认，或首两轮中明确选择的多阶段任务下限而增加轮数。每个轮次提示的标签（`ROUND n (at least m rounds ...)`）都会显示当前生效的轮数。
-   * **估算。** 默认需要 **2 个已评分轮次**：第一轮用于任务框定和执行，下一轮用于完成与验证。只有真正独立的执行阶段需要分轮时才选择 3–5 轮；范围较广但有边界的任务可选 6 轮；只有异常大型的多阶段项目才选 8–10 轮。第 1 或第 2 轮提交的第一个值会被采纳，之后模型不能降低它。数值限制在 `[2, HARD_CAP - 1]`。`--min N` 将下限固定为 `N`；运行时验证规则仍然适用。
-   * **死轮。** 当本该做的工作没有做时，该轮为*死轮*：在失败轮之后，没有运行、编辑或读取任何新内容（相同命令返回相同结果视为什么都没做）；在失败之后的通过轮里，一条命令也没有运行。死轮会让轮数加一（最多 `DEAD_ROUND_CAP` = 4 次），且不能结束运行；超过上限后则予以容忍，使无事可做的任务仍能完成。
-   * **确认轮。** 失败轮或任何文件修改之后的通过，都必须在后续无写入轮次中运行相关 shell 检查并重新验证（失败确认轮数 `CONFIRM_ROUNDS` = 1），才能结束运行。它只作用于退出，绝不作用于死锁下限：持续失败的运行不应该有能力把死锁推到遥不可及的地方。
-   * **重复。** 同一个工具调用第 3 次返回相同结果时，会在这些结果后面直接追加一条 `REPEATED CALL` 提示（第 5 次起禁止该调用，直到它所依赖的内容发生变化）；而同一个 `approach` 在没有更多需求通过的情况下被重复，则会在下一个提示中出现 `REPEATED ATTEMPT` 说明。这些提示仅在仍有未满足需求时适用；一旦结果已验证完成，应优先遵循运行时退出条件，而不是继续尝试。
-   * 提示属于建议，轮次限制由运行器强制执行。Dead-round 与通过确认预留轮次可能提高终止下限，而滚动检查点使长任务仍可观测。即使模型忽略所有提示，最终仍会到达不可变的终止上限。
+   **质量驱动的持续执行。** 第一次通过验收只是检查点，不是自动停止信号。每个新任务都要针对相关维度进行独立质量检查（light 至少 1 项；standard 至少 2 项；deep 至少 3 项）。如果发现范围内的实质缺陷，代理必须修复并验证，记录 `quality_review.verdict: improved`，然后重新检查更新后的结果。只有针对当前通过评分的新一轮检查记录 `no_material_gap`，并引用之前的通过基线后，才可以请求退出。评分链接和内部审查序号由 runtime 自动生成，不会显示在模型上下文中。纯美化和猜测性扩展不算实质改进。
+
+   **不设最少执行轮数。** Runtime 不要求模型达到固定工作轮数。提示不会暴露内部计数器，模型也不能通过修改计数器延长运行。状态旁白、重复未变化的调用或填充计数都不属于有效工作。
+
+   **实质进展窗口。** 只有内容实际改变的文件写入、可观察到的 shell 工作树修改、经过验证的 preflight 推进、新增且已验证的研究/仓库证据和已验证交付物才可延长窗口。仅修改阶段名称、删除 `open`/`debt` 项、重写评分计数、增加质量审查迭代、发起新工具调用、读取或搜索本身都不算实质进展。完整窗口没有此类进展时，运行以未完成状态结束，绝不会报告成功。
+
+   **Deadlock 与重复调用。** 策略聚类和重复调用检测仍然是恢复辅助机制；它们必须促成基于证据的新行动，而不是制造额外轮次或重复状态叙述。
+   * **确认检查。** 失败或任何文件修改之后的通过，都必须在之后的无写入工作过程中运行相关 shell 检查并重新验证（失败确认要求 `CONFIRM_ROUNDS` = 1），才能结束运行。它只作用于退出，不会改变内部恢复资格策略；持续失败不能无限推迟恢复。
+   * **重复。** 未变化的工具调用会触发 `REPEATED CALL` 提示，并在其依赖发生变化前阻止继续重复；在没有解决需求的情况下重复相同 `approach` 会触发 `REPEATED ATTEMPT`。这些都是要求改变方法的恢复信号，不是工作目标或轮次计数；应选择实质不同且可验证的行动，或记录具体的外部阻塞。
+   * **工作方式。** Agent 应直接执行任务，而不是输出内部自言自语或逐步状态旁白。不得泄露隐藏的思维链，不讨论循环、不猜测计数器，也不使用状态文字填充响应。只在经过验证的里程碑、重要决策或真实阻塞时向用户简短更新。恢复提示必须引导到基于证据的不同操作，而不是暴露内部循环编号或目标次数。
 
 ### 基于证据的认知上下文
 
@@ -579,7 +607,7 @@ flowchart TD
     N --> O["压缩较旧的评分记录：<br/>从最近五条以外的记录移除<br/>prior_failure、hypothesis、plan"]:::process
     O --> P["保存当前会话的 JINX.yaml"]:::process
     M --> P
-    P --> Q["结束本轮并更新自适应计数器"]:::process
+    P --> Q["结束工作轮次并更新可验证的进展账本"]:::process
     G --> Q
 
     Q --> R{"状态更新是否已被接受？"}:::decision
@@ -589,15 +617,15 @@ flowchart TD
     U -->|"是"| V{"子会话是否允许父会话退出？"}:::decision
     V -->|"是"| W["完成会话"]:::success
     V -->|"否"| Z["保持父会话运行"]:::process
-    U -->|"否"| X["在轮数门槛及之后检查 deadlock 条件"]:::process
+    U -->|"否"| X["根据 runtime 内部策略检查 deadlock 恢复资格"]:::process
     X --> Y{"某个失败需求出现至少 3 个语义不同的策略簇并形成新签名，<br/>或模型在门槛后提出带有非空且不同方案的新声明？"}:::decision
     Y -->|"是"| AA["清除 deadlock 标志并安排恢复；<br/>运行不会因此终止"]:::danger
     Y -->|"否"| AB["继续当前会话"]:::process
-    T --> AC["检查无进展恢复条件和最终轮次上限"]:::process
+    T --> AC["检查无进展恢复条件和实质进展窗口"]:::process
     Z --> AC
     AA --> AC
     AB --> AC
-    AC --> AD{"是否达到不可变的最终轮次上限？"}:::decision
+    AC --> AD{"是否已在整个窗口内没有实质进展？"}:::decision
     AD -->|"是"| AE["标记为未完成并清理 IPC"]:::danger
     AD -->|"否"| AF["继续下一轮"]:::process
 
@@ -649,9 +677,9 @@ sequenceDiagram
                         opt 需要处理死锁或无进展恢复
                             Runner->>Runner: 安排恢复，运行继续
                         end
-                        alt 已达到最终轮数上限
+                        alt 无进展窗口已耗尽
                             Runner-->>Host: [JINX_INCOMPLETE]，清理，退出码 2
-                        else 尚未达到最终轮数上限
+                        else 实质进展仍在继续
                             Runner->>IPC: 写入下一个 llm_generate 请求
                         end
                     end
@@ -681,8 +709,7 @@ sequenceDiagram
 ```yaml
 id: JINX
 protocol:
-  loop:
-    min: 10
+  loop: {}  # 旧版命名空间；当前 runtime 忽略 min
 
 state:
   task: "PyJWT RS256 令牌签名实现"
@@ -767,8 +794,8 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
   * `run` —— 启动唯一的基于文件的 YAML IPC 状态机。
   * `parse_state_block` —— 从 Markdown 围栏中提取最后一个有效的块样式 YAML 状态块。标签可为 `yaml`、`yml` 或省略；其他格式标签和 flow-style 结构均会被拒绝。
   * `check_exit` / `_round_verdict` / `_deadlock_signature` / `_are_approaches_similar` —— 收敛性与语义聚类逻辑。
-  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` —— 自适应轮数（估算棘轮、死轮、确认轮、死锁门槛、重复调用记忆），由同一个运行器统一实现，避免协议规则发生偏离。
-  * `Yaml` —— 隔离的 `SafeDumper`，带有能感知块标量的字符串呈现器，并提供基于临时文件的原子写入；`HARD_CAP` 首个检查点（40）、终止上限（`FINAL_HARD_CAP`，默认 120）与 `TOOL_DEPTH_CAP`（20）护栏；以及用于 IPC 清理的信号处理器。
+  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` —— 执行保护、进度检测、失败/写入后的确认、deadlock 恢复及重复调用记忆；所有计数均由 runtime 管理，不向模型公开为目标。
+  * `Yaml` —— 隔离的 `SafeDumper`，带有能感知块标量的字符串呈现器，并提供基于临时文件的原子写入；`HARD_CAP` 内部检查点（40）、初始无进展窗口（`FINAL_HARD_CAP`，默认 120，可随实质进展滚动延长）与 `TOOL_DEPTH_CAP`（20）护栏；以及用于 IPC 清理的信号处理器。
 * **`state.py`**（状态序列化层）：
   负责 `JINX.yaml` 的全部文件操作：
   * **动态路径解析**：即 §3 所述的 `JINX_PATH` / 开发路径 / 逐级向上查找三级机制。
@@ -868,7 +895,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_SWARM_CONTEXT_CHARS` | `10000` | file-based YAML IPC | 共享房间快照的字符预算；当前 Agent 的任务分配与共同目标会保留 |
 | `JINX_HISTORY_PERSIST_WINDOW` | `16` | 两者 | `jinx_run_state.yaml` 中保留的消息条数 |
 | `JINX_HISTORY_RESULT_CHARS` | `800` | 两者 | 旧工具输出保留的首尾字符预算 |
-| `JINX_FINAL_HARD_CAP` | `120` | 两者 | 终止轮数上限的基准值；`HARD_CAP=40` 仍是第一个滚动检查点，最低轮数与恢复预留可能提高终止上限 |
+| `JINX_FINAL_HARD_CAP` | `120` | 两者 | 初始无进展窗口长度；仅当持久化账本确认实质进展时才会滚动延长；`HARD_CAP=40` 是内部检查点 |
 | `JINX_HISTORY_TOOL_INPUT_CHARS` | `1500` | 两者 | 最近历史中保留的工具输入字符上限 |
 | `JINX_FACTS_CAP` | `60` | 两者 | `facts` 保留的最大条目数，优先丢弃最旧的 |
 | `JINX_KEEP_IPC_ON_SIGNAL` | `false` | 两者 | 设为 `1` 时在 Ctrl+C 后保留 IPC 文件以便排查 |
@@ -1181,7 +1208,7 @@ def fail(result: subprocess.CompletedProcess) -> int:
 def execute_jinx(task_description: str) -> int:
     result = spawn(task_description)
     if result.returncode != 0:
-        return fail(result)  # 1 = 等待编辑器、启动失败或会话已关闭，2 = 已达到终止轮数上限，3 = 启动被拒绝或会话正忙
+        return fail(result)  # 1 = 等待编辑器、启动失败或会话已关闭，2 = 已达到无进展窗口，3 = 启动被拒绝或会话正忙
     run = Run(result)
 
     while run.request.exists():
@@ -1247,9 +1274,9 @@ if __name__ == "__main__":
 ### 暂停处理与死锁干预
 JINX 不会仅因检测到 deadlock 就停止运行。
 * **Deadlock 恢复**：
-  从轮数下限开始，若某项失败需求累计至少 3 个语义不同的策略簇并形成新签名，或模型在轮数下限后提出带有非空、不同方案的新声明，运行器就会触发恢复。运行器会清除已接受的 `deadlock` 标志、安排恢复指导并继续会话；deadlock 并非终止状态，也不会单独导致 run state 被删除。
+  若某项失败需求累计至少 3 个语义不同的策略簇并形成新签名，或模型提出带有非空、不同方案的新声明且通过内部资格检查，运行器就会触发恢复。运行器会清除已接受的 `deadlock` 标志、安排恢复指导并继续会话；deadlock 并非终止状态，也不会单独导致 run state 被删除。
 * **终止上限触发**：
-  第 40 轮只是第一个滚动检查点。默认终止上限为 120；`JINX_FINAL_HARD_CAP` 配置终止上限的基准值，运行器还会为最低轮数、dead-round 恢复和通过确认预留额外空间。只有达到终止上限才会以状态码 `2` 退出；IPC 文件会被清理。
+  第 40 轮是内部检查点。`JINX_FINAL_HARD_CAP` 配置初始无进展窗口（默认 120），并非无条件的工作总轮数上限。只要持续存在可验证的实质进展，运行器就会延长窗口；若整个窗口都没有实质进展，运行会以未完成状态和代码 `2` 结束，不会伪报成功。
 * **手动纠正工作流**：
   1. 检查 `.agent/JINX.yaml`，定位失败的需求与方案历史。
   2. 手动修复代码中的阻塞问题，或修正环境配置（数据库种子数据、测试夹具、工具可用性）。
@@ -1275,9 +1302,9 @@ JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 
 
 ### 路由职责
 
-已安装的宿主契约（`CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`）会为每个用户请求选择且只选择一种模式。**FULL 是开发任务以及所有含糊或不确定情况的强制默认模式**。宿主调用 `/jinx` 并遵守完整 runtime 协议，包括恢复会话。**只有以下情况允许 DIRECT**：不修改文件的代码/架构问题、逻辑解释或项目搜索；保证不改变业务逻辑且无需测试的 1–2 个文件内微小低风险修改（例如拼写、文本、CSS 样式、简单日志或导入）；或者用户明确要求直接处理/不使用 JINX。任何无法明确满足 DIRECT 例外条件的请求都属于 FULL。显式调用 `/jinx` 会强制选择 FULL。
+已安装的宿主契约（`CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`）会为每个用户请求选择且只选择一种模式。**所有项目/代码库请求都必须使用 FULL**，包括只读代码问题、解释、搜索和微小修改，以及实现、调试、测试、构建和架构设计。宿主调用 `/jinx` 并遵守完整 runtime 协议，包括分阶段预检和恢复会话。没有自动的只读或小改动绕过。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**。与项目无关的一般对话无需项目路由；显式调用 `/jinx` 始终强制使用 FULL。
 
-DIRECT 模式下，编辑器使用原生工具，不调用 `/jinx`，也不创建/更新 `.agent/` 下的 JINX runtime 状态或 IPC 文件。如果任务扩展到 3 个或更多文件、改变业务逻辑、需要测试/构建、导致现有测试失败或需要复杂调试，应立即停止直接修改，携带原始请求和简要发现升级到 FULL。
+DIRECT 模式下，只有用户明确要求绕过 JINX 时，编辑器才使用原生工具而不调用 `/jinx`，也不创建/更新 `.agent/` 下的 JINX runtime 状态或 IPC 文件。如果用户随后要求改由 JINX 继续，应传递完整原始请求以及此前直接修改/发现的简要摘要；不得声称此前的直接修改已经经过预检。
 
 ### Runtime 请求分派
 
@@ -1302,3 +1329,15 @@ DIRECT 模式下，编辑器使用原生工具，不调用 `/jinx`，也不创�
 在多会话文件 IPC 模式下，父会话发送 `type: team` 请求，其中包含 `worker_command`、`workers`、`resume_sessions`、计划、队列状态、诊断信息、`max_concurrency` 和共享 IPC 目录。宿主仅启动/恢复请求数量的 worker，并并行处理其 `llm_generate` / `tool_calls` 循环。如果选择 `workspace_mode: worktree`，宿主必须为每个新 worker 创建唯一 worktree/分支，将 `JINX_PROJECT_ROOT` 指向对应 checkout，并将 `JINX_IPC_DIR` 指向相同的绝对共享 IPC 目录；恢复时必须使用存储的确切 worktree 路径，报告分支/commit，并在解锁依赖任务前集成已接受的 commit。直到最终验证完成前，不得删除 worktree。JINX 本身不会创建 worktree，也不会拦截宿主的文件写入；若宿主无法保证该生命周期，请使用 `workspace_mode: shared`。没有有效拆分计划时，继续使用常规 `llm_generate` 或 `tool_calls` 请求。
 
 操作事件保存在父会话有大小上限的 `swarm_events.jsonl` 中。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。仓库包含确定性行为回归测试以及由宿主驱动的评估方案；真实模型质量比较需要在受支持的编辑器和 provider 中运行相同任务。
+
+### 搜索覆盖与证据来源
+
+v3 研究报告会记录编辑器实际执行的 `web_search`、`asset_search` 和 `integration_search` 精确查询、每次搜索的目的、返回的候选 URL 以及宿主调用 ID。已完成的 standard 研究至少需要一个真实查询；deep 研究至少需要两个不同的搜索方向，并交叉核对独立来源。所有作为决策依据的来源还必须成功获取。这样可以区分真实的市场/文档研究与模型凭空生成的候选清单。
+
+### 持久化交付物与崩溃恢复
+
+JINX 在向宿主分发规范的 `file_write` 之前，会先把准确的 UTF-8 字节保存到项目级内容寻址 vault（`.agent/recovery/objects/`），并追加带 SHA-256 哈希链的日志记录。快照和日志会在 IPC 请求发布前执行 fsync。关键 YAML 状态和 IPC 文件使用同目录原子替换、文件 fsync，并在适用时保留上一份有效 `.bak`。宿主确认写入成功后，必须返回包含准确路径、字节长度、SHA-256、原子替换和 fsync 标志的结构化回执；随后 JINX 会重新读取文件并校验实际返回文本的哈希。必需交付物在没有回读回执和匹配 vault 记录之前，不能标记完成或通过 `exit_ready`。
+
+如果 CLI 或编辑器在操作中断开，下一次运行会验证哈希链、核对已确认写入，并且只在项目内目标文件缺失或仍与先前捕获版本一致时安全恢复。它不会覆盖之后发生的无关编辑。使用 `jinx recover --list` 查看检查点，使用 `jinx recover --restore ARTIFACT_ID` 显式恢复。日志损坏时会停止写入并保留日志以供检查。该 vault 可应对进程中断和 IPC 响应丢失，但无法防止磁盘物理故障、仓库被删除或整台机器丢失；这些情况仍需要 Git 提交、远程仓库和独立备份。
+
+<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->

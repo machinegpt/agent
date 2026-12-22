@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Canonical command-line parser definitions and runtime delegation for JINX.
 
 All argparse construction, option names, defaults, and help wiring live here.
@@ -220,6 +217,11 @@ def build_install_parser(kit_version: str) -> argparse.ArgumentParser:
                                 help=prompts.CLI_TEXT["install.shell_agent_cli_runs"])
     doctor_parser = sub.add_parser("doctor", help=prompts.CLI_TEXT["install.check_project_can_run"])
     doctor_parser.add_argument("dir", nargs="?", default=".")
+    recover_parser = sub.add_parser("recover", help=prompts.CLI_TEXT["recover.inspect_or_restore_checkpoints"])
+    recover_group = recover_parser.add_mutually_exclusive_group(required=True)
+    recover_group.add_argument("--list", dest="list_records", action="store_true", help=prompts.CLI_TEXT["recover.list_checkpoints"])
+    recover_group.add_argument("--restore", metavar="ARTIFACT_ID", help=prompts.CLI_TEXT["recover.restore_checkpoint"])
+    recover_parser.add_argument("--project", default=".", help=prompts.CLI_TEXT["recover.project_root"])
     knowledge_parser = sub.add_parser(
         "knowledge", help=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"], add_help=False,
     )

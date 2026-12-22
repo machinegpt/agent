@@ -1,23 +1,24 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """State management and file-system serialization layer for JINX."""
 
+import hashlib
+import json
 import logging
 import os
 import re
 from pathlib import Path
 import sys
+from datetime import date, datetime
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Literal, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
-from .fileops import replace_file, staging_path
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from .fileops import durable_atomic_write_bytes, replace_file, staging_path
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from . import prompts
 from .config import (
@@ -71,14 +72,11 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
     The write goes to ``<path>.tmp`` and is then atomically replaced into place,
     so a reader never observes a half-written document.
     """
-    temp_path = staging_path(path)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         import io
-        buf = io.StringIO()
         # safe_dump, like the runner's own dumper: the plain ``yaml.dump`` writes a tuple or a set the model's
-        # protocol update carried in as ``!!python/tuple`` & co., which ``safe_load`` (how every reader here loads
-        # the file) refuses, so the whole manifest then read back as empty.
+        # protocol update carried in as ``!!python/tuple`` & co., which ``safe_load`` refuses.
+        buf = io.StringIO()
         yaml.safe_dump(
             data, buf, allow_unicode=True,
             default_flow_style=False, sort_keys=False, width=width,
@@ -86,15 +84,9 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
         clean_yaml = buf.getvalue()
         if clean_yaml and not clean_yaml.endswith('\n'):
             clean_yaml += '\n'
-        with open(temp_path, "w", encoding="utf-8", newline="\n") as f:      # newline: no CR added on Windows
-            f.write(clean_yaml)
-        replace_file(temp_path, path)
+        durable_atomic_write_bytes(path, clean_yaml.encode("utf-8"), keep_backup=True)
     except Exception as e:
         logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise OSError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
 
@@ -174,6 +166,67 @@ class ScoreEntry(BaseModel):
                 self.approach = _safe_approach_text(self.detail)
 
 
+class QualityReview(BaseModel):
+    """A bounded, evidence-backed quality plateau review for the current task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # These linkage fields are runtime-owned. Defaults keep the model-facing
+    # payload small; merge_state replaces them with trusted execution metadata.
+    iteration: int = Field(default=1, ge=1, le=10000, strict=True)
+    basis_round: int = Field(default=1, ge=1, strict=True)
+    reviewed_round: int = Field(default=1, ge=1, strict=True)
+    verdict: Literal["improved", "no_material_gap"]
+    dimensions: List[Literal[
+        "correctness", "completeness", "usability", "robustness", "security",
+        "performance", "maintainability", "accessibility", "integration", "clarity",
+        "compatibility", "operability",
+    ]] = Field(min_length=1, max_length=8)
+    findings: List[str] = Field(default_factory=list, max_length=8)
+    improvements: List[str] = Field(default_factory=list, max_length=8)
+    deferred: List[str] = Field(default_factory=list, max_length=8)
+    evidence: List[str] = Field(min_length=1, max_length=10)
+    rationale: str = Field(min_length=20, max_length=700)
+
+    @field_validator("findings", "improvements", "deferred", "evidence")
+    @classmethod
+    def normalize_review_items(cls, value: List[str]) -> List[str]:
+        normalized: List[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_invalid"])
+            item = item.strip()
+            if not item or len(item) > 320:
+                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_invalid"])
+            normalized.append(item)
+        if len({item.casefold() for item in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_duplicate"])
+        return normalized
+
+    @field_validator("dimensions")
+    @classmethod
+    def unique_review_dimensions(cls, value: List[str]) -> List[str]:
+        if len(set(value)) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_dimensions_duplicate"])
+        return value
+
+    @field_validator("rationale")
+    @classmethod
+    def normalize_review_rationale(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 20:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_rationale_too_short"])
+        return value
+
+    @model_validator(mode="after")
+    def validate_review_verdict(self) -> "QualityReview":
+        if self.verdict == "improved" and (not self.findings or not self.improvements):
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_improvement_requires_findings"])
+        if self.verdict == "no_material_gap" and self.improvements:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_plateau_cannot_list_unimplemented_improvements"])
+        return self
+
+
 class TaskPhase(BaseModel):
     """One verifiable phase in a single-session task plan.
 
@@ -188,6 +241,7 @@ class TaskPhase(BaseModel):
     title: str = Field(min_length=1, max_length=180)
     acceptance: List[str] = Field(min_length=1, max_length=5)
     depends_on: List[str] = Field(default_factory=list, max_length=STATE_MAX_TASK_PHASES - 1)
+    milestone_ids: List[str] = Field(default_factory=list, max_length=20)
     status: Literal["pending", "in_progress", "completed", "blocked", "cancelled"] = "pending"
     evidence: str = Field(default="", max_length=1000)
 
@@ -220,10 +274,768 @@ class TaskPhase(BaseModel):
             raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependencies_duplicate"])
         return value
 
+    @field_validator("milestone_ids")
+    @classmethod
+    def valid_milestone_ids(cls, value: List[str]) -> List[str]:
+        if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_contain_normalized_milestone_identifiers'])
+        if len(set(value)) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_not_contain_duplicates'])
+        return value
+
     @field_validator("evidence")
     @classmethod
     def normalize_evidence(cls, value: str) -> str:
         return value.strip()
+
+
+class PreflightSource(BaseModel):
+    """A bounded external source used to justify a pre-implementation decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=180)
+    url: str = Field(min_length=8, max_length=2048)
+    publisher: str = Field(default="unknown", max_length=120)
+    published_at: Optional[str] = Field(default=None, max_length=48)
+    updated_at: Optional[str] = Field(default=None, max_length=48)
+    event_date: Optional[str] = Field(default=None, max_length=48)
+    accessed_at: str = Field(min_length=1, max_length=48)
+    finding: str = Field(min_length=1, max_length=700)
+    tool_call_id: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("title", "publisher", "published_at", "updated_at", "event_date", "accessed_at", "finding", "tool_call_id")
+    @classmethod
+    def normalize_source_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_text_must_not_be_blank'])
+        return value
+
+    @field_validator("published_at", "updated_at", "event_date", "accessed_at", mode="before")
+    @classmethod
+    def normalize_yaml_dates(cls, value: Any) -> Any:
+        # PyYAML resolves an unquoted ISO date into ``datetime.date`` before
+        # Pydantic sees it. Normalize that safe scalar instead of rejecting a
+        # valid date solely because the model omitted YAML quotes.
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        value = value.strip()
+        parsed = urlsplit(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_must_be_an_absolute_https_url'])
+        if parsed.username or parsed.password:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_must_not_embed_credentials'])
+        return value
+
+    @field_validator("published_at", "updated_at", "event_date", "accessed_at")
+    @classmethod
+    def validate_source_dates(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        try:
+            date.fromisoformat(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.source_dates_must_be_iso_8601_calendar_dates']) from exc
+        return value
+
+
+class PreflightAlternative(BaseModel):
+    """One considered implementation/product/workflow alternative."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    summary: str = Field(min_length=1, max_length=500)
+    benefits: List[str] = Field(default_factory=list, max_length=5)
+    tradeoffs: List[str] = Field(default_factory=list, max_length=5)
+    risks: List[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("name", "summary")
+    @classmethod
+    def normalize_alternative_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_text_must_not_be_blank'])
+        return value
+
+    @field_validator("benefits", "tradeoffs", "risks")
+    @classmethod
+    def normalize_alternative_lists(cls, value: List[str]) -> List[str]:
+        normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        if len(normalized) != len(value) or any(len(item) > 240 for item in normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_contain_short_nonblank_strings'])
+        if len({item.casefold() for item in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_not_contain_duplicates'])
+        return normalized
+
+    @model_validator(mode="after")
+    def contains_comparison_evidence(self) -> "PreflightAlternative":
+        if not self.benefits or not self.tradeoffs:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_compared_alternative_requires_at_least_one_benefit_and_trade_off'])
+        return self
+
+
+class PreflightDecisionCriterion(BaseModel):
+    """A weighted, evidence-backed criterion scored against every alternative."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    name: str = Field(min_length=1, max_length=180)
+    weight: StrictInt = Field(ge=1, le=5)
+    scores: Dict[str, StrictInt] = Field(min_length=2, max_length=5)
+    rationale: Dict[str, str] = Field(min_length=2, max_length=5)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_criterion_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_name_must_not_be_blank'])
+        return value
+
+    @field_validator("weight", mode="before")
+    @classmethod
+    def strict_criterion_weight(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_weight_must_be_an_integer_from_1_to_5'])
+        return value
+
+    @field_validator("scores")
+    @classmethod
+    def strict_criterion_scores(cls, value: Dict[str, int]) -> Dict[str, int]:
+        for alternative, score in value.items():
+            if not isinstance(alternative, str) or not alternative.strip():
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_score_keys_must_be_alternative_names'])
+            if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_scores_must_be_integers_from_1_to_5'])
+        if len({key.casefold() for key in value}) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_alternative_score_keys_must_be_unique'])
+        return value
+
+    @field_validator("rationale")
+    @classmethod
+    def strict_criterion_rationale(cls, value: Dict[str, str]) -> Dict[str, str]:
+        normalized: Dict[str, str] = {}
+        for alternative, reason in value.items():
+            if not isinstance(alternative, str) or not alternative.strip():
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_alternative_names'])
+            if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_alternative_score_requires_a_bounded_evidence_rationale'])
+            normalized[alternative.strip()] = reason.strip()
+        if len({key.casefold() for key in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_unique'])
+        return normalized
+
+
+class PreflightEstimate(BaseModel):
+    """A range estimate, not a promise or a fabricated wall-clock guarantee."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    optimistic_hours: float = Field(ge=0, le=100000)
+    likely_hours: float = Field(ge=0, le=100000)
+    conservative_hours: float = Field(ge=0, le=100000)
+    optimistic_elapsed_hours: Optional[float] = Field(default=None, ge=0, le=100000)
+    likely_elapsed_hours: Optional[float] = Field(default=None, ge=0, le=100000)
+    conservative_elapsed_hours: Optional[float] = Field(default=None, ge=0, le=100000)
+    confidence: Literal["low", "medium", "high"] = "low"
+    basis: str = Field(min_length=1, max_length=700)
+
+    @field_validator("optimistic_hours", "likely_hours", "conservative_hours", mode="before")
+    @classmethod
+    def reject_non_numeric_estimates(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.estimate_must_be_a_numeric_hour_value'])
+        return value
+
+    @field_validator("basis")
+    @classmethod
+    def normalize_estimate_basis(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.estimate_basis_must_not_be_blank'])
+        return value
+
+    @model_validator(mode="after")
+    def ordered_range(self) -> "PreflightEstimate":
+        if not self.optimistic_hours <= self.likely_hours <= self.conservative_hours:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_estimate_must_satisfy_optimistic_likely_conservative'])
+        elapsed = (self.optimistic_elapsed_hours, self.likely_elapsed_hours, self.conservative_elapsed_hours)
+        if any(value is not None for value in elapsed):
+            if any(value is None for value in elapsed):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.elapsed_time_estimates_must_provide_all_three_range_values'])
+            if not elapsed[0] <= elapsed[1] <= elapsed[2]:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.elapsed_time_estimate_must_satisfy_optimistic_likely_conservative'])
+        return self
+
+
+EXECUTION_APPROVAL_THRESHOLD_HOURS = 8.0  # one conventional working day
+
+
+class PreflightExecutionApproval(BaseModel):
+    """A native, host-confirmed approval for a substantial execution estimate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=128)
+    approved_hours: float = Field(ge=0, le=100000)
+    approved_elapsed_hours: float = Field(ge=0, le=100000)
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("request_id")
+    @classmethod
+    def normalize_approval_request_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def normalize_approval_note(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("approved_hours", "approved_elapsed_hours", mode="before")
+    @classmethod
+    def strict_approval_hours(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_approval_amounts_must_be_numeric_hour_values'])
+        return value
+
+    @model_validator(mode="after")
+    def validate_positive_approval(self) -> "PreflightExecutionApproval":
+        if not self.request_id:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
+        return self
+
+
+class PreflightSearch(BaseModel):
+    """One real host search operation recorded for research provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["web_search", "asset_search", "integration_search"]
+    query: str = Field(min_length=1, max_length=500)
+    purpose: str = Field(min_length=1, max_length=500)
+    source_urls: List[str] = Field(default_factory=list, max_length=30)
+    tool_call_ids: List[str] = Field(min_length=1, max_length=5)
+
+    @field_validator("query", "purpose")
+    @classmethod
+    def normalize_search_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_query_and_purpose_must_not_be_blank'])
+        return value
+
+    @field_validator("tool_call_ids")
+    @classmethod
+    def valid_search_call_ids(cls, value: List[str]) -> List[str]:
+        if any(not isinstance(item, str) or not item.strip() or len(item) > 128 for item in value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_bounded_nonblank_strings'])
+        if len(set(value)) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_unique'])
+        return value
+
+    @field_validator("source_urls")
+    @classmethod
+    def valid_search_urls(cls, value: List[str]) -> List[str]:
+        normalized = []
+        for item in value:
+            parsed = urlsplit(item.strip()) if isinstance(item, str) else None
+            if parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_absolute_credential_free_https_urls'])
+            normalized.append(item.strip())
+        if len({item.casefold() for item in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_unique'])
+        return normalized
+
+
+class PreflightRepositoryFinding(BaseModel):
+    """Repository observation tied to a verified file_read result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=1024)
+    finding: str = Field(min_length=1, max_length=700)
+    tool_call_id: str = Field(min_length=1, max_length=128)
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("path", "finding", "tool_call_id")
+    @classmethod
+    def normalize_repository_finding(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_finding_fields_must_not_be_blank'])
+        return value
+
+
+class PreflightMilestoneEstimate(BaseModel):
+    """Optional estimate for a single milestone, in effort and elapsed hours."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    optimistic_hours: float = Field(ge=0, le=100000)
+    likely_hours: float = Field(ge=0, le=100000)
+    conservative_hours: float = Field(ge=0, le=100000)
+    optimistic_elapsed_hours: float = Field(ge=0, le=100000)
+    likely_elapsed_hours: float = Field(ge=0, le=100000)
+    conservative_elapsed_hours: float = Field(ge=0, le=100000)
+    confidence: Literal["low", "medium", "high"] = "low"
+    basis: str = Field(min_length=1, max_length=500)
+
+    @field_validator(
+        "optimistic_hours", "likely_hours", "conservative_hours",
+        "optimistic_elapsed_hours", "likely_elapsed_hours", "conservative_elapsed_hours",
+        mode="before",
+    )
+    @classmethod
+    def strict_milestone_estimate_values(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_estimates_must_be_numeric_hour_values'])
+        return value
+
+    @model_validator(mode="after")
+    def ordered_milestone_ranges(self) -> "PreflightMilestoneEstimate":
+        if not self.optimistic_hours <= self.likely_hours <= self.conservative_hours:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_person_hour_estimate_must_be_ordered_optimistic_likely_conservative'])
+        if not self.optimistic_elapsed_hours <= self.likely_elapsed_hours <= self.conservative_elapsed_hours:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_elapsed_time_estimate_must_be_ordered_optimistic_likely_conservative'])
+        if not self.basis.strip():
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_estimate_basis_must_not_be_blank'])
+        return self
+
+
+class PreflightMilestone(BaseModel):
+    """A strategic deliverable mapped to exactly one existing execution node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_-]*$")
+    title: str = Field(min_length=1, max_length=180)
+    acceptance: List[str] = Field(min_length=1, max_length=8)
+    depends_on: List[str] = Field(default_factory=list, max_length=20)
+    owner_id: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z][A-Za-z0-9_-]*$")
+    estimate: Optional[PreflightMilestoneEstimate] = None
+
+    @field_validator("title")
+    @classmethod
+    def normalize_milestone_title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_title_must_not_be_blank'])
+        return value
+
+    @field_validator("acceptance")
+    @classmethod
+    def normalize_milestone_acceptance(cls, value: List[str]) -> List[str]:
+        normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        if len(normalized) != len(value) or any(len(item) > 240 for item in normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_bounded_nonblank_strings'])
+        if len(set(normalized)) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_unique'])
+        return normalized
+
+    @field_validator("depends_on")
+    @classmethod
+    def normalize_milestone_dependencies(cls, value: List[str]) -> List[str]:
+        if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_normalized_identifiers'])
+        if len(set(value)) != len(value):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_unique'])
+        return value
+
+
+class PreflightResource(BaseModel):
+    """External asset or integration with a separately bound human approval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["asset", "integration"]
+    name: str = Field(min_length=1, max_length=160)
+    url: str = Field(min_length=8, max_length=2048)
+    status: Literal["planned", "existing", "approved"] = "planned"
+    destination: Optional[str] = Field(default=None, max_length=1024)
+    licence: Optional[str] = Field(default=None, max_length=160)
+    version: Optional[str] = Field(default=None, max_length=120)
+    scope: Optional[Literal["project", "user", "editor"]] = None
+    approval_request_id: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("name", "url", "destination", "licence", "version", "approval_request_id")
+    @classmethod
+    def normalize_resource_values(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_fields_must_not_be_blank_when_provided'])
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def validate_resource_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_url_must_be_absolute_https_without_embedded_credentials'])
+        return value
+
+    @model_validator(mode="after")
+    def validate_resource_approval(self) -> "PreflightResource":
+        if self.status == "approved":
+            if not self.approval_request_id:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resources_require_a_native_approval_request_id'])
+            if self.kind == "asset" and (not self.destination or not self.licence):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_assets_require_destination_and_verified_licence'])
+            if self.kind == "integration" and (not self.version or not self.scope):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_integrations_require_exact_version_and_installation_scope'])
+        return self
+
+
+class PreflightDeliverable(BaseModel):
+    """A promised output that must be durably written and read back before exit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    kind: Literal["source", "patch", "report", "asset", "build", "other"] = "other"
+    path: str = Field(min_length=1, max_length=1024)
+    purpose: str = Field(min_length=1, max_length=500)
+    required: bool = True
+    status: Literal["planned", "verified"] = "planned"
+    sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    verification_tool_call_id: Optional[str] = Field(default=None, max_length=128)
+    recovery_artifact_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+    @field_validator("path", "purpose", "verification_tool_call_id")
+    @classmethod
+    def normalize_deliverable_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_path_purpose_and_optional_receipt_ids_must_be_nonblank'])
+        return normalized
+
+    @field_validator("path")
+    @classmethod
+    def validate_deliverable_path(cls, value: str) -> str:
+        normalized = value.strip().replace("\\", "/")
+        if normalized.startswith("/") or any(part in ("", ".", "..") for part in normalized.split("/")):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_normalized_project_relative_paths_without_traversal'])
+        return normalized
+
+    @field_validator("required", mode="before")
+    @classmethod
+    def strict_required(cls, value: Any) -> Any:
+        if type(value) is not bool:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_required_must_be_a_literal_boolean'])
+        return value
+
+    @model_validator(mode="after")
+    def validate_receipt(self) -> "PreflightDeliverable":
+        if self.status == "verified" and not all((self.sha256, self.verification_tool_call_id, self.recovery_artifact_id)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverables_require_sha256_read_back_tool_call_and_recovery_artifact_ids'])
+        if self.status == "planned" and any((self.sha256, self.verification_tool_call_id, self.recovery_artifact_id)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.planned_deliverables_cannot_claim_a_verification_receipt'])
+        return self
+
+
+class TaskPreflight(BaseModel):
+    """Durable research/design gate for the current task.
+
+    This lives in the existing state block so it survives CLI process restarts
+    and is validated by the same state merge and exit invariants as task phases.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 1 is the original accepted V1 contract. V2/V3 are explicit opt-ins;
+    # missing schema_version must keep legacy state readable as V1.
+    schema_version: Literal[1, 2, 3] = 1
+    depth: Literal["light", "standard", "deep"] = "standard"
+    stage: Literal["intake", "discovery", "research", "design", "ready"] = "intake"
+    objective: str = Field(default="", max_length=1200)
+    scope: List[str] = Field(default_factory=list, max_length=12)
+    constraints: List[str] = Field(default_factory=list, max_length=12)
+    acceptance: List[str] = Field(default_factory=list, max_length=12)
+    discoveries: List[str] = Field(default_factory=list, max_length=16)
+    host_capabilities: List[str] = Field(default_factory=list, max_length=12)
+    research_required: bool = True
+    research_status: Literal["not_started", "in_progress", "complete", "not_needed", "unavailable"] = "not_started"
+    research_reason: str = Field(default="", max_length=700)
+    research_questions: List[str] = Field(default_factory=list, max_length=10)
+    sources: List[PreflightSource] = Field(default_factory=list, max_length=20)
+    research_searches: List[PreflightSearch] = Field(default_factory=list, max_length=20)
+    repository_findings: List[PreflightRepositoryFinding] = Field(default_factory=list, max_length=30)
+    research_limitations: List[str] = Field(default_factory=list, max_length=10)
+    alternatives: List[PreflightAlternative] = Field(default_factory=list, max_length=5)
+    decision_criteria: List[PreflightDecisionCriterion] = Field(default_factory=list, max_length=10)
+    selected_approach: str = Field(default="", max_length=1200)
+    architecture: str = Field(default="", max_length=2400)
+    work_plan: List[str] = Field(default_factory=list, max_length=20)
+    estimate: Optional[PreflightEstimate] = None
+    execution_approval: Optional[PreflightExecutionApproval] = None
+    risks: List[str] = Field(default_factory=list, max_length=12)
+    milestones: List[PreflightMilestone] = Field(default_factory=list, max_length=30)
+    resources: List[PreflightResource] = Field(default_factory=list, max_length=20)
+    parent_contract_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    output_mode: Literal["answer", "artifact", "mixed"] = "answer"
+    deliverables: List[PreflightDeliverable] = Field(default_factory=list, max_length=20)
+    readiness_note: str = Field(default="", max_length=700)
+    reopen_reason: str = Field(default="", max_length=700)
+
+    @field_validator(
+        "objective", "research_reason", "selected_approach", "architecture", "readiness_note", "reopen_reason"
+    )
+    @classmethod
+    def normalize_preflight_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator(
+        "scope", "constraints", "acceptance", "discoveries", "host_capabilities",
+        "research_questions", "research_limitations", "work_plan", "risks",
+    )
+    @classmethod
+    def normalize_preflight_lists(cls, value: List[str]) -> List[str]:
+        normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        if len(normalized) != len(value) or any(len(item) > 500 for item in normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_lists_must_contain_bounded_nonblank_strings'])
+        if len({item.casefold() for item in normalized}) != len(normalized):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_lists_must_not_contain_duplicates'])
+        return normalized
+
+    @field_validator("research_required", mode="before")
+    @classmethod
+    def strict_research_required(cls, value: Any) -> Any:
+        if type(value) is not bool:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_required_must_be_a_literal_boolean'])
+        return value
+
+    @model_validator(mode="after")
+    def validate_readiness_contract(self) -> "TaskPreflight":
+        # A stage is a persisted checkpoint, not a label that can be skipped
+        # while the model fills every field in the final `ready` update. Require
+        # the artefacts that belong to the current stage before allowing the
+        # runner to accept that checkpoint.
+        if self.stage == "intake":
+            if not self.objective or not self.acceptance:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.intake_requires_an_objective_and_observable_acceptance_criteria'])
+        if self.stage in ("discovery", "research", "design", "ready"):
+            if not self.discoveries or not self.host_capabilities:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.discovery_and_later_stages_require_repository_findings_and_observed_host_capabilities'])
+        if self.stage == "research":
+            if not self.research_required:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_cannot_be_entered_when_research_required_false'])
+            if self.research_status not in ("in_progress", "complete", "unavailable"):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_requires_in_progress_complete_or_unavailable_status'])
+            if not self.research_questions:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_requires_at_least_one_decision_critical_research_question'])
+        if self.stage != "ready" and self.readiness_note:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.readiness_note_is_reserved_for_the_ready_checkpoint_clear_it_when_reopening_design'])
+        if self.research_status == "not_needed":
+            if self.research_required:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_research_required_false'])
+            if not self.research_reason:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_a_concrete_research_reason'])
+        if self.research_status == "unavailable":
+            if not self.research_required:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.unavailable_research_status_requires_research_required_true'])
+            if not self.research_limitations:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.unavailable_research_must_explain_its_limitations'])
+        if self.research_status == "complete":
+            if not self.sources:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.completed_external_research_must_include_at_least_one_source'])
+            if self.depth == "deep" and self.research_required and len(self.sources) < 2:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_completed_research_must_cross_check_at_least_two_sources'])
+        if self.stage in ("design", "ready"):
+            if not self.work_plan:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_requires_a_concrete_dependency_aware_work_plan'])
+            if not self.selected_approach:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_requires_a_selected_approach'])
+            if self.research_required and self.research_status not in ("complete", "unavailable"):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_cannot_begin_before_required_research_is_complete_or_explicitly_unavailable'])
+            if not self.research_required and self.research_status != "not_needed":
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_without_external_research_requires_a_reasoned_not_needed_status'])
+            if self.depth in ("standard", "deep"):
+                if not self.architecture or not self.alternatives:
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.standard_deep_design_requires_architecture_and_compared_alternatives'])
+            if self.depth == "deep" and (len(self.alternatives) < 2 or self.estimate is None):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_design_requires_at_least_two_alternatives_and_an_effort_estimate'])
+            if self.depth == "deep" and self.schema_version >= 3 and len(self.decision_criteria) < 3:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_three_weighted_decision_criteria'])
+        if self.schema_version >= 3:
+            if self.stage in ("discovery", "research", "design", "ready") and not self.repository_findings:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_discovery_requires_repository_findings_tied_to_verified_file_reads'])
+            if self.stage in ("design", "ready"):
+                if not self.milestones:
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_design_requires_a_strategic_milestone_roadmap'])
+                if self.depth == "deep" and len(self.milestones) < 2:
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_two_strategic_milestones'])
+                if self.estimate is None or any(value is None for value in (
+                    self.estimate.optimistic_elapsed_hours, self.estimate.likely_elapsed_hours,
+                    self.estimate.conservative_elapsed_hours,
+                )):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_requires_both_person_hour_and_elapsed_time_estimate_ranges'])
+                approval_required = bool(
+                    self.estimate and (
+                        self.estimate.likely_hours >= EXECUTION_APPROVAL_THRESHOLD_HOURS
+                        or (self.estimate.likely_elapsed_hours or 0) >= EXECUTION_APPROVAL_THRESHOLD_HOURS
+                    )
+                )
+                if self.stage == "ready" and approval_required and self.execution_approval is None:
+                    raise ValueError(
+                        prompts.ERROR_MESSAGES['state.validation.schema_v3_estimates_of_one_working_day_or_more_require_native_user_approval_before_ready']
+                    )
+                if self.execution_approval is not None and self.estimate is not None:
+                    if (self.execution_approval.approved_hours < self.estimate.likely_hours
+                            or self.execution_approval.approved_elapsed_hours < (self.estimate.likely_elapsed_hours or 0)):
+                        raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_must_cover_the_likely_person_hour_and_elapsed_time_estimates'])
+                if self.output_mode in ("artifact", "mixed") and not any(item.required for item in self.deliverables):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.artifact_mixed_output_requires_at_least_one_required_planned_deliverable'])
+                if len({item.id for item in self.deliverables}) != len(self.deliverables):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_ids_must_be_unique'])
+                if len({item.path.casefold() for item in self.deliverables}) != len(self.deliverables):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_unique'])
+                if self.research_required and self.research_status == "complete":
+                    minimum = 2 if self.depth == "deep" else 1
+                    if len({(item.kind, item.query.casefold()) for item in self.research_searches}) < minimum:
+                        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_completed_research_requires_distinct_executed_searches'])
+                if self.parent_contract_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", self.parent_contract_digest):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_contract_digest_must_be_lowercase_sha256'])
+        if self.stage == "ready":
+            if not self.readiness_note:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_preflight_requires_a_concise_readiness_note'])
+        if len({source.url.casefold() for source in self.sources}) != len(self.sources):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_sources_must_not_contain_duplicate_urls'])
+        alternative_names = [alternative.name for alternative in self.alternatives]
+        if len({name.casefold() for name in alternative_names}) != len(alternative_names):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternatives_must_have_unique_names'])
+        if len({criterion.id for criterion in self.decision_criteria}) != len(self.decision_criteria):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_ids_must_be_unique'])
+        if len({criterion.name.casefold() for criterion in self.decision_criteria}) != len(self.decision_criteria):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_names_must_be_unique'])
+        expected_alternatives = set(alternative_names)
+        for criterion in self.decision_criteria:
+            if set(criterion.scores) != expected_alternatives or set(criterion.rationale) != expected_alternatives:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_decision_criterion_must_score_and_explain_every_compared_alternative_exactly_once'])
+        return self
+
+
+def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> None:
+    """Keep the research/design lifecycle monotonic and explicitly reopenable."""
+    if existing is None:
+        if proposed.stage != "intake":
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_task_preflight_must_begin_at_intake'])
+        return
+    try:
+        previous = TaskPreflight.model_validate(existing)
+    except Exception as exc:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.persisted_task_preflight_is_malformed_inspect_and_repair_it']) from exc
+
+    if previous.depth == "deep" and proposed.depth != "deep":
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_deep_research_begins'])
+    if previous.depth == "standard" and proposed.depth == "light":
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_standard_planning_begins'])
+
+    order = {"intake": 0, "discovery": 1, "research": 2, "design": 3, "ready": 4}
+    if previous.stage == "ready":
+        if proposed.stage != "ready":
+            if proposed.stage != "design" or not proposed.reopen_reason:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_ready_preflight_can_reopen_only_to_design_with_a_concrete_reopen_reason'])
+        elif proposed.model_dump() != previous.model_dump():
+            # Evidence may be appended after readiness, but an already-ready
+            # report must never use a stale reopen_reason as a permanent bypass
+            # for changing its accepted scope, architecture or work plan.
+            old = previous.model_dump()
+            new = proposed.model_dump()
+            append_only_fields = (
+                "sources", "discoveries", "risks", "research_limitations",
+                "research_searches", "repository_findings",
+            )
+            for key in append_only_fields:
+                if key == "sources":
+                    old_sources = {item["url"]: item for item in old[key]}
+                    new_sources = {item["url"]: item for item in new[key]}
+                    retained = all(new_sources.get(url) == item for url, item in old_sources.items())
+                else:
+                    retained = set(old[key]).issubset(set(new[key]))
+                if not retained:
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_preflight_evidence_is_append_only_existing_records_cannot_be_changed_or_removed'])
+                old.pop(key, None)
+                new.pop(key, None)
+            old_deliverables = {item["id"]: item for item in old.get("deliverables", [])}
+            new_deliverables = {item["id"]: item for item in new.get("deliverables", [])}
+            if not set(old_deliverables).issubset(new_deliverables):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_deliverables_cannot_be_removed'])
+            for deliverable_id, previous_item in old_deliverables.items():
+                current_item = new_deliverables[deliverable_id]
+                previous_status = previous_item.get("status", "planned")
+                current_status = current_item.get("status", "planned")
+                immutable_keys = ("id", "kind", "path", "purpose", "required")
+                if any(previous_item.get(key) != current_item.get(key) for key in immutable_keys):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_deliverable_identity_and_destination_are_immutable'])
+                if previous_status == "verified" and previous_item != current_item:
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_verified_deliverable_receipt_is_immutable'])
+                if previous_status == "planned" and current_status not in ("planned", "verified"):
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverables_may_advance_only_from_planned_to_verified'])
+            old.pop("deliverables", None)
+            new.pop("deliverables", None)
+            if old != new:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.changing_a_ready_design_requires_reopening_to_design_with_a_reason'])
+        return
+
+    if previous.research_required and not proposed.research_required:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_research_requirement_recorded_at_intake_discovery_cannot_be_downgraded'])
+    if previous.stage == "design" and proposed.research_required != previous.research_required:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_scope_is_frozen_once_design_begins_reopen_the_task_with_new_evidence'])
+    if proposed.stage == previous.stage:
+        return
+    if order[proposed.stage] < order[previous.stage]:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_stages_cannot_move_backwards'])
+    if previous.stage == "research" and previous.research_required:
+        if proposed.research_status not in ("complete", "unavailable"):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.mandatory_research_must_be_completed_or_recorded_unavailable_before_design'])
+    expected = {
+        "intake": {"discovery"},
+        "discovery": {"research" if proposed.research_required else "design"},
+        "research": {"design"},
+        "design": {"ready"},
+    }.get(previous.stage, set())
+    if proposed.stage not in expected:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_stage_transition_is_out_of_order'])
+    if previous.stage == "design" and proposed.stage == "ready":
+        # The ready checkpoint may add its readiness explanation, but it must
+        # not quietly introduce a new architecture, alternative, scope or plan
+        # that was never persisted for inspection during the design stage.
+        frozen_design_fields = (
+            "objective", "scope", "constraints", "acceptance", "discoveries",
+            "host_capabilities", "research_required", "research_status",
+            "research_reason", "research_questions", "sources",
+            "research_limitations", "alternatives", "decision_criteria", "selected_approach",
+            "architecture", "work_plan", "estimate", "execution_approval", "risks", "milestones", "resources",
+            "output_mode", "deliverables", "parent_contract_digest",
+        )
+        previous_data = previous.model_dump()
+        proposed_data = proposed.model_dump()
+        changed = [
+            key for key in frozen_design_fields
+            if previous_data.get(key) != proposed_data.get(key)
+        ]
+        if changed:
+            raise ValueError(
+                prompts.ERROR_MESSAGES['state.validation.ready_must_confirm_the_persisted_design_unchanged_update_design_first_value'].format(value=', '.join(changed))
+            )
 
 
 class StateBlock(BaseModel):
@@ -231,6 +1043,8 @@ class StateBlock(BaseModel):
     task: Optional[str] = None
     # Ordered, bounded work plan for a single agent. Swarm work uses the shared
     # protocol.split DAG instead, so one task is never represented in two queues.
+    preflight: Optional[TaskPreflight] = None
+    quality_review: Optional[QualityReview] = None
     phases: List[TaskPhase] = Field(
         default_factory=list, min_length=2, max_length=STATE_MAX_TASK_PHASES
     )
@@ -568,18 +1382,12 @@ def is_count(value: Any) -> bool:
 
 
 def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
-    """Merges the model's ``protocol`` section into the manifest, one level deep.
+    """Merge protocol settings while keeping the round floor user/runtime-owned.
 
-    ``loop`` is merged key by key: a plain ``dict.update`` replaced the whole
-    mapping, so a block that sent only ``loop.min`` erased every other loop
-    setting, and a ``protocol`` that was not a mapping raised in the middle of a
-    round. A section that is the wrong shape is ignored rather than trusted.
-
-    A ``loop.min`` written here is marked ``agent_set``. That is what lets the
-    runner tell the model's sizing from a value a person configured: sizing is
-    ratcheted so it can only grow, and it is discarded when the next task starts
-    instead of leaking into it. A configured value it replaces is kept as
-    ``config_min`` so that discarding it restores the configuration.
+    Model-authored ``protocol.loop.min`` used to ratchet the runner's minimum
+    cycles upward and distract the agent from the task. The key is ignored from
+    agent updates, and legacy configured values are ignored by the runner. The
+    CLI keeps accepting ``--min`` only as a compatibility option; it has no effect.
     """
     protocol = jinx.get("protocol")
     if not isinstance(protocol, dict):
@@ -595,19 +1403,12 @@ def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
         if not isinstance(loop, dict):
             loop = {}
             protocol["loop"] = loop
-        sent = {k: v for k, v in value.items() if k not in (AGENT_SET_KEY, CONFIG_MIN_KEY)}
-        other = {k: v for k, v in sent.items() if k != "min"}
+        # Ignore both internal marker keys and the model-controlled minimum.
+        other = {
+            key: item for key, item in value.items()
+            if key not in (AGENT_SET_KEY, CONFIG_MIN_KEY, "min")
+        }
         loop.update(other)
-        if "min" in sent:
-            sent_min = sent.get("min")
-            # `bool` is a Python `int`, but not a count. An invalid `min` is
-            # ignored atomically: it cannot overwrite a valid value, mark
-            # sizing as agent-set, or leave a `config_min` restore key behind.
-            if is_count(sent_min):
-                if not loop.get(AGENT_SET_KEY) and is_count(loop.get("min")):
-                    loop[CONFIG_MIN_KEY] = loop["min"]
-                loop[AGENT_SET_KEY] = True
-                loop["min"] = sent_min
 
 
 def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> None:
@@ -642,8 +1443,8 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
     for phase_id, old in previous.items():
         new = current[phase_id]
         old_status = old.get("status", "pending")
-        old_contract = (old.get("title"), old.get("acceptance"), old.get("depends_on", []))
-        new_contract = (new.title, new.acceptance, new.depends_on)
+        old_contract = (old.get("title"), old.get("acceptance"), old.get("depends_on", []), old.get("milestone_ids", []))
+        new_contract = (new.title, new.acceptance, new.depends_on, new.milestone_ids)
 
         if old_status in terminal:
             if new.status != old_status or new_contract != old_contract or new.evidence != old.get("evidence", ""):
@@ -667,19 +1468,500 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
             raise ValueError(prompts.ERROR_MESSAGES["state.phase_new_not_pending"].format(phase_id=phase.id))
 
 
+def _canonical_url(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    parsed = urlsplit(value.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+        return None
+    return value.strip().rstrip("/")
+
+
+def _validate_v3_execution_map(preflight: TaskPreflight, phases: Any, split_plan: Any) -> None:
+    """Require every strategic milestone to map to one real DAG node."""
+    if preflight.schema_version < 3 or preflight.stage not in ("design", "ready"):
+        return
+    if bool(phases) == bool(split_plan):
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_ready_requires_exactly_one_execution_dag_phases_or_protocol_split'])
+
+    nodes: Dict[str, Dict[str, Any]] = {}
+    if phases:
+        if not isinstance(phases, list):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_phases_must_be_a_list'])
+        for phase in phases:
+            if not isinstance(phase, dict):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_phase_entries_must_be_mappings'])
+            node_id = phase.get("id")
+            nodes[node_id] = {
+                "acceptance": phase.get("acceptance") or [],
+                "milestone_ids": phase.get("milestone_ids") or [],
+                "depends_on": phase.get("depends_on") or [],
+            }
+    else:
+        if not isinstance(split_plan, dict):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
+        from . import split as split_module
+        try:
+            split_plan = split_module.validate_plan(split_plan)
+        except Exception as exc:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_is_not_a_valid_execution_dag_value'].format(value=str(exc))) from exc
+        tasks = split_plan.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
+        for task in tasks:
+            if not isinstance(task, dict):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_split_task_entries_must_be_mappings'])
+            node_id = task.get("id")
+            nodes[node_id] = {
+                "acceptance": task.get("acceptance") or [],
+                "milestone_ids": task.get("milestone_ids") or [],
+                "depends_on": task.get("depends_on") or [],
+            }
+
+    if len(nodes) != (len(phases) if phases else len(split_plan.get("tasks") or [])):
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_dag_contains_duplicate_node_ids'])
+
+    by_milestone = {item.id: item for item in preflight.milestones}
+    if len(by_milestone) != len(preflight.milestones):
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_milestone_ids_must_be_unique'])
+    owner_count: Dict[str, int] = {mid: 0 for mid in by_milestone}
+    owner_by_milestone: Dict[str, str] = {}
+    for node_id, node in nodes.items():
+        if not isinstance(node_id, str) or not node_id:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_id_is_missing'])
+        milestone_ids = node["milestone_ids"]
+        if not isinstance(milestone_ids, list) or len(set(milestone_ids)) != len(milestone_ids):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_milestone_ids_must_be_a_unique_list'])
+        acceptance = node["acceptance"]
+        if not isinstance(acceptance, list):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_acceptance_must_be_a_list'])
+        for milestone_id in milestone_ids:
+            milestone = by_milestone.get(milestone_id)
+            if milestone is None:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_node_references_an_unknown_strategic_milestone'])
+            owner_count[milestone_id] += 1
+            owner_by_milestone[milestone_id] = node_id
+            if milestone.owner_id != node_id:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.strategic_milestone_owner_id_does_not_match_its_execution_node'])
+            if not set(milestone.acceptance).issubset(set(acceptance)):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_node_acceptance_must_preserve_every_milestone_criterion_verbatim'])
+    if any(count != 1 for count in owner_count.values()):
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_strategic_milestone_must_have_exactly_one_execution_owner'])
+
+    # Verify that milestone dependencies are reflected by a path in the actual DAG.
+    ancestors: Dict[str, set[str]] = {}
+    for node_id, node in nodes.items():
+        seen: set[str] = set()
+        pending = list(node["depends_on"])
+        while pending:
+            dependency = pending.pop()
+            if dependency in seen:
+                continue
+            if dependency not in nodes:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_dag_contains_a_dependency_on_an_unknown_node'])
+            seen.add(dependency)
+            pending.extend(nodes[dependency]["depends_on"] or [])
+        ancestors[node_id] = seen
+    for milestone in preflight.milestones:
+        for dependency_id in milestone.depends_on:
+            dependency = by_milestone.get(dependency_id)
+            if dependency is None:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.strategic_milestone_depends_on_an_unknown_milestone'])
+            prerequisite_owner = owner_by_milestone[dependency_id]
+            dependent_owner = owner_by_milestone[milestone.id]
+            if prerequisite_owner == dependent_owner or prerequisite_owner not in ancestors[dependent_owner]:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_dag_does_not_preserve_a_strategic_milestone_dependency'])
+
+
+def _validate_v3_evidence(
+    preflight: TaskPreflight, *, evidence_ledger: Any,
+    host_capabilities: Any, host_capabilities_confirmed: bool,
+    parent_contract: Any = None, assigned_milestone_ids: Any = None,
+    recovery_ledger: Any = None,
+) -> None:
+    """Bind model-authored research and resource claims to successful host calls."""
+    if preflight.schema_version < 3:
+        return
+    if preflight.stage in ("discovery", "research", "design", "ready"):
+        if not host_capabilities_confirmed or not isinstance(host_capabilities, list):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_cannot_complete_discovery_before_the_host_capability_handshake_is_confirmed'])
+        expected_capabilities = host_capabilities if host_capabilities else ["none"]
+        if preflight.host_capabilities != expected_capabilities:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_host_capabilities_must_exactly_match_the_host_handshake_use_none_for_an_empty_set'])
+
+    entries = evidence_ledger if isinstance(evidence_ledger, list) else []
+    by_id = {entry.get("tool_call_id"): entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("tool_call_id"), str)}
+    inherited_ids = set()
+    inherited_evidence = parent_contract.get("evidence") if isinstance(parent_contract, dict) else []
+    for inherited in inherited_evidence if isinstance(inherited_evidence, list) else []:
+        if not isinstance(inherited, dict) or not isinstance(inherited.get("tool_call_id"), str):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_preflight_contract_contains_malformed_inherited_evidence'])
+        inherited_id = inherited["tool_call_id"]
+        existing = by_id.get(inherited_id)
+        if existing is not None and existing != inherited:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_and_worker_host_tool_ids_collide_with_different_evidence'])
+        by_id[inherited_id] = inherited
+        inherited_ids.add(inherited_id)
+
+    for finding in preflight.repository_findings:
+        entry = by_id.get(finding.tool_call_id)
+        if not entry or entry.get("name") != "file_read" or entry.get("executed") is not True:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_findings_must_cite_a_successful_host_file_read_call'])
+        structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
+        file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
+        params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+        content = entry.get("content")
+        verified_file = entry.get("verified_file") if isinstance(entry.get("verified_file"), dict) else {}
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else str(verified_file.get("sha256") or "")
+        requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
+        returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
+        verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
+        if (file_record.get("read_success") is not True or requested_path != returned_path
+                or returned_path != finding.path.replace("\\", "/").lstrip("./")
+                or verified_path != returned_path or digest != finding.content_sha256
+                or file_record.get("content_sha256") != digest):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_finding_file_read_path_or_sha256_does_not_match_the_host_result'])
+
+    for search in preflight.research_searches:
+        if host_capabilities_confirmed and search.kind not in (host_capabilities or []):
+            if not all(call_id in inherited_ids for call_id in search.tool_call_ids):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_kind_is_not_declared_by_the_negotiated_host_capabilities'])
+        returned_urls = set()
+        for call_id in search.tool_call_ids:
+            entry = by_id.get(call_id)
+            if not entry or entry.get("name") != search.kind or entry.get("executed") is not True:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_searches_must_cite_a_successful_matching_host_search_call'])
+            params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+            if params.get("query") != search.query:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_query_must_match_the_exact_host_request'])
+            structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
+            raw_records = structured.get("source_records") or structured.get("results") or []
+            if not isinstance(raw_records, list):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.host_search_results_must_be_a_structured_list'])
+            for item in raw_records:
+                if isinstance(item, dict):
+                    url = _canonical_url(item.get("canonical_url") or item.get("url"))
+                    if url:
+                        returned_urls.add(url.casefold())
+        if not search.source_urls or not set(url.casefold() for url in search.source_urls).issubset(returned_urls):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_originate_in_its_exact_structured_host_result'])
+
+    if preflight.research_required and preflight.research_status == "complete":
+        minimum = 2 if preflight.depth == "deep" else 1
+        distinct_queries = {(item.kind, item.query.casefold()) for item in preflight.research_searches}
+        if len(distinct_queries) < minimum:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.completed_schema_v3_research_does_not_meet_its_distinct_search_minimum'])
+        searched_urls = {url.casefold() for item in preflight.research_searches for url in item.source_urls}
+        for source in preflight.sources:
+            if _canonical_url(source.url).casefold() not in searched_urls:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.consulted_source_url_must_originate_in_a_recorded_search_result'])
+            entry = by_id.get(source.tool_call_id) if source.tool_call_id else None
+            if not entry or entry.get("name") != "web_fetch" or entry.get("executed") is not True:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_consulted_source_must_cite_a_successful_web_fetch_call'])
+            structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
+            record = structured.get("source") or structured.get("result")
+            record = record if isinstance(record, dict) else {}
+            if _canonical_url(record.get("canonical_url") or record.get("url")) != _canonical_url(source.url):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_does_not_match_the_fetched_host_source'])
+            for field, source_field in (
+                ("title", "title"), ("publisher", "publisher"),
+                ("published_at", "published_at"), ("updated_at", "updated_at"),
+            ):
+                observed = record.get(field)
+                declared = getattr(source, source_field)
+                if observed is not None and declared is not None and str(observed).strip() != str(declared).strip():
+                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_metadata_does_not_match_the_host_fetch_result'])
+
+    recovery_records = recovery_ledger if isinstance(recovery_ledger, list) else []
+    recovery_by_id = {
+        item.get("artifact_id"): item for item in recovery_records
+        if isinstance(item, dict) and isinstance(item.get("artifact_id"), str)
+    }
+    for deliverable in preflight.deliverables:
+        if deliverable.status != "verified":
+            continue
+        readback = by_id.get(deliverable.verification_tool_call_id)
+        if not readback or readback.get("name") != "file_read" or readback.get("executed") is not True:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverables_must_cite_a_successful_file_read_read_back'])
+        structured = readback.get("structured_content") if isinstance(readback.get("structured_content"), dict) else {}
+        file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
+        params = readback.get("params") if isinstance(readback.get("params"), dict) else {}
+        content = readback.get("content")
+        verified_file = readback.get("verified_file") if isinstance(readback.get("verified_file"), dict) else {}
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else str(verified_file.get("sha256") or "")
+        expected_path = deliverable.path.replace("\\", "/").lstrip("./")
+        requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
+        returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
+        verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
+        if (file_record.get("read_success") is not True or requested_path != expected_path
+                or returned_path != expected_path or verified_path != expected_path or digest != deliverable.sha256
+                or file_record.get("content_sha256") != digest):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_read_back_path_or_sha256_does_not_match_its_declared_receipt'])
+        recovery_item = recovery_by_id.get(deliverable.recovery_artifact_id)
+        if (not recovery_item or recovery_item.get("status") != "verified"
+                or recovery_item.get("target_path") != expected_path
+                or recovery_item.get("content_sha256") != deliverable.sha256
+                or recovery_item.get("verification_tool_call_id") != deliverable.verification_tool_call_id
+                or recovery_item.get("verification_sha256") != deliverable.sha256):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverable_must_reference_the_matching_durable_recovery_vault_receipt'])
+
+    estimate = preflight.estimate
+    approval_required = bool(
+        preflight.stage == "ready" and estimate is not None and (
+            estimate.likely_hours >= EXECUTION_APPROVAL_THRESHOLD_HOURS
+            or (estimate.likely_elapsed_hours or 0) >= EXECUTION_APPROVAL_THRESHOLD_HOURS
+        )
+    )
+    execution_approval = preflight.execution_approval
+    if approval_required and execution_approval is None:
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.large_v3_execution_estimate_requires_a_native_approval_record'])
+    if execution_approval is not None:
+        if estimate is None:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_cannot_exist_without_a_persisted_estimate'])
+        approval_id = execution_approval.request_id
+        is_inherited_approval = approval_id in inherited_ids
+        inherited_capabilities = parent_contract.get("host_capabilities", []) if isinstance(parent_contract, dict) else []
+        approval_capabilities = set(host_capabilities or []) | set(inherited_capabilities or [])
+        if "user_approval" not in approval_capabilities:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_estimate_approval_requires_the_negotiated_user_approval_host_capability'])
+        approval_entry = by_id.get(approval_id)
+        if (not approval_entry or approval_entry.get("name") != "user_approval"
+                or approval_entry.get("executed") is not True):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_estimate_approval_must_cite_an_actually_executed_native_user_approval_call'])
+        approval_params = approval_entry.get("params") if isinstance(approval_entry.get("params"), dict) else {}
+        approval_result = approval_entry.get("structured_content") if isinstance(approval_entry.get("structured_content"), dict) else {}
+        decision = approval_result.get("approval") if isinstance(approval_result.get("approval"), dict) else {}
+        if approval_params.get("approval_type") != "execution_estimate":
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_call_must_use_approval_type_execution_estimate'])
+
+        # A worker may inherit the root user's approval from the immutable,
+        # digest-bound parent contract. In that case compare the native request
+        # with the root estimate, then ensure the worker's estimate fits inside
+        # the approved budget instead of asking the user to approve the same
+        # project repeatedly in every worker session.
+        approval_estimate = estimate
+        if is_inherited_approval:
+            parent_report = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
+            parent_approval = parent_report.get("execution_approval") if isinstance(parent_report, dict) else None
+            parent_estimate = parent_report.get("estimate") if isinstance(parent_report, dict) else None
+            if (not isinstance(parent_approval, dict) or parent_approval.get("request_id") != approval_id
+                    or not isinstance(parent_estimate, dict)):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.inherited_execution_approval_is_not_present_in_the_immutable_parent_preflight'])
+            if (parent_approval.get("approved_hours") != execution_approval.approved_hours
+                    or parent_approval.get("approved_elapsed_hours") != execution_approval.approved_elapsed_hours):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_execution_approval_amounts_differ_from_the_root_user_s_approved_budget'])
+            approval_estimate = PreflightEstimate.model_validate(parent_estimate)
+            if (estimate.likely_hours > execution_approval.approved_hours
+                    or (estimate.likely_elapsed_hours or 0) > execution_approval.approved_elapsed_hours):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_estimate_exceeds_the_inherited_root_execution_approval_budget'])
+
+        if (approval_params.get("estimated_hours") != approval_estimate.likely_hours
+                or approval_params.get("estimated_elapsed_hours") != approval_estimate.likely_elapsed_hours):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_approval_request_must_show_the_exact_likely_person_hour_and_elapsed_time_estimates'])
+        if decision.get("decision") != "approve":
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_was_not_approved_by_the_user'])
+        try:
+            returned_hours = float(decision.get("approved_hours"))
+            returned_elapsed = float(decision.get("approved_elapsed_hours"))
+        except (TypeError, ValueError):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_must_return_approved_hours_and_approved_elapsed_hours'])
+        if (abs(returned_hours - execution_approval.approved_hours) > 1e-6
+                or abs(returned_elapsed - execution_approval.approved_elapsed_hours) > 1e-6
+                or returned_hours < approval_estimate.likely_hours
+                or returned_elapsed < (approval_estimate.likely_elapsed_hours or 0)):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_amounts_do_not_match_the_human_decision_or_do_not_cover_the_approved_estimate'])
+
+    for resource in preflight.resources:
+        if resource.status != "approved":
+            continue
+        approval = by_id.get(resource.approval_request_id)
+        if not approval or approval.get("name") != "user_approval" or approval.get("executed") is not True:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resource_must_cite_an_executed_native_user_approval_call'])
+        structured = approval.get("structured_content") if isinstance(approval.get("structured_content"), dict) else {}
+        decision = structured.get("approval") if isinstance(structured.get("approval"), dict) else {}
+        params = approval.get("params") if isinstance(approval.get("params"), dict) else {}
+        if decision.get("decision") != "approve":
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_result_does_not_contain_a_human_approve_decision'])
+        if params.get("approval_type") != "resource":
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_call_must_use_approval_type_resource'])
+        expected = {
+            "resource_kind": resource.kind, "resource_name": resource.name, "resource_url": resource.url,
+            "destination": resource.destination, "licence": resource.licence,
+            "version": resource.version, "scope": resource.scope,
+        }
+        if any(value is not None and params.get(key) != value for key, value in expected.items()):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_request_does_not_match_the_exact_approved_resource'])
+        source_entries = [entry for entry in entries if entry.get("name") in ("asset_search", "integration_search", "web_fetch") and entry.get("executed") is True]
+        source_match = False
+        for entry in source_entries:
+            structured_result = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
+            records = structured_result.get("source_records") or structured_result.get("results") or []
+            if isinstance(records, list):
+                for record in records:
+                    if isinstance(record, dict) and _canonical_url(record.get("canonical_url") or record.get("url")) == _canonical_url(resource.url):
+                        expected_fact = record.get("licence") if resource.kind == "asset" else record.get("version")
+                        declared_fact = resource.licence if resource.kind == "asset" else resource.version
+                        if expected_fact is not None and expected_fact == declared_fact:
+                            source_match = True
+            source = structured_result.get("source") or structured_result.get("result")
+            if isinstance(source, dict) and _canonical_url(source.get("canonical_url") or source.get("url")) == _canonical_url(resource.url):
+                expected_fact = source.get("licence") if resource.kind == "asset" else source.get("version")
+                declared_fact = resource.licence if resource.kind == "asset" else resource.version
+                if expected_fact is not None and expected_fact == declared_fact:
+                    source_match = True
+        if not source_match:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resource_licence_version_must_be_confirmed_by_a_structured_host_source_result'])
+
+    if parent_contract is None or parent_contract == {}:
+        if preflight.parent_contract_digest is not None:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.root_preflight_cannot_claim_a_parent_contract_digest_without_an_inherited_contract'])
+    else:
+        digest = parent_contract.get("digest") if isinstance(parent_contract, dict) else None
+        payload = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
+        evidence = parent_contract.get("evidence") if isinstance(parent_contract, dict) else None
+        capabilities = parent_contract.get("host_capabilities") if isinstance(parent_contract, dict) else None
+        canonical_value = {"preflight": payload, "evidence": evidence, "host_capabilities": capabilities}
+        canonical = json.dumps(canonical_value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") if isinstance(payload, dict) and isinstance(evidence, list) and isinstance(capabilities, list) else b""
+        actual = hashlib.sha256(canonical).hexdigest() if canonical else ""
+        if not digest or digest != actual or preflight.parent_contract_digest != digest:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_preflight_does_not_match_the_immutable_parent_contract_digest'])
+        if preflight.stage == "ready":
+            assigned = set(assigned_milestone_ids or [])
+            worker_milestones = {item.id for item in preflight.milestones}
+            if not assigned or worker_milestones != assigned:
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_preflight_milestones_must_exactly_match_its_assigned_milestone_scope'])
+
+
+
+def _quality_score_passes(entry: Any) -> bool:
+    """Return true only for a structurally complete, literal passing score."""
+    if not isinstance(entry, dict):
+        return False
+    requirements = entry.get("requirements")
+    if not isinstance(requirements, dict) or not requirements:
+        return False
+    if any(not isinstance(key, str) or not key.strip() for key in requirements):
+        return False
+    if any(type(value) is not bool for value in requirements.values()):
+        return False
+    return (
+        all(requirements.values())
+        and entry.get("all_pass") is True
+        and type(entry.get("pass_count")) is int
+        and entry.get("pass_count") == len(requirements)
+    )
+
+
+def _validate_quality_review_progression(
+    existing: Any, proposed: QualityReview, merged_scores: List[Dict[str, Any]],
+) -> None:
+    """Tie each quality review to the current passing score and a prior passing baseline."""
+    if isinstance(existing, dict):
+        try:
+            previous = QualityReview.model_validate(existing)
+        except Exception as exc:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_history_invalid"]) from exc
+        if proposed.model_dump() == previous.model_dump():
+            # Re-echoing the prior review is harmless; the runtime round gate will
+            # still reject it when it is stale for the current round.
+            return
+        expected_iteration = previous.iteration + 1
+        if proposed.iteration != expected_iteration:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_iteration_invalid"].format(
+                expected=expected_iteration,
+            ))
+        if proposed.reviewed_round <= previous.reviewed_round:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_round_not_advanced"])
+    elif proposed.iteration != 1:
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_first_iteration_invalid"])
+
+    numbered = [
+        entry for entry in merged_scores
+        if isinstance(entry, dict) and type(entry.get("round")) is int and entry.get("round") > 0
+    ]
+    numbered.sort(key=lambda entry: entry["round"])
+    current = next((entry for entry in reversed(numbered)
+                    if entry.get("round") == proposed.reviewed_round), None)
+    if current is None or not _quality_score_passes(current):
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requires_current_passing_score"])
+    previous_passing = [
+        entry for entry in numbered
+        if entry.get("round", 0) < proposed.reviewed_round and _quality_score_passes(entry)
+    ]
+    if not previous_passing:
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requires_prior_passing_baseline"])
+    expected_basis = previous_passing[-1]["round"]
+    if proposed.basis_round != expected_basis:
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_basis_round_mismatch"].format(
+            expected=expected_basis,
+        ))
+
+def _attach_runtime_score_links(
+    update: Dict[str, Any], existing_state: Dict[str, Any], execution_round: int,
+) -> Dict[str, Any]:
+    """Attach machine-owned score/review links before model data is validated.
+
+    The model sees score history in chronological order but never needs to plan
+    around its numeric execution identifiers. The current score is the final
+    item in the model's `scores` delta; durable prior history is merged from disk.
+    """
+    normalized = dict(update)
+    raw_scores = normalized.get("scores")
+    incoming_scores: List[Dict[str, Any]] = []
+    if isinstance(raw_scores, list):
+        candidates = [_normalize_score_entry(item) for item in raw_scores if isinstance(item, dict)]
+        if candidates:
+            current = dict(candidates[-1])
+            current["round"] = execution_round
+            incoming_scores = [current]
+            normalized["scores"] = incoming_scores
+        elif raw_scores:
+            normalized["scores"] = []
+
+    raw_review = normalized.get("quality_review")
+    if isinstance(raw_review, dict):
+        review = dict(raw_review)
+        previous_review = existing_state.get("quality_review")
+        try:
+            previous_iteration = QualityReview.model_validate(previous_review).iteration if isinstance(previous_review, dict) else 0
+        except Exception:
+            previous_iteration = 0
+        review["iteration"] = previous_iteration + 1 if previous_iteration else 1
+        review["reviewed_round"] = execution_round
+
+        prior_scores = merge_scores(
+            existing_state.get("scores") if isinstance(existing_state.get("scores"), list) else [],
+            incoming_scores,
+        )
+        prior_passing = [
+            entry for entry in prior_scores
+            if type(entry.get("round")) is int
+            and entry.get("round", 0) < execution_round
+            and _quality_score_passes(entry)
+        ]
+        if prior_passing:
+            review["basis_round"] = max(entry["round"] for entry in prior_passing)
+        normalized["quality_review"] = review
+    return normalized
+
+
 def merge_state(
     jinx: Dict[str, Any], update: Dict[str, Any],
     diagnostics: Optional[List[str]] = None,
     outcome: Optional[Dict[str, Any]] = None,
+    *, evidence_ledger: Any = None, host_capabilities: Any = None,
+    host_capabilities_confirmed: bool = False, parent_contract: Any = None,
+    assigned_milestone_ids: Any = None, recovery_ledger: Any = None,
+    require_deliverables: bool = False, execution_round: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Merges a parsed update block back into the JINX manifest state.
 
     Automatically normalizes simplified score formats (verdict/detail)
     to the full ScoreEntry format before validation.
 
-    Scores are merged by round number and prose lists are deduplicated, so a
-    reply that carries only the current round cannot destroy history. When
-    validation fails the previous state is kept AND the reason is appended to
+    Scores are merged by runtime-assigned execution identity and prose lists are
+    deduplicated, so the model only needs to return the current score delta; prior
+    history remains durable. When validation fails the previous state is kept AND the reason is appended to
     ``diagnostics`` so the caller can tell the model why its block was dropped —
     previously the rejection was logged and then invisible.
 
@@ -693,26 +1975,38 @@ def merge_state(
     protocol_update: Optional[Dict[str, Any]] = None
     if "state" in update and isinstance(update["state"], dict):
         path_prefix = "state"
-        # The protocol section is merged into the jinx top-level so that
-        # _resolve_min_rounds can read it, but only AFTER the block has been
-        # validated (below). Merging it here let a block that was then rejected
-        # still change the round count, although everything else in it was dropped.
+        # The protocol section is merged only AFTER the state block is validated.
+        # Runtime-owned execution controls are filtered by _apply_protocol; model
+        # state must never change the runner's safety or completion policy.
         if isinstance(update.get("protocol"), dict):
             protocol_update = update["protocol"]
         update = update["state"]
 
-    # Normalize before validation — handles verdict/detail -> all_pass/requirements
+    # Normalize before validation — handles verdict/detail -> all_pass/requirements.
+    # Numeric score/review links are attached by the runtime, not copied by the
+    # model from a visible counter in its prompt.
     update = _normalize_state_update(update)
+    if type(execution_round) is int and execution_round > 0:
+        existing_for_links = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+        update = _attach_runtime_score_links(update, existing_for_links, execution_round)
 
     if outcome is not None:
         outcome.pop("phase_gate_blocked", None)
         outcome.pop("phase_state_invalid", None)
+        outcome.pop("preflight_gate_blocked", None)
         outcome.pop("applied", None)
         outcome.pop("error", None)
 
     try:
         validated_block = StateBlock.model_validate(update)
         existing_state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+        if "quality_review" in update and validated_block.quality_review is not None:
+            incoming_scores = [entry.model_dump(exclude_none=True) for entry in validated_block.scores]
+            merged_quality_scores = merge_scores(existing_state.get("scores") or [], incoming_scores)
+            _validate_quality_review_progression(
+                existing_state.get("quality_review"), validated_block.quality_review,
+                merged_quality_scores,
+            )
         stored_protocol = jinx.get("protocol") if isinstance(jinx.get("protocol"), dict) else {}
         effective_split = (
             protocol_update.get("split")
@@ -724,6 +2018,36 @@ def merge_state(
             raise ValueError(prompts.ERROR_MESSAGES["state.phase_split_conflict"])
         if "phases" in update:
             _validate_phase_progression(existing_state.get("phases"), validated_block.phases)
+        if "preflight" in update and validated_block.preflight is not None:
+            _validate_preflight_progression(existing_state.get("preflight"), validated_block.preflight)
+            _validate_v3_evidence(
+                validated_block.preflight, evidence_ledger=evidence_ledger,
+                host_capabilities=host_capabilities,
+                host_capabilities_confirmed=host_capabilities_confirmed,
+                parent_contract=parent_contract, assigned_milestone_ids=assigned_milestone_ids,
+                recovery_ledger=recovery_ledger,
+            )
+            effective_split = (
+                protocol_update.get("split")
+                if isinstance(protocol_update, dict) and "split" in protocol_update
+                else stored_protocol.get("split")
+            )
+            _validate_v3_execution_map(
+                validated_block.preflight, effective_phases, effective_split,
+            )
+        effective_preflight = validated_block.preflight
+        if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):
+            effective_preflight = TaskPreflight.model_validate(existing_state["preflight"])
+        if require_deliverables and effective_preflight is not None and effective_preflight.schema_version >= 3:
+            if effective_preflight.stage in ("design", "ready") and (
+                effective_preflight.output_mode not in ("artifact", "mixed")
+                or not any(item.required for item in effective_preflight.deliverables)
+            ):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.this_task_requires_an_artifact_mixed_output_mode_and_at_least_one_required_deliverable'])
+            if validated_block.exit_ready and any(
+                item.required and item.status != "verified" for item in effective_preflight.deliverables
+            ):
+                raise ValueError(prompts.ERROR_MESSAGES['state.validation.exit_ready_is_blocked_until_every_required_deliverable_has_a_verified_durable_read_back_receipt'])
         validated_dict = validated_block.model_dump(exclude_none=True)
     except Exception as e:
         logger.error(prompts.LOG_MESSAGES['state.state_validation_s_rejecting'], e)
@@ -772,13 +2096,14 @@ def merge_state(
             stored = len(s.get("scores") or [])
             sent = len(validated_dict["scores"] or [])
             if stored > sent:
-                diagnostics.append(
-                    prompts.STATE_SCORES_MERGED
-                    % (stored, "y" if stored == 1 else "ies", sent, stored - sent)
-                )
+                diagnostics.append(prompts.STATE_SCORES_MERGED)
 
     if "phases" in update and "phases" in validated_dict:
         s["phases"] = validated_dict["phases"]
+    if "preflight" in update and "preflight" in validated_dict:
+        s["preflight"] = validated_dict["preflight"]
+    if "quality_review" in update and "quality_review" in validated_dict:
+        s["quality_review"] = validated_dict["quality_review"]
 
     # facts/debt/open are curated working memory: the model's list wins, but
     # duplicates collapse and facts are capped so the per-round cost stays flat.
@@ -832,4 +2157,16 @@ def merge_state(
                         )
                     if outcome is not None:
                         outcome["phase_gate_blocked"] = True
+    if jinx.get("preflight_required") is True:
+        try:
+            preflight = TaskPreflight.model_validate(s.get("preflight") or {})
+            preflight_ready = preflight.stage == "ready"
+        except Exception:
+            preflight_ready = False
+        if not preflight_ready:
+            s["exit_ready"] = False
+            if diagnostics is not None:
+                diagnostics.append(prompts.RUNTIME_NOTICES["preflight.exit_held"])
+            if outcome is not None:
+                outcome["preflight_gate_blocked"] = True
     return jinx

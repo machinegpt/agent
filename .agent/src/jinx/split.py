@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ================================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Validated, durable task plans for cooperative JINX sessions.
 
 The editor remains responsible for driving model calls. This module owns the
@@ -13,6 +10,8 @@ the next ready task, so idle workers naturally take work as they become free.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -217,6 +216,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         allowed_task_fields = {
             "id", "description", "acceptance", "depends_on", "files", "context",
             "reads", "writes", "artifacts", "profile", "model_hint", "estimated_seconds",
+            "milestone_ids",
         }
         if allow_internal_fields:
             allowed_task_fields.add("_write_scope_declared")
@@ -297,6 +297,11 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         declared_write_scope = item.get("_write_scope_declared", "writes" in item)
         if type(declared_write_scope) is not bool:
             raise SplitError(prompts.SPLIT_PLAN_INVALID.format(error="invalid internal write-scope marker"))
+        milestone_ids = item.get("milestone_ids", [])
+        if (not isinstance(milestone_ids, list)
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value) for value in milestone_ids)
+                or len(set(milestone_ids)) != len(milestone_ids)):
+            raise SplitError(prompts.SPLIT_PLAN_INVALID.format(error=f"invalid milestone_ids for {task_id}"))
         tasks.append({
             "id": task_id,
             "_write_scope_declared": declared_write_scope,
@@ -311,6 +316,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
             "model_hint": model_hint.strip(),
             "estimated_seconds": estimate,
             "context": context.strip(),
+            "milestone_ids": list(milestone_ids),
         })
 
     by_id = {task["id"]: task for task in tasks}
@@ -1136,6 +1142,8 @@ def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
         raise SplitError(prompts.SPLIT_STATE_INVALID)
     sid = _session_id(parent_sid)
     legacy_markers = _legacy_write_scope_markers(path, data.get("plan"))
+    contract = data.get("parent_preflight_contract", {})
+    data["parent_preflight_contract"] = _validate_preflight_contract(contract)
     _validate_queue_state(data, sid, legacy_markers)
     return data
 
@@ -1183,7 +1191,94 @@ def plans_equivalent(stored: Any, declared: Any) -> bool:
     return False
 
 
-def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str, Any]:
+def _preflight_contract(
+    preflight: Any, evidence_ledger: Any = None, host_capabilities: Any = None,
+) -> Dict[str, Any]:
+    """Bind the root design to every host result it actually relies upon."""
+    if not isinstance(preflight, Mapping) or preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
+        return {}
+    referenced = set()
+    for finding in preflight.get("repository_findings") or []:
+        if isinstance(finding, Mapping) and isinstance(finding.get("tool_call_id"), str):
+            referenced.add(finding["tool_call_id"])
+    for search in preflight.get("research_searches") or []:
+        if isinstance(search, Mapping):
+            referenced.update(item for item in search.get("tool_call_ids", []) if isinstance(item, str))
+    for source in preflight.get("sources") or []:
+        if isinstance(source, Mapping) and isinstance(source.get("tool_call_id"), str):
+            referenced.add(source["tool_call_id"])
+    execution_approval = preflight.get("execution_approval")
+    if isinstance(execution_approval, Mapping) and isinstance(execution_approval.get("request_id"), str):
+        referenced.add(execution_approval["request_id"])
+    for resource in preflight.get("resources") or []:
+        if isinstance(resource, Mapping) and resource.get("status") == "approved":
+            if isinstance(resource.get("approval_request_id"), str):
+                referenced.add(resource["approval_request_id"])
+    for deliverable in preflight.get("deliverables") or []:
+        if isinstance(deliverable, Mapping) and isinstance(deliverable.get("verification_tool_call_id"), str):
+            referenced.add(deliverable["verification_tool_call_id"])
+
+    evidence_by_id = {
+        item.get("tool_call_id"): dict(item)
+        for item in (evidence_ledger if isinstance(evidence_ledger, list) else [])
+        if isinstance(item, Mapping) and isinstance(item.get("tool_call_id"), str)
+    }
+    missing = sorted(referenced - set(evidence_by_id))
+    if missing:
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_host_evidence_is_missing_for_value'].format(value=', '.join(missing[:8])))
+    evidence = [evidence_by_id[key] for key in sorted(referenced)]
+    if any(item.get("executed") is not True for item in evidence):
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_contract_contains_non_executed_evidence'])
+    capabilities = list(host_capabilities) if isinstance(host_capabilities, list) else []
+    canonical = {"preflight": dict(preflight), "evidence": evidence, "host_capabilities": capabilities}
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {**canonical, "digest": hashlib.sha256(encoded).hexdigest()}
+
+
+def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
+    if value in (None, {}):
+        return {}
+    if (not isinstance(value, Mapping) or not isinstance(value.get("preflight"), Mapping)
+            or not isinstance(value.get("evidence"), list) or not isinstance(value.get("host_capabilities"), list)):
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_include_preflight_evidence_and_host_capabilities'])
+    preflight = dict(value["preflight"])
+    evidence = [dict(item) for item in value["evidence"] if isinstance(item, Mapping)]
+    if len(evidence) != len(value["evidence"]):
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_evidence_records_must_be_mappings'])
+    if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_be_an_accepted_schema_v3_ready_report'])
+    canonical = {"preflight": preflight, "evidence": evidence, "host_capabilities": list(value["host_capabilities"])}
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    if value.get("digest") != digest:
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_digest_mismatch'])
+    expected_ids = set()
+    for finding in preflight.get("repository_findings") or []:
+        if isinstance(finding, Mapping): expected_ids.add(finding.get("tool_call_id"))
+    for search in preflight.get("research_searches") or []:
+        if isinstance(search, Mapping): expected_ids.update(search.get("tool_call_ids", []))
+    for source in preflight.get("sources") or []:
+        if isinstance(source, Mapping): expected_ids.add(source.get("tool_call_id"))
+    execution_approval = preflight.get("execution_approval")
+    if isinstance(execution_approval, Mapping): expected_ids.add(execution_approval.get("request_id"))
+    for resource in preflight.get("resources") or []:
+        if isinstance(resource, Mapping) and resource.get("status") == "approved": expected_ids.add(resource.get("approval_request_id"))
+    for deliverable in preflight.get("deliverables") or []:
+        if isinstance(deliverable, Mapping): expected_ids.add(deliverable.get("verification_tool_call_id"))
+    expected_ids.discard(None)
+    actual_ids = {item.get("tool_call_id") for item in evidence}
+    if not expected_ids.issubset(actual_ids):
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_is_missing_evidence_referenced_by_its_report'])
+    if any(item.get("executed") is not True for item in evidence):
+        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_contains_an_unexecuted_evidence_record'])
+    return canonical | {"digest": digest}
+
+
+def create_plan(
+    office: mail.Office, parent: mail.Session, raw: Any,
+    *, parent_preflight: Any = None, parent_evidence_ledger: Any = None,
+    parent_host_capabilities: Any = None,
+) -> Dict[str, Any]:
     """Validate the entire plan, then atomically publish it; repeated identical setup is safe."""
     strict_error: Optional[SplitError] = None
     try:
@@ -1198,9 +1293,10 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
         if path.is_symlink():
             raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
         existing = _load(path, parent.sid) if path.exists() else {}
+        contract = _preflight_contract(parent_preflight, parent_evidence_ledger, parent_host_capabilities)
         if existing:
             previous = existing.get("plan")
-            if plans_equivalent(previous, raw):
+            if plans_equivalent(previous, raw) and existing.get("parent_preflight_contract", {}) == contract:
                 return existing
             raise SplitError(prompts.SPLIT_PARENT_PLAN_EXISTS)
         if strict_error is not None:
@@ -1215,6 +1311,7 @@ def create_plan(office: mail.Office, parent: mail.Session, raw: Any) -> Dict[str
             "created_at": now,
             "updated_at": now,
             "root_workspace": _workspace_root(),
+            "parent_preflight_contract": contract,
             "plan": plan,
             "tasks": {
                 task["id"]: {
@@ -1362,6 +1459,7 @@ def dependency_handoff_text(results: Any, limit: int) -> tuple[str, bool]:
 def _assignment(
     plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any],
     task_states: Optional[Mapping[str, Any]] = None,
+    parent_preflight_contract: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     task = next(task for task in plan["tasks"] if task["id"] == task_id)
     dependency_results = []
@@ -1381,6 +1479,8 @@ def _assignment(
     assignment = {
         "id": task_id,
         "description": task["description"],
+        "milestone_ids": list(task.get("milestone_ids") or []),
+        "parent_preflight_contract": dict(parent_preflight_contract) if isinstance(parent_preflight_contract, Mapping) else {},
         "context": task.get("context", ""),
         "acceptance": list(task["acceptance"]),
         "depends_on": list(task["depends_on"]),
@@ -1399,9 +1499,14 @@ def _assignment(
         "previous_review": item.get("last_review") if isinstance(item.get("last_review"), dict) else {},
         "dependency_results": dependency_results,
         "dependency_results_omitted": max(0, len(dependencies) - len(dependency_results)),
-        "profile_instructions": prompts.SPLIT_PROFILE_GUIDANCE.get(
-            str(task.get("profile") or "general"), prompts.SPLIT_PROFILE_GUIDANCE["general"],
-        ),
+        "profile_instructions": "\n\n".join((
+            prompts.SPLIT_PROFILE_GUIDANCE.get(
+                str(task.get("profile") or "general"), prompts.SPLIT_PROFILE_GUIDANCE["general"],
+            ),
+            # Preserve the legacy profile contract and add its code-owned
+            # adversarial reasoning lens; the root protocol remains common.
+            prompts.profile_directive(str(task.get("profile") or "general")),
+        )),
         "workspace_mode": str(plan.get("workspace_mode") or "shared"),
         "workspace_root": item.get("workspace_root") or "",
         "previous_workspace_root": item.get("last_workspace_root") or "",
@@ -1412,7 +1517,10 @@ def _assignment(
 def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
     """Return a bounded presence-card copy; full assignments are rebuilt from the queue."""
     card = {key: value for key, value in assignment.items()
-            if key not in ("files", "reads", "writes", "artifacts", "acceptance", "dependency_results")}
+            if key not in ("files", "reads", "writes", "artifacts", "acceptance", "dependency_results", "parent_preflight_contract")}
+    parent_contract = assignment.get("parent_preflight_contract")
+    if isinstance(parent_contract, Mapping) and isinstance(parent_contract.get("digest"), str):
+        card["parent_preflight_digest"] = parent_contract["digest"]
     for field in ("files", "reads", "writes", "artifacts"):
         values = assignment.get(field) if isinstance(assignment.get(field), list) else []
         sample = [
@@ -1510,7 +1618,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         # Ownership is tied to the durable session id until that session ends/expires.
         for task_id, item in tasks.items():
             if item.get("status") == "running" and item.get("worker") == worker.sid:
-                assignment = _assignment(plan, task_id, item, tasks)
+                assignment = _assignment(plan, task_id, item, tasks, state.get("parent_preflight_contract"))
                 workspace_root = _workspace_root()
                 previous_root = item.get("workspace_root")
                 if assignment["workspace_mode"] == "worktree":
@@ -1600,7 +1708,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             )
             # Build the complete worker payload before committing the running
             # transition. A malformed legacy item must not consume an attempt.
-            assignment = _assignment(plan, task["id"], item, tasks)
+            assignment = _assignment(plan, task["id"], item, tasks, state.get("parent_preflight_contract"))
             workspace_root = _workspace_root()
             if assignment["workspace_mode"] == "worktree":
                 root_workspace = os.path.normcase(os.path.realpath(str(state.get("root_workspace") or "")))

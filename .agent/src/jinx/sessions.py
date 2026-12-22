@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Several JINX sessions in one project at the same time.
 
 Without this module every process shares one set of files in ``.agent/`` (the request,
@@ -1276,7 +1273,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                 try:
                     plan = split.validate_plan(raw_plan)
                     for warning in split.plan_diagnostics(plan):
-                        add_note("[split plan critic] " + warning)
+                        add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
                     ancestors = _waiting_split_ancestor_count(ctx)
                     free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
                     if free_slots < 1:
@@ -1284,7 +1281,28 @@ def _prepare_split_plan(ctx: Context) -> None:
                             ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
                         ))
                     else:
-                        split.create_plan(ctx.office, ctx.session, raw_plan)
+                        parent_preflight = (session_state.get("preflight")
+                                            if isinstance(session_state, dict) else None)
+                        parent_run_state: Dict[str, Any] = {}
+                        if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
+                            loaded_run_state = load_yaml_document(
+                                read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
+                            ) or {}
+                            if isinstance(loaded_run_state, dict):
+                                parent_run_state = loaded_run_state
+                        parent_evidence = parent_run_state.get("host_evidence") if isinstance(parent_run_state.get("host_evidence"), list) else []
+                        parent_capabilities = parent_run_state.get("host_capabilities") if isinstance(parent_run_state.get("host_capabilities"), list) else []
+                        if (isinstance(parent_preflight, dict)
+                                and parent_preflight.get("schema_version") == 3
+                                and parent_preflight.get("stage") != "ready"):
+                            add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
+                        else:
+                            split.create_plan(
+                                ctx.office, ctx.session, raw_plan,
+                                parent_preflight=parent_preflight,
+                                parent_evidence_ledger=parent_evidence,
+                                parent_host_capabilities=parent_capabilities,
+                            )
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)

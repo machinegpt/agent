@@ -4,11 +4,13 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.5--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.6--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
 </p>
+
+<p align="center"><strong>License:</strong> <a href="LICENSE.md">JINX End User License Agreement</a> · <a href="LICENSE_RU.md">Русский</a> · <a href="LICENSE_ZH.md">中文</a></p>
 
 <h1 align="center">JINX — Enterprise Sovereign Agent Runtime Specification</h1>
 
@@ -44,7 +46,7 @@ uv tool update-shell
 cd /path/to/your/project
 uv tool run --python 3.15 jinx install
 ```
-**FULL is the mandatory default** for all development tasks and any ambiguous or uncertain request. **DIRECT is allowed only when a request clearly meets one of these strict exceptions**: a read-only code/architecture question, logic explanation or project search; a trivial, guaranteed low-risk edit in 1–2 files (typo, text, style/CSS, simple log or import) that does not change business logic or require tests; or an explicit request to work directly/without JINX. Every request that does not clearly meet a DIRECT exception is FULL. If a DIRECT edit turns out to affect 3+ files, change business logic, require tests/builds, fail an existing test, or need complex debugging, the editor stops direct work and escalates to FULL. You can explicitly invoke `/jinx` to force FULL.
+**FULL is mandatory for every request about the project or its codebase**: implementation, debugging, tests, builds, architecture, code questions, explanations, searches and even apparently trivial edits. There are no automatic read-only or small-edit exceptions. The light preflight depth keeps intake, repository discovery and design proportionate without skipping them. **DIRECT is allowed only when the user explicitly instructs the editor to work directly/without JINX**; unrelated general conversation that does not involve this project does not need project routing. An explicit `/jinx` invocation always uses FULL.
 
 **Installing from a source checkout.** The repository's `.python-version` selects CPython 3.15. After cloning, run `uv tool install --managed-python --python 3.15 .` (omit `--force` for a first install) and `uv tool update-shell`. uv provisions managed Python 3.15 automatically when needed. For the first install into another project, run `uv tool run --python 3.15 jinx install /path/to/your/project`; after reopening the terminal/editor, `jinx install /path/to/your/project` works directly. This creates the same persistent, isolated tool environment as a Git installation and does not bind the target project's `/jinx` skill to the checkout's temporary `.venv`. For development inside the checkout, use `uv sync --managed-python --python 3.15` and `uv run --managed-python --python 3.15 ...` for local commands.
 
@@ -59,7 +61,9 @@ uv tool run --python 3.15 jinx install
 
 **What `/jinx` is.** `/jinx` is the editor's own command: the editor invokes it for you. It passes your message through unchanged and returns JINX's output. In Claude Code, the skill invokes the runtime directly, so the model does not need to write a shell command and your message needs no shell quoting: quotes, `$`, backticks and text in any language are passed as-is. Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI cannot run a command on a skill's behalf, so their skills tell the model which command to run and how to pass your message safely to bash or PowerShell.
 
-`jinx doctor` can be run at any time. It locates uv through `PATH`, `UV_INSTALL_DIR` and the standard per-user install directories; checks uv 0.13.15+, the CPython 3.15 interpreter embedded in every installed `/jinx` skill, imports and minimum versions of the runtime dependencies in those exact environments, runtime imports, and an end-to-end `/jinx --peek` launch. It also checks editor rules/skills, Git and supported editor commands on `PATH`. Both managed JINX blocks in `.gitignore` are compared with this release; stale blocks are reported without overwriting manual edits, and replacement copies are left in `.agent/gitignore.new` or `.agent/gitignore-runtime.new`. JINX also reports runtime files already tracked by Git, because ignore rules do not untrack existing index entries. If the installed JINX launcher directory is missing from `PATH`, the CLI adds it to child-process `PATH` and invokes `uv tool update-shell` to repair persistent shell configuration. A successful persistent update is reported as a warning until the editor is restarted, because a child process cannot change its already-running parent's environment; if uv cannot persist the repair, `doctor` reports `FAIL`. A healthy system interpreter elsewhere on `PATH` cannot hide a broken skill-bound environment. `jinx install` finishes with the same report (`JINX is ready`).
+The release wheel also carries a build-generated `runtime-manifest.json` with the complete Python/YAML module inventory and SHA-256 hashes. The installer validates this manifest against the actual packaged bytes before installation or diagnosis, so a missing, extra or altered runtime module makes the release kit incomplete instead of silently producing a partial project runtime.
+
+`jinx doctor` can be run at any time. It locates uv through `PATH`, `UV_INSTALL_DIR` and the standard per-user install directories; checks uv 0.13.15+, the CPython 3.15 interpreter embedded in every installed `/jinx` skill, imports and minimum versions of the runtime dependencies in those exact environments, runtime imports, and an end-to-end `/jinx --peek` launch. It also checks editor rules/skills, Git and supported editor commands on `PATH`. The doctor compares every installed runtime module/resource and all three license files with the current release kit: missing or unsafe runtime paths are `FAIL`, while locally modified files are preserved and reported as warnings. Both managed JINX blocks in `.gitignore` are compared with this release; stale blocks are reported without overwriting manual edits, and replacement copies are left in `.agent/gitignore.new` or `.agent/gitignore-runtime.new`. JINX also reports runtime files already tracked by Git, because ignore rules do not untrack existing index entries. If the installed JINX launcher directory is missing from `PATH`, the CLI adds it to child-process `PATH` and invokes `uv tool update-shell` to repair persistent shell configuration. A successful persistent update is reported as a warning until the editor is restarted, because a child process cannot change its already-running parent's environment; if uv cannot persist the repair, `doctor` reports `FAIL`. A healthy system interpreter elsewhere on `PATH` cannot hide a broken skill-bound environment. `jinx install` finishes with the same report (`JINX is ready`).
 Concurrent `jinx install` and `jinx doctor` calls for the same project are serialized by `.agent/.install.lock`; this prevents partially overlapping runtime, manifest and skill updates. The default lock wait is 180 seconds (`JINX_INSTALL_LOCK_TIMEOUT_S`); if it expires, the command fails closed with a retry message.
 
 **Update.** Upgrade the installed global CLI with `uv tool upgrade jinx --python 3.15`, then run `jinx install` in each project whose copied runtime or skills need updating. Run `uv python upgrade 3.15` only when you intentionally want the latest CPython 3.15 patch; it is not part of every JINX launch. A file that was changed since the install (by you, or by JINX improving its own source) is not overwritten: the new version is written beside it as `<name>.new`, and `jinx install --force` replaces it. A rules block or a skill you edited is kept the same way (the new one is left in `.agent/`, for example `.agent/CLAUDE.md.new`). While a JINX run is in progress, `jinx install` refuses to update the runtime (`--force` overrides the refusal).
@@ -151,7 +155,7 @@ type: llm_generate
 system: "You are JINX, a single-agent cognitive loop..."   # prompts.SYSTEM_PROMPT
 messages:                                                   # compacted history, see below
   - role: user
-    content: "ROUND 1 (at least 2 rounds required before exit is considered)\nCURRENT STATE:\n..."
+    content: "WORK PASS — advance the task with purposeful work and evidence\nCURRENT STATE:\n..."
 tools:                                                      # tools.tool_schema(); [] on depth-cap recovery
   - name: file_read
     description: Read the contents of a file.
@@ -248,9 +252,9 @@ results:
 rnd: 7
 tool_depth: 2
 waiting_for: llm_generate      # llm_generate | tool_calls
-min_rounds: 10
-rounds:  # optional adaptive round ledger, see Phase IV
-  declared: 2
+min_rounds: 0       # legacy compatibility field; never gates task completion
+rounds:  # optional progress/recovery ledger
+  declared: 0
   dead: 1
   last_fail: 3
 updated_at: 1758901234.5       # epoch seconds, written on every state change
@@ -259,18 +263,19 @@ processed_tool_use_ids:  # optional, see below
   - call_01
 history:                       # bounded window of recent messages
   - role: user
-    content: "ROUND 7 ..."
+    content: "WORK PASS — continue with evidence-backed task work ..."
   - role: assistant
     content:
       - type: text
         text: "..."
 ```
 
-On resume the runner requires exactly five keys — `rnd`, `tool_depth`, `history`, `waiting_for` and
-`min_rounds` — and treats their absence as an invalid run state. `updated_at` is stamped on every
-write and drives stale-wait detection. `rounds` is the optional adaptive round ledger (a handful of
-integers plus a call memory capped at 48 entries, so the run state stays flat however long the task
-runs). It is validated on read: an older, truncated or hand-edited run state simply yields an empty
+On resume the runner requires exactly five compatibility keys — `rnd`, `tool_depth`, `history`,
+`waiting_for` and `min_rounds` — and treats their absence as an invalid run state. `min_rounds` is
+always normalized to `0`; older values are migrated and no fixed cycle count gates completion.
+`updated_at` is stamped on every write and drives stale-wait detection. `rounds` is an optional
+progress/recovery ledger with bounded call memory, so the run state stays flat however long the task
+runs. It is validated on read: an older, truncated or hand-edited run state simply yields an empty
 ledger instead of a crash.
 
 `processed_tool_use_ids` is **optional and transient**. The runner appends each executed `tool_use_id`
@@ -418,7 +423,7 @@ evidence:                     # only what the model itself said about the round
 * `.agent/export/jinx-<sid>.mbox`: the series, one message per round, with a blank line before every `From `, as an mbox requires. `git am --3way` applies it and makes one commit per round (the printed command adds `--keep-cr` when the repository holds CRLF files as they are, see below);
 * `.agent/export/jinx-<sid>.yaml`: its record: the sessions, the checksum of the series, whether it applies, the command to apply it, and the record of every round (summary, files, flags, evidence).
 
-A session whose run ends on its own terms (`[JINX_COMPLETE]` or the terminal cap, reported as `[JINX_INCOMPLETE]`) is exported without being asked, and the runner prints one line for the editor to pass on to the person:
+A session whose run ends on its own terms (`[JINX_COMPLETE]` or the inactivity window expires, reported as `[JINX_INCOMPLETE]`) is exported without being asked, and the runner prints one line for the editor to pass on to the person:
 
 ```
 [JINX_EXPORT] rounds=4 mbox=.agent/export/jinx-s7f3a.mbox yaml=.agent/export/jinx-s7f3a.yaml apply="git am --3way /home/me/project/.agent/export/jinx-s7f3a.mbox" head=5480bcecc9
@@ -453,7 +458,7 @@ The editor-facing `/jinx` skill is a launch adapter; the commands below are the 
 | `/jinx --peek` / `/jinx --peek --all` | Show the compact session board, or every active, silent and finished session. |
 | `/jinx --peek <sid> [--diff] [--full]` | Inspect one session’s rounds and changes. `--diff` includes patch content; `--full` lifts ordinary line limits but output remains bounded. Read-only. |
 | `/jinx --peek --stalled [--min-age SEC] [--resume-cmds] [--yaml]` | List sessions whose editor has not resumed a pending host request. `--min-age` defaults to 30 seconds; `--resume-cmds` includes exact resume commands. `--yaml` emits structured output and cannot be combined with `--resume-cmds`. Check driver status before resuming. |
-| `/jinx --min N "<task>"` | Pin the minimum loop-round count for this launch, overriding `protocol.loop.min` in `JINX.yaml` (subject to runtime bounds). |
+| `/jinx --min N "<task>"` | Deprecated compatibility option; accepted but ignored. Task completion is evidence-driven and is never delayed to satisfy a configured cycle count. |
 | `/jinx --join <sid> ["<task>"]` | Start a helper session in another session’s collaboration room; the task is optional. |
 | `/jinx --parent <sid> [--split-worker]` | Make the named session the parent of a new run. With `--split-worker`, atomically claim the next ready task from its validated split queue. |
 | `/jinx --export [<sid> ...] [--out DIR]` | Collect completed session rounds into a `.mbox` plus a YAML manifest under `.agent/export/` by default. It does not modify the working tree; `git am --3way` can apply the exported series. |
@@ -527,11 +532,31 @@ flowchart TD
     T --> AA["Check no-progress recovery (also when no state update was accepted)"]:::process
     X --> AA
     Z --> AA
-    AA --> AB{"Immutable terminal cap reached?"}:::decision
+    AA --> AB{"Has the inactivity window expired without material progress?"}:::decision
     AB -->|"Yes"| AC["Mark incomplete, clean up, exit 2"]:::danger
     AB -->|"No"| AD["Prepare the next round"]:::process
     AD --> C
 ```
+
+### Mandatory Task Preflight (Research → Design → Execution)
+
+Every fresh task is initialized with a code-owned `preflight_required: true` manifest flag. Before JINX can start canonical file writes or dispatch the root swarm DAG, it must persist a validated `state.preflight` report. This is an extension of the existing state machine, phase DAG and split scheduler—not a second planner, queue or autonomous service.
+
+Every new task uses preflight schema v3; reports created by the earlier preflight releases remain readable under their stored v1/v2 schema and are not silently reinterpreted. Every task, including `light`, progresses through `intake → discovery → design → ready`; required external research inserts `research` between discovery and design. Light tasks keep the analysis proportionate but never skip repository discovery, host capability negotiation or design. The typed report captures the objective, scope, constraints, acceptance criteria, repository findings with provenance, the exact capabilities advertised by the active host, research questions/status/limitations, dated HTTP(S) sources and structured evidence IDs, alternatives with benefits/trade-offs/risks, selected approach, architecture, resources, milestone DAG, risks and estimates. Every v3 task requires proportionate optimistic/likely/conservative estimates in both person-hours and elapsed wall-clock hours, with confidence and an evidence-based basis. `standard` work also requires at least two compared alternatives and architecture. `deep` work requires at least two alternatives, at least three weighted decision criteria rated across every alternative, and milestone-level estimates where practical.
+
+These are validated checkpoints, not stage labels alone: `intake` requires the objective and acceptance criteria; `discovery` requires actual repository findings and observed host capabilities; `research` requires decision-critical questions and an explicit research status; `design` requires a selected approach and dependency-aware work plan, plus architecture and comparison for `standard/deep`. The design must be persisted before `ready`. The existing execution DAG must also be persisted at this checkpoint: exactly one of `state.phases` (single-session) or `protocol.split` (swarm), with each milestone assigned to exactly one owner, every phase/task mapped to known `milestone_ids`, and every milestone acceptance criterion copied verbatim into its owner. Dependent milestones must be separate ordered nodes, and cross-node milestone dependencies must appear as execution-DAG dependency paths. The runtime rejects missing, ambiguous or acceptance-weakened mappings. The ready transition confirms that saved design and cannot silently change its architecture, alternatives, estimate or work plan.
+
+* **Intake:** preserve the requested outcome and define observable acceptance. Distinguish the final ambition from the first useful milestone; do not reduce a large request to a toy demo merely because it is difficult.
+* **Discovery:** inspect applicable `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and contributor instructions, repository structure, entry points, dependency/lock files, relevant callers and contracts, tests, CI, assets, current diffs and existing JINX features. Record observed facts separately from inferences and unknowns. Reuse canonical features and editor-native facilities instead of introducing duplicate planners, agents or wrappers.
+* **Research:** when external/current facts can affect the design, inspect primary documentation, release notes, standards, original papers, project repositories and credible market/platform alternatives. Record source URL, publisher, publication and update dates when available, access date and the finding; compare publication dates with the underlying release/event date. Search discovers candidates only: every source used to support a finding or design decision must be opened through a successful `web_fetch`; runtime matches its URL and returned structured metadata. Use only browser/search/MCP or network-capable shell facilities that the editor actually exposes and permits. If research is unavailable, record `research_status: unavailable` and the concrete limitation; never invent browsing, citations, current versions or market findings. Set `not_needed` only with a documented rationale. Once intake records research as required, discovery cannot downgrade that decision; discovery may escalate a `false` decision to `true` when repository evidence reveals a current external dependency, and the choice is frozen when design begins.
+* **Design:** compare credible alternatives, justify the selected architecture, map interfaces, data/control flow, dependencies, assets, tooling, security, failure/rollback strategy, tests and observability as relevant. Break broad goals into vertical, independently verifiable milestones with dependencies, ownership, parallelizable branches and integration/review points. Continue from the best authorized milestone instead of rejecting an ambitious goal.
+* **Execution:** once the report is `ready`, use the existing `state.phases` DAG or `protocol.split` DAG (never both), existing task profiles and swarm review. If new evidence invalidates the decision, reopen the report to `design` with a concrete `reopen_reason`; update pending work and continue.
+
+The runner enforces stage progression and refuses `exit_ready` until the report is valid and ready. The canonical `file_write` action is omitted from the host tool schema and rejected if returned through stale IPC before readiness; root team handoff is also withheld. The cognitive self-model shows the reduced action set and current preflight stage. This is deliberately not described as a security sandbox: `bash_exec` remains an editor-controlled shell with the permissions the host grants, so read-only shell use before readiness is a protocol requirement, not a guarantee enforced by JINX. Existing sessions/manifests without the new code-owned flag retain legacy behavior.
+
+The core JINX contract remains `file_read`, `bash_exec` and gated `file_write`. Optional `web_search`, `web_fetch`, `project_search`, `asset_search`, `integration_search`, `asset_inspect`, `user_approval`, `asset_download` and `integration_install` tools are negotiated per editor session: JINX exposes only capabilities the host explicitly advertises and can actually execute. A missing handshake is not treated as an empty capability list. Research claims require an exact URL and available metadata from a successful structured `web_fetch` result (`web_search` alone is insufficient); repository findings must trace to a successful `file_read` with structured `file.path`, `read_success: true`, and a SHA-256 digest matching the exact returned text; dispatching the tool or returning an error is not proof. An approved asset licence and approved integration version must also match the structured source record. The protocol also defines real host-mediated pause/resume approval and exact resource-bound approval for downloads and installations. No generic browser, network access, UI or package installer is assumed. See [HOST_CAPABILITY_PROTOCOL.md](HOST_CAPABILITY_PROTOCOL.md) for the host adapter contract.
+
+Person-hours and elapsed wall-clock time are separate quantities; neither promises uninterrupted background execution. For new v3 tasks, if either likely estimate reaches 8 hours (one conventional working day), `ready` requires a native `user_approval` request with `approval_type: execution_estimate`; the host must show both estimates and return the human decision and approved amounts. Runtime matches these against the exact request and tool-call ID. A decline or missing pause/resume capability blocks implementation; the scope may be redesigned, but the estimate must not be understated to bypass approval. Exact asset/integration downloads and installs require a separate `approval_type: resource`. A model-written question is not a native approval.
 
 ### Runtime Stages
 
@@ -539,24 +564,25 @@ flowchart TD
 
 2. **Host handoff.** The runner writes a request for `llm_generate`, `tool_calls`, or (when split work is ready) a team handoff. The host performs the model call, editor-native tools, or team work and writes the response. Tool results may return to the model within the same round.
 
-3. **State extraction and validation.** When an LLM response has no valid `tool_use` calls, the runner scans its text for the newest state-like YAML block. `merge_state` normalizes supported shorthand, validates the whole `StateBlock` and phase/split constraints, and applies the update atomically. Invalid blocks are rejected; score history is merged by round, and durable `lessons` are handled separately. `state.phases` is an optional task-specific plan, not a universal sequence of mandatory phases or a required "Breaker Test".
+3. **State extraction and validation.** When an LLM response has no valid `tool_use` calls, the runner scans its text for the newest state-like YAML block. `merge_state` normalizes supported shorthand, validates the whole `StateBlock`, staged task-preflight progression and phase/split constraints, and applies the update atomically. Invalid blocks are rejected; score history is merged by round, and durable `lessons` are handled separately. `state.phases` is an optional task-specific plan, not a universal sequence of mandatory phases or a required "Breaker Test".
 
 
 4. **Round Verdict, Recovery & Exit**
    After each round, JINX updates its ledgers. `_round_verdict()` checks exit and deadlock only when the response supplied a state update that passed validation; with no state block or a rejected block, state-based exit/deadlock checks are skipped. The no-progress recovery check and terminal-cap check still run:
-   * **Exit Condition** (`check_exit`): the current round must meet the task-sized floor (default **2 scored rounds**), at least 2 score entries must exist, and the latest entry must contain a non-empty requirements map, an exact `pass_count`, and `all_pass: true` with every requirement true. A pass after a failure or file mutation requires a later, write-free shell check. Optional polish and a rising `pass_count` do not delay a fully verified result. The runner also requires all declared phases to be terminal, no unresolved `open` blockers, and no outstanding child workers.
-   * **Deadlock recovery**: at or after the round floor, the controller can trigger recovery when one failed requirement has accumulated at least **3 semantically distinct strategy clusters** and the resulting signature is new. A model claim also qualifies only at or after the floor when it includes a non-empty approach that differs from the previous claim. The runner clears the accepted `deadlock` flag and schedules recovery guidance; deadlock is not a terminal outcome and does not by itself end the session.
-   * **Rolling checkpoint and terminal cap.** `HARD_CAP=40` is the first rolling checkpoint, not the terminal limit. If work remains at a checkpoint, the runner advances the next checkpoint by `max(10, checkpoint // 4)` without moving the immutable terminal cap. The default terminal cap is `FINAL_HARD_CAP=120` (`JINX_FINAL_HARD_CAP`); the runner may raise it further when the configured minimum-round floor plus the bounded dead-round and confirmation reserves requires additional room. Reaching the terminal cap exits with status `2` after IPC cleanup. A checkpoint extension is not a failed run and does not itself terminate the session.
+   * **Exit Condition** (`check_exit`): the latest score must be linked to the current runtime assessment and contain a non-empty requirements map, an exact `pass_count`, and `all_pass: true` with every requirement true. New tasks also require an evidence-backed `state.quality_review` with `verdict: no_material_gap`, linked to the current passing score and the previous passing baseline. Artifact/mixed outputs require a write-free final review pass with a fresh read or executable check of the exact final artifact. A pass after a failure or file mutation requires a later, write-free shell check. The runner also requires `state.preflight.stage=ready`, terminal declared phases, no unresolved `open` blockers, and no outstanding child workers.
+   * **Deadlock recovery**: after the protected runtime eligibility floor, the controller can trigger recovery when one failed requirement has accumulated at least **3 semantically distinct strategy clusters** and the resulting signature is new. This floor is internal runtime policy and is not exposed to the model as a target. The runner clears the accepted `deadlock` flag and schedules recovery guidance; deadlock is not a terminal outcome and does not by itself end the session.
+   * **Rolling execution window.** `HARD_CAP=40` is an internal checkpoint, not a target shown to the model. `FINAL_HARD_CAP=120` (`JINX_FINAL_HARD_CAP`) is the initial inactivity window, not an absolute lifetime round limit. The runner extends it when the durable ledger shows recent material progress: content-changed artifact writes, verified deliverables, preflight stage advancement or validated research/repository evidence. New tool calls, status text, repeated reads and review-iteration increments alone do not extend it. If the full inactivity window expires without material progress, the run ends incomplete with status `2`; this is never reported as success.
    * **Tool Depth Cap**: the runner counts tool-use batches in a round (`tool_depth`), not individual tool calls. At `TOOL_DEPTH_CAP` (default 20), it processes the returned results and issues one final `llm_generate` with `tools: []`, asking for a state update without further tools.
 
-   `loop.min` is resolved from `protocol.loop.min` in `JINX.yaml` (default **2**) or the `--min` CLI override, and is re-resolved after every round, so a protocol change emitted by the model takes effect mid-session — upward only, as described next. A `protocol` section is merged into the manifest only after the whole state block has validated, and a new task discards the sizing the previous task's model wrote (a value a person configured is kept), so a count sized for one question never leaks into the next. Legacy `protocol.scope` values may remain in older manifests, but they are ignored; child-session count, project-session count and nesting depth are not sized by the model.
+   **No minimum cycle floor.** Legacy `protocol.loop.min`, `RUN_DEFAULT_MIN_ROUNDS`, `RUN_SIZING_ROUNDS` and the CLI `--min` option are retained only for compatibility and have no effect on completion. Existing run-state values are migrated to `min_rounds: 0`. Exit depends on verified acceptance, the required quality review, and fresh confirmation after failures or file changes—not on reaching a configured count. Legacy `protocol.scope` values may remain in older manifests, but are ignored; child-session count, project-session count and nesting depth are not sized by the model.
 
-   **Adaptive round count.** The runner uses a small default floor and raises it only for observed dead rounds, required post-write/failure confirmation, or a task-sized minimum selected in the first two rounds. The label of every round prompt (`ROUND n (at least m rounds ...)`) shows the count in force.
-   * **Sizing.** The default is **2 scored rounds**: an initial work/framing round and a completion/verification round. Choose 3–5 only when independent execution stages truly require separate rounds, 6 for broad-but-bounded work, and 8–10 only for unusually large multi-phase projects. The first value sent in round 1 or 2 is accepted; afterwards the model cannot lower it. Values are clamped to `[2, HARD_CAP - 1]`. `--min N` pins the sizing to exactly `N`; runtime verification gates still apply.
-   * **Dead rounds.** A round is *dead* when work was due and none was done: after a failed round, nothing new was run, edited or read (the same commands returning the same results count as nothing); after a pass that followed a failure, no command at all was run. A dead round adds one round to the count (at most `DEAD_ROUND_CAP` = 4) and cannot end the run; past the cap it is tolerated, so a task with nothing left to run can still finish.
-   * **Confirming round.** A pass after a failed round or any file mutation has to be re-verified in a later write-free round with a relevant shell check before it can end the run (`CONFIRM_ROUNDS` = 1 for failures). It applies to an exit only, never to the deadlock floor: a run that keeps failing must not be able to push a deadlock out of reach.
-   * **Repeats.** The same tool call returning the same result 3 times gets a `REPEATED CALL` notice appended to those very results (at 5 it forbids the call until something it depends on changed), and the same `approach` restated with no further requirement passing gets a `REPEATED ATTEMPT` note in the next prompt. These notices apply only while requirements remain unmet; verified completion and the runtime exit gates take priority over another attempt.
-   * The notices are advice; the counts are enforced by the runner. Dead-round and confirmation reserves can raise the terminal floor, while rolling checkpoints keep long-running tasks observable. A model that ignores every notice still reaches the immutable terminal cap.
+   **Quality-driven continuation.** Acceptance passing is a checkpoint, not an automatic stop. A fresh task must run an independent quality sweep across relevant dimensions (light: at least 1; standard: at least 2; deep: at least 3). If it finds a material in-scope weakness, the agent implements and verifies the improvement, records `quality_review.verdict: improved`, and reviews the changed result again. It stops only after a fresh review records `no_material_gap` for the current passing score and links the previous passing baseline. Cosmetic polish and speculative feature creep are not material progress.
+   * **No minimum cycle count.** The runner does not enforce a configured minimum number of work passes. Prompts do not expose internal execution counters, and the model cannot extend a run by changing them. Status narration, unchanged calls or counter-filling are not productive work.
+   * **Material progress window.** Content-changed file writes, observed shell working-tree mutations, validated preflight advancement, newly recorded research/repository evidence and verified deliverables can extend the rolling inactivity window. Merely changing phase labels, deleting `open`/`debt` items, rewriting scores or increasing review iterations cannot. A new read/search/tool call by itself cannot. No material progress for the full inactive window ends the run as incomplete/recoverable, never as success.
+   * **Deadlock and repeats.** Strategy clustering and repeated-call detection remain recovery aids. They must lead to a different evidence-based action; they are not a reason to manufacture rounds or repeat a narration.
+   * **Confirmation pass.** A pass after a failure or any file mutation has to be re-verified in a later write-free pass with a relevant shell check before it can end the run (`CONFIRM_ROUNDS` = 1 for failures). It applies to exit only, never to the deadlock eligibility policy: a run that keeps failing must not be able to push recovery out of reach.
+   * **Repeats.** An identical tool call result triggers a `REPEATED CALL` notice and eventually blocks that unchanged call until one of its dependencies changes. Repeating the same `approach` without resolving a requirement produces a `REPEATED ATTEMPT` note. These are recovery signals, not work targets: choose a materially different evidence-based action, or record the concrete blocker. Verified completion and runtime exit gates take priority over further attempts.
+   * **Working style.** Agents act instead of narrating private self-talk. They do not expose chain-of-thought, describe the loop, speculate about counters, or emit status-only filler. User-facing updates are limited to verified milestones, material decisions and genuine blockers. Recovery messages request a different evidence-based action; they do not expose cycle numbers or target counts.
 
 ### Evidence-Grounded Cognitive Context
 
@@ -610,15 +636,15 @@ flowchart TD
     U -->|"Yes"| V{"Child sessions release the exit?"}:::decision
     V -->|"Yes"| W["Complete session"]:::success
     V -->|"No"| Z["Keep the parent session active"]:::process
-    U -->|"No"| X["Check deadlock eligibility at or after the round floor"]:::process
+    U -->|"No"| X["Check deadlock eligibility under protected runtime policy"]:::process
     X --> Y{"New signature with at least 3 semantic clusters<br/>for one failed requirement, or a new model claim<br/>with a non-empty, different approach?"}:::decision
     Y -->|"Yes"| AA["Clear deadlock flag and schedule recovery;<br/>the run does not terminate"]:::danger
     Y -->|"No"| AB["Continue the session"]:::process
-    T --> AC["Check no-progress recovery and terminal cap"]:::process
+    T --> AC["Check no-progress recovery and inactivity window"]:::process
     Z --> AC
     AA --> AC
     AB --> AC
-    AC --> AD{"Immutable terminal cap reached?"}:::decision
+    AC --> AD{"Has the inactivity window expired without material progress?"}:::decision
     AD -->|"Yes"| AE["Mark incomplete and clean up IPC"]:::danger
     AD -->|"No"| AF["Continue with the next round"]:::process
 
@@ -670,9 +696,9 @@ sequenceDiagram
                         opt Deadlock or no-progress recovery is needed
                             Runner->>Runner: Schedule recovery and keep run active
                         end
-                        alt Terminal cap is reached
+                        alt Inactivity window expires without material progress
                             Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
-                        else Terminal cap is not reached
+                        else Material progress remains recent
                             Runner->>IPC: Write next llm_generate request
                         end
                     end
@@ -702,8 +728,7 @@ All cognitive progress, failure logs, tasks, and loop settings are serialized to
 ```yaml
 id: JINX
 protocol:
-  loop:
-    min: 10
+  loop: {}  # legacy namespace; min is ignored by the current runtime
 
 state:
   task: "PyJWT RS256 token signing implementation"
@@ -789,8 +814,8 @@ The JINX runtime is comprised of the following Python components located in `.ag
   * `run` — enters the single file-based YAML IPC state machine.
   * `parse_state_block` — extracts the last valid block-style YAML state block from markdown fences. The language tag may be `yaml`, `yml`, or omitted; other format labels and flow-style mappings/sequences are rejected.
   * `check_exit` / `_round_verdict` / `_deadlock_signature` / `_are_approaches_similar` — convergence and semantic-clustering logic.
-  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` — the adaptive round count (sizing ratchet, dead rounds, confirming round, deadlock gate, repeated-call memory), owned by the same runner so protocol rules cannot drift apart.
-  * `Yaml` — isolated `SafeDumper` with a block-scalar-aware string presenter plus atomic temp-file writes; `HARD_CAP` first checkpoint (40), terminal cap (`FINAL_HARD_CAP`, default 120), and `TOOL_DEPTH_CAP` (20) guard rails; signal handlers for IPC cleanup.
+  * `_declared_base` / `_round_floors` / `_close_round` / `_round_verdict` / `_finish_round` / `_record_tool_results` — the evidence-based recovery/confirmation gates, durable-progress window, deadlock checks and repeated-call memory, owned by the same runner so protocol rules cannot drift apart.
+  * `Yaml` — isolated `SafeDumper` with a block-scalar-aware string presenter plus atomic temp-file writes; `HARD_CAP` first checkpoint (40), rolling inactivity window (`FINAL_HARD_CAP`, default 120), and `TOOL_DEPTH_CAP` (20) guard rails; signal handlers for IPC cleanup.
 * **`state.py`** (Serialization Layer):
   Handles all file operations for the manifest `JINX.yaml`:
   * **Dynamic Path Resolution**: the three-tier `JINX_PATH` / dev-path / upward-walk lookup described in §3.
@@ -823,8 +848,10 @@ The JINX runtime is comprised of the following Python components located in `.ag
   The lifecycle of a session as the runtime enforces it (§1.3, *Runs inside runs*), using `mail.py`, PyYAML and the shared `filelock` wrapper. `state_of` reads a card as open, lost, closed or gone; `resolve_parent` and `find_parent_by_batch` decide which run a launch is inside, and `admit` refuses only exact repetition of an ancestor task (to stop infinite self-spawning); child count, nesting depth and project-wide session count are unlimited; legacy `protocol.scope` and card limit fields are ignored; `step_lock` is the per-session call lock and `admission` serializes launch-card publication without a numeric capacity check; `close_tree` closes a session and the runs inside it, once, deepest first, and records how and by whom; `orphan_close` ends a run at its next call when a run above it has been closed; `reap` closes the children that nobody drives any more; `hold_note` is the one line the model reads when an exit is held back; `shared_refusal` applies the same rule to `JINX_SESSIONS=0`; and `close_main` answers `--close`. Non-critical I/O failures are logged; critical state transitions are refused when the lock cannot be acquired. Its locks protect session state only; they do not restrict access to project files.
 * **`reasoning.py`** (Reasoning Notes from the Score History):
   Derives advisory notes from the scores the model itself wrote and renders them as one bounded block for the round prompt (`render_notes`): whether the prediction held (`classify_prediction`, `prediction_stats`), whether a failure repeats under a new name, why a run that looks finished is not allowed to exit (`exit_blockers`), renamed requirement keys, regressions, contradictions between a round's own claims, plan and citation checks against the file system, and a check that these notes still mirror the brake logic they describe. It adds no state and decides nothing: `check_exit` and `_round_verdict` remain the only code paths that authorize ending a run.
+* **`state.py`** (Validated Task State): validates the bounded `TaskPreflight` report, source URLs, estimates, stage transitions and readiness contract inside the existing `StateBlock`; `merge_state` keeps the preflight report durable and holds exit until ready for new tasks.
+* **`tools.py`** (Canonical Editor Tool Contract): filters `file_write` from the per-request tool schema until the runner confirms preflight readiness; the editor remains the execution and permission authority.
 * **`cognition.py`** (Evidence-Grounded Cognitive Context):
-  Compiles a bounded per-round view of the current goal DAG, task-local facts/open items/debt, declared host-tool capabilities and recent prediction calibration. All cognitive limits come from `config.py`, and all model-facing wording/templates come from `prompts.py`; session-local `config.yaml` / `prompts.yaml` remain task profiles, not engine settings or built-in prompt sources. It makes no writes and owns no task queue; `state.phases`, `protocol.split`, the knowledge store and the runner remain canonical.
+  Compiles a bounded per-round view of the current goal DAG, task-local facts/open items/debt, preflight stage, gate-aware host-tool capabilities and recent prediction calibration. All cognitive limits come from `config.py`, and all model-facing wording/templates come from `prompts.py`; session-local `config.yaml` / `prompts.yaml` remain task profiles, not engine settings or built-in prompt sources. It makes no writes and owns no task queue; `state.preflight`, `state.phases`, `protocol.split`, the knowledge store and the runner remain canonical.
 * **`attention.py`** (Deterministic Semantic Attention Ranking):
   Ranks canonical task records by unresolved work: open blockers first, then blocked/active/pending phases and failed/partial rounds, with debt/facts as lower-priority context. Vedic weights are used only to break ties. It does not mutate task state, persist data or render prompts.
 * **`vedic.py`** (Deterministic State Projection and Addressed Arithmetic):
@@ -891,7 +918,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_CONTEXT_BUDGET_CHARS` | `28000` | both | Character budget for each request message bundle, including fresh runtime packets; the newest round/state anchor is protected |
 | `JINX_SWARM_CONTEXT_CHARS` | `10000` | file-based YAML IPC | Character budget for the shared room snapshot; the current agent assignment and mission are pinned |
 | `JINX_HISTORY_PERSIST_WINDOW` | `16` | both | Messages retained in `jinx_run_state.yaml` |
-| `JINX_FINAL_HARD_CAP` | `120` | both | Base terminal round cap; `HARD_CAP=40` remains the first rolling checkpoint, and minimum-round/recovery reserves may raise the terminal cap |
+| `JINX_FINAL_HARD_CAP` | `120` | both | Initial inactive execution window; it rolls forward only while the durable ledger records material task progress |
 | `JINX_HISTORY_TOOL_INPUT_CHARS` | `1500` | both | Character bound for retained tool inputs in recent history |
 | `JINX_TEXT_ITEM_CHARS` | `400` | both | Max characters per `facts`, `debt`, or `open` item |
 | `JINX_HISTORY_RESULT_CHARS` | `800` | both | Head/tail budget for older tool-output strings |
@@ -1206,7 +1233,7 @@ def fail(result: subprocess.CompletedProcess) -> int:
 def execute_jinx(task_description: str) -> int:
     result = spawn(task_description)
     if result.returncode != 0:
-        return fail(result)  # 1 = awaiting editor, launch failed or session closed, 2 = terminal round cap reached, 3 = launch refused or session busy
+        return fail(result)  # 1 = awaiting editor, launch failed or session closed, 2 = material-progress inactivity window expired; run is incomplete, 3 = launch refused or session busy
     run = Run(result)
 
     while run.request.exists():
@@ -1272,14 +1299,14 @@ During execution, the developer does not need to actively manage the loop. Progr
 ### Handling Pause and Deadlock Interventions
 JINX does not stop merely because a deadlock condition is detected.
 * **Deadlock recovery**:
-  From the round floor onward, a new signature built from at least 3 semantically distinct strategy clusters for one failed requirement, or a new model claim with a non-empty, different approach, triggers recovery guidance. The runner clears the accepted `deadlock` flag, schedules recovery guidance, and continues the session; deadlock is not a terminal status and does not by itself remove the run state.
+  When protected runtime eligibility is met, a new signature built from at least 3 semantically distinct strategy clusters for one failed requirement, or a new model claim with a non-empty, different approach, triggers recovery guidance. The eligibility threshold is not exposed to the model. The runner clears the accepted `deadlock` flag, schedules recovery guidance, and continues the session; deadlock is not a terminal status and does not by itself remove the run state.
 * **Terminal Cap Triggering**:
-  Round 40 is only the first rolling checkpoint. The default terminal cap is 120; `JINX_FINAL_HARD_CAP` configures the base terminal cap, and the runner preserves extra room for the minimum-round floor, dead-round recovery and pass confirmation. Only reaching that terminal cap exits `2`; IPC files are removed.
+  The runner performs an internal checkpoint after 40 work passes. The default inactivity window is 120 passes; `JINX_FINAL_HARD_CAP` changes its initial length. This is not a total project-duration or lifetime-round limit: recent verified material progress keeps extending the window. Only a full window with no material progress ends the run incomplete with status `2`; it never becomes success.
 * **Manual Correction Workflow**:
   1. Inspect `.agent/JINX.yaml` to identify the failing requirement and the approach history.
   2. Resolve the blocking issue in the code, or correct the environment (database seeds, fixtures, tool availability).
   3. Optionally hand-edit the `state` properties in `JINX.yaml` (facts, debt, open issues).
-   4. Restart from the CLI. (With sessions, §1.3, resume with the `resume=` command from the `[JINX_SESSION]` line; a bare restart works while exactly one session is unfinished, or when the runtime recognises the calling editor.) A bare `/jinx` **resumes only when `jinx_run_state.yaml` still exists** — it is the flag that marks a run as unfinished. That file is removed on `[JINX_COMPLETE]` and after the terminal cap (`[JINX_INCOMPLETE]`), so once a run has terminated a bare restart exits `1` with "Cannot start new session without a task description" rather than resuming. `JINX.yaml` itself is *not* deleted and stays readable as an audit record, but supplying a task calls `_init_new_session`, which resets `facts`, `scores`, `debt`, and `open` — so a new task starts from a clean slate and the previous evaluations are gone from the manifest. To continue interrupted work, leave the run-state in place and either fix the blocking cause and re-run bare, or hand-edit the manifest first.
+   4. Restart from the CLI. (With sessions, §1.3, resume with the `resume=` command from the `[JINX_SESSION]` line; a bare restart works while exactly one session is unfinished, or when the runtime recognises the calling editor.) A bare `/jinx` **resumes only when `jinx_run_state.yaml` still exists** — it is the flag that marks a run as unfinished. That file is removed on `[JINX_COMPLETE]` and after the inactivity window expires (`[JINX_INCOMPLETE]`), so once a run has terminated a bare restart exits `1` with "Cannot start new session without a task description" rather than resuming. `JINX.yaml` itself is *not* deleted and stays readable as an audit record, but supplying a task calls `_init_new_session`, which resets `facts`, `scores`, `debt`, and `open` — so a new task starts from a clean slate and the previous evaluations are gone from the manifest. To continue interrupted work, leave the run-state in place and either fix the blocking cause and re-run bare, or hand-edit the manifest first.
 
 ### Session Verification and Commit
 Once the loop satisfies all exit criteria, JINX prints `[JINX_COMPLETE] Task resolved successfully!` and exits `0`.
@@ -1300,9 +1327,9 @@ JINX is a local runtime, not a model provider or editor. `jinx install` supports
 
 ### Routing responsibilities
 
-The installed host contract (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`) selects exactly one route per user request. **FULL is the mandatory default** for development work and every ambiguous or uncertain case. The host invokes `/jinx` and follows the complete runtime protocol, including session resumes. **DIRECT is allowed only** for read-only code/architecture questions, logic explanations or project searches; a guaranteed low-risk edit in 1–2 files (typo, text, style/CSS, simple log or import) that does not change business logic or require tests; or an explicit request to work directly/without JINX. Every request that does not clearly meet a DIRECT exception is FULL. An explicit `/jinx` invocation forces FULL.
+The installed host contract (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`) selects exactly one route per user request. **FULL is mandatory for every project/codebase request**, including read-only code questions, explanations, searches and trivial edits as well as implementation, debugging, tests, builds and architecture. The host invokes `/jinx` and follows the complete runtime protocol, including staged preflight and session resumes. There are no automatic read-only or small-edit bypasses. **DIRECT is allowed only when the user explicitly instructs the editor to work directly/without JINX**. Unrelated general conversation does not need project routing; an explicit `/jinx` invocation always forces FULL.
 
-In DIRECT, the editor uses native tools without invoking `/jinx` and does not create or update JINX runtime state or IPC files under `.agent/`. If the work expands to 3+ files, changes business logic, requires tests/builds, breaks an existing test or needs complex debugging, stop direct work and escalate to FULL with the original request and a concise summary.
+In DIRECT, the editor uses native tools without invoking `/jinx` only because the user explicitly requested that bypass; it does not create or update JINX runtime state or IPC files under `.agent/`. If the user subsequently asks to continue through JINX, pass the complete original request and a concise summary of any direct changes/findings; do not imply that prior direct work was preflighted.
 
 ### Runtime dispatch
 
@@ -1327,3 +1354,15 @@ The deterministic plan preflight reports likely over-fragmentation, missing writ
 In multi-session file IPC, a parent `type: team` request includes `worker_command`, `workers`, `resume_sessions`, the plan, queue status, diagnostics, `max_concurrency`, and the shared IPC directory. The host starts/resumes only the requested workers and drives their `llm_generate` / `tool_calls` loops concurrently. When `workspace_mode: worktree` is selected, the host must create a unique worktree/branch per fresh worker, set `JINX_PROJECT_ROOT` to that checkout and `JINX_IPC_DIR` to the same absolute shared IPC directory, resume the exact stored worktree, report its branch/commit, and integrate an accepted commit before unlocking dependent tasks. The host must keep worktrees until final verification and clean them safely afterward. JINX does not create worktrees or enforce per-file writes itself; if the host cannot guarantee the lifecycle, use `workspace_mode: shared`. Without a valid split plan, requests remain `llm_generate` or `tool_calls`.
 
 Operational events are recorded in the parent session's bounded `swarm_events.jsonl`; `jinx swarm metrics` is not currently a CLI command, so metrics are surfaced in swarm context and can be inspected programmatically. Token/cost data is recorded only when the host includes optional provider `usage` metadata in its response. The repository includes deterministic unit tests and a host-driven evaluation protocol; actual model-quality comparisons require running the same tasks with a real editor/provider.
+
+### Search coverage and provenance
+
+A v3 research report records the exact `web_search`, `asset_search` and `integration_search` queries that were actually executed, their purpose, returned candidate URLs and host call IDs. Standard completed research requires at least one distinct query; deep work requires at least two search directions and cross-checks independently hosted sources. Each source relied upon must then be fetched successfully. This makes it possible to distinguish a real market/documentation survey from a model-generated list of plausible options.
+
+### Durable artifact recovery and crash consistency
+
+Before JINX dispatches a canonical `file_write`, it stores the exact intended UTF-8 bytes in a project-local content-addressed vault (`.agent/recovery/objects/`) and appends a SHA-256 hash-chained journal record. The snapshot is fsync'd before the IPC request is published. Core YAML state and IPC request/response files use same-directory atomic replacement, file fsync and a last-good `.bak` copy where applicable. After the host reports a successful atomic write, JINX requires a structured receipt containing the exact path, byte length, SHA-256, atomic-replace and fsync flags; it then reads the path back and verifies the returned text hash. Required deliverables cannot be marked complete or pass `exit_ready` without this read-back receipt and a matching vault record.
+
+If the CLI or editor stops mid-operation, the next run validates the hash chain, reconciles confirmed writes and safely restores only in-project artifacts whose current destination is missing or still matches the previous captured version. It never overwrites an unrelated later edit. Inspect checkpoints with `jinx recover --list`; restore one explicitly with `jinx recover --restore ARTIFACT_ID`. A damaged journal fails closed and must be preserved for inspection. The vault protects against interrupted processes and lost IPC responses, not physical disk failure, repository deletion or machine loss; use Git commits/remotes and independent backups for those threats.
+
+<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->

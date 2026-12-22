@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Looking at the other sessions: what each one does, what it changed, and the briefing for a helper.
 
 Nothing here changes anything. It reads what ``mail.py`` and ``sessions.py`` keep for every session (the
@@ -571,10 +568,10 @@ def _bound_swarm_context(
                 assignment[path_field + "_omitted"] = max(0, total - len(sample))
                 if files_source:
                     assignment.setdefault(path_field + "_source", files_source)
-                assignment.setdefault(path_field + "_note", (
-                    "Only a sample is shown. Read the referenced shared split plan for the complete "
-                    "list when it helps understand the task; native editor permissions govern access."
-                ))
+                assignment.setdefault(
+                    path_field + "_note",
+                    prompts.RUNTIME_NOTICES["team.assignment_path_sample_note"],
+                )
         dependencies = assignment.get("depends_on")
         if isinstance(dependencies, list) and len(dependencies) > config.TEAM_SWARM_DEPENDENCY_DISPLAY:
             assignment.setdefault("depends_on_total", len(dependencies))

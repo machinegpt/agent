@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement: the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Canonical tool contract between JINX and the editor CLI host.
 
 The editor owns execution of these tools. JINX declares only the stable names
@@ -16,25 +13,26 @@ names stable across supported editor integrations.
 import copy
 from typing import Any, Dict, List
 
+from . import prompts
+
 
 TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "file_read",
         "description": (
-            "Read a project text file using the editor's native file access. Use line bounds for large files; "
-            "editor-added line numbers are not file content."
+            prompts.TOOL_TEXT['file_read.description']
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Project-relative or absolute path"},
+                "path": {"type": "string", "description": prompts.TOOL_TEXT['file_read.path.description']},
                 "start_line": {
                     "type": "integer",
-                    "description": "First line, 1-indexed, inclusive (optional)",
+                    "description": prompts.TOOL_TEXT['file_read.start_line.description'],
                 },
                 "end_line": {
                     "type": "integer",
-                    "description": "Last line, 1-indexed, inclusive (optional)",
+                    "description": prompts.TOOL_TEXT['file_read.end_line.description'],
                 },
             },
             "required": ["path"],
@@ -43,19 +41,14 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bash_exec",
         "description": (
-            "Run a project shell command using the editor's native shell. Show concise output. "
-            "For focused edits to existing source files, prefer applying one complete unified diff "
-            "in a single command (`git apply --check` before `git apply`); do not assemble source "
-            "files from appended or partial code fragments. Inspect `git diff --check` and `git diff` "
-            "after the edit. Never combine edits and `git commit` in the same command: JINX records "
-            "the round patch from the post-command working tree."
+            prompts.TOOL_TEXT['bash_exec.description']
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "script": {
                     "type": "string",
-                    "description": "Command to run (a fresh shell per call: no variables carry over)",
+                    "description": prompts.TOOL_TEXT['bash_exec.script.description'],
                 },
             },
             "required": ["script"],
@@ -64,19 +57,13 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "file_write",
         "description": (
-            "Create a file or replace the ENTIRE contents of an existing file in one operation. "
-            "Before replacing an existing file, read it fully and preserve all unchanged sections. "
-            "`content` MUST be the complete final file from first line to last; never send a diff, "
-            "snippet, single function, changed lines, append-only fragment, ellipsis, placeholder "
-            "or line-number prefix. A partial payload erases the omitted contents. For a focused "
-            "edit in a large existing file, use one complete unified diff via `bash_exec` and inspect "
-            "the resulting diff instead of sending partial `file_write` calls."
+            prompts.TOOL_TEXT['file_write.description']
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Project-relative or absolute path"},
-                "content": {"type": "string", "description": "The complete new content of the file"},
+                "path": {"type": "string", "description": prompts.TOOL_TEXT['file_write.path.description']},
+                "content": {"type": "string", "description": prompts.TOOL_TEXT['file_write.content.description']},
             },
             "required": ["path", "content"],
         },
@@ -84,6 +71,85 @@ TOOL_SCHEMA: List[Dict[str, Any]] = [
 ]
 
 
-def tool_schema() -> List[Dict[str, Any]]:
-    """Return an isolated copy so a host adapter cannot mutate the shared contract."""
-    return copy.deepcopy(TOOL_SCHEMA)
+OPTIONAL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    {
+        "name": "web_search",
+        "description": prompts.TOOL_TEXT['web_search.description'],
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 500}}, "required": ["query"]},
+    },
+    {
+        "name": "web_fetch",
+        "description": prompts.TOOL_TEXT['web_fetch.description'],
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string", "minLength": 8, "maxLength": 2048}}, "required": ["url"]},
+    },
+    {
+        "name": "asset_search",
+        "description": prompts.TOOL_TEXT['asset_search.description'],
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 500}}, "required": ["query"]},
+    },
+    {
+        "name": "integration_search",
+        "description": prompts.TOOL_TEXT['integration_search.description'],
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 500}}, "required": ["query"]},
+    },
+    {
+        "name": "project_search",
+        "description": prompts.TOOL_TEXT['project_search.description'],
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 500}}, "required": ["query"]},
+    },
+    {
+        "name": "asset_inspect",
+        "description": prompts.TOOL_TEXT['asset_inspect.description'],
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["path"]},
+    },
+    {
+        "name": "user_approval",
+        "description": prompts.TOOL_TEXT['user_approval.description'],
+        "input_schema": {"type": "object", "properties": {
+            "approval_type": {"type": "string", "enum": ["execution_estimate", "resource"]},
+            "purpose": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "estimated_hours": {"type": "number", "minimum": 0},
+            "estimated_elapsed_hours": {"type": "number", "minimum": 0},
+            "resource_kind": {"type": "string", "enum": ["asset", "integration"]},
+            "resource_name": {"type": "string"}, "resource_url": {"type": "string"},
+            "destination": {"type": "string"}, "licence": {"type": "string"},
+            "version": {"type": "string"}, "scope": {"type": "string", "enum": ["project", "user", "editor"]}
+        }, "required": ["approval_type", "purpose"]},
+    },
+    {
+        "name": "asset_download",
+        "description": prompts.TOOL_TEXT['asset_download.description'],
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string"}, "destination": {"type": "string"}, "licence": {"type": "string"}, "resource_name": {"type": "string"}, "approval_request_id": {"type": "string"}}, "required": ["url", "destination", "licence", "resource_name", "approval_request_id"]},
+    },
+    {
+        "name": "integration_install",
+        "description": prompts.TOOL_TEXT['integration_install.description'],
+        "input_schema": {"type": "object", "properties": {"name": {"type": "string"}, "version": {"type": "string"}, "url": {"type": "string"}, "scope": {"type": "string", "enum": ["project", "user", "editor"]}, "approval_request_id": {"type": "string"}}, "required": ["name", "version", "url", "scope", "approval_request_id"]},
+    },
+]
+OPTIONAL_CAPABILITY_NAMES = tuple(item["name"] for item in OPTIONAL_TOOL_SCHEMAS)
+
+
+def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = None) -> List[Dict[str, Any]]:
+    """Return an isolated copy of the host contract for the current task stage.
+
+    The runner withholds the canonical file-write action until the durable task
+    preflight reaches ``ready``. Shell access remains editor-controlled and is
+    not a security sandbox; preflight instructions therefore require read-only
+    shell commands until the gate opens.
+    """
+    tools = TOOL_SCHEMA if include_file_write else [
+        tool for tool in TOOL_SCHEMA if tool.get("name") != "file_write"
+    ]
+    advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
+    optional = [tool for tool in OPTIONAL_TOOL_SCHEMAS if tool.get("name") in advertised]
+    return copy.deepcopy(list(tools) + optional)
+
+
+def host_capability_request() -> Dict[str, Any]:
+    """Describe optional tools the current runtime knows how to validate."""
+    return {
+        "protocol_version": 1,
+        "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
+        "advertise_only_if_implemented": True,
+    }

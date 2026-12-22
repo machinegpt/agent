@@ -14,3 +14,5 @@ TEAM_HOST: obey the durable split DAG. Start/resume only workers requested by `t
 
 LEGACY_SPLIT_SCOPE: if a replayed assignment sets `write_scope_declared: false`, it belongs to a previously published v1 plan. Preserve its historical write behavior; do not interpret the absent `writes` field as an empty allowlist. Report every changed file so the coordinator can review it.
 SAFETY_CONFIRMATION: normal, scoped repository edits and tests requested by the user may proceed under native host permissions. Before destructive or irreversible actions (including bulk deletion/overwrite, permission or security changes, deployment, or external data transfer), explain the impact and obtain explicit user confirmation. Never bypass host permission prompts or security controls.
+
+<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->
