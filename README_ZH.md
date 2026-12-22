@@ -736,31 +736,31 @@ sequenceDiagram
         Host->>IPC: 读取 jinx_request.yaml
         alt 请求类型 = llm_generate
             Note over Host: 请求包含 host_capability_request
-            Host->>Host: 调用配置模型；检查原生子代理工具
+            Host->>Host: 调用配置模型，并检查原生子代理工具
             Host->>IPC: 写入响应：content 和顶层 host_team
             Host->>CLI: 执行输出的 resume 命令
             CLI->>Runner: run(None, ...)
             Runner->>IPC: 消费 waiting_for = llm_generate 的响应
-            Runner->>Runner: 更新 capability；检查 tool_use 和可选状态 YAML
+            Runner->>Runner: 更新 capability，并检查 tool_use 和可选状态 YAML
             alt 存在有效 tool_use
-                Runner->>IPC: 写入 type: tool_calls；waiting_for = tool_calls
+                Runner->>IPC: 写入 type: tool_calls，waiting_for = tool_calls
             else 没有有效 tool_use
-                Runner->>Runner: 检查可选状态更新；只有通过验证才合并
+                Runner->>Runner: 检查可选状态更新，只有通过验证才合并
                 Runner->>Manifest: 保存已接受状态（如果有）
-                Runner->>Runner: 结束工作轮次；仅在状态被接受时执行状态 verdict
+                Runner->>Runner: 结束工作轮次，仅在状态被接受时执行状态 verdict
                 Runner->>Runner: 始终执行无进展 / 不活动检查
                 alt 已验证退出且子会话已释放
-                    Runner-->>Host: [JINX_COMPLETE]；清理；退出码 0
+                    Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
                 else 继续
                     alt Preflight 已就绪、当前为 root session、有待处理 split handoff 且 native 容量 ≥ 5
-                        Runner->>IPC: 写入 type: team；waiting_for = team
+                        Runner->>IPC: 写入 type: team，waiting_for = team
                     else native 团队不可用或尚无 handoff
-                        Runner->>IPC: 写入 llm_generate；必要时使用单会话 state.phases
+                        Runner->>IPC: 写入 llm_generate，必要时使用单会话 state.phases
                     end
                 end
             end
         else 请求类型 = tool_calls
-            Host->>Host: 去重 / 重放缓存；执行获准的工具
+            Host->>Host: 去重 / 重放缓存，并执行获准的工具
             Host->>IPC: 写入工具结果和执行元数据
             Host->>CLI: 执行输出的 resume 命令
             CLI->>Runner: run(None, ...)
@@ -789,12 +789,12 @@ sequenceDiagram
             Runner->>Runner: 刷新 capability 并读取持久化 split 队列状态
             Runner->>IPC: 写入下一个 llm_generate 或符合条件的 type: team
             Note over Runner: team 响应不会结束工作轮次
-            Note over Host,Runner: 后续的父会话 llm_generate 由 root 模型检查已提交证据并返回 protocol.split_review；JINX 再将带 generation 的 review 应用到持久化队列。
+            Note over Host,Runner: 后续的父会话 llm_generate 由 root 模型检查已提交证据并返回 protocol.split_review，并由 JINX 将带 generation 的 review 应用到持久化队列。
         end
     end
 
     Note over Host,Native: Shell、终端、tmux、helper 会话和额外的顶层编辑器进程都不是原生子代理。
-    Note over Runner,Manifest: 被拒绝的状态 YAML 不会合并；即使没有状态块，也会结束 LLM 工作轮次并检查不活动。
+    Note over Runner,Manifest: 被拒绝的状态 YAML 不会合并，即使没有状态块，也会结束 LLM 工作轮次并检查不活动。
 ```
 
 

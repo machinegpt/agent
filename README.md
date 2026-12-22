@@ -756,31 +756,31 @@ sequenceDiagram
         Host->>IPC: Read jinx_request.yaml
         alt Request type = llm_generate
             Note over Host: Request includes host_capability_request
-            Host->>Host: Call configured model; inspect native child-agent tools
+            Host->>Host: Call configured model, inspect native child-agent tools
             Host->>IPC: Write response: content plus top-level host_team
             Host->>CLI: Run printed resume command
             CLI->>Runner: run(None, ...)
             Runner->>IPC: Consume response for waiting_for = llm_generate
-            Runner->>Runner: Update capability; inspect tool_use and optional state YAML
+            Runner->>Runner: Update capability, inspect tool_use and optional state YAML
             alt Valid tool_use exists
-                Runner->>IPC: Write type: tool_calls; waiting_for = tool_calls
+                Runner->>IPC: Write type: tool_calls, waiting_for = tool_calls
             else No valid tool_use
-                Runner->>Runner: Validate optional state update; merge only if accepted
+                Runner->>Runner: Validate optional state update, merge only if accepted
                 Runner->>Manifest: Persist accepted state (if any)
-                Runner->>Runner: Close work pass; state-based verdict only if accepted
+                Runner->>Runner: Close work pass, state-based verdict only if accepted
                 Runner->>Runner: Always run no-progress / inactivity checks
                 alt Verified exit and child sessions released
-                    Runner-->>Host: [JINX_COMPLETE]; cleanup; exit 0
+                    Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
                 else Continue
                     alt Preflight ready, root session, pending split handoff and native capacity >= 5
-                        Runner->>IPC: Write type: team; waiting_for = team
+                        Runner->>IPC: Write type: team, waiting_for = team
                     else Native team unavailable or no handoff ready
-                        Runner->>IPC: Write llm_generate; single-session phases fallback as required
+                        Runner->>IPC: Write llm_generate, single-session phases fallback as required
                     end
                 end
             end
         else Request type = tool_calls
-            Host->>Host: Deduplicate/replay cached results; execute approved tools
+            Host->>Host: Deduplicate/replay cached results, execute approved tools
             Host->>IPC: Write tool results and execution metadata
             Host->>CLI: Run printed resume command
             CLI->>Runner: run(None, ...)
@@ -809,12 +809,12 @@ sequenceDiagram
             Runner->>Runner: Refresh capability and read durable split queue status
             Runner->>IPC: Write next llm_generate or eligible type: team
             Note over Runner: team response does not close the work pass
-            Note over Host,Runner: The next parent llm_generate lets the root model review submitted evidence and return protocol.split_review; JINX applies the generation-bound review to the durable queue.
+            Note over Host,Runner: The next parent llm_generate lets the root model review submitted evidence and return protocol.split_review, and JINX applies the generation-bound review to the durable queue.
         end
     end
 
     Note over Host,Native: Shells, terminals, tmux panes, helpers and extra top-level editor processes are not native subagents.
-    Note over Runner,Manifest: Rejected state YAML is not merged; an absent state block still closes the LLM work pass and runs inactivity checks.
+    Note over Runner,Manifest: Rejected state YAML is not merged, and an absent state block still closes the LLM work pass and runs inactivity checks.
 ```
 
 

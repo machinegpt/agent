@@ -750,31 +750,31 @@ sequenceDiagram
         Host->>IPC: Прочитать jinx_request.yaml
         alt Тип запроса = llm_generate
             Note over Host: Запрос содержит host_capability_request
-            Host->>Host: Вызвать модель; проверить native-инструменты дочерних агентов
+            Host->>Host: Вызвать модель, проверить native-инструменты дочерних агентов
             Host->>IPC: Записать ответ: content и top-level host_team
             Host->>CLI: Выполнить напечатанную команду resume
             CLI->>Runner: run(None, ...)
             Runner->>IPC: Принять ответ для waiting_for = llm_generate
-            Runner->>Runner: Обновить capability; проверить tool_use и необязательный YAML состояния
+            Runner->>Runner: Обновить capability, проверить tool_use и необязательный YAML состояния
             alt Есть корректный tool_use
-                Runner->>IPC: Записать type: tool_calls; waiting_for = tool_calls
+                Runner->>IPC: Записать type: tool_calls, waiting_for = tool_calls
             else Корректного tool_use нет
-                Runner->>Runner: Проверить необязательное обновление состояния; объединить только при успехе
+                Runner->>Runner: Проверить необязательное обновление состояния, объединить только при успехе
                 Runner->>Manifest: Сохранить принятое состояние (если оно есть)
-                Runner->>Runner: Закрыть рабочий проход; verdict по состоянию только при принятом обновлении
+                Runner->>Runner: Закрыть рабочий проход, verdict по состоянию только при принятом обновлении
                 Runner->>Runner: Всегда проверить отсутствие прогресса / бездействие
                 alt Подтверждённый выход и дочерние сессии освобождены
-                    Runner-->>Host: [JINX_COMPLETE]; очистка; код 0
+                    Runner-->>Host: [JINX_COMPLETE], очистка, код 0
                 else Продолжение
                     alt Preflight готов, root-сессия, ожидающий split handoff и native-вместимость ≥ 5
-                        Runner->>IPC: Записать type: team; waiting_for = team
+                        Runner->>IPC: Записать type: team, waiting_for = team
                     else Native team недоступен или handoff не готов
-                        Runner->>IPC: Записать llm_generate; при необходимости single-session state.phases
+                        Runner->>IPC: Записать llm_generate, при необходимости single-session state.phases
                     end
                 end
             end
         else Тип запроса = tool_calls
-            Host->>Host: Дедуплицировать / воспроизвести кэш; выполнить разрешённые инструменты
+            Host->>Host: Дедуплицировать / воспроизвести кэш, выполнить разрешённые инструменты
             Host->>IPC: Записать результаты инструментов и метаданные выполнения
             Host->>CLI: Выполнить напечатанную команду resume
             CLI->>Runner: run(None, ...)
@@ -803,12 +803,12 @@ sequenceDiagram
             Runner->>Runner: Обновить capability и прочитать статус постоянной split-очереди
             Runner->>IPC: Записать следующий llm_generate или допустимый type: team
             Note over Runner: Ответ team не закрывает рабочий проход
-            Note over Host,Runner: Следующий llm_generate родителя позволяет root-модели проверить submitted-evidence и вернуть protocol.split_review; JINX применяет review с проверкой generation к постоянной очереди.
+            Note over Host,Runner: Следующий llm_generate родителя позволяет root-модели проверить submitted-evidence и вернуть protocol.split_review, после чего JINX применяет review с проверкой generation к постоянной очереди.
         end
     end
 
     Note over Host,Native: Shell, терминал, tmux, helper-сессии и дополнительные top-level процессы редактора не являются native-субагентами.
-    Note over Runner,Manifest: Отклонённый YAML не объединяется; отсутствие блока состояния всё равно закрывает LLM-проход и запускает проверки бездействия.
+    Note over Runner,Manifest: Отклонённый YAML не объединяется, а отсутствие блока состояния всё равно закрывает LLM-проход и запускает проверки бездействия.
 ```
 
 
