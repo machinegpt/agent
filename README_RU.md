@@ -46,6 +46,44 @@ uv tool update-shell
 cd /путь/к/вашему/проекту
 uv tool run --python 3.15 jinx install
 ```
+### Docker и контейнеры
+
+В репозитории **нет** Dockerfile, Compose-файла, Containerfile или готового образа. Ниже описана установка JINX внутрь уже существующего Linux-контейнера на базе Debian/Ubuntu; это не сборка образа JINX. Для другого базового образа установите эквивалентные пакеты `ca-certificates`, `curl` и `git` через его пакетный менеджер.
+
+**1. Установите системные пакеты от root** (например, при сборке собственного образа или из административной оболочки контейнера):
+
+```bash
+apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  ca-certificates curl git \
+  && rm -rf /var/lib/apt/lists/*
+```
+
+**2. Переключитесь на того же непривилегированного пользователя ОС, который запускает JINX из CLI редактора внутри контейнера.** Подключите проект как доступный на запись volume по стабильному пути и убедитесь, что UID/GID пользователя контейнера может записывать в него. Установите `uv` и CLI JINX в `HOME` именно этого пользователя; не устанавливайте их от root, если затем JINX запускается от другого пользователя:
+
+```bash
+# Выполнять от пользователя редактора/JINX, не от root.
+set -euo pipefail
+curl --proto '=https' --tlsv1.2 -LsSf -o /tmp/uv-install.sh https://astral.sh/uv/install.sh
+sh /tmp/uv-install.sh
+rm /tmp/uv-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v uv
+uv --version  # требуется версия 0.13.15 или новее
+
+# Установить CLI и управляемое окружение CPython 3.15 для этого пользователя.
+uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+command -v jinx
+jinx --help
+
+# Выполнять только после подключения доступного на запись volume проекта.
+cd /workspace/project  # замените фактическим путём монтирования проекта
+jinx install
+jinx doctor
+```
+
+Сохраните `$HOME/.local/bin` в `PATH` пользователя во время запуска (если установка выполняется в Dockerfile, сохраните PATH в окружении итогового образа). Храните проект, `.agent/`, IPC сессий и worktree исполнителей на доступном для записи постоянном хранилище. Сохраняйте один и тот же абсолютный путь монтирования после перезапуска контейнера: его изменение может сделать сохранённые пути проекта/worktree недействительными и осложнить возобновление сессий. UID/GID пользователя контейнера должен иметь право записи в подключённый проект; read-only volume или volume с владельцем-другим UID приведёт к ошибке `jinx install`. Не запускайте `jinx install` на этапе сборки Docker-образа до появления целевого volume: установщик записывает runtime и интеграцию редактора непосредственно в проект.
+
+Shell внутри контейнера, `docker exec`, терминал, tmux или фоновый процесс **не являются нативным API субагентов редактора**. Хост может объявить `host_team.available: true` только если реальный редактор, выполняющий задачу, предоставляет вызываемый native spawn/resume API и способен запускать каждый дочерний контекст с тем же подключённым проектом и общим IPC-каталогом. Иначе он должен сообщить, что возможность недоступна, и JINX использует односеансовый сценарий `state.phases`. В репозитории нет Docker build-конфигурации, поэтому здесь нет собственного сценария сборки образа для проверки.
 **FULL обязателен для любого запроса, относящегося к проекту или его кодовой базе**: реализация, отладка, тесты, сборка, архитектура, вопросы по коду, объяснения, поиск и даже кажущиеся тривиальными правки. Автоматических исключений для read-only вопросов и маленьких изменений нет. Глубина `light` делает анализ и проектирование соразмерными задаче, но не пропускает приём запроса, изучение репозитория и проектирование. **DIRECT разрешён только по явному указанию пользователя работать напрямую/без JINX**. Обычный разговор, не связанный с этим проектом, не требует маршрутизации через JINX; явный вызов `/jinx` всегда выбирает FULL.
 
 **Установка из клона исходников.** Файл `.python-version` выбирает CPython 3.15. После клонирования выполните `uv tool install --managed-python --python 3.15 .` (при первой установке не используйте `--force`) и `uv tool update-shell`. uv самостоятельно загрузит управляемый Python 3.15, если он отсутствует. Для первой установки в другой проект выполните `uv tool run --python 3.15 jinx install /путь/к/проекту`; после перезапуска терминала/редактора будет работать обычная команда `jinx install /путь/к/проекту`. Так создаётся постоянное изолированное окружение CLI, а навык `/jinx` целевого проекта не привязывается к временному `.venv` клона. Для разработки внутри клона используйте `uv sync --managed-python --python 3.15` и `uv run --managed-python --python 3.15 ...` для локальных команд.
@@ -88,7 +126,7 @@ JINX представляет собой среду выполнения аге�
 
 **Параллельность и блокировки.** Общий слой блокировок координирует переходы сессий и постоянную очередь задач. Split-задачи могут объявлять `reads` и `writes`: планировщик откладывает конфликтующие одновременные чтения/записи и удерживает резервирование до проверки результата координатором. Это кооперативная координация, а не граница безопасности: доступ к файлам и фактические операции записи по-прежнему контролируются редактором, и JINX не может перехватить запись вне объявленного набора.
 
-**Один рой, изолированные сессии.** Каждый вложенный запуск наследует комнату координации родителя. У каждого агента остаются собственные transcript, состояние запуска, inbox и IPC-файлы; общими являются доска комнаты и почта `to: room`. Следующие исполнители получают краткие отчёты и артефакты принятых зависимостей, а не приватные transcript. Завершение worker сначала получает статус `submitted`; только root проверяет свидетельства и принимает результат. Хост может дополнительно предоставлять каждому исполнителю отдельный Git worktree; в общем каталоге используются кооперативные резервирования путей.
+**Один рой, изолированные сессии.** Каждый вложенный запуск наследует комнату координации родителя. У каждого агента остаются собственные transcript, состояние запуска, inbox и IPC-файлы; общими являются доска комнаты и почта `to: room`. Следующие исполнители получают краткие отчёты и артефакты принятых зависимостей, а не приватные transcript. Завершение worker сначала получает статус `submitted`; только root проверяет свидетельства и принимает результат. Для новой корневой задачи сессии после подтверждения хостом нативной вместимости не менее пяти дочерних агентов обязательный рой из пяти ролей использует отдельный Git worktree, управляемый хостом, для каждого исполнителя. Общая схема split по-прежнему допускает `shared` или `worktree`, но обязательный корневой рой работает в `worktree`. Если нативная возможность отсутствует или не подтверждена, JINX использует односеансовый fallback `state.phases`, а не имитирует исполнителей.
 
 ### 1.1. File-IPC (по умолчанию)
 
@@ -109,44 +147,72 @@ JINX представляет собой среду выполнения аге�
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
-    classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
-    classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
-    classDef yaml fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef runtime fill:#21262d,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
+    classDef ipc fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef host fill:#161b22,stroke:#8b949e,stroke-dasharray:3 3,color:#e6edf3;
+    classDef native fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
+    classDef fallback fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    subgraph JINX["Среда выполнения JINX (дочерний процесс; один переход за вызов запуска / возобновления)"]
+    subgraph JINX["Runtime JINX — один переход состояния на вызов запуска / возобновления"]
         direction TB
-        RUNNER["runner.py — run_file_ipc()"]:::state
+        RUNNER["runner.py / run_file_ipc()"]:::runtime
+        WAIT["run_state.waiting_for<br/>llm_generate | tool_calls | team"]:::runtime
+        SPLIT["Проверенный split DAG<br/>очередь, назначения, проверки"]:::runtime
+        GATE{"Preflight готов, root-сессия, ожидающий split handoff,<br/>native-вместимость ≥ 5?"}:::runtime
+        RUNNER <--> WAIT
+        RUNNER <--> SPLIT
+        RUNNER --> GATE
     end
     style JINX fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph IPC["Каталог активной сессии<br/>По умолчанию: .agent/ipc/sessions/SID/<br/>Общий режим: .agent/ при JINX_SESSIONS=0"]
+    subgraph IPC["Файловый IPC — отдельный каталог каждой сессии"]
         direction TB
-        REQ["jinx_request.yaml<br/>записывает JINX"]:::yaml
-        RSP["jinx_response.yaml<br/>записывает хост"]:::yaml
-        RUN["jinx_run_state.yaml<br/>rnd, tool_depth, history, waiting_for"]:::yaml
-        MANIFEST[("Манифест активной сессии<br/>JINX.yaml; начальное состояние копируется из .agent/JINX.yaml")]:::yaml
+        REQ["jinx_request.yaml<br/>записывает JINX"]:::ipc
+        RESP["jinx_response.yaml<br/>записывает хост"]:::ipc
+        STATE["jinx_run_state.yaml<br/>указатель продолжения и ограниченная история"]:::ipc
+        MANIFEST[("JINX.yaml сессии<br/>принятое состояние манифеста")]:::ipc
+        ROOM["Общая доска комнаты и почта to: room"]:::ipc
+        QUEUE["Постоянная очередь split"]:::ipc
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph HOST["Хостовая IDE / CLI-редактор (оркестратор)"]
+    subgraph HOST["Редактор / CLI-хост — оркестратор модели, инструментов и нативных агентов"]
         direction TB
-        DISPATCH["Диспетчер запросов"]:::sub
-        LLM["Вызов LLM<br/>llm_generate"]:::sub
-        TOOLS["Встроенные инструменты редактора<br/>tool_calls"]:::sub
-        TEAM["Командная работа / split handoff<br/>если включено"]:::sub
-        DISPATCH --> LLM
+        DISPATCH["Читает и распределяет запрос по type"]:::host
+        MODEL["llm_generate<br/>ответ модели"]:::host
+        TOOLS["tool_calls<br/>разрешённые инструменты хоста"]:::host
+        TEAM["type: team<br/>передача управляющего уровня"]:::host
+        CAP["Проверяет фактические возможности<br/>текущего контекста редактора"]:::host
+        NATIVE["Точный нативный API spawn / resume"]:::native
+        CHILD["Отдельный нативный контекст на worker<br/>с собственным JINX IPC loop"]:::native
+        PHASES["state.phases<br/>односеансовый fallback"]:::fallback
+        HELPER["barrier.py / [JINX_TEAM] helper<br/>отдельная вспомогательная передача"]:::host
+        DISPATCH --> MODEL
         DISPATCH --> TOOLS
         DISPATCH --> TEAM
+        MODEL --> CAP
+        TEAM --> NATIVE --> CHILD
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    RUNNER -->|"Запись типизированного запроса"| REQ
-    REQ -->|"Хост читает запрос"| DISPATCH
-    DISPATCH -->|"Запись результата действия"| RSP
-    RSP -->|"Раннер читает ответ"| RUNNER
-    RUNNER <-->|"Сохранение / загрузка run state"| RUN
-    RUNNER <-->|"Чтение / запись активного манифеста"| MANIFEST
+    RUNNER -->|"Записывает типизированный запрос"| REQ
+    REQ -->|"Хост читает и распределяет запрос"| DISPATCH
+    MODEL -->|"content + top-level host_team"| RESP
+    CAP -->|"available/native/spawn_tool/max_concurrency"| RESP
+    TOOLS -->|"Результаты и метаданные выполнения"| RESP
+    CHILD -->|"Приватный IPC дочерней сессии"| IPC
+    RESP -->|"Раннер получает соответствующий ответ"| RUNNER
+    RESP -->|"Обновляет host_team capability для gate диспетчеризации"| GATE
+    RUNNER <--> STATE
+    RUNNER <--> MANIFEST
+    ROOM -.->|"Только координационные сообщения"| SPLIT
+    SPLIT <--> QUEUE
+    GATE -->|"да: создать type: team"| TEAM
+    GATE -->|"нет: llm_generate / phases"| PHASES
+    RUNNER -.-> HELPER
 ```
+
+
 
 #### Контракт запроса — `type: llm_generate`
 
@@ -202,11 +268,21 @@ processed_tool_use_ids:  # уже выполненные вызовы для д�
   - call_01
 tool_result_cache: {}                        # llm_generate не запускает и не воспроизводит результаты инструментов
 retry: false                                  # true при перевыдаче после устаревшего ожидания
+host_capability_request:                         # отправляется с каждым запросом llm_generate
+  team_orchestration:
+    response_field: host_team
+    native_only: true
+    minimum_concurrency: 5
 ```
 
-**Ожидаемый ответ хоста:**
+**Ожидаемый ответ хоста:** сведения о возможностях передаются как top-level metadata, а не внутри `content`. Возвращайте `available: false` с конкретной причиной, если текущий редактор не предоставляет вызываемый native API дочерних агентов с проверенной вместимостью.
 
 ```yaml
+host_team:
+  available: true
+  native: true
+  spawn_tool: "<точное имя нативного инструмента>"
+  max_concurrency: 5
 content:
   - type: text
     text: "Analyzing codebase structure."
@@ -253,7 +329,7 @@ results:
 ```yaml
 rnd: 7
 tool_depth: 2
-waiting_for: llm_generate      # llm_generate | tool_calls
+waiting_for: llm_generate      # llm_generate | tool_calls | team
 min_rounds: 0       # устаревшее поле совместимости; не ограничивает завершение задачи
 rounds:  # необязательный журнал прогресса и восстановления
   declared: 0
@@ -475,52 +551,63 @@ jinx knowledge apply --file .agent/knowledge/updates.yaml --yaml
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["Новая задача или возобновление сессии"]:::start --> B["Инициализация состояния задачи или загрузка сохранённого run_state"]:::process
-    B --> C["Запись следующего запроса и run_state<br/>llm_generate или team handoff при готовности"]:::process
-    C --> D{"waiting_for"}:::decision
-    D -->|"llm_generate"| E["Хост получает ответ модели"]:::process
-    D -->|"team"| F["Хост выполняет split-задачи и записывает ответ команды"]:::process
-    F --> G["Раннер добавляет сводку команды и запрашивает работу модели"]:::process
-    G --> C
+    A["Запуск / возобновление одного вызова JINX"]:::start --> B["JINX записывает один ожидающий запрос<br/>и сохраняет waiting_for"]:::process
+    B --> C{"Хост распределяет запрос по type"}:::decision
 
-    E --> H{"Есть корректные вызовы tool_use?"}:::decision
-    H -->|"Да"| I["Запись запроса tool_calls<br/>tool_depth += 1"]:::process
-    I --> J["Хост выполняет инструменты редактора и записывает результаты"]:::process
-    J --> K{"tool_depth >= TOOL_DEPTH_CAP?"}:::decision
-    K -->|"Нет"| C
-    K -->|"Да"| L["Запрос llm_generate с tools = []"]:::process
-    L --> E
+    C -->|"llm_generate"| D["Хост вызывает настроенную модель<br/>в запросе есть host_capability_request"]:::process
+    D --> E["Хост записывает content и top-level host_team"]:::process
+    E --> F["Возобновление JINX: waiting_for = llm_generate"]:::process
+    F --> G{"Есть корректные блоки tool_use?"}:::decision
+    G -->|"Да"| H["Записать tool_calls<br/>waiting_for = tool_calls"]:::process
+    H --> B
+    G -->|"Нет"| I["Найти самый новый распознаваемый YAML-кандидат состояния JINX<br/>(блок необязателен; отсутствие тоже допустимо)"]:::process
+    I --> J{"Блок-кандидат состояния найден?"}:::decision
+    J -->|"Нет"| M["Нет обновления состояния для объединения"]:::process
+    J -->|"Да"| J2{"Весь кандидат принят merge_state?"}:::decision
+    J2 -->|"Да"| K["Применить проверенные state / разрешённые protocol-поля<br/>сохранить принятое состояние"]:::process
+    J2 -->|"Отклонён"| L["Отклонить кандидат; сохранить прежние принятые значения<br/>вернуть диагностику проверки"]:::danger
+    K --> N["Закрыть рабочий проход и обновить журнал прогресса"]:::process
+    L --> N
+    M --> N
+    N --> O{"Обновление состояния принято?"}:::decision
+    O -->|"Да"| P["Проверить выход / допустимое восстановление deadlock по состоянию"]:::process
+    O -->|"Нет"| Q["Пропустить проверку выхода / deadlock по состоянию"]:::danger
+    P --> R{"Подтверждённый выход и условия дочерних сессий выполнены?"}:::decision
+    R -->|"Да"| S["Завершить сессию"]:::success
+    R -->|"Нет"| T["Проверки отсутствия прогресса и бездействия"]:::process
+    Q --> T
+    T --> U{"Окно бездействия истекло?"}:::decision
+    U -->|"Да"| V["Пометить как незавершённую; очистить; код 2"]:::danger
+    U -->|"Нет"| W{"Preflight готов, root-сессия, ожидающий split handoff<br/>и native-вместимость ≥ 5?"}:::decision
+    W -->|"Да"| X["Записать запрос type: team"]:::process
+    W -->|"Нет"| Y["Записать llm_generate<br/>при недоступной native-команде использовать state.phases"]:::process
+    X --> B
+    Y --> B
 
-    H -->|"Нет"| M["Разбор самого нового YAML-блока, похожего на состояние"]:::process
-    M --> N{"Обновление состояния прошло проверку?"}:::decision
-    N -->|"Да"| O["Объединение распознанных полей и сохранение принятого состояния"]:::process
-    N -->|"Нет / блока нет"| P["Сохранение ранее принятого состояния"]:::danger
-    O --> Q["Закрытие рабочего прохода и обновление проверяемого журнала прогресса"]:::process
-    P --> Q
+    C -->|"tool_calls"| AA["Хост дедуплицирует / воспроизводит кэшированные результаты<br/>и выполняет только разрешённые вызовы"]:::process
+    AA --> AB["Хост записывает результаты; возобновление waiting_for = tool_calls"]:::process
+    AB --> AC["Сохранить результаты, evidence, recovery-квитанции<br/>и кэши идемпотентности; обновить capability при наличии"]:::process
+    AC --> AD["Записать следующий llm_generate или допустимый type: team<br/>(эта ветвь не закрывает рабочий проход)"]:::process
+    AD --> B
 
-    Q --> R{"Обновление состояния принято?"}:::decision
-    R -->|"Да"| S["_round_verdict(): проверка подтверждённого выхода / допустимого deadlock"]:::process
-    R -->|"Нет / блока состояния нет"| T["Пропустить проверку выхода / deadlock по состоянию"]:::danger
-    S --> U{"Условия проверенного завершения выполнены?"}:::decision
-    U -->|"Да"| V{"Дочерние сессии разрешают выход?"}:::decision
-    V -->|"Да"| W["Завершить сессию"]:::success
-    V -->|"Нет"| X["Оставить сессию активной и продолжить"]:::process
-    U -->|"Нет"| Y{"Допустим новый deadlock?"}:::decision
-    Y -->|"Да"| Z["Сбросить флаг deadlock и назначить восстановление;<br/>запуск продолжается"]:::danger
-    Y -->|"Нет"| X
-    T --> AA["Проверить восстановление из-за отсутствия прогресса<br/>(также если обновление состояния не принято)"]:::process
-    X --> AA
-    Z --> AA
-    AA --> AB{"Окно бездействия истекло без материального прогресса?"}:::decision
-    AB -->|"Да"| AC["Пометить запуск незавершённым, очистить IPC, exit 2"]:::danger
-    AB -->|"Нет"| AD["Подготовить следующий рабочий проход"]:::process
-    AD --> C
+    C -->|"team"| AE["Хост использует точный native spawn / resume API<br/>для запрошенных worker-сессий"]:::process
+    AE --> AF["Каждый ребёнок ведёт собственный JINX IPC loop<br/>и публикует submitted-результат и артефакты"]:::process
+    AF --> AG["Хост возвращает статус диспетчеризации; постоянная очередь<br/>остаётся авторитетной для результатов worker"]:::process
+    AG --> AH["Хост подтверждает фактическую диспетчеризацию;<br/>возобновление waiting_for = team"]:::process
+    AH --> AI["Обработать статус постоянной очереди и capability;<br/>записать следующий llm_generate (без закрытия прохода)"]:::process
+    AJ["Root-модель проверяет diff и evidence критериев;<br/>может вернуть protocol.split_review с generation"]:::process
+    AK["JINX проверяет и сохраняет split_review;<br/>зависимости открываются только после accept"]:::success
+    AI --> AJ
+    AJ --> AK
+    AK --> B
 ```
+
+
 
 ### Обязательная предпроектная разведка (исследование → проектирование → выполнение)
 
@@ -599,121 +686,132 @@ JINX использует только те инструменты и возмо
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["Текстовый ответ LLM"]:::start --> B["Сбор блоков Markdown с кодовыми ограждениями"]:::process
-    B --> C["Допускаются блоки без метки, yaml и yml<br/>с ограждениями из обратных кавычек или тильд"]:::process
-    C --> D["Проверка с конца к началу;<br/>ошибки разбора и другие языки пропускаются"]:::process
-    D --> E{"YAML-словарь похож на состояние JINX?<br/>Непустой state или сильный ключ:<br/>scores, facts, debt, exit_ready, deadlock"}:::decision
-    E -->|"Нет"| F{"Остались кандидаты?"}:::decision
-    F -->|"Да"| D
-    F -->|"Нет"| G["Вернуть None<br/>Обновления состояния нет"]:::danger
-    E -->|"Да"| H["Вернуть исходный словарь<br/>(сохранить обёртку state / protocol)"]:::process
-
-    H --> I["merge_state(jinx, update)"]:::process
-    I --> J["Извлечь state; игнорировать поля со значением null;<br/>нормализовать упрощённые оценки verdict/detail"]:::process
-    J --> K["Проверить весь StateBlock и<br/>ограничения фаз / split"]:::process
-    K --> L{"Проверка пройдена?"}:::decision
-    L -->|"Нет"| M["Отклонить всё обновление;<br/>сохранить ранее принятое состояние"]:::danger
-    L -->|"Да"| N["Применить protocol и распознанные поля;<br/>объединить оценки по номеру раунда; lessons — отдельно"]:::process
-    N --> O["Сократить старые записи оценок:<br/>удалить prior_failure, hypothesis, plan<br/>за пределами пяти последних записей"]:::process
-    O --> P["Сохранить JINX.yaml активной сессии"]:::process
-    M --> P
-    P --> Q["Закрыть рабочий проход и обновить проверяемый журнал прогресса"]:::process
-    G --> Q
-
-    Q --> R{"Обновление состояния принято?"}:::decision
-    R -->|"Да"| S["_round_verdict()"]:::process
-    R -->|"Нет / блока состояния нет"| T["Пропустить проверку выхода / deadlock по состоянию"]:::danger
-    S --> U{"exit_ready и все проверки завершения пройдены?"}:::decision
-    U -->|"Да"| V{"Дочерние сессии разрешают выход?"}:::decision
-    V -->|"Да"| W["Завершить сессию"]:::success
-    V -->|"Нет"| Z["Оставить родительскую сессию активной"]:::process
-    U -->|"Нет"| X["Проверить право на восстановление deadlock по внутренней политике runtime"]:::process
-    X --> Y{"Новая сигнатура с минимум 3 семантическими кластерами<br/>для одного проваленного требования или новое заявление модели<br/>с непустым отличающимся подходом?"}:::decision
-    Y -->|"Да"| AA["Сбросить флаг deadlock и назначить восстановление;<br/>запуск не завершается"]:::danger
-    Y -->|"Нет"| AB["Продолжить текущую сессию"]:::process
-    T --> AC["Проверить восстановление из-за отсутствия прогресса<br/>и окно материального прогресса"]:::process
-    Z --> AC
-    AA --> AC
-    AB --> AC
-    AC --> AD{"Окно бездействия истекло без материального прогресса?"}:::decision
-    AD -->|"Да"| AE["Пометить незавершённым и очистить IPC"]:::danger
-    AD -->|"Нет"| AF["Продолжить работу в следующем проходе"]:::process
-
-    AG["Сходство стратегий: среднее доступных оценок Jaccard<br/>для узлов / рёбер; текстовый fallback, если граф недоступен<br/>По умолчанию: граф 0,70 / текст 0,88"]:::process
-    X -.-> AG
+    A["Текстовый ответ LLM"]:::start --> B["Собрать распознаваемые Markdown YAML-блоки<br/>без метки / yaml / yml; обратные кавычки или тильды"]:::process
+    B --> C["Проверять от новых кандидатов к старым;<br/>пропускать ошибочный YAML и блоки других языков"]:::process
+    C --> D{"Mapping содержит обёртку state<br/>или сильный маркер JINX?<br/>quality_review, phases, lessons, scores,<br/>facts, debt, exit_ready, deadlock"}:::decision
+    D -->|"Нет"| E{"Остались кандидаты?"}:::decision
+    E -->|"Да"| C
+    E -->|"Нет"| F["Обновление состояния не возвращается"]:::danger
+    D -->|"Да"| G["Вернуть исходный mapping;<br/>сохранить обёртку state / protocol"]:::process
+    G --> H["merge_state(): извлечь state и нормализовать<br/>поддерживаемые сокращённые форматы оценок / review"]:::process
+    H --> I["Проверить весь StateBlock, preflight evidence,<br/>эволюцию quality-review, правила phase/split<br/>и условия artifact / deliverable"]:::process
+    I --> J{"Всё обновление прошло проверку?"}:::decision
+    J -->|"Да"| K["Применить разрешённые state и protocol-поля;<br/>объединить историю оценок; дедуплицировать facts / debt / open"]:::process
+    K --> L["Сохранить принятое состояние манифеста;<br/>при включённом режиме записать lessons в отдельный журнал"]:::process
+    J -->|"Нет"| M["Отклонить весь кандидат;<br/>сохранить прежние принятые state / protocol значения"]:::danger
+    L --> N["Закрыть рабочий проход и обновить журнал прогресса / восстановления"]:::process
+    M --> N
+    F --> O["Закрыть рабочий проход без обновления состояния"]:::process
+    N --> P{"Обновление состояния принято?"}:::decision
+    O --> P
+    P -->|"Да"| Q["_round_verdict(): проверить exit_ready<br/>и допустимое восстановление deadlock"]:::process
+    P -->|"Нет"| R["Пропустить проверку выхода / deadlock по состоянию"]:::danger
+    Q --> S{"exit_ready, preflight, quality,<br/>artifact и дочерние сессии прошли условия?"}:::decision
+    S -->|"Да"| T["Завершить сессию"]:::success
+    S -->|"Нет"| U["Продолжить; запланировать восстановление при допустимости"]:::process
+    R --> V["Проверки отсутствия прогресса / бездействия всё равно выполняются"]:::process
+    U --> V
+    V --> W{"Окно бездействия истекло без<br/>материального прогресса?"}:::decision
+    W -->|"Да"| X["Пометить как незавершённую и очистить IPC"]:::danger
+    W -->|"Нет"| Y["Подготовить следующий запрос / рабочий проход"]:::process
+    Z["Подробные поля оценок сохраняются только в последних пяти записях;<br/>история подходов сохраняется"]:::process
+    K -.-> Z
 ```
+
+
 
 Ключи `task` и `open` намеренно **исключены** из множества сильных маркеров: это распространённые английские слова, и трактовка их как признака состояния заставила бы парсер перехватывать посторонние YAML-примеры из рассуждений модели.
 
 ### Диаграмма последовательности выполнения / Sequence Flow Diagram
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 sequenceDiagram
-    participant Host as Редактор-хост
+    participant Host as Редактор / CLI-хост
     participant CLI as cli.py
     participant Runner as runner.py
-    participant State as JINX.yaml
-    participant IPC as IPC-файлы сессии
+    participant IPC as Файлы IPC сессии
+    participant Manifest as JINX.yaml сессии
+    participant Native as Нативный API дочерних агентов
+    participant Child as Дочерняя JINX-сессия
 
-    Host->>CLI: Запуск /jinx с задачей
+    Host->>CLI: Запустить /jinx с задачей
     CLI->>Runner: run(task, min_override)
-    Runner->>State: Прочитать состояние и инициализировать задачу
-    Runner->>IPC: Записать начальный запрос llm_generate и состояние запуска
-    Runner-->>Host: [JINX_WAITING]
+    Runner->>Manifest: Загрузить / инициализировать манифест сессии
+    Runner->>IPC: Записать первый запрос и состояние запуска
+    Runner-->>Host: [JINX_SESSION] и [JINX_WAITING]
 
-    loop Каждый вызов для продолжения
-        Host->>CLI: Запуск /jinx без задачи
-        CLI->>Runner: run(None, ...)
-        Runner->>IPC: Прочитать состояние запуска и waiting_for
-
-        alt Файл ответа отсутствует
-            Runner->>Runner: Проверить, устарел ли запрос
-            alt Запрос устарел
-                Runner->>IPC: Повторить или восстановить ожидающий запрос
-            else Тайм-аут ещё не истёк
-                Runner-->>Host: Код 1 (ожидание ответа)
-            end
-        else Файл ответа существует
-            Runner->>IPC: Прочитать и удалить файл ответа
-            alt waiting_for = llm_generate
-                Runner->>Runner: Разобрать блоки text и tool_use
-                alt Есть корректные вызовы инструментов
-                    Runner->>IPC: Записать запрос tool_calls
-                else Нет корректных вызовов инструментов
-                    Runner->>State: Проверить и объединить блок состояния, если он есть
-                    alt Завершение подтверждено и дочерние задачи не блокируют выход
-                        Runner-->>Host: [JINX_COMPLETE], очистка, код 0
-                    else Выполнение нужно продолжить
-                        opt Требуется восстановление после дедлока или отсутствия прогресса
-                            Runner->>Runner: Запланировать восстановление, сессия продолжается
-                        end
-                        alt Окно бездействия истекло без материального прогресса
-                            Runner-->>Host: [JINX_INCOMPLETE], очистка, код 2
-                        else Материальный прогресс остаётся актуальным
-                            Runner->>IPC: Записать следующий запрос llm_generate
-                        end
+    loop Каждый ожидающий запрос и одношаговое возобновление
+        Host->>IPC: Прочитать jinx_request.yaml
+        alt Тип запроса = llm_generate
+            Note over Host: Запрос содержит host_capability_request
+            Host->>Host: Вызвать модель; проверить native-инструменты дочерних агентов
+            Host->>IPC: Записать ответ: content и top-level host_team
+            Host->>CLI: Выполнить напечатанную команду resume
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Принять ответ для waiting_for = llm_generate
+            Runner->>Runner: Обновить capability; проверить tool_use и необязательный YAML состояния
+            alt Есть корректный tool_use
+                Runner->>IPC: Записать type: tool_calls; waiting_for = tool_calls
+            else Корректного tool_use нет
+                Runner->>Runner: Проверить необязательное обновление состояния; объединить только при успехе
+                Runner->>Manifest: Сохранить принятое состояние (если оно есть)
+                Runner->>Runner: Закрыть рабочий проход; verdict по состоянию только при принятом обновлении
+                Runner->>Runner: Всегда проверить отсутствие прогресса / бездействие
+                alt Подтверждённый выход и дочерние сессии освобождены
+                    Runner-->>Host: [JINX_COMPLETE]; очистка; код 0
+                else Продолжение
+                    alt Preflight готов, root-сессия, ожидающий split handoff и native-вместимость ≥ 5
+                        Runner->>IPC: Записать type: team; waiting_for = team
+                    else Native team недоступен или handoff не готов
+                        Runner->>IPC: Записать llm_generate; при необходимости single-session state.phases
                     end
                 end
-            else waiting_for не равен llm_generate
-                alt waiting_for = tool_calls
-                    alt Достигнут лимит глубины инструментов
-                        Runner->>IPC: Записать финальный запрос llm_generate с tools=[]
-                    else Лимит глубины инструментов не достигнут
-                        Runner->>IPC: Записать следующий запрос llm_generate
-                    end
-                else waiting_for = team
-                    Runner->>Runner: Собрать состояние команды и сводку хоста
-                    Runner->>IPC: Записать следующий запрос llm_generate
-                end
             end
+        else Тип запроса = tool_calls
+            Host->>Host: Дедуплицировать / воспроизвести кэш; выполнить разрешённые инструменты
+            Host->>IPC: Записать результаты инструментов и метаданные выполнения
+            Host->>CLI: Выполнить напечатанную команду resume
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Принять ответ для waiting_for = tool_calls
+            Runner->>Runner: Сохранить результаты, evidence, recovery-квитанции и кэши
+            Runner->>IPC: Записать следующий llm_generate или допустимый type: team
+            Note over Runner: Ответ tool_calls не закрывает рабочий проход
+        else Тип запроса = team
+            Host->>IPC: Прочитать worker_command, workers, resume_sessions и host_team
+            loop Каждый запрошенный worker
+                alt Новая worker-сессия
+                    Host->>Native: Spawn с точным проверенным spawn_tool
+                    Native->>Child: Запустить worker_command в нативном дочернем контексте
+                else Существующая worker-сессия
+                    Host->>Native: Resume соответствующего native child handle
+                    Native->>Child: Продолжить существующий дочерний контекст
+                end
+                Child->>IPC: Выполнить собственный JINX llm_generate / tool_calls loop
+                Child->>IPC: Опубликовать submitted-результат и артефакты
+            end
+            Host->>IPC: Подтвердить host_team только после фактической диспетчеризации
+            Note over Host: При ошибке dispatch вернуть available: false и конкретную причину
+            Host->>CLI: Выполнить команду resume родителя
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Принять ответ для waiting_for = team
+            Runner->>Runner: Обновить capability и прочитать статус постоянной split-очереди
+            Runner->>IPC: Записать следующий llm_generate или допустимый type: team
+            Note over Runner: Ответ team не закрывает рабочий проход
+            Note over Host,Runner: Следующий llm_generate родителя позволяет root-модели проверить submitted-evidence и вернуть protocol.split_review; JINX применяет review с проверкой generation к постоянной очереди.
         end
     end
+
+    Note over Host,Native: Shell, терминал, tmux, helper-сессии и дополнительные top-level процессы редактора не являются native-субагентами.
+    Note over Runner,Manifest: Отклонённый YAML не объединяется; отсутствие блока состояния всё равно закрывает LLM-проход и запускает проверки бездействия.
 ```
+
+
 
 ---
 
@@ -1265,6 +1363,8 @@ if __name__ == "__main__":
 
 Запрос `type: team` повторно содержит проверенные метаданные `host_team`, включая точное имя `spawn_tool` и вместимость дочерних агентов: диспетчеризация не зависит от того, сохранилась ли эта информация в истории диалога. При `type: team` хост обязан вызвать указанный нативный инструмент редактора и запустить `worker_command` внутри каждого созданного дочернего контекста; для `resume_sessions` он возобновляет соответствующий существующий нативный контекст, а не создаёт дубликат. Хост хранит соответствие между native handle редактора и JINX worker session id и обслуживает собственные запросы `llm_generate` / `tool_calls` каждой дочерней сессии до её завершения. В ответе на `team` хост должен повторить `host_team` только после фактического запуска/возобновления всех запрошенных детей; при любой ошибке диспетчеризации он возвращает `available: false` с конкретной причиной, чтобы JINX не повторял бесконечно handoff, который хост выполнить не может. Нельзя выполнять worker-команды в том же контексте координатора или имитировать субагентов через shell, дополнительные терминалы, tmux или второй top-level процесс редактора. Затем хост записывает ответ для родителя; `summary` необязателен и носит только информационный характер. Авторитетным источником является постоянная очередь разделения: текст хоста никогда не должен помечать задачу завершённой, проваленной или заблокированной. Следующий переход родителя читает очередь и планирует следующую волну с учётом зависимостей. Хост без поддержки командной оркестрации должен явно отклонять `type: team`, а не передавать его диспетчеру инструментов.
 
+Для каждой новой root-задачи с сессией, если хост подтвердил нативную командную оркестрацию, контракт промпта требует план `worktree` и пять первоначально готовых назначений: primary, отдельный verifier и три постоянно работающих read-only observer (`liveness`, `loop`, `communication`). Наблюдатели продолжают работу, пока все ненаблюдательные задачи не перейдут в терминальное состояние или их мониторинг явно не будет заменён. Отдельный watchdog/supervisor работает вне model-worker и обычного почтового канала; наблюдатели не являются единственным механизмом watchdog. Worker не может создавать вложенный swarm: новые потребности в делегировании он сообщает root, который изменяет родительский DAG.
+
 Отдельный маркер `[JINX_TEAM] helper=<sid> host=<sid> command="..."` может появиться, когда одна сессия завершается, а другой живой сессии всё ещё нужна помощь. Эта best-effort передача помощнику не является запросом split-плана `type: team`; хост должен выполнить напечатанную команду, чтобы запустить помощника. Одно лишь создание сессии помощника без выполнения команды возобновления не выполняет никакой работы.
 
 
@@ -1312,7 +1412,7 @@ JINX не останавливает запуск только из-за обн�
 
 ## 7. Ответственность за проверку
 
-JINX не поставляет и не повторяет автоматически набор тестов самого фреймворка. Релевантные функциональные проверки для текущей задачи выбирает и запускает редактор CLI.
+JINX не поставляет и не запускает автоматически полный набор unit/integration-тестов самого фреймворка. Функциональные проверки конкретной задачи выбирает и запускает редактор CLI. Отдельно GitHub Quality workflow запускает Ruff, Pyright, проверки компиляции/импорта и CLI, smoke-проверки prompt/protocol-контрактов, сборку и проверку wheel/source distribution, а также smoke-установку в чистом CPython 3.15. Это статический, протокольный и упаковочный CI, а не полный runtime integration suite; каталоги тестов намеренно исключены из source distribution.
 
 ---
 
@@ -1348,7 +1448,7 @@ JINX — локальная среда выполнения, а не прова�
 
 В режиме multi-session file IPC родитель отправляет запрос `type: team` с `worker_command`, `workers`, `resume_sessions`, планом, состоянием очереди, диагностикой, `max_concurrency` и общим каталогом IPC. Хост запускает/возобновляет только запрошенные сессии и параллельно обслуживает их обычные `llm_generate` / `tool_calls`. При `workspace_mode: worktree` хост обязан создать отдельный worktree/ветку для каждого нового worker, задать `JINX_PROJECT_ROOT` для его checkout и один общий абсолютный `JINX_IPC_DIR`, возобновлять ровно тот же worktree, передавать в отчёте ветку/commit и интегрировать принятый commit до разблокировки зависимых задач. Worktree нельзя удалять до финальной проверки. JINX сам не создаёт worktree и не перехватывает файловые записи; если хост не может гарантировать этот жизненный цикл, используйте `workspace_mode: shared`.
 
-Операционные события сохраняются в ограниченном `swarm_events.jsonl` родительской сессии. Метрики токенов и стоимости учитываются только если хост передал соответствующий `usage` в ответе провайдера. В репозитории добавлены детерминированные поведенческие тесты и протокол eval-сценариев; реальные сравнения качества моделей требуют запуска с рабочим редактором и провайдером.
+Операционные события сохраняются в ограниченном `swarm_events.jsonl` родительской сессии. Метрики токенов и стоимости учитываются только если хост передал соответствующий `usage` в ответе провайдера. GitHub workflow Quality запускает Ruff и Pyright, компилирует и импортирует runtime, проверяет CLI и контракты промптов/протокола, затем собирает и проверяет wheel/source distribution и выполняет smoke-установку в чистых окружениях CPython 3.15. Это workflow статического анализа, протокола и упаковки, а не поставляемый набор unit/integration-тестов; каталоги тестов намеренно исключаются из source distribution. Для функциональных проверок конкретной задачи хост-редактор по-прежнему выбирает и запускает соответствующие команды; сравнение качества моделей требует реального редактора и провайдера.
 
 ### Поисковый охват и происхождение данных
 

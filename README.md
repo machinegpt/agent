@@ -46,6 +46,44 @@ uv tool update-shell
 cd /path/to/your/project
 uv tool run --python 3.15 jinx install
 ```
+### Containers and Docker
+
+The repository does **not** ship a Dockerfile, Compose file, Containerfile, or prebuilt image. This procedure installs JINX inside an existing Debian/Ubuntu-based Linux container; it is not a JINX image build. For another base image, install equivalent `ca-certificates`, `curl`, and `git` packages using its package manager.
+
+**1. Install OS packages as root** (for example, in the image build or an administrative container shell):
+
+```bash
+apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  ca-certificates curl git \
+  && rm -rf /var/lib/apt/lists/*
+```
+
+**2. Switch to the same non-root OS user that runs JINX from the editor CLI inside the container**, and ensure the project volume is mounted at a stable, writable path owned by or writable to that user. Install `uv` and the JINX CLI under this user's `HOME`; do not install them as root and then run JINX as another user:
+
+```bash
+# Run as the editor/JINX runtime user, not as root.
+set -euo pipefail
+curl --proto '=https' --tlsv1.2 -LsSf -o /tmp/uv-install.sh https://astral.sh/uv/install.sh
+sh /tmp/uv-install.sh
+rm /tmp/uv-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v uv
+uv --version  # must be 0.13.15 or newer
+
+# Install the CLI and its managed CPython 3.15 environment for this user.
+uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+command -v jinx
+jinx --help
+
+# Run only after the writable project volume is mounted at this stable path.
+cd /workspace/project  # replace with the actual mounted project path
+jinx install
+jinx doctor
+```
+
+Keep `$HOME/.local/bin` on the runtime user's `PATH` (persist it in the image environment when installation is done in a Dockerfile). Keep the project workspace, `.agent/` runtime state, session IPC and host-managed worker worktrees on writable persistent storage. Keep the project mounted at the same absolute path after container restarts; changing it can invalidate stored project/worktree paths and make existing sessions difficult to resume. Ensure the container runtime user's UID/GID can write to the mounted project; a read-only volume or a volume owned by an unrelated UID will make `jinx install` fail. Do not run `jinx install` in a Docker build stage before the target project volume exists: the installer writes runtime and editor integration files into that project.
+
+A container shell, `docker exec`, terminal, tmux pane or background process is **not** an editor-native subagent API. The host may advertise `host_team.available: true` only when the actual editor running the task exposes a callable native spawn/resume API and can run each child context against the same mounted project and shared IPC root. Otherwise it must report the capability unavailable and JINX uses the documented single-session `state.phases` path. This repository has no Docker build definition, so it does not provide an image-build workflow to validate here.
 **FULL is mandatory for every request about the project or its codebase**: implementation, debugging, tests, builds, architecture, code questions, explanations, searches and even apparently trivial edits. There are no automatic read-only or small-edit exceptions. The light preflight depth keeps intake, repository discovery and design proportionate without skipping them. **DIRECT is allowed only when the user explicitly instructs the editor to work directly/without JINX**; unrelated general conversation that does not involve this project does not need project routing. An explicit `/jinx` invocation always uses FULL.
 
 **Installing from a source checkout.** The repository's `.python-version` selects CPython 3.15. After cloning, run `uv tool install --managed-python --python 3.15 .` (omit `--force` for a first install) and `uv tool update-shell`. uv provisions managed Python 3.15 automatically when needed. For the first install into another project, run `uv tool run --python 3.15 jinx install /path/to/your/project`; after reopening the terminal/editor, `jinx install /path/to/your/project` works directly. This creates the same persistent, isolated tool environment as a Git installation and does not bind the target project's `/jinx` skill to the checkout's temporary `.venv`. For development inside the checkout, use `uv sync --managed-python --python 3.15` and `uv run --managed-python --python 3.15 ...` for local commands.
@@ -87,7 +125,7 @@ The runtime uses a **single file-based YAML IPC transport**. Each `/jinx` invoca
 
 **Concurrency and locks.** The shared lock layer coordinates session transitions and durable queue state. Split tasks may declare `reads` and `writes`; the scheduler defers overlapping read/write assignments and holds those reservations until coordinator review. These are cooperative scheduling claims, not a security boundary: editor-native file operations remain governed by host permissions, and JINX cannot intercept or reject a write made outside the declared set.
 
-**One swarm, isolated sessions.** Every nested launch inherits its parent's collaboration room. Each agent has its own transcript, run state, inbox and IPC files; the room board and `to: room` mailbox are shared. Accepted dependency reports and artifacts are passed to downstream workers without copying private transcripts. Worker completion is `submitted` until the root reviews evidence and accepts it. A host may optionally provide one Git worktree per worker; otherwise workers use the shared tree and rely on cooperative path reservations.
+**One swarm, isolated sessions.** Every nested launch inherits its parent's collaboration room. Each agent has its own transcript, run state, inbox and IPC files; the room board and `to: room` mailbox are shared. Accepted dependency reports and artifacts are passed to downstream workers without copying private transcripts. Worker completion is `submitted` until the root reviews evidence and accepts it. For a new session-backed root task, once the host confirms native child-agent capacity of at least five, the required five-role swarm uses one host-managed Git worktree per worker. Generic split plans can still declare `shared` or `worktree`; the required root swarm uses `worktree`. When native capability is absent or unverified, JINX uses the single-session `state.phases` fallback instead of simulating workers.
 
 
 ### 1.1 File-Based IPC (default)
@@ -109,44 +147,72 @@ Three files make up the transport. By default, each session has its own copies u
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
-    classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
-    classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
-    classDef yaml fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef runtime fill:#21262d,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
+    classDef ipc fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef host fill:#161b22,stroke:#8b949e,stroke-dasharray:3 3,color:#e6edf3;
+    classDef native fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
+    classDef fallback fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    subgraph JINX["JINX Runtime (child process; one state transition per run/resume invocation)"]
+    subgraph JINX["JINX runtime — one state transition per run/resume invocation"]
         direction TB
-        RUNNER["runner.py — run_file_ipc()"]:::state
+        RUNNER["runner.py / run_file_ipc()"]:::runtime
+        WAIT["run_state.waiting_for<br/>llm_generate | tool_calls | team"]:::runtime
+        SPLIT["Validated split DAG<br/>queue, assignments, reviews"]:::runtime
+        GATE{"Preflight ready, root session, pending split handoff,<br/>native capacity ≥ 5?"}:::runtime
+        RUNNER <--> WAIT
+        RUNNER <--> SPLIT
+        RUNNER --> GATE
     end
     style JINX fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph IPC["Active session directory<br/>Default: .agent/ipc/sessions/SID/<br/>Shared mode: .agent/ when JINX_SESSIONS=0"]
+    subgraph IPC["File-based IPC — separate directory per session"]
         direction TB
-        REQ["jinx_request.yaml<br/>written by JINX"]:::yaml
-        RSP["jinx_response.yaml<br/>written by the host"]:::yaml
-        RUN["jinx_run_state.yaml<br/>rnd, tool_depth, history, waiting_for"]:::yaml
-        MANIFEST[("Active session manifest<br/>JINX.yaml; seeded from .agent/JINX.yaml")]:::yaml
+        REQ["jinx_request.yaml<br/>written by JINX"]:::ipc
+        RESP["jinx_response.yaml<br/>written by host"]:::ipc
+        STATE["jinx_run_state.yaml<br/>continuation pointer and bounded history"]:::ipc
+        MANIFEST[("Session JINX.yaml<br/>accepted manifest state")]:::ipc
+        ROOM["Shared room board and to: room mail"]:::ipc
+        QUEUE["Durable split queue"]:::ipc
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph HOST["Host IDE / CLI editor (orchestrator)"]
+    subgraph HOST["Editor / CLI host — model, tools and native-agent orchestrator"]
         direction TB
-        DISPATCH["Request dispatcher"]:::sub
-        LLM["LLM inference<br/>llm_generate"]:::sub
-        TOOLS["Editor-native tools<br/>tool_calls"]:::sub
-        TEAM["Team / split handoff<br/>when enabled"]:::sub
-        DISPATCH --> LLM
+        DISPATCH["Read and dispatch request type"]:::host
+        MODEL["llm_generate<br/>model response"]:::host
+        TOOLS["tool_calls<br/>approved host tools"]:::host
+        TEAM["type: team<br/>control-plane handoff"]:::host
+        CAP["Inspect actual editor capabilities<br/>from this CLI context"]:::host
+        NATIVE["Exact native spawn / resume API"]:::native
+        CHILD["One native child context per worker<br/>each drives its own JINX IPC loop"]:::native
+        PHASES["state.phases<br/>single-session fallback"]:::fallback
+        HELPER["barrier.py / [JINX_TEAM] helper<br/>separate best-effort session handoff"]:::host
+        DISPATCH --> MODEL
         DISPATCH --> TOOLS
         DISPATCH --> TEAM
+        MODEL --> CAP
+        TEAM --> NATIVE --> CHILD
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
     RUNNER -->|"Write typed request"| REQ
-    REQ -->|"Host reads request"| DISPATCH
-    DISPATCH -->|"Write action result"| RSP
-    RSP -->|"Runner reads response"| RUNNER
-    RUNNER <-->|"Persist / load run state"| RUN
-    RUNNER <-->|"Read / write active manifest"| MANIFEST
+    REQ -->|"Host reads and dispatches"| DISPATCH
+    MODEL -->|"content + top-level host_team"| RESP
+    CAP -->|"available/native/spawn_tool/max_concurrency"| RESP
+    TOOLS -->|"tool results + execution metadata"| RESP
+    CHILD -->|"private worker session IPC"| IPC
+    RESP -->|"Runner consumes matching response"| RUNNER
+    RESP -->|"Updates host_team capability for dispatch gate"| GATE
+    RUNNER <--> STATE
+    RUNNER <--> MANIFEST
+    ROOM -.->|"coordination messages only"| SPLIT
+    SPLIT <--> QUEUE
+    GATE -->|"yes: issue type: team"| TEAM
+    GATE -->|"no: keep llm_generate / phases"| PHASES
+    RUNNER -.-> HELPER
 ```
+
+
 
 #### Request Contract — `type: llm_generate`
 
@@ -202,11 +268,21 @@ processed_tool_use_ids:  # already-executed calls, for editor-side dedupe
   - call_01
 tool_result_cache: {}                        # llm_generate does not dispatch/replay tool results
 retry: false                                  # true when reissued after a stale wait
+host_capability_request:                         # sent with every llm_generate request
+  team_orchestration:
+    response_field: host_team
+    native_only: true
+    minimum_concurrency: 5
 ```
 
-**Expected host response:**
+**Expected host response:** the capability report is top-level metadata, not part of `content`. Return `available: false` with a concrete reason unless the current editor exposes a callable native child-agent API and its capacity is verified.
 
 ```yaml
+host_team:
+  available: true
+  native: true
+  spawn_tool: "<exact native tool name>"
+  max_concurrency: 5
 content:
   - type: text
     text: "Analyzing codebase structure."
@@ -251,7 +327,7 @@ results:
 ```yaml
 rnd: 7
 tool_depth: 2
-waiting_for: llm_generate      # llm_generate | tool_calls
+waiting_for: llm_generate      # llm_generate | tool_calls | team
 min_rounds: 0       # legacy compatibility field; never gates task completion
 rounds:  # optional progress/recovery ledger
   declared: 0
@@ -491,52 +567,63 @@ The JINX runtime advances a persisted state machine. Each `/jinx` run/resume inv
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["New task or session resume"]:::start --> B["Initialize task state or load persisted run_state"]:::process
-    B --> C["Write next request and run_state<br/>llm_generate, or team handoff when ready"]:::process
-    C --> D{"waiting_for"}:::decision
-    D -->|"llm_generate"| E["Host obtains model response"]:::process
-    D -->|"team"| F["Host drives split work and writes team response"]:::process
-    F --> G["Runner adds team summary and requests model work"]:::process
-    G --> C
+    A["Start / resume one JINX invocation"]:::start --> B["JINX writes one pending request<br/>and persists waiting_for"]:::process
+    B --> C{"Host dispatches request type"}:::decision
 
-    E --> H{"Valid tool_use calls?"}:::decision
-    H -->|"Yes"| I["Write tool_calls request<br/>tool_depth += 1"]:::process
-    I --> J["Host executes editor tools and writes results"]:::process
-    J --> K{"tool_depth >= TOOL_DEPTH_CAP?"}:::decision
-    K -->|"No"| C
-    K -->|"Yes"| L["Request llm_generate with tools = []"]:::process
-    L --> E
+    C -->|"llm_generate"| D["Host calls configured model<br/>request includes host_capability_request"]:::process
+    D --> E["Host writes content and top-level host_team"]:::process
+    E --> F["Resume JINX: waiting_for = llm_generate"]:::process
+    F --> G{"Valid tool_use blocks?"}:::decision
+    G -->|"Yes"| H["Write tool_calls request<br/>waiting_for = tool_calls"]:::process
+    H --> B
+    G -->|"No"| I["Parse newest recognized JINX YAML state candidate<br/>(optional; no candidate is also valid)"]:::process
+    I --> J{"Candidate block exists?"}:::decision
+    J -->|"No"| M["No state update to merge"]:::process
+    J -->|"Yes"| J2{"Whole candidate accepted by merge_state?"}:::decision
+    J2 -->|"Yes"| K["Apply validated state / allowed protocol fields<br/>persist accepted state"]:::process
+    J2 -->|"Rejected"| L["Reject candidate; keep prior accepted values<br/>return validation diagnostics"]:::danger
+    K --> N["Close work pass and update progress ledger"]:::process
+    L --> N
+    M --> N
+    N --> O{"State update accepted?"}:::decision
+    O -->|"Yes"| P["Evaluate state-based exit / eligible deadlock recovery"]:::process
+    O -->|"No"| Q["Skip state-based exit / deadlock verdict"]:::danger
+    P --> R{"Verified exit and child-session gates pass?"}:::decision
+    R -->|"Yes"| S["Complete session"]:::success
+    R -->|"No"| T["No-progress and inactivity checks"]:::process
+    Q --> T
+    T --> U{"Inactivity window expired?"}:::decision
+    U -->|"Yes"| V["Mark incomplete; cleanup; exit 2"]:::danger
+    U -->|"No"| W{"Preflight ready, root session, pending split handoff, native capacity ≥ 5?"}:::decision
+    W -->|"Yes"| X["Write type: team request"]:::process
+    W -->|"No"| Y["Write llm_generate request<br/>use state.phases if native team is unavailable"]:::process
+    X --> B
+    Y --> B
 
-    H -->|"No"| M["Parse the newest state-like YAML block"]:::process
-    M --> N{"State update validates?"}:::decision
-    N -->|"Yes"| O["Merge recognized fields and persist accepted state"]:::process
-    N -->|"No / no block"| P["Keep previously accepted state"]:::danger
-    O --> Q["Close round and update score / adaptive ledgers"]:::process
-    P --> Q
+    C -->|"tool_calls"| AA["Host deduplicates / replays cached results<br/>and executes only approved tool calls"]:::process
+    AA --> AB["Host writes results; resume waiting_for = tool_calls"]:::process
+    AB --> AC["Record tool results, evidence, recovery receipts<br/>and idempotency caches; update host capability if supplied"]:::process
+    AC --> AD["Write next llm_generate or eligible type: team request<br/>(this branch does not close a work pass)"]:::process
+    AD --> B
 
-    Q --> R{"State update accepted?"}:::decision
-    R -->|"Yes"| S["_round_verdict(): evaluate verified exit / eligible deadlock"]:::process
-    R -->|"No / no state block"| T["Skip state-based exit / deadlock verdict"]:::danger
-    S --> U{"Verified exit conditions pass?"}:::decision
-    U -->|"Yes"| V{"Child sessions release the exit?"}:::decision
-    V -->|"Yes"| W["Complete session"]:::success
-    V -->|"No"| X["Keep session active and continue"]:::process
-    U -->|"No"| Y{"New eligible deadlock?"}:::decision
-    Y -->|"Yes"| Z["Clear deadlock flag and schedule recovery;<br/>keep run active"]:::danger
-    Y -->|"No"| X
-    T --> AA["Check no-progress recovery (also when no state update was accepted)"]:::process
-    X --> AA
-    Z --> AA
-    AA --> AB{"Has the inactivity window expired without material progress?"}:::decision
-    AB -->|"Yes"| AC["Mark incomplete, clean up, exit 2"]:::danger
-    AB -->|"No"| AD["Prepare the next round"]:::process
-    AD --> C
+    C -->|"team"| AE["Host uses exact native spawn / resume API<br/>for requested worker sessions"]:::process
+    AE --> AF["Each child drives its own JINX IPC loop<br/>and publishes submitted work and artifacts"]:::process
+    AF --> AG["Host returns dispatch status; durable queue<br/>remains authoritative for worker outcomes"]:::process
+    AG --> AH["Host acknowledges actual dispatch status;<br/>resume waiting_for = team"]:::process
+    AH --> AI["Consume durable queue status and capability result;<br/>write next llm_generate (no work-pass close here)"]:::process
+    AJ["Root model reviews diffs and acceptance evidence;<br/>may return generation-bound protocol.split_review"]:::process
+    AK["JINX validates and persists the review;<br/>only accepted tasks unlock dependants"]:::success
+    AI --> AJ
+    AJ --> AK
+    AK --> B
 ```
+
+
 
 ### Mandatory Task Preflight (Research → Design → Execution)
 
@@ -605,121 +692,132 @@ This is an orchestration and prompting improvement, not a claim that JINX has co
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["LLM text output"]:::start --> B["Collect Markdown fenced candidates"]:::process
-    B --> C["Accept unlabeled, yaml, or yml fences<br/>with backtick or tilde delimiters"]:::process
-    C --> D["Try candidates newest-first;<br/>skip parse errors and other-language fences"]:::process
-    D --> E{"YAML mapping looks like JINX state?<br/>Truthy state wrapper OR strong key:<br/>scores, facts, debt, exit_ready, deadlock"}:::decision
-    E -->|"No"| F{"More candidates?"}:::decision
-    F -->|"Yes"| D
-    F -->|"No"| G["Return None<br/>No state update"]:::danger
-    E -->|"Yes"| H["Return the original mapping<br/>(preserve state / protocol wrapper)"]:::process
-
-    H --> I["merge_state(jinx, update)"]:::process
-    I --> J["Unwrap state mapping; ignore null-valued fields;<br/>normalize simplified verdict/detail scores"]:::process
-    J --> K["Validate whole StateBlock and<br/>phase / split constraints"]:::process
-    K --> L{"Validation succeeds?"}:::decision
-    L -->|"No"| M["Reject the entire update;<br/>keep previously accepted state"]:::danger
-    L -->|"Yes"| N["Apply protocol and recognized state fields;<br/>merge scores by round; handle lessons separately"]:::process
-    N --> O["Compact older score entries:<br/>drop prior_failure, hypothesis, plan<br/>outside the latest five"]:::process
-    O --> P["Persist active session JINX.yaml"]:::process
-    M --> P
-    P --> Q["Close round and update adaptive ledgers"]:::process
-    G --> Q
-
-    Q --> R{"State update accepted?"}:::decision
-    R -->|"Yes"| S["_round_verdict()"]:::process
-    R -->|"No / no state block"| T["Skip state-based exit / deadlock verdict"]:::danger
-    S --> U{"exit_ready and all verification gates pass?"}:::decision
-    U -->|"Yes"| V{"Child sessions release the exit?"}:::decision
-    V -->|"Yes"| W["Complete session"]:::success
-    V -->|"No"| Z["Keep the parent session active"]:::process
-    U -->|"No"| X["Check deadlock eligibility under protected runtime policy"]:::process
-    X --> Y{"New signature with at least 3 semantic clusters<br/>for one failed requirement, or a new model claim<br/>with a non-empty, different approach?"}:::decision
-    Y -->|"Yes"| AA["Clear deadlock flag and schedule recovery;<br/>the run does not terminate"]:::danger
-    Y -->|"No"| AB["Continue the session"]:::process
-    T --> AC["Check no-progress recovery and inactivity window"]:::process
-    Z --> AC
-    AA --> AC
-    AB --> AC
-    AC --> AD{"Has the inactivity window expired without material progress?"}:::decision
-    AD -->|"Yes"| AE["Mark incomplete and clean up IPC"]:::danger
-    AD -->|"No"| AF["Continue with the next round"]:::process
-
-    AG["Strategy similarity: average available node / edge<br/>Jaccard scores; text fallback when graph data is<br/>unavailable. Defaults: 0.70 graph / 0.88 text"]:::process
-    X -.-> AG
+    A["LLM text response"]:::start --> B["Collect recognized Markdown YAML fences<br/>unlabeled / yaml / yml; backticks or tildes"]:::process
+    B --> C["Try candidates newest-first;<br/>skip malformed YAML and other language fences"]:::process
+    C --> D{"Mapping has a state wrapper<br/>or a strong JINX marker?<br/>quality_review, phases, lessons, scores,<br/>facts, debt, exit_ready, deadlock"}:::decision
+    D -->|"No"| E{"More candidates?"}:::decision
+    E -->|"Yes"| C
+    E -->|"No"| F["No state update is returned"]:::danger
+    D -->|"Yes"| G["Return original mapping;<br/>preserve any state / protocol wrapper"]:::process
+    G --> H["merge_state(): unwrap state and normalize<br/>supported score / review shorthand"]:::process
+    H --> I["Validate whole StateBlock, preflight evidence,<br/>quality-review progression, phase/split constraints,<br/>and artifact / deliverable gates"]:::process
+    I --> J{"Whole update validates?"}:::decision
+    J -->|"Yes"| K["Apply allowlisted state and protocol fields;<br/>merge score history; deduplicate facts / debt / open"]:::process
+    K --> L["Persist accepted manifest state;<br/>write lessons to separate ledger when enabled"]:::process
+    J -->|"No"| M["Reject the whole candidate;<br/>retain prior accepted state and protocol values"]:::danger
+    L --> N["Close work pass and update progress / recovery ledger"]:::process
+    M --> N
+    F --> O["Close work pass without a state update"]:::process
+    N --> P{"State update accepted?"}:::decision
+    O --> P
+    P -->|"Yes"| Q["_round_verdict(): consider exit_ready<br/>and eligible deadlock recovery"]:::process
+    P -->|"No"| R["Skip state-based exit / deadlock verdict"]:::danger
+    Q --> S{"exit_ready plus preflight, quality,<br/>artifact and child-session gates pass?"}:::decision
+    S -->|"Yes"| T["Complete session"]:::success
+    S -->|"No"| U["Continue; schedule recovery if eligible"]:::process
+    R --> V["No-progress and inactivity checks still run"]:::process
+    U --> V
+    V --> W{"Inactivity window expires without<br/>material progress?"}:::decision
+    W -->|"Yes"| X["Mark incomplete and clean up IPC"]:::danger
+    W -->|"No"| Y["Prepare next request / work pass"]:::process
+    Z["Verbose score fields are retained only in the latest five entries;<br/>approach history is retained"]:::process
+    K -.-> Z
 ```
+
+
 
 `task` and `open` are deliberately **excluded** from the strong-marker set: they are common English words, and treating them as evidence would make the parser hijack unrelated YAML examples embedded in the model's reasoning.
 
 ### Cognitive Process Sequence Flow
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 sequenceDiagram
-    participant Host as Host editor
+    participant Host as Editor / CLI host
     participant CLI as cli.py
     participant Runner as runner.py
-    participant State as JINX.yaml
-    participant IPC as Session IPC
+    participant IPC as Session IPC files
+    participant Manifest as Session JINX.yaml
+    participant Native as Editor-native child API
+    participant Child as Child JINX session
 
-    Host->>CLI: Start /jinx with a task
+    Host->>CLI: Start /jinx with task
     CLI->>Runner: run(task, min_override)
-    Runner->>State: Read state and initialize task
-    Runner->>IPC: Write initial llm_generate request and run state
-    Runner-->>Host: [JINX_WAITING]
+    Runner->>Manifest: Load / initialize session manifest
+    Runner->>IPC: Write first request and run state
+    Runner-->>Host: [JINX_SESSION] and [JINX_WAITING]
 
-    loop Each resume invocation
-        Host->>CLI: Run /jinx without a task
-        CLI->>Runner: run(None, ...)
-        Runner->>IPC: Read run state and waiting_for
-
-        alt Response file is missing
-            Runner->>Runner: Check whether the request is stale
-            alt Request is stale
-                Runner->>IPC: Retry or reconstruct the pending request
-            else Request is still within timeout
-                Runner-->>Host: Exit 1 (waiting for response)
-            end
-        else Response file exists
-            Runner->>IPC: Read and remove response file
-            alt waiting_for = llm_generate
-                Runner->>Runner: Parse text and tool_use blocks
-                alt Valid tool calls are present
-                    Runner->>IPC: Write tool_calls request
-                else No valid tool calls
-                    Runner->>State: Validate and merge state block if present
-                    alt Exit is verified and no child holds completion
-                        Runner-->>Host: [JINX_COMPLETE], cleanup, exit 0
-                    else Run must continue
-                        opt Deadlock or no-progress recovery is needed
-                            Runner->>Runner: Schedule recovery and keep run active
-                        end
-                        alt Inactivity window expires without material progress
-                            Runner-->>Host: [JINX_INCOMPLETE], cleanup, exit 2
-                        else Material progress remains recent
-                            Runner->>IPC: Write next llm_generate request
-                        end
+    loop Each pending request and one-step resume
+        Host->>IPC: Read jinx_request.yaml
+        alt Request type = llm_generate
+            Note over Host: Request includes host_capability_request
+            Host->>Host: Call configured model; inspect native child-agent tools
+            Host->>IPC: Write response: content plus top-level host_team
+            Host->>CLI: Run printed resume command
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Consume response for waiting_for = llm_generate
+            Runner->>Runner: Update capability; inspect tool_use and optional state YAML
+            alt Valid tool_use exists
+                Runner->>IPC: Write type: tool_calls; waiting_for = tool_calls
+            else No valid tool_use
+                Runner->>Runner: Validate optional state update; merge only if accepted
+                Runner->>Manifest: Persist accepted state (if any)
+                Runner->>Runner: Close work pass; state-based verdict only if accepted
+                Runner->>Runner: Always run no-progress / inactivity checks
+                alt Verified exit and child sessions released
+                    Runner-->>Host: [JINX_COMPLETE]; cleanup; exit 0
+                else Continue
+                    alt Preflight ready, root session, pending split handoff and native capacity >= 5
+                        Runner->>IPC: Write type: team; waiting_for = team
+                    else Native team unavailable or no handoff ready
+                        Runner->>IPC: Write llm_generate; single-session phases fallback as required
                     end
                 end
-            else waiting_for is not llm_generate
-                alt waiting_for = tool_calls
-                    alt Tool depth cap is reached
-                        Runner->>IPC: Write final llm_generate request with tools=[]
-                    else Tool depth is below cap
-                        Runner->>IPC: Write next llm_generate request
-                    end
-                else waiting_for = team
-                    Runner->>Runner: Collect team status and host summary
-                    Runner->>IPC: Write next llm_generate request
-                end
             end
+        else Request type = tool_calls
+            Host->>Host: Deduplicate/replay cached results; execute approved tools
+            Host->>IPC: Write tool results and execution metadata
+            Host->>CLI: Run printed resume command
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Consume response for waiting_for = tool_calls
+            Runner->>Runner: Store results, evidence, recovery receipts and caches
+            Runner->>IPC: Write next llm_generate or eligible type: team
+            Note over Runner: tool_calls response does not close the work pass
+        else Request type = team
+            Host->>IPC: Read worker_command, workers, resume_sessions and host_team
+            loop Each requested worker
+                alt Fresh worker session
+                    Host->>Native: Spawn using exact verified spawn_tool
+                    Native->>Child: Start worker_command in native child context
+                else Existing worker session
+                    Host->>Native: Resume matching native child handle
+                    Native->>Child: Continue existing child context
+                end
+                Child->>IPC: Drive its own llm_generate / tool_calls session loop
+                Child->>IPC: Publish submitted result and artifacts
+            end
+            Host->>IPC: Write team response with host_team only after actual dispatch
+            Note over Host: On dispatch failure return available: false with a concrete reason
+            Host->>CLI: Run printed parent resume command
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: Consume response for waiting_for = team
+            Runner->>Runner: Refresh capability and read durable split queue status
+            Runner->>IPC: Write next llm_generate or eligible type: team
+            Note over Runner: team response does not close the work pass
+            Note over Host,Runner: The next parent llm_generate lets the root model review submitted evidence and return protocol.split_review; JINX applies the generation-bound review to the durable queue.
         end
     end
+
+    Note over Host,Native: Shells, terminals, tmux panes, helpers and extra top-level editor processes are not native subagents.
+    Note over Runner,Manifest: Rejected state YAML is not merged; an absent state block still closes the LLM work pass and runs inactivity checks.
 ```
+
+
 
 ---
 
@@ -1274,6 +1372,8 @@ The two execution request types, `llm_generate` and `tool_calls`, carry `tool_re
 
 The `type: team` handoff repeats the verified `host_team` metadata, including the exact `spawn_tool` name and child capacity, so dispatch does not depend on conversational memory. The host must call that editor-native spawn tool and run `worker_command` inside each newly created child context. For `resume_sessions`, it must resume the corresponding existing native child context rather than creating a duplicate. The host keeps a mapping between each editor-native handle and its JINX worker session id, and drives that child through its own `llm_generate` / `tool_calls` requests until exit. The team response must echo `host_team` only after all requested children were actually started/resumed; on any dispatch failure it must return `available: false` with a concrete reason, which prevents JINX from retrying an unavailable native handoff indefinitely. It must not execute worker commands in the coordinator context or imitate subagents with shells, extra terminals, tmux or another top-level editor process. It then writes a response for the parent; `summary` is optional and informational only. The durable split queue is authoritative: host prose must never mark a task completed, failed or blocked. The next parent transition reads the queue and schedules the next dependency wave. A host that does not implement team orchestration must reject `type: team` explicitly rather than falling through to its tool dispatcher.
 
+For every new session-backed root task where this native capability is confirmed, the prompt contract requires a `worktree` plan with five initially ready assignments: one primary, one independent verification worker, and three persistent read-only observers (`liveness`, `loop`, `communication`). Each observer remains active until non-observer work is terminal or its monitoring coverage is explicitly replaced. An out-of-band watchdog/supervisor monitors durable state independently of model workers and ordinary mailbox delivery; the observers are not the only watchdog. A worker cannot create a nested swarm in this runtime; newly discovered delegation needs are reported to the root so it can revise the parent DAG.
+
 A separate `[JINX_TEAM] helper=<sid> host=<sid> command="..."` marker can appear when a session finishes while another live session still needs help. This best-effort helper handoff is not a `type: team` split-plan request; the host must execute the printed command to drive the helper. Creating a helper session without driving its resume command does not perform any work.
 
 
@@ -1321,7 +1421,7 @@ Once the loop satisfies all exit criteria, JINX prints `[JINX_COMPLETE] Task res
 
 ## 7. Verification Ownership
 
-JINX does not ship or automatically repeat a framework test suite. The editor CLI selects and runs the relevant functional checks for the current task.
+JINX does not automatically run the target project’s test suite. The editor CLI selects and executes task-specific functional checks. The repository CI workflow separately runs Ruff, Pyright, compile/import and CLI checks, prompt/protocol smoke checks, and wheel/source-distribution packaging and clean-environment install checks; it is not a complete runtime integration suite.
 
 ---
 
@@ -1357,7 +1457,7 @@ The deterministic plan preflight reports likely over-fragmentation, missing writ
 
 In multi-session file IPC, a parent `type: team` request includes `worker_command`, `workers`, `resume_sessions`, the plan, queue status, diagnostics, `max_concurrency`, and the shared IPC directory. The host starts/resumes only the requested workers and drives their `llm_generate` / `tool_calls` loops concurrently. When `workspace_mode: worktree` is selected, the host must create a unique worktree/branch per fresh worker, set `JINX_PROJECT_ROOT` to that checkout and `JINX_IPC_DIR` to the same absolute shared IPC directory, resume the exact stored worktree, report its branch/commit, and integrate an accepted commit before unlocking dependent tasks. The host must keep worktrees until final verification and clean them safely afterward. JINX does not create worktrees or enforce per-file writes itself; if the host cannot guarantee the lifecycle, use `workspace_mode: shared`. Without a valid split plan, requests remain `llm_generate` or `tool_calls`.
 
-Operational events are recorded in the parent session's bounded `swarm_events.jsonl`; `jinx swarm metrics` is not currently a CLI command, so metrics are surfaced in swarm context and can be inspected programmatically. Token/cost data is recorded only when the host includes optional provider `usage` metadata in its response. The repository includes deterministic unit tests and a host-driven evaluation protocol; actual model-quality comparisons require running the same tasks with a real editor/provider.
+Operational events are recorded in the parent session's bounded `swarm_events.jsonl`; `jinx swarm metrics` is not currently a CLI command, so metrics are surfaced in swarm context and can be inspected programmatically. Token/cost data is recorded only when the host includes optional provider `usage` metadata in its response. The GitHub Quality workflow runs Ruff and Pyright, compiles and imports the runtime, checks CLI entry points and prompt/protocol contracts, then builds and inspects wheel/source distributions and smoke-installs them in clean CPython 3.15 environments. It is a static-analysis, protocol and packaging smoke workflow, not a shipped unit/integration test suite; test trees are intentionally excluded from source distributions. The editor host still selects and runs task-specific functional checks, and model-quality comparisons require a real editor/provider.
 
 ### Search coverage and provenance
 

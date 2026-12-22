@@ -2,6 +2,8 @@
 name: jinx
 description: Runs every request about the project or its codebase through JINX in FULL mode, including read-only questions, explanations, searches and trivial edits. DIRECT is allowed only when the user explicitly instructs the editor to work without JINX; unrelated general conversation does not need project routing. Continue an in-progress JINX run.
 ---
+
+<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->
 RUN=project-root
 COMMAND:
 uv run --managed-python --python 3.15 python .agent/jinx.py --host-shell bash <arguments>

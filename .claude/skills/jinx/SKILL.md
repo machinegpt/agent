@@ -4,6 +4,8 @@ description: Runs every request about the project or its codebase through JINX i
 argument-hint: '<request> | --session <id>'
 allowed-tools: Bash(uv run --managed-python --python 3.15 python .agent/jinx.py *)
 ---
+
+<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->
 ```!
 uv run --managed-python --python 3.15 python .agent/jinx.py --host-shell bash --via /jinx --stdin <<'JINX_ARGS'
 $ARGUMENTS

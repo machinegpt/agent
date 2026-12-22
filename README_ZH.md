@@ -46,6 +46,44 @@ uv tool update-shell
 cd /path/to/your/project
 uv tool run --python 3.15 jinx install
 ```
+### Docker 与容器
+
+仓库**不提供** Dockerfile、Compose 文件、Containerfile 或预构建镜像。以下步骤是在已有 Debian/Ubuntu Linux 容器内安装 JINX，并非构建 JINX 镜像。其他基础镜像请使用对应包管理器安装 `ca-certificates`、`curl` 和 `git`。
+
+**1. 以 root 安装系统依赖**（例如在构建自定义镜像或容器管理 shell 中执行）：
+
+```bash
+apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  ca-certificates curl git \
+  && rm -rf /var/lib/apt/lists/*
+```
+
+**2. 切换到在容器内通过编辑器 CLI 运行 JINX 的同一个非 root 系统用户**。先将项目挂载到稳定且可写的路径，并确保容器用户的 UID/GID 对该 volume 有写权限。`uv` 和 JINX CLI 必须安装在这个用户自己的 `HOME` 中；不要以 root 安装后再由另一个用户运行 JINX：
+
+```bash
+# 以编辑器/JINX 运行用户执行，不要以 root 执行。
+set -euo pipefail
+curl --proto '=https' --tlsv1.2 -LsSf -o /tmp/uv-install.sh https://astral.sh/uv/install.sh
+sh /tmp/uv-install.sh
+rm /tmp/uv-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v uv
+uv --version  # 必须为 0.13.15 或更高版本
+
+# 为该用户安装 CLI 和受管理的 CPython 3.15 环境。
+uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+command -v jinx
+jinx --help
+
+# 仅在项目可写 volume 已挂载后执行。
+cd /workspace/project  # 替换为实际挂载的项目路径
+jinx install
+jinx doctor
+```
+
+确保运行用户的 `$HOME/.local/bin` 保留在运行时 `PATH` 中（若在 Dockerfile 构建镜像时安装，应将 PATH 持久化到最终镜像环境）。请将项目工作区、`.agent/` 运行状态、会话 IPC 和宿主管理的 worker worktree 放在可写的持久化存储上。容器重启后应保持相同的绝对挂载路径；路径改变可能使保存的项目/worktree 路径失效，并导致会话难以恢复。容器运行用户的 UID/GID 必须能写入项目 volume；只读 volume 或由其他 UID 所有的 volume 会导致 `jinx install` 失败。不要在目标项目 volume 尚未挂载时、于 Docker 镜像构建阶段执行 `jinx install`：安装器会将 runtime 和编辑器集成文件写入该项目。
+
+容器 shell、`docker exec`、终端、tmux 面板或后台进程**不属于编辑器原生子代理 API**。只有当实际运行任务的编辑器提供可调用的原生 spawn/resume API，并能让每个子上下文访问同一挂载项目和共享 IPC 根目录时，宿主才可以声明 `host_team.available: true`。否则必须报告该能力不可用，JINX 将使用单会话 `state.phases` 流程。仓库没有 Docker 构建配置，因此这里没有可运行的仓库自带镜像构建流程。
 **所有涉及项目或代码库的请求都必须使用 FULL**，包括实现、调试、测试、构建、架构设计、代码问题、解释、搜索以及看似简单的微小修改。不存在自动的只读问题或小改动例外。`light` 预检深度会按任务规模控制调研和设计的深度，但不会跳过任务接收、代码库发现和设计阶段。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**；与该项目无关的一般对话无需项目路由。显式调用 `/jinx` 始终使用 FULL。
 
 **从源码仓库安装。** `.python-version` 选择 CPython 3.15。克隆仓库后运行 `uv tool install --managed-python --python 3.15 .`（首次安装时不要使用 `--force`），然后运行 `uv tool update-shell`。如果尚未安装托管 Python 3.15，uv 会自动下载。首次安装到另一个项目时，运行 `uv tool run --python 3.15 jinx install /path/to/your/project`；重启终端/编辑器后即可直接运行 `jinx install /path/to/your/project`。这会创建持久隔离的 CLI 工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。在克隆仓库中开发时，使用 `uv sync --managed-python --python 3.15` 和 `uv run --managed-python --python 3.15 ...` 执行本地命令。
@@ -85,7 +123,7 @@ JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命�
 
 运行时仅使用**单一的基于文件的 YAML IPC 传输**。每次进入认知循环以启动或恢复运行的 `/jinx` 调用只推进一次状态机，并在 `.agent/` 中交换块样式 YAML 请求、响应和运行状态文件。§1.4 中的管理命令会单独分发，不会推进会话状态。
 
-**一个代理群，独立会话。** 每个嵌套启动都会继承父会话的协作房间。每个代理仍有自己的 transcript、运行状态、收件箱和 IPC 文件；房间看板与 `to: room` 邮件由团队共享。Split 任务文件列表仅为上下文提示，绝不会限制编辑器的文件访问。宿主并行驱动就绪的工作代理，协调者负责整合变更并验证整体结果。
+**一个代理群，独立会话。** 每个嵌套启动都会继承父会话的协作房间。每个代理仍有自己的 transcript、运行状态、收件箱和 IPC 文件；房间看板与 `to: room` 邮件由团队共享。Split 任务可以声明 `reads` 和 `writes`：调度器会推迟互相冲突的并发读写，并在任务执行和等待审核期间保留路径预留。这是协作式调度而非安全边界；宿主编辑器仍控制真实文件权限，JINX 无法拦截未声明路径上的宿主写入。只有在宿主确认原生子代理容量至少为五个后，新的 session-backed 根任务才启动五角色 swarm，并为每个 worker 使用宿主管理的独立 Git worktree。若原生能力缺失或未验证，则使用单会话 `state.phases` 回退，不会伪造子代理。
 
 ### 1.1 基于文件的 IPC（默认）
 
@@ -106,44 +144,72 @@ JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命�
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart LR
-    classDef sub fill:#161b22,stroke:#30363d,stroke-dasharray: 3 3,color:#c9d1d9;
-    classDef state fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
-    classDef yaml fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef runtime fill:#21262d,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
+    classDef ipc fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef host fill:#161b22,stroke:#8b949e,stroke-dasharray:3 3,color:#e6edf3;
+    classDef native fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
+    classDef fallback fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    subgraph JINX["JINX 运行时（子进程；每次启动 / 恢复调用执行一次状态转移）"]
+    subgraph JINX["JINX 运行时 — 每次启动 / 恢复调用只执行一次状态转移"]
         direction TB
-        RUNNER["runner.py — run_file_ipc()"]:::state
+        RUNNER["runner.py / run_file_ipc()"]:::runtime
+        WAIT["run_state.waiting_for<br/>llm_generate | tool_calls | team"]:::runtime
+        SPLIT["已验证的 split DAG<br/>队列、assignment、review"]:::runtime
+        GATE{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 5？"}:::runtime
+        RUNNER <--> WAIT
+        RUNNER <--> SPLIT
+        RUNNER --> GATE
     end
     style JINX fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph IPC["当前会话目录<br/>默认：.agent/ipc/sessions/SID/<br/>共享模式：JINX_SESSIONS=0 时使用 .agent/"]
+    subgraph IPC["文件 IPC — 每个会话使用独立目录"]
         direction TB
-        REQ["jinx_request.yaml<br/>由 JINX 写入"]:::yaml
-        RSP["jinx_response.yaml<br/>由宿主写入"]:::yaml
-        RUN["jinx_run_state.yaml<br/>rnd、tool_depth、history、waiting_for"]:::yaml
-        MANIFEST[("当前会话状态清单<br/>JINX.yaml；由 .agent/JINX.yaml 初始化")]:::yaml
+        REQ["jinx_request.yaml<br/>由 JINX 写入"]:::ipc
+        RESP["jinx_response.yaml<br/>由宿主写入"]:::ipc
+        STATE["jinx_run_state.yaml<br/>续接指针和有界历史"]:::ipc
+        MANIFEST[("会话 JINX.yaml<br/>已接受的清单状态")]:::ipc
+        ROOM["共享房间看板和 to: room 邮件"]:::ipc
+        QUEUE["持久化 split 队列"]:::ipc
     end
     style IPC fill:#0d1117,stroke:#30363d,color:#e6edf3
 
-    subgraph HOST["宿主 IDE / CLI 编辑器（编排器）"]
+    subgraph HOST["编辑器 / CLI 宿主 — 模型、工具和原生子代理编排器"]
         direction TB
-        DISPATCH["请求分发器"]:::sub
-        LLM["LLM 推理<br/>llm_generate"]:::sub
-        TOOLS["编辑器原生工具<br/>tool_calls"]:::sub
-        TEAM["团队 / split handoff<br/>启用时"]:::sub
-        DISPATCH --> LLM
+        DISPATCH["读取请求并按 type 分发"]:::host
+        MODEL["llm_generate<br/>模型响应"]:::host
+        TOOLS["tool_calls<br/>获准的宿主工具"]:::host
+        TEAM["type: team<br/>控制面交接"]:::host
+        CAP["检查当前编辑器上下文<br/>实际暴露的能力"]:::host
+        NATIVE["准确的原生 spawn / resume API"]:::native
+        CHILD["每个 worker 一个原生子代理上下文<br/>各自运行 JINX IPC loop"]:::native
+        PHASES["state.phases<br/>单会话回退"]:::fallback
+        HELPER["barrier.py / [JINX_TEAM] helper<br/>独立的尽力式辅助交接"]:::host
+        DISPATCH --> MODEL
         DISPATCH --> TOOLS
         DISPATCH --> TEAM
+        MODEL --> CAP
+        TEAM --> NATIVE --> CHILD
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
     RUNNER -->|"写入带类型的请求"| REQ
-    REQ -->|"宿主读取请求"| DISPATCH
-    DISPATCH -->|"写入操作结果"| RSP
-    RSP -->|"运行时读取响应"| RUNNER
-    RUNNER <-->|"保存 / 加载 run state"| RUN
-    RUNNER <-->|"读取 / 写入当前会话清单"| MANIFEST
+    REQ -->|"宿主读取并分发"| DISPATCH
+    MODEL -->|"content + 顶层 host_team"| RESP
+    CAP -->|"available/native/spawn_tool/max_concurrency"| RESP
+    TOOLS -->|"工具结果和执行元数据"| RESP
+    CHILD -->|"子会话的私有 IPC"| IPC
+    RESP -->|"运行时读取对应响应"| RUNNER
+    RESP -->|"更新 host_team capability，供 dispatch gate 使用"| GATE
+    RUNNER <--> STATE
+    RUNNER <--> MANIFEST
+    ROOM -.->|"仅承载协作消息"| SPLIT
+    SPLIT <--> QUEUE
+    GATE -->|"是：发送 type: team"| TEAM
+    GATE -->|"否：llm_generate / phases"| PHASES
+    RUNNER -.-> HELPER
 ```
+
+
 
 #### 请求契约 —— `type: llm_generate`
 
@@ -199,11 +265,21 @@ processed_tool_use_ids:  # 已执行的调用 ID，供编辑器侧去重
   - call_01
 tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
 retry: false                                  # 因等待超时而重新下发时为 true
+host_capability_request:                         # 每个 llm_generate 请求都会携带
+  team_orchestration:
+    response_field: host_team
+    native_only: true
+    minimum_concurrency: 5
 ```
 
-**宿主应返回的响应：**
+**宿主应返回的响应：**能力信息属于顶层元数据，不在 `content` 内。只有当前编辑器确实暴露可调用的原生子代理 API 且容量已验证时，才返回 `available: true`；否则应返回带具体原因的 `available: false`。
 
 ```yaml
+host_team:
+  available: true
+  native: true
+  spawn_tool: "<准确的原生工具名称>"
+  max_concurrency: 5
 content:
   - type: text
     text: "Analyzing codebase structure."
@@ -250,7 +326,7 @@ results:
 ```yaml
 rnd: 7
 tool_depth: 2
-waiting_for: llm_generate      # llm_generate | tool_calls
+waiting_for: llm_generate      # llm_generate | tool_calls | team
 min_rounds: 0       # 仅为旧版兼容保留；不限制任务完成
 rounds:  # runtime 进度与恢复账本
   declared: 0
@@ -469,52 +545,63 @@ JINX 运行时推进一个持久化状态机。每次用于启动或恢复的 `/
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["新任务或恢复会话"]:::start --> B["初始化任务状态或加载已保存的 run_state"]:::process
-    B --> C["写入下一个请求和 run_state<br/>llm_generate，或在有待处理工作时执行 team handoff"]:::process
-    C --> D{"waiting_for"}:::decision
-    D -->|"llm_generate"| E["宿主获取模型响应"]:::process
-    D -->|"team"| F["宿主驱动 split 工作并写入团队响应"]:::process
-    F --> G["运行时加入团队摘要并再次请求模型工作"]:::process
-    G --> C
+    A["启动 / 恢复一次 JINX 调用"]:::start --> B["JINX 写入一个待处理请求<br/>并持久化 waiting_for"]:::process
+    B --> C{"宿主按 type 分发请求"}:::decision
 
-    E --> H{"是否包含有效的 tool_use 调用？"}:::decision
-    H -->|"是"| I["写入 tool_calls 请求<br/>tool_depth += 1"]:::process
-    I --> J["宿主执行编辑器工具并写入结果"]:::process
-    J --> K{"tool_depth >= TOOL_DEPTH_CAP?"}:::decision
-    K -->|"否"| C
-    K -->|"是"| L["发送 tools = [] 的 llm_generate 请求"]:::process
-    L --> E
+    C -->|"llm_generate"| D["宿主调用配置的模型<br/>请求中包含 host_capability_request"]:::process
+    D --> E["宿主写入 content 和顶层 host_team"]:::process
+    E --> F["恢复 JINX：waiting_for = llm_generate"]:::process
+    F --> G{"是否有有效的 tool_use 块？"}:::decision
+    G -->|"是"| H["写入 tool_calls 请求<br/>waiting_for = tool_calls"]:::process
+    H --> B
+    G -->|"否"| I["查找最新可识别的 JINX 状态 YAML 候选块<br/>（可选；也可以不存在）"]:::process
+    I --> J{"是否找到状态候选块？"}:::decision
+    J -->|"否"| M["没有需要合并的状态更新"]:::process
+    J -->|"是"| J2{"整个候选块是否通过 merge_state 验证？"}:::decision
+    J2 -->|"是"| K["应用已验证的 state / 允许的 protocol 字段<br/>保存已接受状态"]:::process
+    J2 -->|"拒绝"| L["拒绝候选块；保留之前已接受的值<br/>返回验证诊断信息"]:::danger
+    K --> N["结束工作轮次并更新进度账本"]:::process
+    L --> N
+    M --> N
+    N --> O{"状态更新是否已接受？"}:::decision
+    O -->|"是"| P["根据状态评估退出 / 符合条件的 deadlock 恢复"]:::process
+    O -->|"否"| Q["跳过基于状态的退出 / deadlock 判断"]:::danger
+    P --> R{"已验证的退出条件和子会话条件是否满足？"}:::decision
+    R -->|"是"| S["完成会话"]:::success
+    R -->|"否"| T["执行无进展和不活动检查"]:::process
+    Q --> T
+    T --> U{"不活动窗口是否已耗尽？"}:::decision
+    U -->|"是"| V["标记为未完成；清理；退出码 2"]:::danger
+    U -->|"否"| W{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 5？"}:::decision
+    W -->|"是"| X["写入 type: team 请求"]:::process
+    W -->|"否"| Y["写入 llm_generate 请求<br/>native 团队不可用时使用 state.phases"]:::process
+    X --> B
+    Y --> B
 
-    H -->|"否"| M["解析最新的、符合状态格式的 YAML 块"]:::process
-    M --> N{"状态更新是否通过校验？"}:::decision
-    N -->|"是"| O["合并已识别字段并保存已接受的状态"]:::process
-    N -->|"否 / 无状态块"| P["保留此前已接受的状态"]:::danger
-    O --> Q["结束本轮并更新评分 / 自适应计数器"]:::process
-    P --> Q
+    C -->|"tool_calls"| AA["宿主去重 / 重放缓存结果<br/>并仅执行获准的工具调用"]:::process
+    AA --> AB["宿主写入结果；恢复 waiting_for = tool_calls"]:::process
+    AB --> AC["保存工具结果、执行证据、恢复回执和幂等缓存；<br/>如有 capability 更新则一并更新"]:::process
+    AC --> AD["写入下一个 llm_generate 或符合条件的 type: team 请求<br/>（此分支不会结束工作轮次）"]:::process
+    AD --> B
 
-    Q --> R{"状态更新是否已被接受？"}:::decision
-    R -->|"是"| S["_round_verdict()：评估已验证的退出 / 符合条件的 deadlock"]:::process
-    R -->|"否 / 没有状态块"| T["跳过基于状态的退出 / deadlock 判断"]:::danger
-    S --> U{"是否满足已验证的退出条件？"}:::decision
-    U -->|"是"| V{"子会话是否允许退出？"}:::decision
-    V -->|"是"| W["完成会话"]:::success
-    V -->|"否"| X["保持会话运行并继续"]:::process
-    U -->|"否"| Y{"是否符合新的 deadlock 条件？"}:::decision
-    Y -->|"是"| Z["清除 deadlock 标志并安排恢复；<br/>运行继续，不会因此终止"]:::danger
-    Y -->|"否"| X
-    T --> AA["检查无进展恢复条件<br/>（即使状态更新未被接受也会检查）"]:::process
-    X --> AA
-    Z --> AA
-    AA --> AB{"无实质进展窗口是否已耗尽？"}:::decision
-    AB -->|"是"| AC["标记为未完成，清理 IPC，退出码 2"]:::danger
-    AB -->|"否"| AD["准备下一轮"]:::process
-    AD --> C
+    C -->|"team"| AE["宿主对请求的 worker 会话使用<br/>准确的原生 spawn / resume API"]:::process
+    AE --> AF["每个子代理运行自己的 JINX IPC loop<br/>并发布 submitted 结果和交付物"]:::process
+    AF --> AG["宿主返回分发状态；worker 结果仍以持久化队列<br/>为唯一权威来源"]:::process
+    AG --> AH["宿主确认真实分发结果；<br/>恢复 waiting_for = team"]:::process
+    AH --> AI["读取持久化队列状态和 capability；<br/>写入下一个 llm_generate（此处不结束工作轮次）"]:::process
+    AJ["Root 模型检查 diff 和验收证据；<br/>可以返回带 generation 的 protocol.split_review"]:::process
+    AK["JINX 验证并持久化 split_review；<br/>只有被接受的任务才会解锁依赖项"]:::success
+    AI --> AJ
+    AJ --> AK
+    AK --> B
 ```
+
+
 
 ### 强制任务预检（研究 → 设计 → 执行）
 
@@ -585,121 +672,132 @@ JINX 只使用当前编辑器宿主实际提供的工具和能力。系统不会
 %%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 flowchart TD
     classDef start fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#e6edf3;
-    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
-    classDef decision fill:#161b22,stroke:#30363d,stroke-width:2px,color:#c9d1d9;
+    classDef process fill:#21262d,stroke:#30363d,stroke-width:2px,color:#e6edf3;
+    classDef decision fill:#161b22,stroke:#8b949e,stroke-width:2px,color:#c9d1d9;
     classDef success fill:#1f3b23,stroke:#56d364,stroke-width:2px,color:#85e89d;
     classDef danger fill:#442326,stroke:#f85149,color:#ff7b72;
 
-    A["LLM 文本输出"]:::start --> B["收集 Markdown 围栏代码块"]:::process
-    B --> C["接受无语言标签、yaml 或 yml 代码块<br/>支持反引号或波浪号围栏"]:::process
-    C --> D["从最新候选块开始尝试；<br/>跳过解析错误和其他语言的代码块"]:::process
-    D --> E{"YAML 映射是否符合 JINX 状态特征？<br/>非空 state 包装，或强标记键：<br/>scores、facts、debt、exit_ready、deadlock"}:::decision
-    E -->|"否"| F{"还有候选块吗？"}:::decision
-    F -->|"是"| D
-    F -->|"否"| G["返回 None<br/>不更新状态"]:::danger
-    E -->|"是"| H["返回原始映射<br/>保留 state / protocol 包装"]:::process
-
-    H --> I["merge_state(jinx, update)"]:::process
-    I --> J["提取 state；忽略值为 null 的字段；<br/>规范化简化的 verdict/detail 评分"]:::process
-    J --> K["验证整个 StateBlock 以及<br/>phases / split 约束"]:::process
-    K --> L{"验证是否成功？"}:::decision
-    L -->|"否"| M["拒绝整个更新；<br/>保留此前已接受的状态"]:::danger
-    L -->|"是"| N["应用 protocol 和已识别的状态字段；<br/>按轮次合并评分；单独处理 lessons"]:::process
-    N --> O["压缩较旧的评分记录：<br/>从最近五条以外的记录移除<br/>prior_failure、hypothesis、plan"]:::process
-    O --> P["保存当前会话的 JINX.yaml"]:::process
-    M --> P
-    P --> Q["结束工作轮次并更新可验证的进展账本"]:::process
-    G --> Q
-
-    Q --> R{"状态更新是否已被接受？"}:::decision
-    R -->|"是"| S["_round_verdict()"]:::process
-    R -->|"否 / 没有状态块"| T["跳过基于状态的退出 / deadlock 判断"]:::danger
-    S --> U{"exit_ready 且所有验证退出条件均满足？"}:::decision
-    U -->|"是"| V{"子会话是否允许父会话退出？"}:::decision
-    V -->|"是"| W["完成会话"]:::success
-    V -->|"否"| Z["保持父会话运行"]:::process
-    U -->|"否"| X["根据 runtime 内部策略检查 deadlock 恢复资格"]:::process
-    X --> Y{"某个失败需求出现至少 3 个语义不同的策略簇并形成新签名，<br/>或模型在门槛后提出带有非空且不同方案的新声明？"}:::decision
-    Y -->|"是"| AA["清除 deadlock 标志并安排恢复；<br/>运行不会因此终止"]:::danger
-    Y -->|"否"| AB["继续当前会话"]:::process
-    T --> AC["检查无进展恢复条件和实质进展窗口"]:::process
-    Z --> AC
-    AA --> AC
-    AB --> AC
-    AC --> AD{"是否已在整个窗口内没有实质进展？"}:::decision
-    AD -->|"是"| AE["标记为未完成并清理 IPC"]:::danger
-    AD -->|"否"| AF["继续下一轮"]:::process
-
-    AG["策略相似度：对可用的节点 / 边 Jaccard 分数取平均；<br/>图数据不可用时回退到文本相似度<br/>默认阈值：图 0.70 / 文本 0.88"]:::process
-    X -.-> AG
+    A["LLM 文本响应"]:::start --> B["收集可识别的 Markdown YAML 围栏块<br/>无标签 / yaml / yml；反引号或波浪线"]:::process
+    B --> C["从最新候选开始尝试；<br/>跳过格式错误的 YAML 和其他语言的代码块"]:::process
+    C --> D{"映射是否包含 state 包装<br/>或 JINX 强标记？<br/>quality_review、phases、lessons、scores、<br/>facts、debt、exit_ready、deadlock"}:::decision
+    D -->|"否"| E{"还有候选块吗？"}:::decision
+    E -->|"是"| C
+    E -->|"否"| F["不返回状态更新"]:::danger
+    D -->|"是"| G["返回原始映射；<br/>保留 state / protocol 包装"]:::process
+    G --> H["merge_state()：提取 state，并规范化<br/>受支持的评分 / review 简写格式"]:::process
+    H --> I["验证完整 StateBlock、preflight 证据、<br/>quality-review 进展、phase/split 约束，<br/>以及 artifact / deliverable 条件"]:::process
+    I --> J{"整个更新是否通过验证？"}:::decision
+    J -->|"是"| K["应用允许的 state 和 protocol 字段；<br/>合并评分历史；去重 facts / debt / open"]:::process
+    K --> L["保存已接受的清单状态；<br/>启用时将 lessons 写入独立账本"]:::process
+    J -->|"否"| M["拒绝整个候选块；<br/>保留此前已接受的 state / protocol 值"]:::danger
+    L --> N["结束工作轮次并更新进度 / 恢复账本"]:::process
+    M --> N
+    F --> O["不更新状态，结束工作轮次"]:::process
+    N --> P{"状态更新是否已接受？"}:::decision
+    O --> P
+    P -->|"是"| Q["_round_verdict()：评估 exit_ready<br/>和符合条件的 deadlock 恢复"]:::process
+    P -->|"否"| R["跳过基于状态的退出 / deadlock 判断"]:::danger
+    Q --> S{"exit_ready、preflight、quality、<br/>artifact 和子会话条件都满足？"}:::decision
+    S -->|"是"| T["完成会话"]:::success
+    S -->|"否"| U["继续；符合条件时安排恢复"]:::process
+    R --> V["仍然执行无进展 / 不活动检查"]:::process
+    U --> V
+    V --> W{"整个不活动窗口内都没有<br/>实质进展吗？"}:::decision
+    W -->|"是"| X["标记为未完成并清理 IPC"]:::danger
+    W -->|"否"| Y["准备下一个请求 / 工作轮次"]:::process
+    Z["较早评分的详细字段会压缩；<br/>方案历史仍会保留"]:::process
+    K -.-> Z
 ```
+
+
 
 `task` 与 `open` 被刻意 **排除** 在强标识键集合之外：它们是常见英文单词，将其视为状态特征会导致解析器劫持模型推理中嵌入的无关 YAML 示例。
 
 ### 认知过程时序图
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"background": "#0d1117", "primaryColor": "#21262d", "primaryTextColor": "#e6edf3", "primaryBorderColor": "#8b949e", "lineColor": "#8b949e", "textColor": "#e6edf3", "edgeLabelBackground": "#161b22", "mainBkg": "#21262d", "nodeBorder": "#8b949e", "nodeTextColor": "#e6edf3"}}}%%
 sequenceDiagram
-    participant Host as 宿主编辑器
+    participant Host as 编辑器 / CLI 宿主
     participant CLI as cli.py
     participant Runner as runner.py
-    participant State as JINX.yaml
     participant IPC as 会话 IPC 文件
+    participant Manifest as 会话 JINX.yaml
+    participant Native as 编辑器原生子代理 API
+    participant Child as 子 JINX 会话
 
     Host->>CLI: 使用任务启动 /jinx
     CLI->>Runner: run(task, min_override)
-    Runner->>State: 读取状态并初始化任务
-    Runner->>IPC: 写入初始 llm_generate 请求和运行状态
-    Runner-->>Host: [JINX_WAITING]
+    Runner->>Manifest: 加载 / 初始化会话清单
+    Runner->>IPC: 写入第一个请求和运行状态
+    Runner-->>Host: [JINX_SESSION] 和 [JINX_WAITING]
 
-    loop 每次恢复调用
-        Host->>CLI: 不带任务参数运行 /jinx
-        CLI->>Runner: run(None, ...)
-        Runner->>IPC: 读取运行状态和 waiting_for
-
-        alt 响应文件不存在
-            Runner->>Runner: 检查请求是否已过期
-            alt 请求已过期
-                Runner->>IPC: 重试或重建待处理请求
-            else 尚未超过等待超时
-                Runner-->>Host: 退出码 1（等待响应）
-            end
-        else 响应文件存在
-            Runner->>IPC: 读取并删除响应文件
-            alt waiting_for = llm_generate
-                Runner->>Runner: 解析 text 和 tool_use 块
-                alt 存在有效的工具调用
-                    Runner->>IPC: 写入 tool_calls 请求
-                else 不存在有效的工具调用
-                    Runner->>State: 验证并合并状态块（如果存在）
-                    alt 已验证可完成且没有子任务阻止退出
-                        Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
-                    else 运行需要继续
-                        opt 需要处理死锁或无进展恢复
-                            Runner->>Runner: 安排恢复，运行继续
-                        end
-                        alt 无进展窗口已耗尽
-                            Runner-->>Host: [JINX_INCOMPLETE]，清理，退出码 2
-                        else 实质进展仍在继续
-                            Runner->>IPC: 写入下一个 llm_generate 请求
-                        end
+    loop 每个待处理请求和单步恢复
+        Host->>IPC: 读取 jinx_request.yaml
+        alt 请求类型 = llm_generate
+            Note over Host: 请求包含 host_capability_request
+            Host->>Host: 调用配置模型；检查原生子代理工具
+            Host->>IPC: 写入响应：content 和顶层 host_team
+            Host->>CLI: 执行输出的 resume 命令
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: 消费 waiting_for = llm_generate 的响应
+            Runner->>Runner: 更新 capability；检查 tool_use 和可选状态 YAML
+            alt 存在有效 tool_use
+                Runner->>IPC: 写入 type: tool_calls；waiting_for = tool_calls
+            else 没有有效 tool_use
+                Runner->>Runner: 检查可选状态更新；只有通过验证才合并
+                Runner->>Manifest: 保存已接受状态（如果有）
+                Runner->>Runner: 结束工作轮次；仅在状态被接受时执行状态 verdict
+                Runner->>Runner: 始终执行无进展 / 不活动检查
+                alt 已验证退出且子会话已释放
+                    Runner-->>Host: [JINX_COMPLETE]；清理；退出码 0
+                else 继续
+                    alt Preflight 已就绪、当前为 root session、有待处理 split handoff 且 native 容量 ≥ 5
+                        Runner->>IPC: 写入 type: team；waiting_for = team
+                    else native 团队不可用或尚无 handoff
+                        Runner->>IPC: 写入 llm_generate；必要时使用单会话 state.phases
                     end
                 end
-            else waiting_for 不等于 llm_generate
-                alt waiting_for = tool_calls
-                    alt 已达到工具调用深度上限
-                        Runner->>IPC: 写入 tools=[] 的最终 llm_generate 请求
-                    else 尚未达到工具调用深度上限
-                        Runner->>IPC: 写入下一个 llm_generate 请求
-                    end
-                else waiting_for = team
-                    Runner->>Runner: 收集团队状态和宿主摘要
-                    Runner->>IPC: 写入下一个 llm_generate 请求
-                end
             end
+        else 请求类型 = tool_calls
+            Host->>Host: 去重 / 重放缓存；执行获准的工具
+            Host->>IPC: 写入工具结果和执行元数据
+            Host->>CLI: 执行输出的 resume 命令
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: 消费 waiting_for = tool_calls 的响应
+            Runner->>Runner: 保存结果、证据、恢复回执和缓存
+            Runner->>IPC: 写入下一个 llm_generate 或符合条件的 type: team
+            Note over Runner: tool_calls 响应不会结束工作轮次
+        else 请求类型 = team
+            Host->>IPC: 读取 worker_command、workers、resume_sessions 和 host_team
+            loop 每个被请求的 worker
+                alt 新 worker 会话
+                    Host->>Native: 使用准确且已验证的 spawn_tool 创建代理
+                    Native->>Child: 在原生子代理上下文中运行 worker_command
+                else 已存在的 worker 会话
+                    Host->>Native: 恢复相应的 native child handle
+                    Native->>Child: 继续既有子上下文
+                end
+                Child->>IPC: 执行自己的 JINX llm_generate / tool_calls loop
+                Child->>IPC: 发布 submitted 结果和交付物
+            end
+            Host->>IPC: 只有实际完成分发后才在 team 响应中写入 host_team
+            Note over Host: dispatch 失败时返回 available: false 和具体原因
+            Host->>CLI: 执行父会话的 resume 命令
+            CLI->>Runner: run(None, ...)
+            Runner->>IPC: 消费 waiting_for = team 的响应
+            Runner->>Runner: 刷新 capability 并读取持久化 split 队列状态
+            Runner->>IPC: 写入下一个 llm_generate 或符合条件的 type: team
+            Note over Runner: team 响应不会结束工作轮次
+            Note over Host,Runner: 后续的父会话 llm_generate 由 root 模型检查已提交证据并返回 protocol.split_review；JINX 再将带 generation 的 review 应用到持久化队列。
         end
     end
+
+    Note over Host,Native: Shell、终端、tmux、helper 会话和额外的顶层编辑器进程都不是原生子代理。
+    Note over Runner,Manifest: 被拒绝的状态 YAML 不会合并；即使没有状态块，也会结束 LLM 工作轮次并检查不活动。
 ```
+
+
 
 ---
 
@@ -1240,11 +1338,15 @@ if __name__ == "__main__":
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
 | `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` 及可选执行元数据（`executed`、`blocked`、`synthetic`、`status`） |
-| `team` | `parent`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 宿主确认响应；可选的 `summary` 文本会附加到父会话上下文 |
+| `team` | `parent`、`host_team`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 顶层 `host_team` 分发结果及确认；可选 `summary` 会附加到父会话上下文 |
 
 两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射；控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项；否则合成拒绝结果可能被误认为已执行的命令。
 
-`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。只有父会话拥有活动的、已验证的拆分计划（或正在恢复某一轮团队调度）时才会发出该请求。支持拆分编排的宿主必须使用 `worker_command` 启动所请求数量的 Worker，恢复 `resume_sessions` 中列出的每个会话，并持续处理每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到子会话退出。随后宿主为父会话写入响应；`summary` 是可选的，仅用于补充信息。持久化拆分队列才是权威状态来源：宿主文字不得自行将任务标记为 completed、failed 或 blocked。父会话的下一次运行会读取队列并安排后续依赖批次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具调用分发器。
+`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`；宿主必须在响应顶层返回 `host_team`。只有当前 CLI 上下文确实暴露可调用的原生子代理 spawn 工具时，`available: true` 才有效；宿主必须报告准确的工具名称和经过验证的 `max_concurrency`（仅计算同时运行的原生子代理，不含协调者）。JINX 的根 swarm 至少需要五个子代理。如果工具或容量无法验证，宿主应返回带具体原因的 `available: false`；JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
+
+`type: team` handoff 会再次携带已验证的 `host_team` 元数据，包括准确的 `spawn_tool` 和容量，因此分发不依赖对话历史。宿主必须调用该编辑器原生工具，并在每个新建的子代理上下文中执行 `worker_command`。对于 `resume_sessions`，必须恢复对应的既有原生子代理上下文，不得重新创建重复会话。宿主应保存编辑器原生 handle 与 JINX worker session ID 的映射，并持续驱动每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到退出。只有在所有请求的子代理都确实启动或恢复后，团队响应才能重复返回 `host_team`；任何分发失败都必须返回带具体原因的 `available: false`，以免 JINX 无限重试不可用的 handoff。不得在协调者上下文中运行 worker 命令，也不得用 shell、额外终端、tmux 或另一个顶层编辑器进程模拟子代理。持久化 split 队列是唯一权威状态：宿主文字不得自行把任务标记为 completed、failed 或 blocked。下一次父会话运行会读取队列并调度后续依赖波次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具分发器。
+
+对于已确认原生团队能力的每个新 session-backed 根任务，JINX 的 prompt 契约要求使用 `worktree` 模式，并首先创建五个独立 assignment：primary、一个独立 verification，以及三个只读且长期运行的 observer（`liveness`、`loop`、`communication`）。observer 在所有非 observer 工作变为终态或其监控职责被明确替换前不得退出。一个独立的、在模型 worker 和普通邮件通道之外运行的 watchdog/supervisor 会监控持久化状态；observer 不应被误认为唯一 watchdog。worker 不能在此运行时中创建嵌套 swarm；新增的委派需求应报告给 root，由其修订父 DAG。
 
 当某个会话结束、但另一个仍活动的会话需要帮助时，还可能出现单独的 `[JINX_TEAM] helper=<sid> host=<sid> command="..."` 标记。这种尽力而为的辅助交接并非拆分计划的 `type: team` 请求；宿主必须执行打印出的命令来驱动辅助会话。仅创建辅助会话而不执行其恢复命令，并不会产生任何实际工作。
 
@@ -1293,7 +1395,7 @@ JINX 不会仅因检测到 deadlock 就停止运行。
 
 ## 7. 验证的归属
 
-JINX 不附带、也不会自动重复运行框架自身的测试套件。与当前任务相关的功能性检查由编辑器 CLI 选择并运行。
+JINX 不会自动运行目标项目的测试套件。与当前任务相关的功能检查由编辑器 CLI 选择并执行。仓库 CI 另行运行 Ruff、Pyright、编译/导入和 CLI 检查、prompt/protocol smoke 检查，以及 wheel/source distribution 打包和干净环境安装检查；这些并不等于完整的 runtime 集成测试。
 
 ---
 
@@ -1329,7 +1431,7 @@ DIRECT 模式下，只有用户明确要求绕过 JINX 时，编辑器才使用�
 
 在多会话文件 IPC 模式下，父会话发送 `type: team` 请求，其中包含 `worker_command`、`workers`、`resume_sessions`、计划、队列状态、诊断信息、`max_concurrency` 和共享 IPC 目录。宿主仅启动/恢复请求数量的 worker，并并行处理其 `llm_generate` / `tool_calls` 循环。如果选择 `workspace_mode: worktree`，宿主必须为每个新 worker 创建唯一 worktree/分支，将 `JINX_PROJECT_ROOT` 指向对应 checkout，并将 `JINX_IPC_DIR` 指向相同的绝对共享 IPC 目录；恢复时必须使用存储的确切 worktree 路径，报告分支/commit，并在解锁依赖任务前集成已接受的 commit。直到最终验证完成前，不得删除 worktree。JINX 本身不会创建 worktree，也不会拦截宿主的文件写入；若宿主无法保证该生命周期，请使用 `workspace_mode: shared`。没有有效拆分计划时，继续使用常规 `llm_generate` 或 `tool_calls` 请求。
 
-操作事件保存在父会话有大小上限的 `swarm_events.jsonl` 中。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。仓库包含确定性行为回归测试以及由宿主驱动的评估方案；真实模型质量比较需要在受支持的编辑器和 provider 中运行相同任务。
+操作事件保存在父会话有大小上限的 `swarm_events.jsonl` 中。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。GitHub Quality workflow 会运行 Ruff 和 Pyright、编译并导入 runtime、检查 CLI 入口和 prompt/protocol 契约，然后构建并检查 wheel/source distribution，并在干净的 CPython 3.15 环境中执行安装 smoke test。它是静态分析、协议和打包 smoke workflow，并非随发行包提供的 unit/integration 测试套件；测试目录会被有意排除在 source distribution 之外。具体任务的功能检查仍由编辑器宿主选择和执行；模型质量对比则需要真实编辑器和 provider。
 
 ### 搜索覆盖与证据来源
 
