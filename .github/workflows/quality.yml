@@ -140,7 +140,7 @@ jobs:
                           or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
                       raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
           unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
-          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v1" not in unavailable:
+          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v2" not in unavailable:
               raise SystemExit("single-session capability limitation is not disclosed")
           from jinx import split as split_runtime, state as state_runtime
           valid_plan = {"version": 1, "max_concurrency": 5, "workspace_mode": "worktree", "tasks": [

@@ -289,7 +289,26 @@ class RecoveryStore:
     def prepare_file_writes(
         self, tool_calls: Sequence[Mapping[str, Any]], *, session_id: str,
     ) -> List[Dict[str, Any]]:
-        """Durably snapshot exact file_write payloads before the host sees them."""
+        """Durably snapshot exact file_write payloads before the host sees them.
+
+        A tool-use ID is the idempotency key within one session. Serialize the
+        lookup/checkpoint sequence with a separate lock so concurrent runner
+        processes cannot both accept different payloads for the same call ID.
+        """
+        if not any(call.get("name") == "file_write" for call in tool_calls):
+            return []
+        _mkdir_safe(self.directory)
+        prepare_lock = self.directory / "prepare.lock"
+        if is_link_or_reparse_point(prepare_lock):
+            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_lock_is_a_link_reparse_point'])
+        with process_lock(prepare_lock, timeout=None) as acquired:
+            if not acquired:
+                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
+            return self._prepare_file_writes_locked(tool_calls, session_id=session_id)
+
+    def _prepare_file_writes_locked(
+        self, tool_calls: Sequence[Mapping[str, Any]], *, session_id: str,
+    ) -> List[Dict[str, Any]]:
         prepared: List[Dict[str, Any]] = []
         for call in tool_calls:
             if call.get("name") != "file_write":
@@ -308,7 +327,27 @@ class RecoveryStore:
                     prompts.ERROR_MESSAGES['recovery.validation.file_write_value_is_value_bytes_recovery_limit_is_value'].format(call_id=call_id, size=len(content_bytes), MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
                 )
             path_label, safe_target = _normalize_path(str(raw_path or ""), self.root)
-            content_digest = self._store_object(content_bytes)
+            content_digest = _sha256(content_bytes)
+
+            # The host's tool-use ID, not the payload hash, is the stable
+            # identity of one invocation. The payload hash remains an integrity
+            # attribute and must match on replay. This also detects a reused ID
+            # that targets a different path, which the old composite artifact
+            # ID could never find.
+            existing_calls = [
+                item for item in self.records(session_id)
+                if item.get("tool_call_id") == call_id
+            ]
+            if existing_calls:
+                if any(
+                    item.get("target_path") != path_label
+                    or item.get("content_sha256") != content_digest
+                    for item in existing_calls
+                ):
+                    raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.tool_use_id_value_was_reused_for_a_different_artifact_payload'].format(call_id=call_id))
+                prepared.append(existing_calls[-1])
+                continue
+
             previous_digest: Optional[str] = None
             previous_blob: Optional[str] = None
             if safe_target is not None and safe_target.exists():
@@ -317,15 +356,10 @@ class RecoveryStore:
                 previous_bytes = read_bytes(safe_target, MAX_RECOVERY_FILE_BYTES)
                 previous_digest = _sha256(previous_bytes)
                 previous_blob = self._store_object(previous_bytes)
+            self._store_object(content_bytes)
             artifact_id = _sha256(
                 f"{session_id}\0{call_id}\0{path_label}\0{content_digest}".encode("utf-8")
             )[:32]
-            existing = self._find_record(artifact_id)
-            if existing:
-                if existing.get("target_path") != path_label or existing.get("content_sha256") != content_digest:
-                    raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.tool_use_id_value_was_reused_for_a_different_artifact_payload'].format(call_id=call_id))
-                prepared.append(existing)
-                continue
             record = {
                 "artifact_id": artifact_id,
                 "session_id": session_id,
