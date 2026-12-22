@@ -61,6 +61,8 @@ jobs:
           uv run jinx-cli --help
 
       - name: Validate mandatory prompt overlays on every work pass
+        # This step uses a POSIX here-document; PowerShell parses `<<` as redirection.
+        shell: bash
         run: |
           uv run python - <<'PY'
           from jinx import prompts
