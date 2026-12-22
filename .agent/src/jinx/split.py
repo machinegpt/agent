@@ -2240,8 +2240,15 @@ def cancel_task(
 
 
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
-                    *, force: bool = False) -> Optional[Dict[str, Any]]:
-    """Build a host request from durable queue state; queue state remains authoritative."""
+                    *, force: bool = False, native_capacity: Optional[int] = None,
+                    native_spawn_tool: Optional[str] = None,
+                    native_resume_tool: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Build a host request from durable queue state; queue state remains authoritative.
+
+    ``native_capacity`` and the native tool names are supplied by the parent's
+    explicit host capability handshake. They cap live dispatch and give the host
+    the exact native API to use without relying on conversational context.
+    """
     import contextlib
     parent_sid = _session_id(parent_sid)
     # Use the same queue lock as claim_next so closed worker recovery and handoff counts
@@ -2289,6 +2296,15 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         # Pending tasks remain durable and are dispatched in later waves; no
         # work is discarded merely because the provider/editor has fewer slots.
         configured_limit = TEAM_SWARM_MEMBER_LIMIT
+        if native_capacity is not None:
+            if (not isinstance(native_capacity, int) or isinstance(native_capacity, bool)
+                    or native_capacity < 5):
+                raise SplitError(
+                    "native team capacity must be a verified integer of at least five workers"
+                )
+            if not isinstance(native_spawn_tool, str) or not native_spawn_tool.strip():
+                raise SplitError("native team handoff is missing the verified native spawn tool name")
+            configured_limit = min(configured_limit, native_capacity + 1)
         parent_contract = state.get("parent_preflight_contract")
         contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
         required_root_swarm = bool(
@@ -2302,6 +2318,13 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         # team capacity. Subsequent waves keep this expanded window.
         plan_limit = plan.get("max_concurrency")
         active_count = len(active_assignments)
+        if native_capacity is not None and isinstance(plan_limit, int) and not isinstance(plan_limit, bool):
+            bounded_plan_limit = min(plan_limit, configured_limit - 1)
+            if bounded_plan_limit != plan_limit:
+                plan["max_concurrency"] = bounded_plan_limit
+                state["plan"] = plan
+                _save(office, path, state)
+                plan_limit = bounded_plan_limit
         if required_root_swarm and isinstance(plan_limit, int) and not isinstance(plan_limit, bool):
             desired_plan_limit = min(
                 max(1, configured_limit - 1),
@@ -2379,6 +2402,14 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             "abandoned_workspaces": abandoned_workspaces,
             "root_workspace": str(state.get("root_workspace") or ""),
             "shared_ipc_dir": str(office.root.resolve()),
+            "host_team": ({
+                "available": True,
+                "native": True,
+                "spawn_tool": native_spawn_tool.strip(),
+                "max_concurrency": native_capacity,
+                **({"resume_tool": native_resume_tool.strip()}
+                   if isinstance(native_resume_tool, str) and native_resume_tool.strip() else {}),
+            } if native_capacity is not None else None),
             "instructions": prompts.SPLIT_HOST_INSTRUCTIONS,
         }
 

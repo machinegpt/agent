@@ -1327,8 +1327,23 @@ def _prepare_split_plan(ctx: Context) -> None:
                 try:
                     parent_preflight = (session_state.get("preflight")
                                         if isinstance(session_state, dict) else None)
+                    parent_run_state: Dict[str, Any] = {}
+                    if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
+                        loaded_run_state = load_yaml_document(
+                            read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
+                        ) or {}
+                        if isinstance(loaded_run_state, dict):
+                            parent_run_state = loaded_run_state
+                    from .tools import native_team_capacity
+                    native_capacity = native_team_capacity(
+                        parent_run_state.get("host_team"),
+                        confirmed=parent_run_state.get("host_team_confirmed") is True,
+                    )
+                    parent_evidence = parent_run_state.get("host_evidence") if isinstance(parent_run_state.get("host_evidence"), list) else []
+                    parent_capabilities = parent_run_state.get("host_capabilities") if isinstance(parent_run_state.get("host_capabilities"), list) else []
                     require_swarm = bool(
-                        SESSIONS_ENABLED and isinstance(parent_preflight, dict)
+                        SESSIONS_ENABLED and native_capacity >= 5
+                        and isinstance(parent_preflight, dict)
                         and parent_preflight.get("schema_version") == 3
                         and parent_preflight.get("stage") in ("design", "ready")
                     )
@@ -1338,26 +1353,28 @@ def _prepare_split_plan(ctx: Context) -> None:
                     )
                     for warning in split.plan_diagnostics(plan):
                         add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
-                    ancestors = _waiting_split_ancestor_count(ctx)
-                    free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
-                    if free_slots < 5:
-                        add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
-                            ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
-                        ))
+                    if native_capacity < 5:
+                        add_note(
+                            "[JINX_TEAM] Split plan was not published: the editor has not confirmed "
+                            "a native child-agent API with capacity for at least five concurrent workers. "
+                            "Do not emulate workers with shell processes or extra terminals; keep the task "
+                            "in state.phases until the host capability is verified."
+                        )
+                    elif (isinstance(parent_preflight, dict)
+                            and parent_preflight.get("schema_version") == 3
+                            and parent_preflight.get("stage") != "ready"):
+                        add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
                     else:
-                        parent_run_state: Dict[str, Any] = {}
-                        if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
-                            loaded_run_state = load_yaml_document(
-                                read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
-                            ) or {}
-                            if isinstance(loaded_run_state, dict):
-                                parent_run_state = loaded_run_state
-                        parent_evidence = parent_run_state.get("host_evidence") if isinstance(parent_run_state.get("host_evidence"), list) else []
-                        parent_capabilities = parent_run_state.get("host_capabilities") if isinstance(parent_run_state.get("host_capabilities"), list) else []
-                        if (isinstance(parent_preflight, dict)
-                                and parent_preflight.get("schema_version") == 3
-                                and parent_preflight.get("stage") != "ready"):
-                            add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
+                        ancestors = _waiting_split_ancestor_count(ctx)
+                        free_slots = max(0, min(
+                            TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors,
+                            native_capacity,
+                        ))
+                        if free_slots < 5:
+                            add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
+                                ancestors=ancestors,
+                                limit=min(TEAM_SWARM_MEMBER_LIMIT, native_capacity + 1),
+                            ))
                         else:
                             split.create_plan(
                                 ctx.office, ctx.session, raw_plan,
@@ -1455,10 +1472,31 @@ def _prepare_split_plan(ctx: Context) -> None:
 
 
 def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, Any]]:
-    """Return the next durable host handoff for a parent session, if it has runnable split work."""
+    """Return a native-agent handoff only when the host has verified child-agent support."""
     try:
+        parent_run_state: Dict[str, Any] = {}
+        if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
+            loaded = load_yaml_document(
+                read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
+            ) or {}
+            if isinstance(loaded, dict):
+                parent_run_state = loaded
+        from .tools import native_team_capacity
+        native_capacity = native_team_capacity(
+            parent_run_state.get("host_team"),
+            confirmed=parent_run_state.get("host_team_confirmed") is True,
+        )
+        if native_capacity < 5:
+            return None
+        host_team = parent_run_state.get("host_team")
+        if not isinstance(host_team, dict):
+            return None
         command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
-        return split.handoff_request(ctx.office, ctx.sid, command, force=force)
+        return split.handoff_request(
+            ctx.office, ctx.sid, command, force=force, native_capacity=native_capacity,
+            native_spawn_tool=host_team.get("spawn_tool"),
+            native_resume_tool=host_team.get("resume_tool"),
+        )
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
         note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e
         if note not in ctx.pending_notes:

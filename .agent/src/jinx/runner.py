@@ -26,7 +26,7 @@ from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_pro
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
-from .tools import OPTIONAL_CAPABILITY_NAMES, host_capability_request, tool_schema
+from .tools import OPTIONAL_CAPABILITY_NAMES, host_capability_request, native_team_capacity, tool_schema
 from .pathutil import is_link_or_reparse_point, relative_posix
 from . import knowledge, mail, memory, sessions, split, recovery
 from .locking import process_lock
@@ -1983,6 +1983,7 @@ def _close_round(
             require_swarm=bool(
                 SESSION is not None and sessions.enabled()
                 and not sessions.is_swarm_worker(SESSION)
+                and _native_team_capacity(current_run_state) >= 5
             ),
         )
     base = _declared_base(jinx, min_override, ledger, rnd)
@@ -2997,7 +2998,8 @@ def write_llm_request(
         rounds["preflight_required"] = preflight_required
     request_payload = None
     waiting_state = "llm_generate"
-    if SESSION is not None and preflight_ready and not sessions.is_swarm_worker(SESSION):
+    if (SESSION is not None and preflight_ready and not sessions.is_swarm_worker(SESSION)
+            and _native_team_capacity(carried) >= 5):
         request_payload = sessions.split_handoff(SESSION, force=force_team)
         if request_payload is not None:
             waiting_state = "team"
@@ -3066,6 +3068,8 @@ def write_llm_request(
         "preflight_schema_required": int(jinx_for_gate.get("preflight_schema_required") or carried.get("preflight_schema_required") or 0),
         "host_capabilities": list(carried.get("host_capabilities") or []),
         "host_capabilities_confirmed": carried.get("host_capabilities_confirmed") is True,
+        "host_team": dict(carried.get("host_team") or {}) if isinstance(carried.get("host_team"), dict) else {},
+        "host_team_confirmed": carried.get("host_team_confirmed") is True,
         "host_evidence": list(carried.get("host_evidence") or []),
         "parent_preflight_contract": carried.get("parent_preflight_contract") or {},
         "assigned_milestone_ids": list(carried.get("assigned_milestone_ids") or []),
@@ -3132,6 +3136,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
             "preflight_required": True, "preflight_schema_required": 3,
+            "host_team": {}, "host_team_confirmed": False,
         }
         recovery_sid = SESSION.sid if SESSION is not None else "shared"
         recovery_notice = _refresh_recovery_state(run_state, session_id=recovery_sid)
@@ -3155,7 +3160,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         user_msg = construct_round_prompt(
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
-            split_capable=(SESSION is not None and sessions.enabled()),
+            split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
             swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
             preflight_required=jinx.get("preflight_required") is True,
         )
@@ -3356,6 +3361,59 @@ def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> 
     run_state["host_capabilities_confirmed"] = True
 
 
+def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) -> None:
+    """Accept native subagent support only from an explicit host capability handshake.
+
+    This is separate from optional tool capabilities: file IPC support does not
+    imply that the editor can create or resume native child agents.
+    """
+    if not isinstance(response_data, dict) or "host_team" not in response_data:
+        return
+    raw = response_data.get("host_team")
+    if not isinstance(raw, dict) or type(raw.get("available")) is not bool:
+        run_state["host_team"] = {}
+        run_state["host_team_confirmed"] = False
+        return
+    if raw.get("available") is False:
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": str(raw.get("reason") or "The host did not confirm native child-agent support")[:500],
+        }
+        run_state["host_team_confirmed"] = True
+        return
+    capacity = native_team_capacity(raw)
+    spawn_tool = raw.get("spawn_tool")
+    if capacity < 5:
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": "The host did not verify a native child-agent capacity of at least five",
+        }
+        run_state["host_team_confirmed"] = True
+        return
+    normalized = {
+        "available": True,
+        "native": True,
+        "spawn_tool": spawn_tool.strip(),
+        "max_concurrency": capacity,
+    }
+    resume_tool = raw.get("resume_tool")
+    if isinstance(resume_tool, str) and resume_tool.strip():
+        normalized["resume_tool"] = resume_tool.strip()
+    run_state["host_team"] = normalized
+    run_state["host_team_confirmed"] = True
+
+
+def _native_team_capacity(run_state: Any) -> int:
+    if not isinstance(run_state, dict):
+        return 0
+    return native_team_capacity(
+        run_state.get("host_team"),
+        confirmed=run_state.get("host_team_confirmed") is True,
+    )
+
+
 def _compact_structured_result(value: Any, *, depth: int = 0) -> Any:
     """Keep only a bounded structured host-result envelope in the durable evidence ledger."""
     if depth > 4:
@@ -3431,6 +3489,7 @@ def _handle_llm_response(
     """Handles the response from an LLM generation request."""
     _record_swarm_usage(response_data)
     _update_host_capabilities(run_state, response_data)
+    _update_host_team_capability(run_state, response_data)
     try:
         run_state["updated_at"] = time.time()
         Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
@@ -3609,7 +3668,7 @@ def _handle_llm_response(
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
-        split_capable=(SESSION is not None and sessions.enabled()),
+        split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
         swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
@@ -3648,6 +3707,16 @@ def _handle_team_response(
     rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any]
 ) -> None:
     """Accept a host team handoff response and continue from the durable queue state."""
+    # A host can lose native-agent availability between the capability handshake
+    # and a later dispatch (for example, after a provider limit or permission
+    # change). Persist that explicit negative result so the next round does not
+    # keep requesting a team handoff that the host cannot carry out.
+    _update_host_team_capability(run_state, response_data)
+    try:
+        run_state["updated_at"] = time.time()
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+    except Exception as exc:
+        logger.warning(prompts.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
     summary = sessions.split_status(SESSION) if SESSION is not None else prompts.SESSION_SPLIT_RESULTS_UNAVAILABLE
     if isinstance(response_data, dict) and response_data.get("summary"):
         summary += "\nHost summary: " + str(response_data["summary"])[:2000]
@@ -3664,6 +3733,7 @@ def _handle_tool_response(
     # Written by hand, like the reply: a list of results with no mapping around it, or a single result, is
     # understood; whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
     _update_host_capabilities(run_state, response_data)
+    _update_host_team_capability(run_state, response_data)
     raw_results = response_data.get("results") if isinstance(response_data, dict) else response_data
     if isinstance(raw_results, dict):
         raw_results = [raw_results]

@@ -128,6 +128,53 @@ OPTIONAL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
 ]
 OPTIONAL_CAPABILITY_NAMES = tuple(item["name"] for item in OPTIONAL_TOOL_SCHEMAS)
+MIN_NATIVE_TEAM_WORKERS = 5
+_NON_NATIVE_TEAM_TOOL_NAMES = {
+    # Shell/process launchers are execution tools, not child-agent contexts.
+    "bash", "bash_exec", "shell", "terminal", "run_in_terminal", "exec", "execute",
+    "powershell", "cmd", "tmux", "spawn_process", "run_command",
+    # JINX's own request tools cannot create editor-native subagents.
+    "file_read", "file_write", "web_search", "web_fetch", "asset_search",
+    "asset_download", "integration_install",
+} | {
+    str(item.get("name", "")).strip().casefold()
+    for item in TOOL_SCHEMA + OPTIONAL_TOOL_SCHEMAS
+    if isinstance(item, dict) and isinstance(item.get("name"), str)
+}
+_NON_NATIVE_TEAM_TOOL_TOKENS = {
+    "bash", "shell", "terminal", "tmux", "powershell", "cmd",
+    "exec", "execute", "process", "command",
+}
+
+
+def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
+    """Return the verified native child-agent capacity, or zero when unavailable.
+
+    A JINX IPC session, shell process, terminal tab or helper session is not a
+    native editor subagent. A host must explicitly confirm that it exposes a
+    native spawn tool and report its supported concurrent child count.
+    """
+    if not confirmed or not isinstance(value, dict):
+        return 0
+    if value.get("available") is not True or value.get("native") is not True:
+        return 0
+    spawn_tool = value.get("spawn_tool")
+    capacity = value.get("max_concurrency")
+    if not isinstance(spawn_tool, str) or not spawn_tool.strip():
+        return 0
+    normalized_tool = spawn_tool.strip().casefold()
+    if normalized_tool in _NON_NATIVE_TEAM_TOOL_NAMES:
+        return 0
+    name_tokens = (
+        normalized_tool.replace("-", "_").replace(".", "_")
+        .replace(":", "_").split("_")
+    )
+    if any(token in _NON_NATIVE_TEAM_TOOL_TOKENS for token in name_tokens):
+        return 0
+    if (not isinstance(capacity, int) or isinstance(capacity, bool)
+            or capacity < MIN_NATIVE_TEAM_WORKERS):
+        return 0
+    return capacity
 
 
 def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = None) -> List[Dict[str, Any]]:
@@ -147,9 +194,23 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 
 
 def host_capability_request() -> Dict[str, Any]:
-    """Describe optional tools the current runtime knows how to validate."""
+    """Describe optional tools and the separate native child-agent handshake."""
     return {
         "protocol_version": 1,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
+        "team_orchestration": {
+            "response_field": "host_team",
+            "native_only": True,
+            "minimum_concurrency": MIN_NATIVE_TEAM_WORKERS,
+            "required_fields_when_available": ["available", "native", "spawn_tool", "max_concurrency"],
+            "required_fields_when_unavailable": ["available", "native", "reason"],
+            "capacity_counts_children_only": True,
+            "meaning": (
+                "available is true only when the current editor exposes a native child-agent spawn API; "
+                "the host must run each worker inside a native child-agent context. Shell-launched JINX "
+                "processes, extra terminals, tmux panes and ordinary IPC sessions do not qualify."
+            ),
+            "report_unavailable_when_missing": True,
+        },
         "advertise_only_if_implemented": True,
     }
