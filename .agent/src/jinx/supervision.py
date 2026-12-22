@@ -42,6 +42,62 @@ _MAX_STATE_BYTES = 2 * 1024 * 1024
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
 
 
+class _DarwinProcBSDInfo(ctypes.Structure):
+    """Stable public ``proc_bsdinfo`` prefix/layout from macOS ``sys/proc_info.h``."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _darwin_process_birth_token(pid: int) -> Optional[str]:
+    """Read the kernel process start timestamp through macOS libproc.
+
+    ``ps lstart`` has only one-second resolution and is not sufficient for a
+    PID-reuse fence. ``proc_pidinfo(PROC_PIDTBSDINFO)`` exposes the kernel's
+    seconds-plus-microseconds process start timestamp instead.
+    """
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        proc_pidinfo = libproc.proc_pidinfo
+        proc_pidinfo.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+        ]
+        proc_pidinfo.restype = ctypes.c_int
+        info = _DarwinProcBSDInfo()
+        expected_size = ctypes.sizeof(info)
+        written = proc_pidinfo(
+            pid, 3, 0, ctypes.byref(info), expected_size,  # PROC_PIDTBSDINFO
+        )
+        if (written != expected_size or info.pbi_pid != pid
+                or info.pbi_start_tvsec <= 0 or not 0 <= info.pbi_start_tvusec < 1_000_000):
+            return None
+        return f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+    except (AttributeError, OSError, TypeError, ValueError, OverflowError):
+        return None
+
+
 class SupervisorError(RuntimeError):
     """The supervisor could not prove that an action is safe."""
 
@@ -123,6 +179,8 @@ def process_birth_token(pid: int) -> Optional[str]:
             return f"linux:{boot_id}:{start_ticks}"
         except (OSError, IndexError, UnicodeError):
             return None
+    if sys.platform == "darwin":
+        return _darwin_process_birth_token(pid)
     if os.name == "nt":
         try:
             from ctypes import wintypes

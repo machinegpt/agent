@@ -124,57 +124,89 @@ jobs:
                   missing_change = [marker for marker in change_markers if marker not in rendered]
                   if missing_change:
                       raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
-                  if rendered.count("JINX_SWARM_REQUIRED|v1") != 1:
+                  if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
                       raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
-                  worker_rendered = prompts.construct_round_prompt(work_pass, 0, state, split_capable=True, swarm_worker=True)
-                  if worker_rendered.count("JINX_SWARM_WORKER|v1") != 1 or "JINX_SWARM_REQUIRED|v1" in worker_rendered:
+                  if rendered.count("JINX_SUPERVISION|v1") != 1:
+                      raise SystemExit(f"supervision contract missing/duplicated: {depth}, pass {work_pass}")
+                  worker_rendered = prompts.construct_round_prompt(
+                      work_pass, 0, state, split_capable=True, swarm_worker=True
+                  )
+                  if (worker_rendered.count("JINX_SWARM_WORKER|v2") != 1
+                          or "JINX_SWARM_REQUIRED|v2" in worker_rendered
+                          or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
                       raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
           unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
           if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v1" not in unavailable:
               raise SystemExit("single-session capability limitation is not disclosed")
           from jinx import split as split_runtime, state as state_runtime
-          valid_plan = {"version": 1, "max_concurrency": 2, "tasks": [
-              {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": []},
+          valid_plan = {"version": 1, "max_concurrency": 5, "workspace_mode": "worktree", "tasks": [
+              {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": ["reports/primary.md"]},
               {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
+              {"id": "observe_live", "description": "Monitor worker and runner liveness", "profile": "observer", "observer_kind": "liveness", "acceptance": ["Liveness anomalies are reported"], "depends_on": [], "reads": [".agent/state/"], "writes": []},
+              {"id": "observe_loop", "description": "Monitor repeated actions and state progress", "profile": "observer", "observer_kind": "loop", "acceptance": ["Loop anomalies are reported"], "depends_on": [], "reads": [".agent/ledger/"], "writes": []},
+              {"id": "observe_mail", "description": "Monitor IPC delivery and mailbox consistency", "profile": "observer", "observer_kind": "communication", "acceptance": ["Communication anomalies are reported"], "depends_on": [], "reads": [".agent/mail/"], "writes": []},
           ]}
           split_runtime.validate_required_swarm_plan(valid_plan)
-          for invalid_plan in (
-              {**valid_plan, "max_concurrency": 1},
+          invalid_plans = (
+              {**valid_plan, "max_concurrency": 4},
               {**valid_plan, "max_concurrency": None},
-              {**valid_plan, "tasks": [valid_plan["tasks"][0], {**valid_plan["tasks"][1], "depends_on": ["primary"]}]},
-              {**valid_plan, "tasks": [{**valid_plan["tasks"][0], "writes": ["docs/constraints.md"]}, valid_plan["tasks"][1]]},
-          ):
+              {**valid_plan, "workspace_mode": "shared"},
+              {**valid_plan, "tasks": valid_plan["tasks"][:-1]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
+                  {**valid_plan["tasks"][2], "observer_kind": "loop"},
+                  valid_plan["tasks"][3], valid_plan["tasks"][4]]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0],
+                  {**valid_plan["tasks"][1], "reads": ["reports/primary.md"]},
+                  *valid_plan["tasks"][2:]]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
+                  {**valid_plan["tasks"][2], "writes": ["reports/observer.md"]},
+                  *valid_plan["tasks"][3:]]},
+          )
+          for invalid_plan in invalid_plans:
               try:
                   split_runtime.validate_required_swarm_plan(invalid_plan)
               except split_runtime.SplitError:
                   pass
               else:
-                  raise SystemExit("mandatory root swarm accepted a non-parallel plan")
-          from jinx import runner as runner_runtime, sessions as sessions_runtime
+                  raise SystemExit("mandatory root swarm accepted a plan that violates its five-worker contract")
+          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
           from types import SimpleNamespace
+          import os
           assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
           joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
           root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
           assert sessions_runtime.is_swarm_worker(assigned_worker)
           assert sessions_runtime.is_swarm_worker(joined_helper)
           assert not sessions_runtime.is_swarm_worker(root_coordinator)
+          process_token = supervision_runtime.process_birth_token(os.getpid())
+          if not process_token or supervision_runtime._process_state(os.getpid(), process_token) != "same":
+              raise SystemExit(f"platform process identity is unavailable or inconsistent: {process_token!r}")
+          required_tasks = [
+              {"id": "primary", "profile": "research", "depends_on": []},
+              {"id": "review", "profile": "verification", "depends_on": []},
+              {"id": "observe_live", "profile": "observer", "observer_kind": "liveness", "depends_on": []},
+              {"id": "observe_loop", "profile": "observer", "observer_kind": "loop", "depends_on": []},
+              {"id": "observe_mail", "profile": "observer", "observer_kind": "communication", "depends_on": []},
+          ]
+          worker_ids = ("worker_a", "worker_b", "worker_c", "worker_d", "worker_e")
           completed_queue = {
               "status": "completed",
               "parent_preflight_contract": {"preflight": {"schema_version": 3, "stage": "ready"}},
-              "plan": {"tasks": [
-                  {"id": "primary", "profile": "research", "depends_on": []},
-                  {"id": "review", "profile": "verification", "depends_on": []},
-              ]},
+              "plan": {"tasks": required_tasks},
               "tasks": {
-                  "primary": {"status": "completed", "worker": "worker_a"},
-                  "review": {"status": "completed", "worker": "worker_b"},
+                  task["id"]: {"status": "completed", "worker": worker}
+                  for task, worker in zip(required_tasks, worker_ids)
               },
           }
           assert runner_runtime._required_swarm_queue_completed(completed_queue)
+          unfinished_tasks = dict(completed_queue["tasks"])
+          unfinished_tasks["observe_mail"] = {"status": "submitted", "worker": "worker_e"}
+          duplicate_workers = dict(completed_queue["tasks"])
+          duplicate_workers["observe_mail"] = {"status": "completed", "worker": "worker_a"}
           for unfinished in (
               {**completed_queue, "status": "active"},
-              {**completed_queue, "tasks": {"primary": {"status": "completed", "worker": "worker_a"}, "review": {"status": "submitted", "worker": "worker_b"}}},
-              {**completed_queue, "tasks": {"primary": {"status": "completed", "worker": "worker_a"}, "review": {"status": "completed", "worker": "worker_a"}}},
+              {**completed_queue, "tasks": unfinished_tasks},
+              {**completed_queue, "tasks": duplicate_workers},
           ):
               assert not runner_runtime._required_swarm_queue_completed(unfinished)
           preflight = state_runtime.TaskPreflight.model_construct(schema_version=3, stage="design", milestones=[])
@@ -185,7 +217,7 @@ jobs:
               pass
           else:
               raise SystemExit("mandatory root swarm accepted state.phases")
-          print("intent-change, root-swarm, worker and degraded-host contracts verified")
+          print("intent-change, five-worker swarm, supervisor identity, queue completion and degraded-host contracts verified")
           PY
 
   package-smoke:
@@ -289,6 +321,8 @@ jobs:
               and '_kit' not in path.relative_to(source).parts
               and '__pycache__' not in path.relative_to(source).parts
           }
+          if 'supervision.py' not in source_runtime:
+              raise SystemExit('source runtime is missing the required supervision.py module')
           runtime_files = {f'jinx/{name}' for name in source_runtime}
           kit_files = {
               'jinx/_kit/jinx.py', 'jinx/_kit/gitignore',
@@ -298,6 +332,8 @@ jobs:
           missing_wheel = sorted((runtime_files | kit_files) - wheel_names)
           if missing_wheel:
               raise SystemExit(f'wheel is missing release runtime assets: {missing_wheel}')
+          if 'jinx/supervision.py' not in wheel_names:
+              raise SystemExit('wheel does not ship the required jinx/supervision.py runtime module')
           with ZipFile(wheel) as archive:
               metadata_name = next(name for name in wheel_names if name.endswith('.dist-info/METADATA'))
               metadata_lines = archive.read(metadata_name).decode('utf-8').splitlines()
@@ -318,6 +354,8 @@ jobs:
               declared = manifest.get('files', {})
               if manifest.get('schema_version') != 1 or set(declared) != set(source_runtime):
                   raise SystemExit('wheel runtime manifest does not match the complete source runtime inventory')
+              if 'supervision.py' not in declared:
+                  raise SystemExit('wheel runtime manifest omits supervision.py')
               bad_hashes = [
                   name for name, expected in declared.items()
                   if sha256(archive.read(f'jinx/{name}')).hexdigest() != expected
@@ -348,6 +386,8 @@ jobs:
           missing_sdist = sorted(required_sdist - sdist_names)
           if missing_sdist:
               raise SystemExit(f'source distribution is missing release runtime assets: {missing_sdist}')
+          if f'{sdist_root}/.agent/src/jinx/supervision.py' not in sdist_names:
+              raise SystemExit('source distribution does not ship .agent/src/jinx/supervision.py')
           with tarfile.open(sdist, 'r:gz') as archive:
               pkg_info = archive.extractfile(f'{sdist_root}/PKG-INFO')
               if pkg_info is None:
@@ -399,6 +439,8 @@ jobs:
               metadata = archive.read(metadata_name).decode('utf-8').splitlines()
               if 'License-Expression: LicenseRef-JINX-EULA' not in metadata:
                   raise SystemExit('wheel built from sdist lost the JINX license expression')
+              if 'jinx/supervision.py' not in names:
+                  raise SystemExit('wheel built from sdist lost jinx/supervision.py')
               declared = {line.split(': ', 1)[1] for line in metadata if line.startswith('License-File: ')}
               if declared != set(expected):
                   raise SystemExit(f'wheel built from sdist has incomplete license metadata: {declared}')
@@ -444,6 +486,12 @@ jobs:
 
           project = Path(os.environ['SMOKE_PROJECT'])
           agent = project / '.agent'
+          installed_supervision = agent / 'src/jinx/supervision.py'
+          if not installed_supervision.is_file():
+              raise SystemExit('jinx install did not copy supervision.py into the project runtime')
+          from jinx import supervision
+          if not supervision.process_birth_token(os.getpid()):
+              raise SystemExit('installed jinx package cannot identify the current process on this platform')
           kit = find_kit()
           expected = runtime_files(kit)
           manifest = yaml.safe_load((agent / '.installed.yaml').read_text(encoding='utf-8'))

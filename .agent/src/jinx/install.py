@@ -104,7 +104,7 @@ LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
 _REQUIRED_RUNTIME_FILES = (
     "__init__.py", "prompts.py", "cli.py", "config.py", "install.py",
     "runner.py", "tools.py", "state.py", "split.py", "sessions.py",
-    "recovery.py", "package_data.py", "config.yaml", "prompts.yaml",
+    "recovery.py", "package_data.py", "supervision.py", "config.yaml", "prompts.yaml",
 )
 
 
