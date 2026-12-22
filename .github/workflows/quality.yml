@@ -25,7 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS API coverage does not require Apple Silicon; use the supported Intel pool
+        # while standard hosted macOS ARM64 capacity is constrained.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - name: Check out source
         uses: actions/checkout@v6
