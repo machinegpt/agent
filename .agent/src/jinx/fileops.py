@@ -1,7 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement.
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Small cross-platform file operations shared by JINX persistence layers."""
 
 from __future__ import annotations
@@ -67,6 +67,74 @@ def staging_path(path: PathLike) -> Path:
     """
     target = Path(path)
     return target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+
+
+
+
+def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool = False) -> None:
+    """Atomically persist bytes, fsync the file and directory, and optionally keep a last-good copy.
+
+    ``keep_backup`` writes the previous regular file to ``<name>.bak`` before
+    replacing it. If staging or backup persistence fails, the original remains
+    untouched and the exception is propagated to the caller.
+    """
+    target = Path(path)
+    if not isinstance(data, bytes):
+        raise TypeError(prompts.ERROR_MESSAGES['fileops.validation.durable_atomic_write_bytes_requires_bytes'])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise ValueError(prompts.ERROR_MESSAGES['fileops.validation.refusing_to_atomically_replace_a_symbolic_link_value'].format(target=target))
+    temp = staging_path(target)
+    backup = target.with_name(target.name + ".bak")
+    backup_temp = staging_path(backup) if keep_backup else None
+    try:
+        with open(temp, "xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if keep_backup and target.exists():
+            if target.is_symlink() or not target.is_file():
+                raise ValueError(prompts.ERROR_MESSAGES['fileops.validation.refusing_to_back_up_a_non_regular_state_file_value'].format(target=target))
+            with open(target, "rb") as source, open(backup_temp, "xb") as destination:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    destination.write(chunk)
+                destination.flush()
+                os.fsync(destination.fileno())
+            replace_file(backup_temp, backup)
+            backup_temp = None
+            _fsync_directory(target.parent)
+
+        replace_file(temp, target)
+        temp = None
+        _fsync_directory(target.parent)
+    finally:
+        for candidate in (temp, backup_temp):
+            if candidate is not None:
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory fsync after an atomic rename (unsupported on Windows)."""
+    if os.name == "nt":
+        return
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(descriptor)
+    except OSError:
+        # File contents are fsync'd regardless; some filesystems do not expose
+        # directory fsync, so keep the cross-platform write path usable.
+        pass
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def read_text(path: PathLike, encoding: str = "utf-8", errors: str = "strict") -> str:

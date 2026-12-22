@@ -1,5 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-# Use of this software is governed by the JINX End User License Agreement.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Compile an evidence-grounded cognitive view from JINX's canonical task state.
 
 This module owns data selection and bounded state interpretation only. Runtime
@@ -331,7 +333,7 @@ def render_vedic_state_brief(state: Dict[str, Any]) -> str:
     ) or "none"
     return _prompt("VEDIC_BRIEF_TEMPLATE", focus=focus)
 
-def _world_view(state: Dict[str, Any]) -> str:
+def _world_view(state: Dict[str, Any], *, preflight_required: bool = False) -> str:
     """Expose task-local evidence and uncertainty without upgrading claims to facts."""
     empty = _prompt("COGNITIVE_EMPTY_STATE_VALUE")
     facts = _items(state.get("facts"))
@@ -343,6 +345,20 @@ def _world_view(state: Dict[str, Any]) -> str:
         open_items="; ".join(open_items) if open_items else empty,
         debt="; ".join(debt) if debt else empty,
     )
+    if preflight_required:
+        try:
+            from .state import TaskPreflight
+            report = TaskPreflight.model_validate(state.get("preflight") or {})
+            status = "%s/%s; research=%s" % (
+                report.stage, report.depth, report.research_status,
+            )
+            detail = _clip(report.objective, 220) or "objective not yet recorded"
+        except Exception:
+            status = "not recorded or invalid"
+            detail = "complete the intake and persist a valid state.preflight report"
+        rendered += "\n" + _prompt(
+            "COGNITIVE_PREFLIGHT_TEMPLATE", status=status, detail=detail,
+        )
     # The Vedic kernel is a deterministic mathematical view of the current
     # canonical state. It is advisory only; exact state and source evidence
     # remain authoritative. Keep prompt rendering failure-safe.
@@ -353,13 +369,13 @@ def _world_view(state: Dict[str, Any]) -> str:
     return rendered
 
 
-def _tool_names() -> List[str]:
+def _tool_names(*, preflight_locked: bool = False) -> List[str]:
     """Read capability names from the single canonical host tool declaration."""
     try:
         from .tools import tool_schema
 
         names = [
-            str(tool.get("name")) for tool in tool_schema()
+            str(tool.get("name")) for tool in tool_schema(include_file_write=not preflight_locked)
             if isinstance(tool, dict) and isinstance(tool.get("name"), str)
         ]
         return names[:COGNITIVE_TOOL_LIMIT]
@@ -367,16 +383,16 @@ def _tool_names() -> List[str]:
         return []
 
 
-def _self_view() -> str:
+def _self_view(*, preflight_locked: bool = False) -> str:
     """Describe observable runtime interfaces and boundaries, not model internals."""
-    names = _tool_names()
+    names = _tool_names(preflight_locked=preflight_locked)
     actions = ", ".join(names) if names else _prompt("COGNITIVE_SELF_NO_ACTIONS")
     return _prompt("COGNITIVE_SELF_TEMPLATE", actions=actions)
 
 
-def _self_compact_view(action_chars: int) -> str:
+def _self_compact_view(action_chars: int, *, preflight_locked: bool = False) -> str:
     """Keep the host boundary intact when the overall cognitive context is small."""
-    names = _tool_names()
+    names = _tool_names(preflight_locked=preflight_locked)
     actions = ", ".join(names) if names else _prompt("COGNITIVE_SELF_NO_ACTIONS")
     if action_chars <= 0:
         actions = _prompt("COGNITIVE_SELF_ACTIONS_OMITTED")
@@ -385,7 +401,7 @@ def _self_compact_view(action_chars: int) -> str:
     return _prompt("COGNITIVE_SELF_COMPACT_TEMPLATE", actions=actions)
 
 
-def _world_compact_view(state: Dict[str, Any], limit: int) -> str:
+def _world_compact_view(state: Dict[str, Any], limit: int, *, preflight_required: bool = False) -> str:
     """Return the most useful world-state reminder within a small character budget."""
     empty = _prompt("COGNITIVE_EMPTY_STATE_VALUE")
     facts = _items(state.get("facts"), limit=1)
@@ -397,6 +413,15 @@ def _world_compact_view(state: Dict[str, Any], limit: int) -> str:
         open_items=open_items[0] if open_items else empty,
         debt=debt[0] if debt else empty,
     )
+    if preflight_required:
+        try:
+            from .state import TaskPreflight
+            report = TaskPreflight.model_validate(state.get("preflight") or {})
+            status = "%s/%s; research=%s" % (report.stage, report.depth, report.research_status)
+            detail = _clip(report.objective, 100) or "objective pending"
+        except Exception:
+            status, detail = "not recorded", "complete task preflight"
+        rendered += " PREFLIGHT: %s (%s)." % (status, detail)
     try:
         # Keep the complete compact advisory hint and its caveat intact.
         rendered += "\n" + render_vedic_state_brief(state)
@@ -460,7 +485,7 @@ def _tiny_goal_view(state: Dict[str, Any], budget: int) -> str:
     )
 
 
-def _render_compact_context(state: Dict[str, Any], budget: int) -> str:
+def _render_compact_context(state: Dict[str, Any], budget: int, *, preflight_required: bool = False) -> str:
     """Fit a compact context without cutting off the goal or host-permission rules."""
     from . import prompts
 
@@ -475,8 +500,10 @@ def _render_compact_context(state: Dict[str, Any], budget: int) -> str:
     )
     for task_chars, action_chars, world_chars, include_calibration in variants:
         goals = _compact_goal_view(state, task_chars)
-        world = _world_compact_view(state, world_chars)
-        self_model = _self_compact_view(action_chars)
+        world = _world_compact_view(state, world_chars, preflight_required=preflight_required)
+        self_model = _self_compact_view(
+            action_chars, preflight_locked=preflight_required and not _preflight_ready(state)
+        )
         calibration = (
             prompts.COGNITIVE_CALIBRATION_COMPACT if include_calibration else ""
         )
@@ -491,7 +518,9 @@ def _render_compact_context(state: Dict[str, Any], budget: int) -> str:
 
     # At the configured minimum this fallback remains complete: fixed host
     # boundaries and section labels are kept, while task/tool detail is reduced.
-    self_model = _self_compact_view(0)
+    self_model = _self_compact_view(
+        0, preflight_locked=preflight_required and not _preflight_ready(state)
+    )
     empty_layout = prompts.COGNITIVE_CONTEXT_TEMPLATE.format(
         goals="", world="", self_model=self_model, calibration=""
     )
@@ -578,7 +607,18 @@ def _calibration_view(state: Dict[str, Any]) -> str:
     )
 
 
-def render_cognitive_context(state_dump: Any, *, max_chars: Optional[int] = None) -> str:
+def _preflight_ready(state: Dict[str, Any]) -> bool:
+    """Validate, rather than infer, the persisted preflight completion flag."""
+    try:
+        from .state import TaskPreflight
+        return TaskPreflight.model_validate(state.get("preflight") or {}).stage == "ready"
+    except Exception:
+        return False
+
+
+def render_cognitive_context(
+    state_dump: Any, *, max_chars: Optional[int] = None, preflight_required: bool = False
+) -> str:
     """Render the unified goal/world/self snapshot for each model round.
 
     Parsing, formatting and tool discovery are failure-safe. The output cap and
@@ -600,8 +640,10 @@ def render_cognitive_context(state_dump: Any, *, max_chars: Optional[int] = None
             state = _state_from_dump(state_dump)
             sections = [
                 _phase_view(state),
-                _world_view(state),
-                _self_view(),
+                _world_view(state, preflight_required=preflight_required),
+                _self_view(
+                    preflight_locked=preflight_required and not _preflight_ready(state)
+                ),
                 _calibration_view(state),
             ]
         except Exception:
@@ -623,4 +665,4 @@ def render_cognitive_context(state_dump: Any, *, max_chars: Optional[int] = None
     budget = max(1, min(budget, COGNITIVE_CONTEXT_CHARS))
     if len(rendered) <= budget:
         return rendered
-    return _render_compact_context(state, budget)
+    return _render_compact_context(state, budget, preflight_required=preflight_required)

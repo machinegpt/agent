@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Looking at the other sessions: what each one does, what it changed, and the briefing for a helper.
 
 Nothing here changes anything. It reads what ``mail.py`` and ``sessions.py`` keep for every session (the
@@ -571,10 +568,10 @@ def _bound_swarm_context(
                 assignment[path_field + "_omitted"] = max(0, total - len(sample))
                 if files_source:
                     assignment.setdefault(path_field + "_source", files_source)
-                assignment.setdefault(path_field + "_note", (
-                    "Only a sample is shown. Read the referenced shared split plan for the complete "
-                    "list when it helps understand the task; native editor permissions govern access."
-                ))
+                assignment.setdefault(
+                    path_field + "_note",
+                    prompts.RUNTIME_NOTICES["team.assignment_path_sample_note"],
+                )
         dependencies = assignment.get("depends_on")
         if isinstance(dependencies, list) and len(dependencies) > config.TEAM_SWARM_DEPENDENCY_DISPLAY:
             assignment.setdefault("depends_on_total", len(dependencies))
@@ -731,7 +728,8 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
         split_task = str(member.get("split_task") or "")
         item: Dict[str, Any] = {
             "id": str(member.get("id") or ""),
-            "role": "coordinator" if member.get("id") == room else ("worker" if split_task else "agent"),
+            "role": ("coordinator" if member.get("id") == room else
+                     (str(member.get("split_profile") or "worker") if split_task else "agent")),
             "status": str(member.get("state") or "working"),
             "task": mail._short(assignment.get("description") or member.get("task"), config.TEAM_SWARM_MEMBER_TASK_CHARS),
         }
@@ -749,6 +747,8 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             profile = member.get("split_profile")
             if isinstance(profile, str) and profile:
                 item["profile"] = profile
+                if profile == "observer" and isinstance(assignment.get("observer_kind"), str):
+                    item["observer_kind"] = assignment.get("observer_kind")
             generation = member.get("split_generation")
             if isinstance(generation, int):
                 item["generation"] = generation
@@ -788,6 +788,8 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             "writes": write_paths,
             "artifacts": list(own_assignment.get("artifacts") or []),
             "profile": str(own_assignment.get("profile") or card.get("split_profile") or "general"),
+            **({"observer_kind": str(own_assignment.get("observer_kind"))}
+               if own_assignment.get("observer_kind") else {}),
             "profile_instructions": mail._short(own_assignment.get("profile_instructions"), config.TEAM_SWARM_ASSIGNMENT_PROFILE_CHARS),
             "model_hint": mail._short(own_assignment.get("model_hint"), config.TEAM_SWARM_MODEL_HINT_CHARS),
             "generation": int(own_assignment.get("generation") or card.get("split_generation") or 0),
@@ -989,6 +991,23 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
         files_source = office.path("sessions", plan_owner, "split.yaml")
     except AttributeError:
         files_source = f".agent/ipc/sessions/{plan_owner}/split.yaml"
+    # Durable supervisor status stays visible even when peer mail is unavailable.
+    try:
+        supervision_path = office.root / "supervision" / room / "latest.yaml"
+        if supervision_path.is_file() and not is_link_or_reparse_point(supervision_path):
+            from .fileops import read_bytes as _read_supervision_bytes
+            from .yamlutil import load_yaml_document as _load_supervision_yaml
+            raw_supervision = _load_supervision_yaml(
+                _read_supervision_bytes(supervision_path, 256 * 1024), max_bytes=256 * 1024
+            ) or {}
+            if isinstance(raw_supervision, dict) and raw_supervision.get("parent") == room:
+                result["supervision"] = {
+                    "updated_at": raw_supervision.get("updated_at"),
+                    "latest": raw_supervision.get("latest"),
+                    "events": list(raw_supervision.get("events") or [])[-8:],
+                }
+    except (OSError, ValueError, TypeError, mail.MailError):
+        pass
     return _bound_swarm_context(result, session_id, room, files_source=files_source)
 
 

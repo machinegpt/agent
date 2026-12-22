@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Installs JINX into a project and exposes ``jinx install``, ``jinx doctor`` and ``jinx knowledge``.
 
     uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
@@ -53,6 +50,7 @@ from .yamlutil import load_yaml_document
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
 MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
+RELEASE_RUNTIME_MANIFEST = "runtime-manifest.json"  # in jinx/_kit/: exact files and hashes shipped in this release
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
@@ -103,6 +101,11 @@ _NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.
 _EDITORS = ("claude", "codex", "opencode", "gemini", "grok", "kimi")        # how the editors are started
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
+_REQUIRED_RUNTIME_FILES = (
+    "__init__.py", "prompts.py", "cli.py", "config.py", "install.py",
+    "runner.py", "tools.py", "state.py", "split.py", "sessions.py",
+    "recovery.py", "package_data.py", "supervision.py", "config.yaml", "prompts.yaml",
+)
 
 
 class InstallError(Exception):
@@ -112,9 +115,12 @@ class InstallError(Exception):
 class Kit:
     """Release payload: runtime entry, .gitignore template and license files."""
 
-    def __init__(self, entry: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None):
+    def __init__(self, entry: Path, ignore: Path, package: Path, licenses: Optional[Dict[str, Path]] = None,
+                 runtime_manifest: Optional[Path] = None, manifest_required: bool = False):
         self.entry, self.ignore, self.package = entry, ignore, package
         self.licenses: Dict[str, Path] = licenses or {}
+        self.runtime_manifest = runtime_manifest
+        self.manifest_required = manifest_required
 
     @property
     def version(self) -> str:
@@ -131,16 +137,24 @@ def find_kit() -> Kit:
     """The kit of this copy of JINX: packed next to the package by the build (``uv tool install``), or the checkout itself."""
     packed = PKG / "_kit"
     if (packed / "jinx.py").is_file():
-        kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed))
+        kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed),
+                  packed / RELEASE_RUNTIME_MANIFEST, manifest_required=True)
     else:
         agent = PKG.parent.parent                   # a checkout: .agent/src/jinx
         root = agent.parent
         kit = Kit(agent / "jinx.py", root / ".gitignore", PKG, _licenses(root))
     missing = [p.name for p in (kit.entry, kit.ignore) if not p.is_file()]
-    if LICENSE_FILES[0] not in kit.licenses:
-        missing.append(LICENSE_FILES[0])
+    missing.extend(name for name in LICENSE_FILES if name not in kit.licenses)
+    if kit.manifest_required and (kit.runtime_manifest is None or not kit.runtime_manifest.is_file()):
+        missing.append(f"_kit/{RELEASE_RUNTIME_MANIFEST}")
+    missing.extend(
+        f"src/jinx/{name}" for name in _REQUIRED_RUNTIME_FILES
+        if not (kit.package / name).is_file()
+    )
     if missing:
         raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing=", ".join(missing)))
+    # Validate the complete payload now, before either install or doctor can trust this kit.
+    runtime_files(kit)
     return kit
 
 
@@ -349,12 +363,124 @@ def _write(path: Path, data: bytes) -> None:
     replace_file(tmp, path)
 
 
+def _runtime_package_paths(package: Path) -> Dict[str, Path]:
+    """All importable Python modules and YAML resources in the installed ``jinx`` package.
+
+    The release kit is deliberately excluded: its launcher and manifest are installer
+    inputs, not files that belong inside the project's ``src/jinx`` runtime.
+    """
+    found: Dict[str, Path] = {}
+    for path in sorted(package.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(package).as_posix()
+        parts = relative.split("/")
+        if parts[0] == "_kit" or "__pycache__" in parts or any(part.endswith(".egg-info") for part in parts):
+            continue
+        if path.suffix.lower() not in {".py", ".yaml"}:
+            continue
+        found[relative] = path
+    return found
+
+
+def _release_runtime_inventory(kit: Kit) -> Dict[str, str]:
+    """Return the build-generated inventory and verify it against the packaged bytes."""
+    actual = _runtime_package_paths(kit.package)
+    if kit.runtime_manifest is None:
+        if kit.manifest_required:
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing=f"_kit/{RELEASE_RUNTIME_MANIFEST}"))
+        try:
+            inventory = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in actual.items()}
+        except OSError as exc:
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing=f"cannot read source runtime package: {exc}")) from exc
+    else:
+        try:
+            raw = kit.runtime_manifest.read_text(encoding="utf-8")
+            document = json.loads(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing=f"invalid _kit/{RELEASE_RUNTIME_MANIFEST}: {exc}")) from exc
+        inventory = document.get("files") if isinstance(document, dict) else None
+        kit_inventory = document.get("kit_files") if isinstance(document, dict) else None
+        if (not isinstance(document, dict) or document.get("schema_version") != 1 or
+                not isinstance(inventory, dict) or not isinstance(kit_inventory, dict)):
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing=f"unsupported _kit/{RELEASE_RUNTIME_MANIFEST} schema"))
+        expected_kit = {"jinx.py": kit.entry, "gitignore": kit.ignore}
+        expected_kit.update({name: path for name, path in kit.licenses.items()})
+        if set(kit_inventory) != set(expected_kit):
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing="release kit manifest does not list the complete launcher/gitignore/license payload"))
+        bad_kit = []
+        for name, path in expected_kit.items():
+            expected_hash = kit_inventory.get(name)
+            try:
+                actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                actual_hash = None
+            if (not isinstance(expected_hash, str) or re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash) is None or
+                    actual_hash != expected_hash.lower()):
+                bad_kit.append(name)
+        if bad_kit:
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing="release kit asset hashes differ: " + ", ".join(sorted(bad_kit))))
+        normalized: Dict[str, str] = {}
+        for name, expected in inventory.items():
+            if not isinstance(name, str) or not isinstance(expected, str) or len(expected) != 64:
+                raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                    missing=f"invalid runtime manifest entry: {name!r}"))
+            relative = Path(name.replace("\\", "/"))
+            if (not name or "\\" in name or not relative.parts or relative.is_absolute() or
+                    relative.as_posix() != name or ".." in relative.parts or "." in relative.parts or
+                    ":" in relative.parts[0] or relative.parts[0] in {"_kit", "__pycache__"} or
+                    relative.suffix.lower() not in {".py", ".yaml"} or
+                    re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None):
+                raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                    missing=f"unsafe runtime manifest entry: {name!r}"))
+            normalized[relative.as_posix()] = expected.lower()
+        if len(normalized) != len(inventory):
+            raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
+                missing="duplicate runtime manifest paths"))
+        inventory = normalized
+
+    required = {Path(name).as_posix() for name in _REQUIRED_RUNTIME_FILES}
+    missing_required = sorted(required - set(inventory))
+    missing_files = sorted(set(inventory) - set(actual))
+    unlisted_files = sorted(set(actual) - set(inventory))
+    wrong_hashes = []
+    for name, expected in inventory.items():
+        if name not in actual:
+            continue
+        try:
+            actual_hash = hashlib.sha256(actual[name].read_bytes()).hexdigest()
+        except OSError:
+            actual_hash = None
+        if actual_hash != expected:
+            wrong_hashes.append(name)
+    wrong_hashes.sort()
+    problems = []
+    if missing_required:
+        problems.append("required modules not declared: " + ", ".join(missing_required))
+    if missing_files:
+        problems.append("runtime files missing: " + ", ".join(missing_files))
+    if unlisted_files:
+        problems.append("runtime files absent from manifest: " + ", ".join(unlisted_files))
+    if wrong_hashes:
+        problems.append("runtime file hashes differ: " + ", ".join(wrong_hashes))
+    if problems:
+        raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing="; ".join(problems)))
+    return inventory
+
+
 def runtime_files(kit: Kit) -> Dict[str, bytes]:
-    """{path under .agent/: content} of the runtime of this release, and of the text of the license that goes with it."""
+    """{path under .agent/: content} of every release module/resource and its license text."""
+    inventory = _release_runtime_inventory(kit)
+    package_paths = _runtime_package_paths(kit.package)
     files = {"jinx.py": kit.entry.read_bytes()}
-    for pattern in ("*.py", "*.yaml"):
-        for p in sorted(kit.package.glob(pattern)):
-            files[f"src/jinx/{p.name}"] = p.read_bytes()
+    for relative in sorted(inventory):
+        files[f"src/jinx/{relative}"] = package_paths[relative].read_bytes()
     for name, path in sorted(kit.licenses.items()):
         files[name] = path.read_bytes()
     return files
@@ -498,8 +624,27 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
     done: List[Tuple[str, str]] = []
     record = {} if record is None else record
     for rel, data in sorted(files.items()):
+        if not _stays_under_agent(rel) or not _real_inside(agent, rel):
+            raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
         target, want = agent / rel, digest(data)
         leftover = target.with_name(target.name + ".new")
+        # A file symlink is project-owned content, not a safe source of bytes for an
+        # installer comparison. Keep it unless --force explicitly replaces it; the
+        # release copy is written beside it without following the link.
+        if target.is_symlink():
+            if force:
+                _write(target, data)
+                leftover.unlink(missing_ok=True)
+                record[rel] = want
+                done.append(("updated", rel))
+            else:
+                if not _real_inside(agent, str(Path(rel).with_name(Path(rel).name + ".new"))):
+                    raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
+                _write(leftover, data)
+                if rel in known:
+                    record[rel] = known[rel]
+                done.append(("kept", rel))
+            continue
         if not target.exists():
             _write(target, data)
             record[rel] = want
@@ -509,6 +654,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
         if have == want or force or known.get(rel) == have:
             if have != want:
                 _write(target, data)
+            # unlink removes the .new link itself; it never follows its target.
             leftover.unlink(missing_ok=True)
             record[rel] = want
             done.append(("same" if have == want else "updated", rel))
@@ -518,7 +664,19 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
                 record[rel] = known[rel]
             done.append(("kept", rel))
     for rel, old in sorted(known.items()):               # written by an earlier release, not part of this one
-        if rel in files or not (agent / rel).is_file():
+        if rel in files:
+            continue
+        if not _stays_under_agent(rel) or not _real_inside(agent, rel):
+            raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
+        if not (agent / rel).is_file():
+            continue
+        if (agent / rel).is_symlink():
+            if force:
+                (agent / rel).unlink()
+                done.append(("removed", rel))
+            else:
+                record[rel] = old
+                done.append(("kept", rel))
             continue
         if digest((agent / rel).read_bytes()) == old or force:
             (agent / rel).unlink()
@@ -1070,6 +1228,64 @@ def _doctor(key: str, **values: object) -> str:
     return prompts.DOCTOR_TEXT[key].format(**values)
 
 
+def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
+    """Verify every runtime asset that this release would install into ``.agent/``.
+
+    Missing files are a hard failure: a runtime with only its launcher and CLI
+    entry module present is not a complete installation. Modified files remain
+    untouched and are reported as warnings, preserving the installer's
+    non-destructive update contract.
+    """
+    label = _doctor("runtime.payload.label")
+    agent = root / AGENT_DIR
+    if (agent / "src" / "jinx").resolve() == PKG.resolve() and _is_jinx_project(root):
+        return "ok", label, ""
+    if kit is None:
+        return "FAIL", label, _doctor("runtime.payload.unavailable")
+
+    try:
+        expected = runtime_files(kit)
+    except OSError as exc:
+        return "FAIL", label, _doctor("runtime.payload.unavailable") + ": " + str(exc)
+
+    recorded = _load_manifest(agent)["files"]
+    missing: List[str] = []
+    changed: List[str] = []
+    for rel, release_bytes in sorted(expected.items()):
+        if not _stays_under_agent(rel) or not _real_inside(agent, rel):
+            missing.append(rel + " (unsafe path)")
+            continue
+        path = agent / rel
+        if path.is_symlink():
+            changed.append(rel + " (symbolic link preserved)")
+            continue
+        try:
+            actual = path.read_bytes()
+        except FileNotFoundError:
+            missing.append(rel)
+            continue
+        except OSError:
+            missing.append(rel + " (unreadable)")
+            continue
+        if digest(actual) != digest(release_bytes):
+            if recorded.get(rel) == digest(actual):
+                changed.append(rel + " (managed copy needs update)")
+            else:
+                changed.append(rel + " (local modification preserved)")
+
+    if missing:
+        shown = ", ".join(missing[:8])
+        if len(missing) > 8:
+            shown += f", +{len(missing) - 8} more"
+        return "FAIL", label, _doctor("runtime.payload.missing", files=shown)
+    if changed:
+        shown = ", ".join(changed[:8])
+        if len(changed) > 8:
+            shown += f", +{len(changed) - 8} more"
+        return "warn", label, _doctor("runtime.payload.drift", files=shown)
+    return "ok", label, ""
+
+
 def _gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
     """Verify that the base JINX run-state ignore block is present and current.
 
@@ -1134,9 +1350,12 @@ def _runtime_gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
     return "ok", label, ""
 
 
-def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
+def check(root: Path, kit: Optional[Kit] = None, kit_error: Optional[str] = None) -> List[Check]:
     """Check the project against the exact Python environment that its editor skill launches."""
     out: List[Check] = []
+    if kit_error:
+        out.append(("FAIL", _doctor("runtime.payload.label"),
+                    _doctor("runtime.payload.unavailable") + ": " + kit_error))
     _directory, path_status = _cli_path_check(root)
     if _TOOL_PATH_CHECK is not None:
         path_status = _TOOL_PATH_CHECK
@@ -1159,6 +1378,10 @@ def check(root: Path, kit: Optional[Kit] = None) -> List[Check]:
                     or ((own or checkout) and (root / LICENSE_FILES[0]).is_file()))
         out.append(("ok" if licensed else "warn", _doctor("license.label"),
                     "" if licensed else _doctor("license.missing", license=LICENSE_FILES[0], agent=AGENT_DIR)))
+        if kit is not None:
+            out.append(_runtime_payload_check(root, kit))
+        elif not kit_error:
+            out.append(_runtime_payload_check(root, kit))
 
     # The skill's interpreter is authoritative. Testing an arbitrary `python` from PATH can
     # report green while the editor launches a different, broken environment.
@@ -1329,6 +1552,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_install_args(args_in, kit_version)
     if args is None:
         return 2
+    if args.cmd == "recover":
+        from .recovery import RecoveryError, RecoveryStore
+        root = Path(args.project).resolve()
+        if not root.is_dir():
+            print(prompts.INSTALL_TEXT["recover.project_missing"].format(root=root), file=sys.stderr)
+            return 2
+        store = RecoveryStore(project_root=root)
+        try:
+            if args.list_records:
+                records = store.records()
+                if not records:
+                    print(prompts.INSTALL_TEXT["recover.empty"])
+                    return 0
+                for item in records:
+                    print("{artifact_id}  {status:14}  {target_path}  sha256={content_sha256}".format(
+                        artifact_id=item.get("artifact_id", "?"),
+                        status=item.get("status", "unknown"),
+                        target_path=item.get("target_path", "?"),
+                        content_sha256=item.get("content_sha256", "?"),
+                    ))
+                return 0
+            restored = store.restore(args.restore)
+            print(prompts.INSTALL_TEXT["recover.restored"].format(
+                artifact_id=restored.get("artifact_id"), target_path=restored.get("target_path"),
+                content_sha256=restored.get("content_sha256"),
+            ))
+            return 0
+        except (OSError, ValueError, RecoveryError) as exc:
+            print(prompts.INSTALL_TEXT["recover.failed"].format(error=exc), file=sys.stderr)
+            return 1
     if args.cmd in ("install", "doctor"):
         # report() prints this status once, together with the other checks.
         ensure_cli_path(Path.cwd(), out=None)
@@ -1336,19 +1589,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return install(Path(args.dir), force=args.force, shell=args.claude_shell, agents_shell=args.agents_shell)
     if args.cmd == "doctor":
         root = Path(args.dir).resolve()
+        kit_error: Optional[str] = None
         try:
             kit: Optional[Kit] = find_kit()
-        except InstallError:
+        except InstallError as exc:
             kit = None
+            kit_error = str(exc)
         if not root.is_dir():
-            return 0 if report(check(root, kit)) else 1
+            return 0 if report(check(root, kit, kit_error)) else 1
 
         agent = root / AGENT_DIR
         if not agent.exists():
             # Keep doctor read-only for a project that has never been installed.
             # If an installer creates .agent while this snapshot is checked,
             # repeat under the same lock used by install().
-            initial = check(root, kit)
+            initial = check(root, kit, kit_error)
             if not agent.exists():
                 return 0 if report(initial) else 1
 
@@ -1357,7 +1612,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not acquired:
                 print(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
                 return 1
-            return 0 if report(check(root, kit)) else 1
+            return 0 if report(check(root, kit, kit_error)) else 1
     return 2
 
 

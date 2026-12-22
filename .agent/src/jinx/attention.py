@@ -1,5 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-# Use of this software is governed by the JINX End User License Agreement.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Deterministic semantic attention ranking over JINX canonical task state.
 
 This module owns priority policy only. It does not construct the Vedic tensor,

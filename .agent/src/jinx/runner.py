@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Cognitive loop orchestration, execution controller, and IDE-IPC layer for JINX."""
 
 import difflib
@@ -29,16 +26,16 @@ from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_pro
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
-from .tools import tool_schema
+from .tools import OPTIONAL_CAPABILITY_NAMES, host_capability_request, native_team_capacity, tool_schema
 from .pathutil import is_link_or_reparse_point, relative_posix
-from . import knowledge, mail, memory, sessions, split
+from . import knowledge, mail, memory, sessions, split, recovery
 from .locking import process_lock
-from .fileops import read_bytes
+from .fileops import durable_atomic_write_bytes, read_bytes
 from .config import (
     MAX_YAML_DOCUMENT_BYTES,
     RUN_HARD_CAP as HARD_CAP, RUN_FINAL_HARD_CAP as FINAL_HARD_CAP,
-    RUN_TOOL_DEPTH_CAP as TOOL_DEPTH_CAP, RUN_DEFAULT_MIN_ROUNDS as DEFAULT_MIN_ROUNDS,
-    RUN_SIZING_ROUNDS as SIZING_ROUNDS, RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
+    RUN_TOOL_DEPTH_CAP as TOOL_DEPTH_CAP,
+    RUN_CONFIRM_ROUNDS as CONFIRM_ROUNDS,
     RUN_DEAD_ROUND_CAP as DEAD_ROUND_CAP, RUN_NO_PROGRESS_CAP as NO_PROGRESS_CAP,
     RUN_NO_STATE_CAP as NO_STATE_CAP,
     RUN_REPEAT_NOTICE_AFTER as REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD,
@@ -55,31 +52,20 @@ from .config import (
 
 logger = logging.getLogger("jinx.runner")
 
+# The full v3 report may legitimately reference up to roughly 190 distinct
+# repository/search/fetch/approval/read-back calls. Keep enough authenticated
+# metadata for a complete swarm handoff; file bodies are represented by hashes.
+HOST_EVIDENCE_CAP = 256
+MAX_TERMINAL_CAP = 2_147_483_647
 
-# Adaptive round count.
-#
-# How many rounds the loop requires before it will consider an exit is not a
-# number the model sets once and walks away from. It is recomputed every round,
-# from what the runner actually observed, and it only ever goes UP: a model that is
-# tired, hurried or simply wrong has no way to make the loop shorter, which is the
-# one direction in which laziness pays. What can move it:
-#
-#   * the model's own sizing (``protocol.loop.min``), accepted freely through round
-#     ``SIZING_ROUNDS`` and ratcheted afterwards, so it can be raised but not lowered;
-#   * ``DEAD_ROUND_CAP`` at most extra rounds, one per round that ran nothing new
-#     while work was due (such a round does not count and cannot end the run);
-#   * one write-free confirming round after a passing score follows a failure or
-#     any file mutation, so the final state is checked after the last change.
-#
-# ``--min`` pins the sizing to an exact value and wins over the model; the other
-# two still apply on top of it, because "at least N" is what the flag promises.
-# The extra rounds are bounded and never push the count past HARD_CAP - 1, so an
-# exit stays reachable.
-# No-progress detection is a recovery trigger, not a terminal condition. It is
-# checked after the round verdict so verified completion still has priority.
-# Recovery counters live in the run ledger and survive File-IPC restarts.
-# Identical (call, result) pairs before the model is told it is repeating itself,
-# and how many of them the ledger remembers (bounded: it lives in the run state).
+
+# Adaptive execution windows. No model-authored, configured or CLI minimum
+# cycle count gates task completion. The runner adds only evidence-based
+# failure/write confirmations. Long tasks continue across
+# rolling safety windows whenever fresh, non-repeating work is still being done.
+# A window expiring is never success: after a full window without material progress
+# the run ends incomplete and remains recoverable. No-progress detection is a
+# recovery trigger, not a success path. The ledger persists across File-IPC restarts.
 
 # IPC configuration (can be overridden via environment)
 
@@ -143,22 +129,17 @@ class Yaml:
 
         Post-processes YAML to remove blank lines for compact output.
         """
-        temp_path = None
         try:
-            # Serialize using the canonical dump helper and clean blank lines.
+            # Serialize and fsync the complete replacement before atomically
+            # publishing it. Critical manifests and IPC state keep one last-good
+            # copy so a torn/failed process never destroys the previous record.
             clean_yaml = Yaml.dump_to_string(data, width=width)
-            temp_path = staging_path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(temp_path, "w", encoding="utf-8", newline="\n") as f:      # newline: no CR added on Windows
-                f.write(clean_yaml)
-            replace_file(temp_path, path)
+            critical_names = {"JINX.yaml", "jinx_run_state.yaml", "jinx_request.yaml", "jinx_response.yaml"}
+            durable_atomic_write_bytes(
+                path, clean_yaml.encode("utf-8"), keep_backup=Path(path).name in critical_names,
+            )
         except Exception as e:
             logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
-            try:
-                if temp_path is not None and temp_path.exists():
-                    temp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise IPCError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
     @staticmethod
@@ -221,12 +202,12 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     """Extract the latest valid JINX state update from Markdown YAML fences."""
     code_matches = _yaml_fenced_blocks(text)
 
-    state_keys = {"task", "phases", "facts", "scores", "debt", "open", "lessons", "exit_ready", "deadlock"}
+    state_keys = {"task", "preflight", "quality_review", "phases", "facts", "scores", "debt", "open", "lessons", "exit_ready", "deadlock"}
     # Strong markers — these rarely appear in prose so any one of them is a
     # reliable signal that the block is a real state update. We deliberately
     # exclude "task" and "open" from this set because they are common English
     # words and would cause false positives when LLMs embed explanatory YAML.
-    strong_marker_keys = {"phases", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
+    strong_marker_keys = {"phases", "quality_review", "lessons", "scores", "facts", "debt", "exit_ready", "deadlock"}
 
     def _looks_like_state(d: Dict[str, Any]) -> bool:
         """Whether ``d`` reads as a state block: it has the ``state:`` wrapper or one of the strong marker keys."""
@@ -285,6 +266,67 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
         }
 
     return tool_use_id, name, params, None
+
+
+def _validated_tool_calls(
+    tool_blocks: List[Dict[str, Any]], *, file_write_allowed: bool,
+    host_capabilities: Any = None, preflight: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate model tool blocks and enforce the preflight write gate.
+
+    The host still enforces actual execution permissions. This extra check is
+    specifically for the canonical file_write IPC action, including stale or
+    hand-crafted responses that ignore the current per-request tool schema.
+    """
+    valid_calls: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
+    preflight_resources = getattr(preflight, "resources", []) if preflight is not None else []
+    for block in tool_blocks:
+        tool_use_id, name, params, error = _validate_tool_use_block(block)
+        if error:
+            errors.append(error)
+            continue
+        if name == "file_write" and not file_write_allowed:
+            errors.append({
+                "type": "tool_result", "tool_use_id": tool_use_id,
+                "content": prompts.ERROR_MESSAGES["preflight.file_write_blocked"],
+            })
+            continue
+        if name not in {"file_read", "bash_exec", "file_write"} and name not in advertised:
+            errors.append({
+                "type": "tool_result", "tool_use_id": tool_use_id,
+                "content": prompts.RUNTIME_NOTICES["tool.host_capability_unavailable"],
+            })
+            continue
+        if name in ("asset_download", "integration_install"):
+            if not file_write_allowed or getattr(preflight, "schema_version", 0) < 3 or getattr(preflight, "stage", None) != "ready":
+                errors.append({
+                    "type": "tool_result", "tool_use_id": tool_use_id,
+                    "content": prompts.RUNTIME_NOTICES["tool.resource_install_waits_for_ready_preflight"],
+                })
+                continue
+            expected_kind = "asset" if name == "asset_download" else "integration"
+            matches = []
+            for resource in preflight_resources:
+                if getattr(resource, "kind", None) != expected_kind or getattr(resource, "status", None) != "approved":
+                    continue
+                if name == "asset_download":
+                    matched = (params.get("url") == resource.url and params.get("destination") == resource.destination
+                               and params.get("licence") == resource.licence and params.get("resource_name") == resource.name)
+                else:
+                    matched = (params.get("url") == resource.url and params.get("name") == resource.name
+                               and params.get("version") == resource.version and params.get("scope") == resource.scope)
+                if matched and params.get("approval_request_id") == resource.approval_request_id:
+                    matches.append(resource)
+            if not matches:
+                errors.append({
+                    "type": "tool_result", "tool_use_id": tool_use_id,
+                    "content": prompts.RUNTIME_NOTICES["tool.resource_request_not_approved"],
+                })
+                continue
+        valid_calls.append({"id": tool_use_id, "name": name, "params": params})
+    return valid_calls, errors
 
 
 def _clean_block(block: Any) -> Dict[str, Any]:
@@ -586,16 +628,182 @@ def _recover_deadlock(ledger: Dict[str, Any], rnd: int) -> str:
     return _abort_no_progress(ledger, rnd)
 
 
+def _task_preflight_ready(
+    jinx: Dict[str, Any], *, required: bool = False, required_version: Optional[int] = None,
+) -> bool:
+    """Return whether the current task passed the durable research/design gate.
+
+    Older manifests without ``preflight_required`` retain their existing behavior.
+    The flag is written by JINX when a task starts and mirrored in run_state so a
+    transient manifest read failure cannot silently reopen the write gate.
+    """
+    if jinx.get("preflight_required") is not True and not required:
+        return True
+    state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+    try:
+        report = StateBlock.model_validate({"preflight": state.get("preflight")}).preflight
+        minimum_version = required_version if required_version is not None else jinx.get("preflight_schema_required")
+        return (report is not None and report.stage == "ready"
+                and (not isinstance(minimum_version, int) or report.schema_version >= minimum_version))
+    except Exception:
+        return False
+
+
+
+def _quality_review_dimension_floor(jinx: Dict[str, Any]) -> int:
+    """Return the number of distinct quality dimensions required by task depth."""
+    state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    return {"light": 1, "standard": 2, "deep": 3}.get(preflight.get("depth"), 2)
+
+
+def _quality_review_ready(
+    jinx: Dict[str, Any], scores: List[Any], rnd: int,
+    ledger: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Require a current, evidence-backed plateau review before a new-task exit."""
+    preflight_required = bool(
+        jinx.get("preflight_required") is True
+        or (ledger and ledger.get("preflight_required") is True)
+    )
+    if not preflight_required:
+        return True  # Preserve exit behavior for legacy sessions created before preflight.
+    state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+    review = state.get("quality_review") if isinstance(state.get("quality_review"), dict) else {}
+    if not review or review.get("verdict") != "no_material_gap":
+        return False
+    latest = scores[-1] if scores else None
+    latest_round = _get_val(latest, "round", None)
+    if latest_round != rnd or review.get("reviewed_round") != rnd:
+        return False
+    requirements = _get_val(latest, "requirements", {}) or {}
+    if (
+        not isinstance(requirements, dict) or not requirements
+        or not all(type(value) is bool and value for value in requirements.values())
+        or _get_val(latest, "all_pass", False) is not True
+        or _get_val(latest, "pass_count", None) != len(requirements)
+    ):
+        return False
+    dimensions = review.get("dimensions")
+    evidence = review.get("evidence")
+    if not isinstance(dimensions, list) or len(set(dimensions)) < _quality_review_dimension_floor(jinx):
+        return False
+    if not isinstance(evidence, list) or not evidence or any(not str(item).strip() for item in evidence):
+        return False
+    if ledger is not None:
+        # A review cannot authorize an artifact version that was subsequently
+        # changed. The plateau review must itself be write-free and after it a
+        # fresh read or executable check must have inspected the final version.
+        if int(ledger.get("last_round_file_writes", 0) or 0) != 0:
+            return False
+        if int(ledger.get("quality_review_file_write_count", -1)) != int(ledger.get("file_write_count", 0)):
+            return False
+        preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+        if preflight.get("output_mode") in ("artifact", "mixed"):
+            if not (
+                int(ledger.get("last_round_reads", 0) or 0) > 0
+                or int(ledger.get("last_round_checks", 0) or 0) > 0
+            ):
+                return False
+    return True
+
+
+def _quality_review_pending(
+    jinx: Dict[str, Any], scores: List[Any], rnd: int,
+    ledger: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether this task lacks a valid plateau review for its current passing round."""
+    if not (jinx.get("preflight_required") is True or (ledger and ledger.get("preflight_required") is True)):
+        return False
+    return not _quality_review_ready(jinx, scores, rnd, ledger)
+
+def _required_swarm_queue_completed(queue_state: Any) -> bool:
+    """Require the primary, verifier and all three observer roles to have run separately."""
+    if not isinstance(queue_state, dict) or queue_state.get("status") != "completed":
+        return False
+    contract = queue_state.get("parent_preflight_contract")
+    contract_preflight = contract.get("preflight") if isinstance(contract, dict) else None
+    if not (isinstance(contract_preflight, dict)
+            and contract_preflight.get("schema_version") == 3
+            and contract_preflight.get("stage") == "ready"):
+        return False
+    plan = queue_state.get("plan")
+    task_states = queue_state.get("tasks")
+    plan_tasks = plan.get("tasks") if isinstance(plan, dict) else None
+    if not isinstance(plan_tasks, list) or not isinstance(task_states, dict) or not plan_tasks:
+        return False
+    if any(
+        not isinstance(task, dict)
+        or not isinstance(task_states.get(task.get("id")), dict)
+        or task_states[task.get("id")].get("status") != "completed"
+        for task in plan_tasks
+    ):
+        return False
+    primaries = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") in
+                 ("general", "research", "implementation", "architecture", "recovery")]
+    verifiers = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") == "verification"]
+    observers = {task.get("observer_kind"): task for task in plan_tasks
+                 if not task.get("depends_on") and task.get("profile") == "observer"}
+    if not primaries or not verifiers or set(observers) != {"liveness", "loop", "communication"}:
+        return False
+    required = [primaries[0], verifiers[0], observers["liveness"], observers["loop"], observers["communication"]]
+    workers = []
+    for task in required:
+        state = task_states.get(task.get("id"), {})
+        worker = state.get("worker") if isinstance(state, dict) else None
+        if not isinstance(worker, str) or not worker:
+            return False
+        workers.append(worker)
+    return len(set(workers)) == 5
+
+
+def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool:
+    """Prevent schema-v3 root success until the actual worker queue has completed."""
+    if session_ctx is None or sessions.is_swarm_worker(session_ctx) or not sessions.enabled():
+        return False
+    state = jinx.get("state") if isinstance(jinx, dict) else None
+    state = state if isinstance(state, dict) else {}
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
+        return False
+    try:
+        queue_state = split.read_plan(session_ctx.office, session_ctx.sid)
+    except (OSError, ValueError, mail.MailError, split.SplitError):
+        return True
+    return not _required_swarm_queue_completed(queue_state)
+
+
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
-    ledger: Optional[Dict[str, Any]] = None,
+    ledger: Optional[Dict[str, Any]] = None, *, session_ctx: Any = None,
 ) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
+    preflight_required = (
+        jinx.get("preflight_required") is True
+        or bool(ledger and ledger.get("preflight_required") is True)
+    )
+    if preflight_required and not _task_preflight_ready(
+        jinx, required=True, required_version=(ledger or {}).get("preflight_schema_required"),
+    ):
+        return True
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    if preflight.get("output_mode") in ("artifact", "mixed"):
+        deliverables = preflight.get("deliverables") if isinstance(preflight.get("deliverables"), list) else []
+        required_deliverables = [
+            item for item in deliverables
+            if isinstance(item, dict) and item.get("required") is True
+        ]
+        if not required_deliverables or any(item.get("status") != "verified" for item in required_deliverables):
+            return True
+    if _root_swarm_queue_unresolved(jinx, session_ctx):
+        return True
     if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
         return True
     has_scores, latest_all_pass = _latest_scores(scores)
     if not has_scores or not latest_all_pass:
+        return True
+    if not _quality_review_ready(jinx, scores, rnd, ledger):
         return True
     command_evidence = None if ledger is None else bool(ledger.get("last_round_checks", 0))
     pending_confirmation = bool(ledger and ledger.get("confirmation_pending_round"))
@@ -741,10 +949,13 @@ def _write_jinx_gate(waiting_state: str) -> None:
                     atomic_write(token_path, _JINX_GATE_TOKEN, fsync=True)
             except (OSError, ValueError):
                 pass
+        from . import supervision
+        process_birth = supervision.process_birth_token(os.getpid())
         marker = {
             "version": 2,
             "updated_at": time.time(),
             "pid": os.getpid(),
+            "process_birth": process_birth,
             "session": sid,
             "state": "active",
             "waiting_for": waiting_state,
@@ -783,6 +994,10 @@ def _write_jinx_gate(waiting_state: str) -> None:
             marker_path = AGENT_DIR / "ipc" / "sessions" / sid / "gate.yaml"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             Yaml.safe_atomic_write(marker_path, marker)
+            if SESSION is not None and SESSION.sid == sid:
+                SESSION.session.beat(runner_pid=os.getpid(), runner_birth=process_birth,
+                                     runner_gate_token=_JINX_GATE_TOKEN, runner_gate_updated_at=marker["updated_at"],
+                                     runner_waiting_for=waiting_state)
     except Exception as e:
         logger.warning(prompts.LOG_MESSAGES['runner.not_write_jinx_gate'], e)
 
@@ -925,25 +1140,10 @@ def _install_signal_handlers() -> None:
             continue
 
 
-def _clamp_min_rounds(value: Any, default: int = DEFAULT_MIN_ROUNDS) -> int:
-    """Keep every configured or persisted round floor inside the reachable range."""
-    if not is_count(value):
-        value = default
-    return max(2, min(int(value), HARD_CAP - 1))
-
-
 def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> int:
-    """Resolve the minimum round count and clamp untrusted input to the reachable range."""
-    if min_override is not None:
-        return _clamp_min_rounds(min_override)
-    protocol_config = jinx.get("protocol")
-    if isinstance(protocol_config, dict):
-        loop_config = protocol_config.get("loop")
-        if isinstance(loop_config, dict):
-            configured_min = loop_config.get("min")
-            if is_count(configured_min):
-                return _clamp_min_rounds(configured_min)
-    return _clamp_min_rounds(DEFAULT_MIN_ROUNDS)
+    """Compatibility shim: task completion is never gated by a fixed cycle count."""
+    del jinx, min_override
+    return 0
 
 
 def _loop_of(jinx: Dict[str, Any]) -> Dict[str, Any]:
@@ -964,14 +1164,10 @@ def _scores_of(jinx: Dict[str, Any]) -> List[Any]:
 
 
 def _discard_sizing(jinx: Dict[str, Any]) -> None:
-    """Drops the round count the previous task's model wrote, keeping a configured one.
+    """Remove legacy model-authored sizing markers from older manifests.
 
-    ``merge_state`` writes the model's ``protocol.loop.min`` into the manifest, and
-    the manifest outlives the task: left in place, a count sized for a one-line
-    question would silently become the floor of the next, harder task (or the
-    reverse). Only a value the model wrote is dropped; a value a person configured
-    is restored from ``config_min`` if sizing had replaced it, and is otherwise
-    never touched.
+    Older releases allowed the model to write ``protocol.loop.min``. Restore the
+    saved value only as inert legacy configuration; current execution ignores it.
     """
     loop = _loop_of(jinx)
     if not loop.get(AGENT_SET_KEY):
@@ -982,6 +1178,31 @@ def _discard_sizing(jinx: Dict[str, Any]) -> None:
     else:
         loop.pop("min", None)
     loop.pop(AGENT_SET_KEY, None)
+
+
+def _recovery_store() -> recovery.RecoveryStore:
+    return recovery.RecoveryStore(project_root=sessions.project_root())
+
+
+def _refresh_recovery_state(run_state: Dict[str, Any], *, session_id: Optional[str] = None) -> str:
+    """Reconcile confirmed writes and refresh the durable recovery receipt view."""
+    vault = _recovery_store()
+    try:
+        restored = vault.recover_confirmed(session_id=session_id)
+        run_state["recovery_ledger"] = vault.snapshot(session_id=session_id)
+        notice = vault.startup_notice()
+        if restored:
+            notice = (notice + "\n" if notice else "") + prompts.RUNTIME_NOTICES[
+                "recovery.automatically_restored_count"
+            ].format(count=len(restored))
+        run_state["recovery_notice"] = notice
+        run_state.pop("recovery_blocked", None)
+        return notice
+    except recovery.RecoveryError as exc:
+        run_state["recovery_blocked"] = True
+        notice = prompts.RUNTIME_NOTICES["recovery.integrity_blocked_notice"].format(error=exc)
+        run_state["recovery_notice"] = notice
+        return notice
 
 
 def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
@@ -1010,6 +1231,109 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         writes = assignment.get("writes") if isinstance(assignment.get("writes"), list) else []
         if context:
             facts.append(prompts.SPLIT_CONTEXT_FACT.format(context=context))
+        assigned_milestones = assignment.get("milestone_ids") if isinstance(assignment.get("milestone_ids"), list) else []
+        parent_contract = assignment.get("parent_preflight_contract") if isinstance(assignment.get("parent_preflight_contract"), dict) else {}
+        if assigned_milestones:
+            facts.append("PARENT_MILESTONE_ASSIGNMENT=" + ", ".join(str(item) for item in assigned_milestones))
+        if parent_contract:
+            digest = str(parent_contract.get("digest") or "")
+            parent_report = parent_contract.get("preflight") if isinstance(parent_contract.get("preflight"), dict) else {}
+            if digest:
+                facts.append(prompts.RUNTIME_NOTICES["worker.parent_contract"].format(
+                    digest=digest, objective=str(parent_report.get("objective") or "")[:800],
+                ))
+                facts.append("PARENT_SELECTED_APPROACH=" + str(parent_report.get("selected_approach") or "")[:1200])
+                facts.append("PARENT_ARCHITECTURE=" + str(parent_report.get("architecture") or "")[:2400])
+                facts.append("PARENT_CONSTRAINTS=" + " | ".join(str(item)[:300] for item in parent_report.get("constraints", [])[:12]))
+                facts.append("PARENT_ACCEPTANCE=" + " | ".join(str(item)[:300] for item in parent_report.get("acceptance", [])[:12]))
+                parent_approval = parent_report.get("execution_approval") if isinstance(parent_report.get("execution_approval"), dict) else None
+                parent_estimate = parent_report.get("estimate") if isinstance(parent_report.get("estimate"), dict) else {}
+                if parent_approval:
+                    facts.append(prompts.RUNTIME_NOTICES["worker.parent_execution_budget"].format(
+                        approved_hours=parent_approval.get("approved_hours"),
+                        approved_elapsed_hours=parent_approval.get("approved_elapsed_hours"),
+                        likely_hours=parent_estimate.get("likely_hours"),
+                        likely_elapsed_hours=parent_estimate.get("likely_elapsed_hours"),
+                    ))
+                for alternative in parent_report.get("alternatives", [])[:3]:
+                    if isinstance(alternative, dict):
+                        facts.append(
+                            "PARENT_ALTERNATIVE=" + str(alternative.get("name", ""))[:120]
+                            + "; summary=" + str(alternative.get("summary", ""))[:400]
+                            + "; benefits=" + ", ".join(str(item)[:180] for item in alternative.get("benefits", [])[:5])
+                            + "; tradeoffs=" + ", ".join(str(item)[:180] for item in alternative.get("tradeoffs", [])[:5])
+                        )
+                for criterion in parent_report.get("decision_criteria", [])[:4]:
+                    if isinstance(criterion, dict):
+                        facts.append(
+                            "PARENT_DECISION_CRITERION=" + str(criterion.get("name", ""))[:160]
+                            + "; weight=" + str(criterion.get("weight", ""))
+                            + "; scores=" + str(criterion.get("scores", {}))[:600]
+                            + "; rationale=" + str(criterion.get("rationale", {}))[:900]
+                        )
+                for source in parent_report.get("sources", [])[:8]:
+                    if isinstance(source, dict):
+                        facts.append(
+                            "PARENT_RESEARCH_SOURCE=" + str(source.get("title", ""))[:180]
+                            + "; url=" + str(source.get("url", ""))[:1000]
+                            + "; publisher=" + str(source.get("publisher", ""))[:120]
+                            + "; accessed_at=" + str(source.get("accessed_at", ""))[:32]
+                            + "; finding=" + str(source.get("finding", ""))[:500]
+                        )
+                for search in parent_report.get("research_searches", [])[:6]:
+                    if isinstance(search, dict):
+                        facts.append(
+                            "PARENT_RESEARCH_SEARCH=" + str(search.get("kind", ""))
+                            + "; query=" + str(search.get("query", ""))[:500]
+                            + "; purpose=" + str(search.get("purpose", ""))[:300]
+                            + "; results=" + ", ".join(str(item)[:500] for item in search.get("source_urls", [])[:10])
+                        )
+                for finding in parent_report.get("repository_findings", [])[:10]:
+                    if isinstance(finding, dict):
+                        facts.append(
+                            "PARENT_REPOSITORY_FINDING=" + str(finding.get("path", ""))[:500]
+                            + "; sha256=" + str(finding.get("content_sha256", ""))
+                            + "; finding=" + str(finding.get("finding", ""))[:700]
+                        )
+                milestone_records = [item for item in parent_report.get("milestones", []) if isinstance(item, dict)]
+                milestone_by_id = {str(item.get("id")): item for item in milestone_records if item.get("id")}
+                relevant_ids = set(str(item) for item in assigned_milestones)
+                # Include the complete dependency ancestry of the worker's own
+                # milestones, not unrelated branches of the parent roadmap.
+                pending_ids = list(relevant_ids)
+                while pending_ids:
+                    current_id = pending_ids.pop()
+                    current = milestone_by_id.get(current_id)
+                    if not current:
+                        continue
+                    for dependency in current.get("depends_on", []):
+                        dependency_id = str(dependency)
+                        if dependency_id not in relevant_ids:
+                            relevant_ids.add(dependency_id)
+                            pending_ids.append(dependency_id)
+                for milestone in milestone_records:
+                    if str(milestone.get("id")) in relevant_ids:
+                        facts.append(
+                            "PARENT_MILESTONE=" + str(milestone.get("id", ""))
+                            + "; owner=" + str(milestone.get("owner_id", ""))
+                            + "; title=" + str(milestone.get("title", ""))[:180]
+                            + "; depends_on=" + ",".join(str(item) for item in milestone.get("depends_on", [])[:20])
+                            + "; acceptance=" + " | ".join(str(item)[:240] for item in milestone.get("acceptance", [])[:8])
+                            + "; estimate=" + str(milestone.get("estimate", {}))[:400]
+                        )
+                evidence_records = [item for item in parent_contract.get("evidence", []) if isinstance(item, dict)]
+                if evidence_records:
+                    # The full evidence records remain in the digest-bound
+                    # assignment contract; summarize their identities in facts
+                    # so a worker can connect every report claim to its receipt.
+                    for offset in range(0, min(len(evidence_records), 48), 8):
+                        chunk = evidence_records[offset:offset + 8]
+                        facts.append("PARENT_VERIFIED_HOST_EVIDENCE=" + " | ".join(
+                            str(item.get("tool_call_id", "")) + ":" + str(item.get("tool_name", item.get("kind", "")))
+                            + (" url=" + str(item.get("url", ""))[:120] if item.get("url") else "")
+                            + (" path=" + str(item.get("path", ""))[:120] if item.get("path") else "")
+                            for item in chunk
+                        ))
         facts.extend(prompts.SPLIT_ACCEPTANCE_FACT.format(criterion=item) for item in acceptance if isinstance(item, str))
         facts.append(prompts.SPLIT_READS_FACT.format(
             paths=", ".join(str(path) for path in reads) or prompts.SPLIT_READS_UNDECLARED,
@@ -1052,6 +1376,12 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     # task's immutable phase history or hit the phase-count cap; resumed sessions
     # do not enter this initializer and therefore retain their existing plan.
     jinx["state"].pop("phases", None)
+    jinx["state"].pop("preflight", None)
+    jinx["state"].pop("quality_review", None)
+    # This code-owned flag survives model state merges; every fresh root or
+    # worker task must complete its scoped preflight before canonical writes.
+    jinx["preflight_required"] = True
+    jinx["preflight_schema_required"] = 3
     jinx["state"].update({
         "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False
@@ -1065,13 +1395,11 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
 
 
 # ------------------------------------------------------------------------------
-# Adaptive round count: the ledger and the rules that read it.
+# Adaptive execution window: the ledger and the rules that read it.
 #
-# The ledger lives in the run state (``run_state["rounds"]``) because every round
-# is a new process, and it is a handful of integers plus one bounded map, so the
-# run state stays flat however long the task runs. Nothing in it is read from the
-# model: it is built from what the runner itself saw (the tool calls, what they
-# returned, which rounds ended in which verdict).
+# The ledger lives in ``run_state["rounds"]`` because each IPC round is a new
+# process. It records host-observed mutations, validation results and durable
+# state advancement. Tool-call novelty alone never extends the execution window.
 # ------------------------------------------------------------------------------
 
 # Run-time noise that makes two identical outcomes look different: durations,
@@ -1085,10 +1413,12 @@ _RESULT_NOISE = re.compile(
 )
 
 
+FILE_PROGRESS_LEDGER_CAP = 512
+
 def _new_ledger() -> Dict[str, Any]:
     """An empty round ledger."""
     return {
-        "declared": None, "shown": None, "dead": 0, "dead_streak": 0,
+        "declared": 0, "shown": 0, "dead": 0, "dead_streak": 0,
         "last_fail": 0, "round_calls": 0, "round_novel": 0, "calls": {},
         "no_state_streak": 0, "same_state_streak": 0,
         "recoveries": 0, "deadlock_signature": "", "deadlock_reference": "",
@@ -1096,12 +1426,18 @@ def _new_ledger() -> Dict[str, Any]:
         "terminal_min_rounds": None,
         "file_write_count": 0, "confirmed_file_write_count": 0,
         "shell_write_generation": 0,
-        "round_checks": 0, "round_file_writes": 0,
-        "last_round_calls": 0, "last_round_checks": 0,
+        "round_checks": 0, "round_reads": 0, "round_file_writes": 0,
+        "round_material_mutations": 0,
+        "last_round_calls": 0, "last_round_checks": 0, "last_round_reads": 0,
         "last_round_novel": 0, "last_round_file_writes": 0,
+        "last_round_material_mutations": 0,
         "last_round_confirming": False,
         "confirmation_pending_round": 0, "confirmed_fail_round": 0,
-        "recovery_mode": False,
+        "recovery_mode": False, "preflight_required": False,
+        "preflight_schema_required": 0,
+        "quality_review_file_write_count": 0, "last_material_progress_round": 0,
+        "last_round_material_progress": False, "file_payloads": {},
+        "progress_window_version": 2,
     }
 
 
@@ -1114,15 +1450,27 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     """
     ledger = _new_ledger()
     raw = run_state.get("rounds")
+    required_schema = run_state.get("preflight_schema_required")
+    ledger["preflight_schema_required"] = required_schema if type(required_schema) is int and required_schema in (0, 1, 2, 3) else 0
+    ledger["preflight_required"] = (
+        run_state.get("preflight_required") is True
+        or (isinstance(raw, dict) and raw.get("preflight_required") is True)
+    )
+    versioned_progress = isinstance(raw, dict) and raw.get("progress_window_version") == 2
     if isinstance(raw, dict):
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
             "no_state_streak", "same_state_streak", "recoveries", "round_checks",
-            "round_file_writes", "confirmed_fail_round", "file_write_count",
-            "confirmed_file_write_count", "shell_write_generation",
+            "round_file_writes", "round_reads", "round_material_mutations",
+            "confirmed_fail_round", "file_write_count", "confirmed_file_write_count",
+            "shell_write_generation",
         ):
             value = raw.get(key)
             ledger[key] = value if is_count(value) and value >= 0 else 0
+        if versioned_progress:
+            for key in ("quality_review_file_write_count", "last_material_progress_round"):
+                value = raw.get(key)
+                ledger[key] = value if is_count(value) and value >= 0 else 0
         # A corrupt/future confirmation marker must never waive a later failure.
         ledger["confirmed_fail_round"] = min(
             ledger["confirmed_fail_round"], ledger["last_fail"],
@@ -1130,9 +1478,18 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         ledger["confirmed_file_write_count"] = min(
             ledger["confirmed_file_write_count"], ledger["file_write_count"],
         )
-        for key in ("declared", "shown"):
-            value = raw.get(key)
-            ledger[key] = value if is_count(value) and value >= 0 else None
+        payloads = raw.get("file_payloads") if versioned_progress else None
+        if isinstance(payloads, dict):
+            ledger["file_payloads"] = {
+                "/".join(part for part in path.replace("\\", "/").split("/") if part).casefold()[:1024]: digest
+                for path, digest in list(payloads.items())[-FILE_PROGRESS_LEDGER_CAP:]
+                if isinstance(path, str) and path.strip()
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            }
+        # These legacy fields once mirrored a model-visible cycle target. They
+        # remain in the schema for older readers, but are never restored as targets.
+        ledger["declared"] = 0
+        ledger["shown"] = 0
         calls = raw.get("calls")
         if isinstance(calls, dict):
             for key, entry in list(calls.items())[-CALL_LEDGER_CAP:]:
@@ -1149,36 +1506,32 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
                     and is_count(entry[2]) and entry[2] >= 0
                 ):
                     ledger["calls"][key] = [entry[0], entry[1], entry[2]]
-    hard_cap = raw.get("hard_cap") if isinstance(raw, dict) else None
+    hard_cap = raw.get("hard_cap") if versioned_progress else None
     ledger["hard_cap"] = max(HARD_CAP, hard_cap) if is_count(hard_cap) else HARD_CAP
-    min_rounds = run_state.get("min_rounds", DEFAULT_MIN_ROUNDS)
-    terminal_min = raw.get("terminal_min_rounds") if isinstance(raw, dict) else None
-    if not is_count(terminal_min):
-        # Legacy run states did not retain the sizing value separately. Use the
-        # best available value once, then persist it; never derive a saved cap
-        # from the mutable exit floor on subsequent resumes.
-        terminal_min = min_rounds if is_count(min_rounds) else DEFAULT_MIN_ROUNDS
-    terminal_min = max(2, min(HARD_CAP - 1, terminal_min))
-    ledger["terminal_min_rounds"] = terminal_min
-    terminal_default = _terminal_cap_for(terminal_min)
-    terminal_cap = raw.get("terminal_cap") if isinstance(raw, dict) else None
-    # terminal_cap is immutable after the run starts. In particular, do not
-    # enlarge it because min_rounds now includes a later failure/confirmation
-    # floor written by write_llm_request.
-    maximum_terminal_cap = _terminal_cap_for(HARD_CAP - 1)
+    # The field is retained only so older run-state schemas remain readable.
+    # No persisted or configured value may impose a minimum execution count.
+    ledger["terminal_min_rounds"] = 0
+    terminal_default = _terminal_cap_for(0)
+    terminal_cap = raw.get("terminal_cap") if versioned_progress else None
+    # The terminal value is a rolling safety-window boundary, not a lifetime
+    # round budget. It can advance only when the durable progress ledger proves
+    # recent material work; this prevents tool-call/status-only loops.
     ledger["terminal_cap"] = (
         terminal_cap
-        if (
-            is_count(terminal_cap)
-            and FINAL_HARD_CAP <= terminal_cap <= maximum_terminal_cap
-        )
+        if is_count(terminal_cap) and FINAL_HARD_CAP <= terminal_cap <= MAX_TERMINAL_CAP
         else terminal_default
     )
-    for key in ("last_round_calls", "last_round_checks", "last_round_novel", "last_round_file_writes"):
-        value = raw.get(key) if isinstance(raw, dict) else None
+    for key in (
+        "last_round_calls", "last_round_checks", "last_round_reads", "last_round_novel",
+        "last_round_file_writes", "last_round_material_mutations",
+    ):
+        value = raw.get(key) if versioned_progress else None
         ledger[key] = value if is_count(value) and value >= 0 else 0
-    last_confirming = raw.get("last_round_confirming") if isinstance(raw, dict) else False
+    last_confirming = raw.get("last_round_confirming") if versioned_progress else False
     ledger["last_round_confirming"] = bool(last_confirming)
+    last_progress = raw.get("last_round_material_progress") if versioned_progress else False
+    ledger["last_round_material_progress"] = last_progress is True
+    ledger["progress_window_version"] = 2
     pending_round = raw.get("confirmation_pending_round") if isinstance(raw, dict) else None
     ledger["confirmation_pending_round"] = pending_round if is_count(pending_round) and pending_round > 0 else 0
     recovery_mode = raw.get("recovery_mode") if isinstance(raw, dict) else False
@@ -1190,10 +1543,10 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     return ledger
 
 
-def _terminal_cap_for(min_rounds: int) -> int:
-    """Return the immutable terminal cap, leaving room for dead-round and pass confirmation floors."""
-    configured_floor = max(2, int(min_rounds)) + DEAD_ROUND_CAP + CONFIRM_ROUNDS + 1
-    return max(FINAL_HARD_CAP, configured_floor)
+def _terminal_cap_for(min_rounds: int = 0) -> int:
+    """Return the inactivity safety window; task size is not a cycle-count budget."""
+    del min_rounds
+    return FINAL_HARD_CAP
 
 
 def _digest(text: str) -> str:
@@ -1256,6 +1609,25 @@ def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
     return True
 
 
+def _tool_result_succeeded(result: Dict[str, Any]) -> bool:
+    """Return whether a host result may count as a completed file mutation."""
+    if not _tool_result_was_executed(result):
+        return False
+    if result.get("success") is False or result.get("ok") is False:
+        return False
+    status = result.get("status")
+    if isinstance(status, str) and status.strip().casefold() in {
+        "error", "failed", "failure", "timeout", "cancelled", "canceled",
+    }:
+        return False
+    if result.get("isError") is True or result.get("is_error") is True:
+        return False
+    error = result.get("error")
+    if error not in (None, False, "", {}):
+        return False
+    return True  # Older editor bridges do not provide a structured status field.
+
+
 def _tool_calls_in(history: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Every well-formed ``tool_use`` block in the history window, keyed by its id.
 
@@ -1273,6 +1645,22 @@ def _tool_calls_in(history: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
                 if err is None and tool_use_id is not None:
                     found[tool_use_id] = {"id": tool_use_id, "name": name, "params": params}
     return found
+
+
+def _file_write_payload_identity(call: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Return a stable (path, content SHA-256) identity for a file_write payload."""
+    params = call.get("params")
+    if not isinstance(params, dict):
+        return None
+    path = params.get("path")
+    content = params.get("content")
+    if not isinstance(path, str) or not path.strip() or not isinstance(content, str):
+        return None
+    normalized_path = "/".join(part for part in path.replace("\\", "/").split("/") if part)
+    if not normalized_path:
+        return None
+    digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
+    return normalized_path.casefold(), digest
 
 
 def _record_tool_results(
@@ -1307,6 +1695,8 @@ def _record_tool_results(
         ledger["round_calls"] += 1
         if call.get("name") == "bash_exec":
             ledger["round_checks"] = ledger.get("round_checks", 0) + 1
+        elif call.get("name") == "file_read":
+            ledger["round_reads"] = ledger.get("round_reads", 0) + 1
         elif call.get("name") == "file_write":
             # A check in the same round as a write cannot prove the final file
             # version: tool batches may be reordered or executed concurrently
@@ -1324,7 +1714,18 @@ def _record_tool_results(
         seen[key] = [outcome, same, total]
         if same == 1:
             ledger["round_novel"] += 1
-        elif same in (REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD):
+        if call.get("name") == "file_write" and _tool_result_succeeded(result):
+            identity = _file_write_payload_identity(call)
+            if identity is not None:
+                path_key, payload_digest = identity
+                payloads = ledger.setdefault("file_payloads", {})
+                previous_payload = payloads.get(path_key)
+                if previous_payload != payload_digest:
+                    ledger["round_material_mutations"] = ledger.get("round_material_mutations", 0) + 1
+                payloads[path_key] = payload_digest
+                while len(payloads) > FILE_PROGRESS_LEDGER_CAP:
+                    payloads.pop(next(iter(payloads)))
+        if same in (REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD):
             # Emit stable one-shot notices; a changing counter on every retry
             # was itself creating needless prompt noise.
             repeats.append((_call_label(call), same))
@@ -1349,6 +1750,7 @@ def _record_shell_write_generation(ledger: Dict[str, Any], generation: Any) -> i
     delta = max(0, generation - previous)
     if delta:
         ledger["round_file_writes"] = ledger.get("round_file_writes", 0) + delta
+        ledger["round_material_mutations"] = ledger.get("round_material_mutations", 0) + delta
         ledger["file_write_count"] = ledger.get("file_write_count", 0) + delta
     ledger["shell_write_generation"] = max(previous, generation)
     return delta
@@ -1389,8 +1791,10 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
 
     ledger["last_round_calls"] = ledger["round_calls"]
     ledger["last_round_checks"] = ledger.get("round_checks", 0)
+    ledger["last_round_reads"] = ledger.get("round_reads", 0)
     ledger["last_round_novel"] = ledger["round_novel"]
     ledger["last_round_file_writes"] = ledger.get("round_file_writes", 0)
+    ledger["last_round_material_mutations"] = ledger.get("round_material_mutations", 0)
     ledger["last_round_confirming"] = confirming
     if dead:
         ledger["dead"] += 1
@@ -1399,8 +1803,10 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
         ledger["dead_streak"] = 0
     ledger["round_calls"] = 0
     ledger["round_checks"] = 0
+    ledger["round_reads"] = 0
     ledger["round_novel"] = 0
     ledger["round_file_writes"] = 0
+    ledger["round_material_mutations"] = 0
     return dead
 
 
@@ -1443,116 +1849,80 @@ def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> N
 def _declared_base(
     jinx: Dict[str, Any], min_override: Optional[int], ledger: Dict[str, Any], rnd: int
 ) -> int:
-    """The round count in force before any runner-added rounds. It only ever goes up.
-
-    ``--min`` pins it exactly. Otherwise the model's ``protocol.loop.min`` (marked
-    ``agent_set`` by ``merge_state``) sizes the loop: the first value it sends
-    through round ``SIZING_ROUNDS`` is taken as it is, because sizing a small task
-    below the default is the point of sizing; a first value sent later can only
-    raise the count, and every later value is ratcheted with ``max``. Without a
-    value from the model the count is the configured one, else the default.
-
-    The value is clamped to ``[2, HARD_CAP - 1]``: nothing can exit before round 2,
-    and a count the loop can never reach would just burn rounds to the hard cap.
-    """
-    if min_override is not None:
-        # The override can be restored from an old or edited run-state file; apply
-        # the same bounds as at initial CLI resolution rather than trusting it here.
-        return _clamp_min_rounds(min_override)
-    loop = _loop_of(jinx)
-    if loop.get(AGENT_SET_KEY):
-        configured, sent = loop.get(CONFIG_MIN_KEY), loop.get("min")
-    else:
-        configured, sent = loop.get("min"), None
-    configured = _clamp_min_rounds(configured)
-    declared = ledger.get("declared")
-    declared = _clamp_min_rounds(declared) if is_count(declared) else None
-    if is_count(sent):
-        sent = max(2, min(sent, HARD_CAP - 1))
-        if declared is None:
-            declared = sent if rnd <= SIZING_ROUNDS else max(configured, sent)
-        else:
-            declared = max(declared, sent)
-    ledger["declared"] = declared
-    return declared if declared is not None else configured
+    """Compatibility shim: record no minimum execution floor."""
+    del jinx, min_override, rnd
+    ledger["declared"] = 0
+    return 0
 
 
 def _store_declared(jinx: Dict[str, Any], min_override: Optional[int], base: int) -> None:
-    """Writes the ratcheted count back, so the manifest shows what is in force.
-
-    Without it a later, lower value from the model would sit in the manifest while
-    the runner ignored it, and anything that reads ``JINX.yaml`` would see a count
-    the loop is not using. A pinned run leaves the manifest alone.
-    """
-    if min_override is not None:
-        return
-    loop = _loop_of(jinx)
-    if loop.get(AGENT_SET_KEY) and loop.get("min") != base:
-        loop["min"] = base
+    """Retained as a compatibility no-op; runtime counters never write into JINX.yaml."""
+    return None
 
 
 def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
-    """``(floor, exit_floor)``: the round before which a deadlock, resp. an exit, is not considered.
+    """``(floor, exit_floor)``: evidence-driven recovery/confirmation gates.
 
-    ``floor`` is the sized count plus one round per dead round, at most
-    ``DEAD_ROUND_CAP`` of them. ``exit_floor`` also requires ``CONFIRM_ROUNDS`` more
+    ``floor`` is a short recovery eligibility guard based only on observed dead
+    work, never on a configured task-length estimate. ``exit_floor`` also requires
+    ``CONFIRM_ROUNDS`` more
     rounds after the last failed one. File-mutation confirmation is tracked
     separately in ``confirmation_pending_round``. These gates apply to exit only:
     a deadlock is, by definition, a run that is still failing, so a floor that moved
-    with every failure
-    would put it forever out of reach.
+    with every failure would put it forever out of reach. The floor is runtime
+    policy; it is not a model planning target and is never included in prompts.
 
-    Confirmation is never clamped to the original checkpoint: when a failure
-    happens near a checkpoint, its fresh verification may legitimately fall in
-    the next checkpoint. The immutable terminal cap decides whether enough room
-    remained; a pass before this floor is never accepted as confirmed.
+    Confirmation is never clamped to the current checkpoint: when a failure
+    happens near a checkpoint, its fresh verification may fall in the next one.
     """
-    floor = max(base, base + min(ledger["dead"], DEAD_ROUND_CAP))
+    floor = min(ledger["dead"], DEAD_ROUND_CAP)
     exit_floor = floor
     if ledger["last_fail"]:
         exit_floor = max(floor, ledger["last_fail"] + 1 + CONFIRM_ROUNDS)
     return floor, exit_floor
 
 
-def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, int, int, bool]:
-    """Return objective counts; wording and changing requirement labels are excluded."""
+def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, ...]:
+    """Summarize only validated, durable task advancement.
+
+    Narrative discoveries, score counters, deletions from ``open``/``debt`` and
+    phase labels are excluded. A phase counts only when the validated phase
+    contract reaches its evidence-bearing terminal ``completed`` state. Actual
+    file mutations are accounted separately from content-changed host writes and
+    observed shell generations.
+    """
     state = jinx.get("state") if isinstance(jinx, dict) else None
     state = state if isinstance(state, dict) else {}
-    scores = state.get("scores") if isinstance(state.get("scores"), list) else []
-    has_scores, effective_all_pass = _latest_scores(scores)
-    latest = scores[-1] if scores else {}
-    requirements = _get_val(latest, "requirements", {}) or {}
-    if not isinstance(requirements, dict):
-        requirements = {}
-    failed = sum(1 for value in requirements.values() if not bool(value))
-    open_items = state.get("open") if isinstance(state.get("open"), list) else []
-    debt_items = state.get("debt") if isinstance(state.get("debt"), list) else []
-    open_count = sum(1 for item in open_items if str(item).strip())
-    debt_count = sum(1 for item in debt_items if str(item).strip())
-    return failed, open_count, debt_count, bool(has_scores and effective_all_pass)
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    stage_rank = {
+        "intake": 0, "discovery": 1, "research": 2, "design": 3, "ready": 4,
+    }.get(preflight.get("stage"), 0)
+    sources = len(preflight.get("sources")) if isinstance(preflight.get("sources"), list) else 0
+    searches = len(preflight.get("research_searches")) if isinstance(preflight.get("research_searches"), list) else 0
+    repository_findings = len(preflight.get("repository_findings")) if isinstance(preflight.get("repository_findings"), list) else 0
+    deliverables = preflight.get("deliverables") if isinstance(preflight.get("deliverables"), list) else []
+    verified_deliverables = sum(
+        1 for item in deliverables if isinstance(item, dict) and item.get("status") == "verified"
+    )
+    phases = state.get("phases") if isinstance(state.get("phases"), list) else []
+    completed_phases = sum(
+        1 for item in phases
+        if isinstance(item, dict) and item.get("status") == "completed"
+        and isinstance(item.get("evidence"), str) and bool(item.get("evidence").strip())
+    )
+    return (stage_rank, sources, searches, repository_findings, verified_deliverables, completed_phases)
 
 
-def _objective_progressed(
-    before: Tuple[int, int, int, bool], after: Tuple[int, int, int, bool]
+def _objective_progressed(before: Tuple[int, ...], after: Tuple[int, ...]) -> bool:
+    """Count monotonic, validated task evidence; ignore mutable task bookkeeping."""
+    if len(before) != 6 or len(after) != 6:
+        return False
+    return any(after[index] > before[index] for index in range(6))
+
+
+def _state_has_work_due(
+    jinx: Dict[str, Any], scores: List[Any], ledger: Optional[Dict[str, Any]] = None, rnd: int = 0
 ) -> bool:
-    """Only a non-regressing reduction in unresolved work counts as progress."""
-    before_failed, before_open, before_debt, before_verified = before
-    after_failed, after_open, after_debt, after_verified = after
-    did_not_regress = (
-        after_failed <= before_failed
-        and after_open <= before_open
-        and after_debt <= before_debt
-    )
-    reduced = (
-        after_failed < before_failed
-        or after_open < before_open
-        or after_debt < before_debt
-        or (after_verified and not before_verified)
-    )
-    return did_not_regress and reduced
-
-
-def _state_has_work_due(jinx: Dict[str, Any], scores: List[Any]) -> bool:
     """Whether unresolved work exists, so idle clean rounds are not called stalled."""
     state = jinx.get("state") if isinstance(jinx, dict) else None
     state = state if isinstance(state, dict) else {}
@@ -1563,32 +1933,59 @@ def _state_has_work_due(jinx: Dict[str, Any], scores: List[Any]) -> bool:
     if any(str(item).strip() for item in debt_items):
         return True
     has_scores, latest_all_pass = _latest_scores(scores)
+    if has_scores and latest_all_pass and jinx.get("preflight_required") is True:
+        return not _quality_review_ready(jinx, scores, rnd, ledger)
     return has_scores and not latest_all_pass
 
 
 def _advance_round_checkpoint(ledger: Dict[str, Any], rnd: int) -> Tuple[bool, Optional[str]]:
-    """Advance a rolling checkpoint without moving the immutable terminal cap."""
+    """Extend the safety window while durable progress is recent; never call a timeout success."""
     terminal = max(HARD_CAP, int(ledger.get("terminal_cap", FINAL_HARD_CAP)))
     checkpoint = max(HARD_CAP, int(ledger.get("hard_cap", HARD_CAP)))
     if rnd >= terminal:
-        return True, prompts.HARD_CAP_REACHED % {"rnd": rnd}
+        last_progress = int(ledger.get("last_material_progress_round", 0) or 0)
+        recent_progress = last_progress > 0 and rnd - last_progress < FINAL_HARD_CAP
+        if recent_progress and terminal < MAX_TERMINAL_CAP:
+            next_terminal = min(MAX_TERMINAL_CAP, terminal + max(FINAL_HARD_CAP, HARD_CAP))
+            ledger["terminal_cap"] = next_terminal
+            ledger["hard_cap"] = min(next_terminal, rnd + max(10, HARD_CAP // 4))
+            return False, prompts.HARD_CAP_EXTENDED
+        return True, prompts.HARD_CAP_REACHED
     if rnd >= checkpoint and checkpoint < terminal:
         next_checkpoint = min(terminal, checkpoint + max(10, checkpoint // 4))
         ledger["hard_cap"] = next_checkpoint
-        return False, prompts.HARD_CAP_EXTENDED % {"rnd": rnd, "cap": next_checkpoint}
+        # A routine safety checkpoint is not proof of progress and is not useful
+        # model-facing information. Keep it inside the controller.
+        return False, None
     return False, None
 
 
 def _close_round(
     jinx: Dict[str, Any], update: Optional[Dict[str, Any]], ledger: Dict[str, Any],
     min_override: Optional[int], rnd: int, diagnostics: List[str],
+    run_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Merge state and measure progress from obligations/evidence, not fresh wording."""
     before_signature = _progress_state_signature(jinx)
     dead = _finish_round(ledger, _scores_of(jinx), rnd)
     outcome: Dict[str, Any] = {}
     if update:
-        jinx = merge_state(jinx, update, diagnostics=diagnostics, outcome=outcome)
+        current_run_state = run_state or {}
+        jinx = merge_state(
+            jinx, update, diagnostics=diagnostics, outcome=outcome,
+            evidence_ledger=current_run_state.get("host_evidence"),
+            host_capabilities=current_run_state.get("host_capabilities"),
+            host_capabilities_confirmed=current_run_state.get("host_capabilities_confirmed") is True,
+            parent_contract=current_run_state.get("parent_preflight_contract"),
+            assigned_milestone_ids=current_run_state.get("assigned_milestone_ids"),
+            recovery_ledger=current_run_state.get("recovery_ledger"),
+            execution_round=rnd,
+            require_swarm=bool(
+                SESSION is not None and sessions.enabled()
+                and not sessions.is_swarm_worker(SESSION)
+                and _native_team_capacity(current_run_state) >= 5
+            ),
+        )
     base = _declared_base(jinx, min_override, ledger, rnd)
     if update:
         _store_declared(jinx, min_override, base)
@@ -1601,6 +1998,16 @@ def _close_round(
 
     after_signature = _progress_state_signature(jinx)
     state_improved = _objective_progressed(before_signature, after_signature)
+    material_progress = bool(
+        state_improved or int(ledger.get("last_round_material_mutations", 0) or 0) > 0
+    )
+    ledger["last_round_material_progress"] = material_progress
+    if material_progress:
+        ledger["last_material_progress_round"] = rnd
+    if outcome.get("applied") and isinstance(update, dict) and "quality_review" in update:
+        review = (jinx.get("state") or {}).get("quality_review") if isinstance(jinx.get("state"), dict) else None
+        if isinstance(review, dict) and review.get("reviewed_round") == rnd:
+            ledger["quality_review_file_write_count"] = int(ledger.get("file_write_count", 0) or 0)
     confirming_without_command = (
         bool(ledger.get("last_round_confirming"))
         and int(ledger.get("last_round_checks", 0) or 0) == 0
@@ -1616,7 +2023,7 @@ def _close_round(
         ledger["same_state_streak"] = 0
         ledger["recoveries"] = 0
         ledger["recovery_mode"] = False
-    elif _state_has_work_due(jinx, scores):
+    elif _state_has_work_due(jinx, scores, ledger, rnd):
         ledger["same_state_streak"] = ledger.get("same_state_streak", 0) + 1
     else:
         ledger["same_state_streak"] = 0
@@ -1634,16 +2041,15 @@ def _round_verdict(
 ) -> str:
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
+    if _quality_review_pending(jinx, scores, rnd, ledger) and scores and _score_entry_passes(scores[-1]):
+        diagnostics.append(prompts.RUNTIME_NOTICES["quality_review.required"])
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     if flags.get("exit_ready") and confirmation_pending:
-        diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED % {
-            "failed_round": ledger.get("last_fail", "?"),
-            "pass_round": ledger.get("confirmation_pending_round", "?"),
-        })
+        diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED)
     if (
         flags.get("exit_ready") and not counted_dead
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, session_ctx=SESSION)
     ):
         return "exit"
 
@@ -1676,7 +2082,7 @@ def _round_verdict(
     if claim:
         flags["deadlock"] = False
         write_jinx(jinx)
-        diagnostics.append(prompts.DEADLOCK_REFUSED % {"rnd": rnd, "floor": floor})
+        diagnostics.append(prompts.DEADLOCK_REFUSED)
     return ""
 
 
@@ -1684,22 +2090,10 @@ def _adaptive_info(
     jinx: Dict[str, Any], base: int, ledger: Dict[str, Any], floor: int,
     exit_floor: int, dead: bool, next_round: int, min_override: Optional[int],
 ) -> Dict[str, Any]:
-    """The runner-observed facts the next prompt reports (see ``prompts.note_adaptive``)."""
-    configured = _loop_of(jinx).get("min") if not _loop_of(jinx).get(AGENT_SET_KEY) else None
+    """Expose only actionable recovery facts; internal round floors stay private."""
     return {
-        "shown": ledger.get("shown"),
-        "base": base,
-        "dead": min(ledger["dead"], DEAD_ROUND_CAP),
-        "dead_streak": ledger["dead_streak"],
         "last_dead": dead,
-        # The round that just ended failed: the count moving with it is not news, the
-        # fix is. Without this a run that keeps failing is told "raised" every round.
-        "failing": ledger["last_fail"] == next_round - 1,
-        "failed_round": ledger["last_fail"] if exit_floor > floor else 0,
-        "unsized": (
-            min_override is None and ledger.get("declared") is None
-            and not is_count(configured) and next_round <= SIZING_ROUNDS
-        ),
+        "dead_streak": ledger.get("dead_streak", 0),
     }
 
 
@@ -1905,7 +2299,7 @@ def _has_unanswered_tool_use(msg: Dict[str, Any]) -> bool:
 
 
 
-_ROUND_PROMPT_RE = re.compile(r"(?:^|\n)ROUND (\d+)")
+_ROUND_PROMPT_RE = re.compile(r"(?:^|\n)(?:WORK PASS|ROUND \d+)(?:\n|$)")
 _STATE_FENCE_RE = re.compile(
     r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(?:yaml|yml)[ \t]*\r?\n"
     r"(.*?)^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$",
@@ -1957,7 +2351,7 @@ def _truncate_result_text(raw: str, cap: int) -> str:
 def _is_round_prompt_content(content: Any) -> bool:
     """Whether message content is a JINX round prompt (string or text blocks)."""
     if isinstance(content, str):
-        return bool(_ROUND_PROMPT_RE.search(content)) or content.lstrip().startswith("ROUND ")
+        return bool(_ROUND_PROMPT_RE.search(content)) or content.lstrip().startswith("WORK PASS")
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict):
@@ -1965,7 +2359,7 @@ def _is_round_prompt_content(content: Any) -> bool:
             else:
                 text = str(block) if block is not None else ""
             if isinstance(text, str) and (
-                _ROUND_PROMPT_RE.search(text) or text.lstrip().startswith("ROUND ")
+                _ROUND_PROMPT_RE.search(text) or text.lstrip().startswith("WORK PASS")
             ):
                 return True
     return False
@@ -2045,10 +2439,6 @@ def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     if newest < 0:
         return list(messages)
     newest_content = messages[newest].get("content")
-    newest_match = _ROUND_PROMPT_RE.search(
-        newest_content if isinstance(newest_content, str) else ""
-    )
-    current_rnd = int(newest_match.group(1)) if newest_match else newest + 1
     out: List[Dict[str, Any]] = []
     for index, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
@@ -2057,8 +2447,7 @@ def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             if match:
                 message = dict(
                     message,
-                    content=prompts.ELIDED_ROUND_PROMPT
-                    % (int(match.group(1)), current_rnd),
+                    content=prompts.ELIDED_ROUND_PROMPT,
                 )
         out.append(message)
     return out
@@ -2539,6 +2928,20 @@ def _compact_run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
     return stored
 
 
+def _supervisor_guard_or_exit() -> None:
+    """Abort this runner transition when its assignment generation was revoked."""
+    if SESSION is None:
+        return
+    from . import supervision
+    parent_sid = str(getattr(SESSION, "split_team", "") or "")
+    task_id = str(getattr(SESSION, "split_task", "") or "")
+    generation = int(getattr(SESSION, "split_generation", 0) or 0)
+    if supervision.guard_session(SESSION.office, SESSION.sid, parent_sid, task_id, generation):
+        _clear_jinx_gate()
+        print(prompts.SUPERVISOR_FENCED_NOTICE, flush=True)
+        raise SystemExit(76)
+
+
 def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
@@ -2557,14 +2960,14 @@ def write_llm_request(
     request only. It is deliberately not persisted, so the synthetic note cannot
     accumulate one entry per round.
 
-    ``min_override`` is the ``--min`` value from the command line. Each round is a
-    new process, so the override only lasts if it is written to the run state;
-    None keeps whatever the run state already holds.
+    ``min_override`` is a deprecated compatibility argument. It is deliberately
+    ignored: completion depends on verified outcomes, not a configured cycle count.
 
-    ``rounds`` is the adaptive round ledger (see ``_ledger_of``). It is rebuilt
+    ``rounds`` is the progress/recovery ledger (see ``_ledger_of``). It is rebuilt
     from an explicit key list like everything else here, so a caller that has
     updated the ledger in memory has to hand it over; None keeps the stored one.
     """
+    _supervisor_guard_or_exit()
     carried: Dict[str, Any] = {}
     try:
         if RUN_STATE_PATH.exists():
@@ -2579,11 +2982,24 @@ def write_llm_request(
     )
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
-    override = min_override if min_override is not None else carried.get("min_override")
+    # Legacy --min/min_override is accepted by the CLI but no longer gates exit.
+    override = None
 
+    jinx_for_gate = read_jinx()
+    preflight_required = (
+        jinx_for_gate.get("preflight_required") is True
+        or carried.get("preflight_required") is True
+    )
+    preflight_ready = _task_preflight_ready(
+        jinx_for_gate, required=preflight_required,
+        required_version=jinx_for_gate.get("preflight_schema_required"),
+    )
+    if isinstance(rounds, dict):
+        rounds["preflight_required"] = preflight_required
     request_payload = None
     waiting_state = "llm_generate"
-    if SESSION is not None:
+    if (SESSION is not None and preflight_ready and not sessions.is_swarm_worker(SESSION)
+            and _native_team_capacity(carried) >= 5):
         request_payload = sessions.split_handoff(SESSION, force=force_team)
         if request_payload is not None:
             waiting_state = "team"
@@ -2609,7 +3025,12 @@ def write_llm_request(
     if request_payload is None:
         request_payload = {
             "type": "llm_generate", "system": _runtime_system_prompt(),
-            "messages": messages, "tools": tool_schema(),
+            "messages": messages,
+            "tools": tool_schema(
+                include_file_write=preflight_ready,
+                host_capabilities=carried.get("host_capabilities") if carried.get("host_capabilities_confirmed") else [],
+            ),
+            "host_capability_request": host_capability_request(),
             "processed_tool_use_ids": request_processed_ids,
             "tool_result_cache": {}, "retry": bool(retry)
         }
@@ -2640,10 +3061,23 @@ def write_llm_request(
             applied_knowledge if applied_knowledge is not None
             else carried.get("applied_knowledge") or []
         ),
-        "updated_at": time.time()
+        "updated_at": time.time(),
+        # Mirror the code-owned flag outside model-editable manifest state. This
+        # lets resumed IPC fail closed if the manifest cannot be read.
+        "preflight_required": preflight_required,
+        "preflight_schema_required": int(jinx_for_gate.get("preflight_schema_required") or carried.get("preflight_schema_required") or 0),
+        "host_capabilities": list(carried.get("host_capabilities") or []),
+        "host_capabilities_confirmed": carried.get("host_capabilities_confirmed") is True,
+        "host_team": dict(carried.get("host_team") or {}) if isinstance(carried.get("host_team"), dict) else {},
+        "host_team_confirmed": carried.get("host_team_confirmed") is True,
+        "host_evidence": list(carried.get("host_evidence") or []),
+        "parent_preflight_contract": carried.get("parent_preflight_contract") or {},
+        "assigned_milestone_ids": list(carried.get("assigned_milestone_ids") or []),
+        "recovery_ledger": list(carried.get("recovery_ledger") or []),
+        "recovery_notice": str(carried.get("recovery_notice") or ""),
+        "recovery_blocked": carried.get("recovery_blocked") is True,
     }
-    if override is not None:
-        run_state["min_override"] = override
+    # Do not persist deprecated minimum-cycle settings into new run states.
     ledger = rounds if rounds is not None else carried.get("rounds")
     if isinstance(ledger, dict):
         run_state["rounds"] = ledger
@@ -2667,6 +3101,15 @@ def write_llm_request(
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     """Orchestrates JINX loop using a stateless File-based IPC protocol."""
     _install_signal_handlers()
+    _supervisor_guard_or_exit()
+    if SESSION is not None:
+        from . import supervision
+        room = str(getattr(SESSION, "split_team", "") or SESSION.sid)
+        try:
+            supervision.ensure_watchdog_daemon(SESSION.office, room)
+            supervision.watchdog_tick(SESSION.office, room, SESSION.sid)
+        except Exception:
+            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_tick_failed"], exc_info=True)
     # Claimed here rather than at each write site: the IPC files are written by
     # four different helpers (write_llm_request, _write_tool_request,
     # _write_llm_request_no_tools and _handle_tool_response), and a run that
@@ -2684,7 +3127,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
         jinx = read_jinx()
         _init_new_session(task, jinx)
-        min_rounds = _resolve_min_rounds(jinx, min_override)
+        min_rounds = 0  # legacy run-state field; completion is evidence-driven
         # Only the files: with sessions, clean_up_ipc_files() would end the session just opened.
         _remove_ipc_files()
 
@@ -2692,7 +3135,19 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         run_state: Dict[str, Any] = {
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
+            "preflight_required": True, "preflight_schema_required": 3,
+            "host_team": {}, "host_team_confirmed": False,
         }
+        recovery_sid = SESSION.sid if SESSION is not None else "shared"
+        recovery_notice = _refresh_recovery_state(run_state, session_id=recovery_sid)
+        if recovery_notice:
+            run_state["history"].append({"role": "user", "content": recovery_notice})
+        if SESSION is not None and isinstance(SESSION.split_assignment, dict):
+            assignment = SESSION.split_assignment
+            parent_contract = assignment.get("parent_preflight_contract")
+            if isinstance(parent_contract, dict) and parent_contract:
+                run_state["parent_preflight_contract"] = parent_contract
+                run_state["assigned_milestone_ids"] = list(assignment.get("milestone_ids") or [])
         # The count shown on the first label is what a later "raised from X" is
         # measured against, so it is recorded with the ledger from the start.
         ledger = _ledger_of(run_state)
@@ -2705,8 +3160,12 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         user_msg = construct_round_prompt(
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
-            split_capable=(SESSION is not None and sessions.enabled()),
+            split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
+            swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
+            preflight_required=jinx.get("preflight_required") is True,
         )
+        if recovery_notice:
+            user_msg += "\n\n" + recovery_notice
         try:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
@@ -2736,11 +3195,74 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         logger.error(prompts.LOG_MESSAGES['runner.run_state_incomplete_missing'], ", ".join(missing))
         clean_up_ipc_files()
         sys.exit(1)
+
+    # Migrate in-flight sessions from older builds that gated completion on a
+    # configured or model-authored minimum. Preserve task state/history while
+    # removing the obsolete cycle floor and its override.
+    resume_jinx = read_jinx()
+    legacy_loop = _loop_of(resume_jinx)
+    jinx_changed = legacy_loop.get(AGENT_SET_KEY) is True
+    if jinx_changed:
+        _discard_sizing(resume_jinx)
+        write_jinx(resume_jinx)
+    raw_rounds = run_state.get("rounds")
+    legacy_floor_present = (
+        not isinstance(raw_rounds, dict)
+        or raw_rounds.get("progress_window_version") != 2
+        or raw_rounds.get("terminal_min_rounds", 0) not in (None, 0)
+        or raw_rounds.get("declared", 0) not in (None, 0)
+        or raw_rounds.get("shown", 0) not in (None, 0)
+    )
+    state_changed = (
+        jinx_changed
+        or legacy_floor_present
+        or run_state.get("min_rounds") != 0
+        or run_state.get("min_override") is not None
+    )
+    if state_changed:
+        run_state["min_rounds"] = 0
+        run_state.pop("min_override", None)
+        if not isinstance(raw_rounds, dict):
+            raw_rounds = {}
+            run_state["rounds"] = raw_rounds
+        raw_rounds["declared"] = 0
+        raw_rounds["shown"] = 0
+        raw_rounds["terminal_min_rounds"] = 0
+        raw_rounds["terminal_cap"] = _terminal_cap_for(0)
+        raw_rounds["hard_cap"] = HARD_CAP
+        raw_rounds["progress_window_version"] = 2
+        try:
+            Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+        except Exception as exc:
+            logger.error(prompts.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
+            clean_up_ipc_files()
+            sys.exit(1)
+    recovery_sid = SESSION.sid if SESSION is not None else "shared"
+    recovery_notice = _refresh_recovery_state(run_state, session_id=recovery_sid)
+    if recovery_notice and recovery_notice != run_state.get("recovery_notice_reported"):
+        run_state.setdefault("history", []).append({"role": "user", "content": recovery_notice})
+        run_state["recovery_notice_reported"] = recovery_notice
+        try:
+            Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+        except Exception as exc:
+            logger.error(prompts.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
+            clean_up_ipc_files()
+            sys.exit(1)
     rnd = run_state["rnd"]
     tool_depth = run_state["tool_depth"]
     history = run_state["history"]
+    if SESSION is not None:
+        try:
+            from . import supervision
+            supervisor_notice = supervision.consume_notice(SESSION.office, SESSION.sid)
+            if supervisor_notice:
+                history.append({"role": "user", "content": supervisor_notice})
+                run_state["history"] = history
+                Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+        except Exception:
+            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_notice_failed"], exc_info=True)
     waiting_for = run_state["waiting_for"]
-    min_rounds = run_state["min_rounds"]
+    min_rounds = 0  # legacy run-state field; no fixed cycle floor is enforced
     if SESSION is not None:
         sessions.heartbeat(SESSION, rnd)
 
@@ -2820,6 +3342,145 @@ def _record_swarm_usage(response_data: Any) -> None:
         return
 
 
+def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> None:
+    """Accept only explicit host capability metadata; absence means handshake pending."""
+    if not isinstance(response_data, dict) or "host_capabilities" not in response_data:
+        return
+    raw = response_data.get("host_capabilities")
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        run_state["host_capabilities"] = []
+        run_state["host_capabilities_confirmed"] = False
+        return
+    values = [item.strip() for item in raw]
+    if (len(values) != len(set(values)) or any(not item for item in values)
+            or not set(values).issubset(set(OPTIONAL_CAPABILITY_NAMES))):
+        run_state["host_capabilities"] = []
+        run_state["host_capabilities_confirmed"] = False
+        return
+    run_state["host_capabilities"] = values
+    run_state["host_capabilities_confirmed"] = True
+
+
+def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) -> None:
+    """Accept native subagent support only from an explicit host capability handshake.
+
+    This is separate from optional tool capabilities: file IPC support does not
+    imply that the editor can create or resume native child agents.
+    """
+    if not isinstance(response_data, dict) or "host_team" not in response_data:
+        return
+    raw = response_data.get("host_team")
+    if not isinstance(raw, dict) or type(raw.get("available")) is not bool:
+        run_state["host_team"] = {}
+        run_state["host_team_confirmed"] = False
+        return
+    if raw.get("available") is False:
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": str(raw.get("reason") or "The host did not confirm native child-agent support")[:500],
+        }
+        run_state["host_team_confirmed"] = True
+        return
+    capacity = native_team_capacity(raw)
+    spawn_tool = raw.get("spawn_tool")
+    if capacity < 5:
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": "The host did not verify a native child-agent capacity of at least five",
+        }
+        run_state["host_team_confirmed"] = True
+        return
+    normalized = {
+        "available": True,
+        "native": True,
+        "spawn_tool": spawn_tool.strip(),
+        "max_concurrency": capacity,
+    }
+    resume_tool = raw.get("resume_tool")
+    if isinstance(resume_tool, str) and resume_tool.strip():
+        normalized["resume_tool"] = resume_tool.strip()
+    run_state["host_team"] = normalized
+    run_state["host_team_confirmed"] = True
+
+
+def _native_team_capacity(run_state: Any) -> int:
+    if not isinstance(run_state, dict):
+        return 0
+    return native_team_capacity(
+        run_state.get("host_team"),
+        confirmed=run_state.get("host_team_confirmed") is True,
+    )
+
+
+def _compact_structured_result(value: Any, *, depth: int = 0) -> Any:
+    """Keep only a bounded structured host-result envelope in the durable evidence ledger."""
+    if depth > 4:
+        return None
+    if isinstance(value, dict):
+        return {str(key)[:80]: _compact_structured_result(item, depth=depth + 1)
+                for key, item in list(value.items())[:80] if isinstance(key, str)}
+    if isinstance(value, list):
+        return [_compact_structured_result(item, depth=depth + 1) for item in value[:50]]
+    if isinstance(value, str):
+        return value[:4000]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:1000]
+
+
+def _host_evidence_entry(call: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Build a bounded evidence record only from explicitly executed structured host results."""
+    if not _tool_result_was_executed(result) or result.get("executed") is not True:
+        return None
+    call_id = result.get("tool_use_id")
+    name = call.get("name")
+    params = call.get("params") if isinstance(call.get("params"), dict) else {}
+    structured = result.get("structured_content")
+    if not isinstance(call_id, str) or not isinstance(name, str) or not isinstance(structured, dict):
+        return None
+    content = result.get("content")
+    if content is not None and not isinstance(content, str):
+        content = str(content)
+    entry: Dict[str, Any] = {
+        "tool_call_id": call_id, "name": name, "params": dict(params),
+        "structured_content": _compact_structured_result(structured), "executed": True,
+    }
+    if isinstance(content, str) and name == "file_read":
+        file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
+        requested = str(params.get("path") or "").replace("\\", "/").lstrip("./")
+        returned = str(file_record.get("path") or "").replace("\\", "/").lstrip("./")
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if (file_record.get("read_success") is not True or requested != returned
+                or file_record.get("content_sha256") != digest or len(content) > 100000):
+            return None
+        # The exact text is needed only to compute the digest at ingestion.
+        # Retain the verified path/hash receipt, not potentially large file bodies.
+        entry["verified_file"] = {"path": returned, "sha256": digest}
+    else:
+        # Research extracts and structured records remain bounded in the run ledger.
+        entry["content"] = content[:12000] if isinstance(content, str) else ""
+    return entry
+
+
+def _append_host_evidence(run_state: Dict[str, Any], calls_by_id: Dict[str, Dict[str, Any]], results: List[Dict[str, Any]]) -> None:
+    entries = run_state.get("host_evidence") if isinstance(run_state.get("host_evidence"), list) else []
+    by_id = {entry.get("tool_call_id"): entry for entry in entries if isinstance(entry, dict)}
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        call_id = result.get("tool_use_id")
+        call = calls_by_id.get(call_id) if isinstance(call_id, str) else None
+        if call is None:
+            continue
+        entry = _host_evidence_entry(call, result)
+        if entry is not None:
+            by_id.pop(entry["tool_call_id"], None)
+            by_id[entry["tool_call_id"]] = entry
+    run_state["host_evidence"] = list(by_id.values())[-HOST_EVIDENCE_CAP:]
+
+
 def _handle_llm_response(
     response_data: Dict[str, Any], history: List[Dict[str, Any]],
     rnd: int, tool_depth: int, min_rounds: int,
@@ -2827,6 +3488,13 @@ def _handle_llm_response(
 ) -> None:
     """Handles the response from an LLM generation request."""
     _record_swarm_usage(response_data)
+    _update_host_capabilities(run_state, response_data)
+    _update_host_team_capability(run_state, response_data)
+    try:
+        run_state["updated_at"] = time.time()
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+    except Exception as exc:
+        logger.warning(prompts.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
     # The reply is a file the editor wrote by hand: a bare string or a list of blocks, with no mapping around
     # it, is still the reply, and so is a block whose text YAML read as a number, a boolean or nothing.
     raw_content = response_data.get("content") if isinstance(response_data, dict) else response_data
@@ -2854,14 +3522,25 @@ def _handle_llm_response(
     valid_calls: List[Dict[str, Any]] = []
     malformed_results: List[Dict[str, Any]] = []
 
-    for b in tool_blocks:
-        tool_use_id, name, params, err = _validate_tool_use_block(b)
-        if err:
-            malformed_results.append(err)
-            continue
-        if SESSION is not None and name == "file_read" and isinstance(params, dict):
-            sessions.record_file_read(SESSION, params)
-        valid_calls.append({"id": tool_use_id, "name": name, "params": params})
+    gate_jinx = read_jinx()
+    write_allowed = _task_preflight_ready(
+        gate_jinx, required=run_state.get("preflight_required") is True,
+        required_version=run_state.get("preflight_schema_required"),
+    )
+    raw_state = gate_jinx.get("state") if isinstance(gate_jinx.get("state"), dict) else {}
+    try:
+        current_preflight = StateBlock.model_validate({"preflight": raw_state.get("preflight")}).preflight
+    except Exception:
+        current_preflight = None
+    valid_calls, malformed_results = _validated_tool_calls(
+        tool_blocks, file_write_allowed=write_allowed,
+        host_capabilities=run_state.get("host_capabilities") if run_state.get("host_capabilities_confirmed") else [],
+        preflight=current_preflight,
+    )
+    if SESSION is not None:
+        for call in valid_calls:
+            if call["name"] == "file_read" and isinstance(call.get("params"), dict):
+                sessions.record_file_read(SESSION, call["params"])
 
     if malformed_results:
         history.append({"role": "user", "content": malformed_results})
@@ -2893,13 +3572,12 @@ def _handle_llm_response(
     jinx = read_jinx()
     diagnostics: List[str] = []
     force_recovery_handoff = False
-    # The round count is recomputed every round, from the sized count and what the
-    # runner saw this round (see _close_round). A --min override is kept in the run
-    # state and still pins the sized count. Even a reply with no state block goes
-    # through this: a round that ran nothing and recorded nothing is a dead round.
+    # Fixed minimum-cycle floors are disabled. The only remaining exit delay is
+    # evidence-driven confirmation after a failure or file mutation. Even a reply
+    # with no state block closes as a real work pass.
     min_override = run_state.get("min_override")
     round_ledger = _ledger_of(run_state)
-    closed = _close_round(jinx, update, round_ledger, min_override, rnd, diagnostics)
+    closed = _close_round(jinx, update, round_ledger, min_override, rnd, diagnostics, run_state=run_state)
     jinx, scores = closed["jinx"], closed["scores"]
     floor, min_rounds = closed["floor"], closed["exit_floor"]
     if SESSION is not None:
@@ -2956,10 +3634,7 @@ def _handle_llm_response(
             )
 
     if round_ledger.get("confirmation_pending_round"):
-        note = prompts.CONFIRMATION_COMMAND_REQUIRED % {
-            "failed_round": round_ledger.get("last_fail", "?"),
-            "pass_round": round_ledger.get("confirmation_pending_round", "?"),
-        }
+        note = prompts.CONFIRMATION_COMMAND_REQUIRED
         if note not in diagnostics:
             diagnostics.append(note)
 
@@ -2970,19 +3645,17 @@ def _handle_llm_response(
         diagnostics.append(_abort_no_progress(round_ledger, rnd))
         force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
 
-    # A real successful verdict was processed above. The final cap is a safety
-    # boundary shared by both transports; a checkpoint may roll forward only up
-    # to that immutable limit and can never turn an unconfirmed pass into success.
+    # A real successful verdict was processed above. The terminal limit is a
+    # rolling inactivity safety window, not a project-size limit: durable progress
+    # extends it. Expiry without recent material progress is always incomplete.
     terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
     if terminal_reached:
-        print(terminal_notice or prompts.HARD_CAP_REACHED % {"rnd": rnd}, flush=True)
-        logger.error(prompts.LOG_MESSAGES['runner.final_run_limit_d'], rnd)
+        print(terminal_notice or prompts.HARD_CAP_REACHED, flush=True)
+        logger.error(prompts.LOG_MESSAGES['runner.final_run_limit_d'])
         _finish_run("hard_cap")
         sys.exit(2)
     if terminal_notice:
-        diagnostics.append(terminal_notice)
-        logger.warning(prompts.LOG_MESSAGES['runner.jinx_round_checkpoint_now'],
-                       round_ledger.get("hard_cap", HARD_CAP), round_ledger.get("terminal_cap", FINAL_HARD_CAP))
+        logger.warning(prompts.LOG_MESSAGES['runner.jinx_round_checkpoint_now'])
     rnd += 1
 
     jinx = read_jinx()
@@ -2995,11 +3668,13 @@ def _handle_llm_response(
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
-        split_capable=(SESSION is not None and sessions.enabled()),
+        split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
+        swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
         confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
+        preflight_required=jinx.get("preflight_required") is True,
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -3032,6 +3707,16 @@ def _handle_team_response(
     rnd: int, tool_depth: int, min_rounds: int, run_state: Dict[str, Any]
 ) -> None:
     """Accept a host team handoff response and continue from the durable queue state."""
+    # A host can lose native-agent availability between the capability handshake
+    # and a later dispatch (for example, after a provider limit or permission
+    # change). Persist that explicit negative result so the next round does not
+    # keep requesting a team handoff that the host cannot carry out.
+    _update_host_team_capability(run_state, response_data)
+    try:
+        run_state["updated_at"] = time.time()
+        Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+    except Exception as exc:
+        logger.warning(prompts.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
     summary = sessions.split_status(SESSION) if SESSION is not None else prompts.SESSION_SPLIT_RESULTS_UNAVAILABLE
     if isinstance(response_data, dict) and response_data.get("summary"):
         summary += "\nHost summary: " + str(response_data["summary"])[:2000]
@@ -3047,6 +3732,8 @@ def _handle_tool_response(
     """Handles the response from tool execution."""
     # Written by hand, like the reply: a list of results with no mapping around it, or a single result, is
     # understood; whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
+    _update_host_capabilities(run_state, response_data)
+    _update_host_team_capability(run_state, response_data)
     raw_results = response_data.get("results") if isinstance(response_data, dict) else response_data
     if isinstance(raw_results, dict):
         raw_results = [raw_results]
@@ -3068,6 +3755,37 @@ def _handle_tool_response(
         and isinstance(r.get("tool_use_id"), str)
         and r["tool_use_id"] in all_calls_by_id
     }
+    _append_host_evidence(run_state, calls_by_id, results)
+    recovery_session_id = SESSION.sid if SESSION is not None else "shared"
+    recovery_vault = recovery.RecoveryStore(project_root=sessions.project_root())
+    try:
+        manifest = read_jinx()
+        state_data = manifest.get("state") if isinstance(manifest.get("state"), dict) else {}
+        preflight_data = state_data.get("preflight") if isinstance(state_data.get("preflight"), dict) else {}
+        deliverables = preflight_data.get("deliverables") if isinstance(preflight_data.get("deliverables"), list) else []
+        expected_paths = [item.get("path") for item in deliverables if isinstance(item, dict) and item.get("required")]
+        recovery_notes = recovery_vault.record_tool_results(
+            all_calls_by_id, results, session_id=recovery_session_id, expected_paths=expected_paths,
+        )
+        run_state["recovery_ledger"] = recovery_vault.snapshot(session_id=recovery_session_id)
+        run_state["recovery_notice"] = recovery_vault.startup_notice()
+        for category, label in (("prepared", "CHECKPOINTED"), ("verified", "VERIFIED")):
+            for item in recovery_notes.get(category, []):
+                tool_results.append({
+                    "type": "text",
+                    "text": "JINX_RECOVERY_" + label + ": artifact_id=" + str(item.get("artifact_id"))
+                    + " path=" + str(item.get("target_path"))
+                    + " sha256=" + str(item.get("content_sha256"))
+                    + (" verification_tool_call_id=" + str(item.get("verification_tool_call_id")) if category == "verified" else ""),
+                })
+        if recovery_notes.get("recovered"):
+            tool_results.append({"type": "text", "text": prompts.RUNTIME_NOTICES["recovery.restored_tool_result"].format(count=len(recovery_notes["recovered"]))})
+    except recovery.RecoveryError as exc:
+        # Do not hide an integrity failure in the recovery vault. All future
+        # file writes remain blocked until the journal is repaired or exported.
+        run_state["recovery_blocked"] = True
+        logger.error(prompts.LOG_MESSAGES["runner.recovery_journal_update_failed"], exc, exc_info=True)
+        tool_results.append({"type": "text", "text": prompts.RUNTIME_NOTICES["recovery.integrity_blocked_tool_result"].format(error=exc)})
     if SESSION is not None:
         sessions.after_batch(SESSION)
 
@@ -3143,6 +3861,9 @@ def _write_tool_request(
     retry: bool = False
 ) -> None:
     """Writes a tool_calls request and updates run state."""
+    _supervisor_guard_or_exit()
+    if run_state.get("recovery_blocked") is True and any(call.get("name") == "file_write" for call in tool_calls):
+        raise IPCError(prompts.ERROR_MESSAGES['runner.validation.jinx_recovery_integrity_is_blocked_refusing_file_write_until_recovery_is_repaired'])
     persisted_history = _persist_window(history)
     processed_ids: List[str] = _processed_ids_for_history(
         run_state.get("processed_tool_use_ids"), persisted_history
@@ -3154,6 +3875,21 @@ def _write_tool_request(
     execution_cache = _tool_execution_cache_for_calls(
         _clean_tool_execution_cache(run_state.get("tool_execution_cache")), tool_calls
     )
+
+    recovery_session_id = SESSION.sid if SESSION is not None else "shared"
+    recovery_vault = recovery.RecoveryStore(project_root=sessions.project_root())
+    prepared_artifacts = recovery_vault.prepare_file_writes(tool_calls, session_id=recovery_session_id)
+    if prepared_artifacts:
+        # This state write must complete before the editor sees the request.
+        # Otherwise the model/host could create a file whose only copy exists
+        # outside JINX's durable recovery ledger.
+        run_state["recovery_ledger"] = recovery_vault.snapshot(session_id=recovery_session_id)
+        run_state["recovery_notice"] = recovery_vault.startup_notice()
+        run_state["recovery_checkpointed_at"] = time.time()
+        try:
+            Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
+        except Exception as exc:
+            raise IPCError(prompts.ERROR_MESSAGES['runner.validation.jinx_recovery_checkpoint_was_not_persisted_file_write_was_not_dispatched']) from exc
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,
@@ -3194,7 +3930,8 @@ def _write_llm_request_no_tools(
     """Writes an LLM request with empty tools list (for final summary)."""
     request_payload = {
         "type": "llm_generate", "system": _runtime_system_prompt(),
-        "messages": _request_messages(history), "tools": []
+        "messages": _request_messages(history), "tools": [],
+        "host_capability_request": host_capability_request(),
     }
     try:
         Yaml.safe_atomic_write(REQUEST_PATH, request_payload)

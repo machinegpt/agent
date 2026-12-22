@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Several JINX sessions in one project at the same time.
 
 Without this module every process shares one set of files in ``.agent/`` (the request,
@@ -72,6 +69,20 @@ class SessionError(Exception):
 def enabled() -> bool:
     """Multi-session mode is the default; JINX_SESSIONS=0 restores the single shared set of files."""
     return SESSIONS_ENABLED
+
+
+def is_swarm_worker(ctx: Optional["Context"]) -> bool:
+    """Recognize assigned split workers and helpers that joined another session's room."""
+    if ctx is None:
+        return False
+    if ctx.split_task or ctx.split_team:
+        return True
+    try:
+        card = ctx.session.card()
+        room = str(card.get("room") or ctx.sid)
+        return room != ctx.sid
+    except (OSError, ValueError, mail.MailError, TypeError):
+        return bool(ctx.briefing or ctx.parent)
 
 
 def ipc_dir() -> Path:
@@ -694,6 +705,46 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     their own queue.
     """
     if getattr(ctx, "split_task", ""):
+        card = ctx.session.card()
+        profile = str(card.get("split_profile") or "")
+        if profile != "observer":
+            return None
+        parent_sid = str(card.get("split_team") or "")
+        if not parent_sid:
+            return None
+        try:
+            queue = split.read_plan(ctx.office, parent_sid)
+        except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], parent_sid, exc)
+            return prompts.SUPERVISOR_OBSERVER_QUEUE_UNAVAILABLE % exc
+        tasks = queue.get("tasks") if isinstance(queue, dict) else {}
+        plan = queue.get("plan") if isinstance(queue, dict) else {}
+        plan_tasks = plan.get("tasks") if isinstance(plan, dict) else []
+        own_assignment = card.get("split_assignment") if isinstance(card.get("split_assignment"), dict) else {}
+        own_kind = str(own_assignment.get("observer_kind") or "")
+        replacement_active = False
+        if own_kind and isinstance(plan_tasks, list) and isinstance(tasks, dict):
+            for candidate in plan_tasks:
+                if not isinstance(candidate, dict) or candidate.get("profile") != "observer":
+                    continue
+                if candidate.get("observer_kind") != own_kind or candidate.get("id") == card.get("split_task"):
+                    continue
+                candidate_state = tasks.get(candidate.get("id"), {})
+                candidate_worker = candidate_state.get("worker") if isinstance(candidate_state, dict) else ""
+                if (isinstance(candidate_state, dict) and candidate_state.get("status") == "running"
+                        and candidate_worker and candidate_worker != ctx.sid
+                        and ctx.office.alive(candidate_worker, ctx.office.card(candidate_worker))):
+                    replacement_active = True
+                    break
+        unfinished = []
+        for task in plan_tasks if isinstance(plan_tasks, list) else []:
+            if not isinstance(task, dict) or task.get("profile") == "observer":
+                continue
+            item = tasks.get(task.get("id"), {}) if isinstance(tasks, dict) else {}
+            if item.get("status") not in ("completed", "failed", "blocked", "cancelled"):
+                unfinished.append(str(task.get("id") or "unknown"))
+        if unfinished and not replacement_active:
+            return prompts.SUPERVISOR_OBSERVER_HOLD.format(tasks=", ".join(unfinished[:10]), count=len(unfinished))
         return None
     try:
         state = split.read_plan(ctx.office, ctx.sid)
@@ -1243,7 +1294,7 @@ def _waiting_split_ancestor_count(ctx: Context) -> int:
 
 def _prepare_split_plan(ctx: Context) -> None:
     """Publish root work and apply coordinator cancellation requests after each round."""
-    if ctx.split_task:
+    if is_swarm_worker(ctx):
         return
 
     def add_note(note: str) -> None:
@@ -1270,21 +1321,72 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             if existing_phases:
                 add_note(prompts.SESSION_SPLIT_MODE_CONFLICT)
-            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 2:
+            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 6:
                 add_note(prompts.SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION)
             else:
                 try:
-                    plan = split.validate_plan(raw_plan)
+                    parent_preflight = (session_state.get("preflight")
+                                        if isinstance(session_state, dict) else None)
+                    parent_run_state: Dict[str, Any] = {}
+                    if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
+                        loaded_run_state = load_yaml_document(
+                            read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
+                        ) or {}
+                        if isinstance(loaded_run_state, dict):
+                            parent_run_state = loaded_run_state
+                    from .tools import native_team_capacity
+                    native_capacity = native_team_capacity(
+                        parent_run_state.get("host_team"),
+                        confirmed=parent_run_state.get("host_team_confirmed") is True,
+                    )
+                    parent_evidence = parent_run_state.get("host_evidence") if isinstance(parent_run_state.get("host_evidence"), list) else []
+                    parent_capabilities = parent_run_state.get("host_capabilities") if isinstance(parent_run_state.get("host_capabilities"), list) else []
+                    require_swarm = bool(
+                        SESSIONS_ENABLED and native_capacity >= 5
+                        and isinstance(parent_preflight, dict)
+                        and parent_preflight.get("schema_version") == 3
+                        and parent_preflight.get("stage") in ("design", "ready")
+                    )
+                    plan = (
+                        split.validate_required_swarm_plan(raw_plan)
+                        if require_swarm else split.validate_plan(raw_plan)
+                    )
                     for warning in split.plan_diagnostics(plan):
-                        add_note("[split plan critic] " + warning)
-                    ancestors = _waiting_split_ancestor_count(ctx)
-                    free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
-                    if free_slots < 1:
-                        add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
-                            ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
-                        ))
+                        add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
+                    if native_capacity < 5:
+                        add_note(
+                            "[JINX_TEAM] Split plan was not published: the editor has not confirmed "
+                            "a native child-agent API with capacity for at least five concurrent workers. "
+                            "Do not emulate workers with shell processes or extra terminals; keep the task "
+                            "in state.phases until the host capability is verified."
+                        )
+                    elif (isinstance(parent_preflight, dict)
+                            and parent_preflight.get("schema_version") == 3
+                            and parent_preflight.get("stage") != "ready"):
+                        add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
                     else:
-                        split.create_plan(ctx.office, ctx.session, raw_plan)
+                        ancestors = _waiting_split_ancestor_count(ctx)
+                        free_slots = max(0, min(
+                            TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors,
+                            native_capacity,
+                        ))
+                        if free_slots < 5:
+                            add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
+                                ancestors=ancestors,
+                                limit=min(TEAM_SWARM_MEMBER_LIMIT, native_capacity + 1),
+                            ))
+                        else:
+                            split.create_plan(
+                                ctx.office, ctx.session, raw_plan,
+                                parent_preflight=parent_preflight,
+                                parent_evidence_ledger=parent_evidence,
+                                parent_host_capabilities=parent_capabilities,
+                            )
+                            try:
+                                from . import supervision
+                                supervision.ensure_watchdog_daemon(ctx.office, ctx.sid, known_active=True)
+                            except Exception:
+                                logger.warning(prompts.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)
@@ -1293,7 +1395,7 @@ def _prepare_split_plan(ctx: Context) -> None:
         manifest_changed = False
         requests = protocol.get("split_cancel")
         if requests is not None:
-            if not isinstance(requests, list) or len(requests) > split.MAX_TASKS:
+            if not isinstance(requests, list):
                 add_note(prompts.SESSION_SPLIT_CANCEL_INVALID)
             else:
                 remaining = []
@@ -1322,7 +1424,7 @@ def _prepare_split_plan(ctx: Context) -> None:
 
         reviews = protocol.get("split_review")
         if reviews is not None:
-            if not isinstance(reviews, list) or len(reviews) > split.MAX_TASKS:
+            if not isinstance(reviews, list):
                 add_note(prompts.SESSION_SPLIT_REVIEW_INVALID)
             else:
                 remaining_reviews = []
@@ -1370,11 +1472,35 @@ def _prepare_split_plan(ctx: Context) -> None:
 
 
 def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, Any]]:
-    """Return the next durable host handoff for a parent session, if it has runnable split work."""
+    """Return a native-agent handoff only when the host has verified child-agent support."""
     try:
+        parent_run_state: Dict[str, Any] = {}
+        if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
+            loaded = load_yaml_document(
+                read_bytes(ctx.run_state, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP,
+            ) or {}
+            if isinstance(loaded, dict):
+                parent_run_state = loaded
+        from .tools import native_team_capacity
+        native_capacity = native_team_capacity(
+            parent_run_state.get("host_team"),
+            confirmed=parent_run_state.get("host_team_confirmed") is True,
+        )
+        if native_capacity < 5:
+            return None
+        host_team = parent_run_state.get("host_team")
+        if not isinstance(host_team, dict):
+            return None
         command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
-        return split.handoff_request(ctx.office, ctx.sid, command, force=force)
+        return split.handoff_request(
+            ctx.office, ctx.sid, command, force=force, native_capacity=native_capacity,
+            native_spawn_tool=host_team.get("spawn_tool"),
+            native_resume_tool=host_team.get("resume_tool"),
+        )
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
+        note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e
+        if note not in ctx.pending_notes:
+            ctx.pending_notes.append(note)
         logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
         return None
 

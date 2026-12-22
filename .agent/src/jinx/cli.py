@@ -1,10 +1,7 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
-#
-# Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
-# at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
-# a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
-# ==============================================================================
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 """Canonical command-line parser definitions and runtime delegation for JINX.
 
 All argparse construction, option names, defaults, and help wiring live here.
@@ -115,6 +112,11 @@ def build_runtime_parser() -> argparse.ArgumentParser:
                         help=prompts.CLI_TEXT["cli.start_new_session_as_2"])
     parser.add_argument("--split-worker", action="store_true",
                         help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
+    parser.add_argument("--supervise", action="store_true", help=prompts.CLI_TEXT["cli.supervise_team_state"])
+    parser.add_argument("--supervise-worker", default=None, metavar="SESSION", help=prompts.CLI_TEXT["cli.supervise_worker_session"])
+    parser.add_argument("--supervise-action", choices=("inspect", "recover", "promote-observer", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
+    parser.add_argument("--observer-kind", choices=("liveness", "loop", "communication"), default=None, help=prompts.CLI_TEXT["cli.supervise_observer_kind"])
+    parser.add_argument("--supervise-reason", default="", help=prompts.CLI_TEXT["cli.supervise_reason"])
     add_peek_arguments(parser)
     add_close_arguments(parser)
     add_export_arguments(parser)
@@ -220,6 +222,11 @@ def build_install_parser(kit_version: str) -> argparse.ArgumentParser:
                                 help=prompts.CLI_TEXT["install.shell_agent_cli_runs"])
     doctor_parser = sub.add_parser("doctor", help=prompts.CLI_TEXT["install.check_project_can_run"])
     doctor_parser.add_argument("dir", nargs="?", default=".")
+    recover_parser = sub.add_parser("recover", help=prompts.CLI_TEXT["recover.inspect_or_restore_checkpoints"])
+    recover_group = recover_parser.add_mutually_exclusive_group(required=True)
+    recover_group.add_argument("--list", dest="list_records", action="store_true", help=prompts.CLI_TEXT["recover.list_checkpoints"])
+    recover_group.add_argument("--restore", metavar="ARTIFACT_ID", help=prompts.CLI_TEXT["recover.restore_checkpoint"])
+    recover_parser.add_argument("--project", default=".", help=prompts.CLI_TEXT["recover.project_root"])
     knowledge_parser = sub.add_parser(
         "knowledge", help=prompts.CLI_TEXT["knowledge.shared_cross_session_knowledge"], add_help=False,
     )
@@ -262,6 +269,19 @@ def main() -> None:
             logger.error(prompts.CLI_WAIT_NEEDS_SESSIONS)
             sys.exit(1)
         sys.exit(wait.wait_main(sys.argv[1:], AGENT_DIR))
+    if args.supervise:
+        if not args.parent:
+            logger.error(prompts.CLI_SUPERVISE_PARENT_REQUIRED)
+            sys.exit(2)
+        from . import supervision
+        office = sessions._office()
+        if args.supervise_action == "watch":
+            sys.exit(supervision.run_watchdog_daemon(office, args.parent))
+        sys.exit(supervision.command_main(
+            office, args.parent, args.supervise_worker, args.supervise_action,
+            actor_sid=args.session or args.parent, observer_kind=args.observer_kind,
+            reason=args.supervise_reason,
+        ))
 
     task_str: str = " ".join(args.task).strip()
 

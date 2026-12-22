@@ -1,3 +1,7 @@
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+
 # Automated correctness checks for every pull request and protected-branch update.
 name: Quality
 
@@ -21,7 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS API coverage does not require Apple Silicon; use the supported Intel pool
+        # while standard hosted macOS ARM64 capacity is constrained.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -56,8 +62,170 @@ jobs:
           uv run jinx --help
           uv run jinx-cli --help
 
+      - name: Validate mandatory prompt overlays on every work pass
+        # This step uses a POSIX here-document; PowerShell parses `<<` as redirection.
+        shell: bash
+        run: |
+          uv run python - <<'PY'
+          from jinx import prompts
+
+          protocol = prompts.USER_ACCOUNTABILITY_PROTOCOL
+          required = (
+              "USER_ACCOUNTABILITY|v1",
+              "TASK-RELEVANT AUDIT",
+              "DIRECT CHALLENGE",
+              "MUTUAL ACCOUNTABILITY",
+              "TRANSIENT_USER_CONTEXT",
+              "VISIBLE DELIVERY",
+          )
+          missing = [item for item in required if item not in protocol]
+          if missing:
+              raise SystemExit(f"user-accountability prompt is incomplete: {missing}")
+
+          intent_protocol = prompts.USER_INTENT_CONTEXT_PROTOCOL
+          intent_required = (
+              "TRANSIENT_USER_CONTEXT|v1",
+              "EVIDENCE AND CONFIDENCE",
+              "RECONSTRUCT CHANGING INTENT",
+              "STATE-INFORMED COLLABORATION",
+              "PRIVACY AND SCOPE",
+              "Temporary hypotheses are ephemeral task",
+          )
+          missing_intent = [item for item in intent_required if item not in intent_protocol]
+          if missing_intent:
+              raise SystemExit(f"user-intent context prompt is incomplete: {missing_intent}")
+          for name in ("ENGINEERING_REALITY_PROTOCOL", "ENGINEERING_REALITY_PROTOCOL_STANDARD"):
+              text = getattr(prompts, name)
+              if "USER_INTENT_CONTEXT_PROTOCOL" not in text:
+                  raise SystemExit(f"{name} conflicts with or omits the transient user-context contract")
+          if "infer personality, emotions or hidden motives" in prompts.ENGINEERING_REALITY_PROTOCOL:
+              raise SystemExit("engineering protocol still blanket-forbids task-relevant transient-state context")
+
+          # The same renderer is used for coordinator and worker model passes.
+          # Verify the unconditional overlay survives first/subsequent passes
+          # at every task depth, not just in the source catalog.
+          states = {
+              "light": "preflight:\n  depth: light\n",
+              "standard": "preflight:\n  depth: standard\n",
+              "deep": "preflight:\n  depth: deep\n",
+          }
+          for depth, state in states.items():
+              for work_pass in (1, 2):
+                  rendered = prompts.construct_round_prompt(
+                      work_pass, 0, state, split_capable=True
+                  )
+                  if rendered.count("USER_ACCOUNTABILITY|v1") != 1:
+                      raise SystemExit(
+                          f"user-accountability overlay missing/duplicated: {depth}, pass {work_pass}"
+                      )
+                  if rendered.count("TRANSIENT_USER_CONTEXT|v1") != 1:
+                      raise SystemExit(
+                          f"user-intent context missing/duplicated: {depth}, pass {work_pass}"
+                      )
+                  if "OBSERVATION → CONFLICT/PATTERN → CONSEQUENCE" not in rendered:
+                      raise SystemExit(f"accountability delivery rule missing: {depth}")
+                  change_markers = ("REPLACEMENT", "REFINEMENT", "EXPLORATION", "REACTION", "CONFLICT", "preserve compatible work", "inspect what missed the goal")
+                  missing_change = [marker for marker in change_markers if marker not in rendered]
+                  if missing_change:
+                      raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
+                  if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
+                      raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
+                  if rendered.count("JINX_SUPERVISION|v1") != 1:
+                      raise SystemExit(f"supervision contract missing/duplicated: {depth}, pass {work_pass}")
+                  worker_rendered = prompts.construct_round_prompt(
+                      work_pass, 0, state, split_capable=True, swarm_worker=True
+                  )
+                  if (worker_rendered.count("JINX_SWARM_WORKER|v2") != 1
+                          or "JINX_SWARM_REQUIRED|v2" in worker_rendered
+                          or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
+                      raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
+          unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
+          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v2" not in unavailable:
+              raise SystemExit("single-session capability limitation is not disclosed")
+          from jinx import split as split_runtime, state as state_runtime
+          valid_plan = {"version": 1, "max_concurrency": 5, "workspace_mode": "worktree", "tasks": [
+              {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": ["reports/primary.md"]},
+              {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
+              {"id": "observe_live", "description": "Monitor worker and runner liveness", "profile": "observer", "observer_kind": "liveness", "acceptance": ["Liveness anomalies are reported"], "depends_on": [], "reads": [".agent/state/"], "writes": []},
+              {"id": "observe_loop", "description": "Monitor repeated actions and state progress", "profile": "observer", "observer_kind": "loop", "acceptance": ["Loop anomalies are reported"], "depends_on": [], "reads": [".agent/ledger/"], "writes": []},
+              {"id": "observe_mail", "description": "Monitor IPC delivery and mailbox consistency", "profile": "observer", "observer_kind": "communication", "acceptance": ["Communication anomalies are reported"], "depends_on": [], "reads": [".agent/mail/"], "writes": []},
+          ]}
+          split_runtime.validate_required_swarm_plan(valid_plan)
+          invalid_plans = (
+              {**valid_plan, "max_concurrency": 4},
+              {**valid_plan, "max_concurrency": None},
+              {**valid_plan, "workspace_mode": "shared"},
+              {**valid_plan, "tasks": valid_plan["tasks"][:-1]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
+                  {**valid_plan["tasks"][2], "observer_kind": "loop"},
+                  valid_plan["tasks"][3], valid_plan["tasks"][4]]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0],
+                  {**valid_plan["tasks"][1], "reads": ["reports/primary.md"]},
+                  *valid_plan["tasks"][2:]]},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
+                  {**valid_plan["tasks"][2], "writes": ["reports/observer.md"]},
+                  *valid_plan["tasks"][3:]]},
+          )
+          for invalid_plan in invalid_plans:
+              try:
+                  split_runtime.validate_required_swarm_plan(invalid_plan)
+              except split_runtime.SplitError:
+                  pass
+              else:
+                  raise SystemExit("mandatory root swarm accepted a plan that violates its five-worker contract")
+          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
+          from types import SimpleNamespace
+          import os
+          assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
+          joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
+          root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
+          assert sessions_runtime.is_swarm_worker(assigned_worker)
+          assert sessions_runtime.is_swarm_worker(joined_helper)
+          assert not sessions_runtime.is_swarm_worker(root_coordinator)
+          process_token = supervision_runtime.process_birth_token(os.getpid())
+          if not process_token or supervision_runtime._process_state(os.getpid(), process_token) != "same":
+              raise SystemExit(f"platform process identity is unavailable or inconsistent: {process_token!r}")
+          required_tasks = [
+              {"id": "primary", "profile": "research", "depends_on": []},
+              {"id": "review", "profile": "verification", "depends_on": []},
+              {"id": "observe_live", "profile": "observer", "observer_kind": "liveness", "depends_on": []},
+              {"id": "observe_loop", "profile": "observer", "observer_kind": "loop", "depends_on": []},
+              {"id": "observe_mail", "profile": "observer", "observer_kind": "communication", "depends_on": []},
+          ]
+          worker_ids = ("worker_a", "worker_b", "worker_c", "worker_d", "worker_e")
+          completed_queue = {
+              "status": "completed",
+              "parent_preflight_contract": {"preflight": {"schema_version": 3, "stage": "ready"}},
+              "plan": {"tasks": required_tasks},
+              "tasks": {
+                  task["id"]: {"status": "completed", "worker": worker}
+                  for task, worker in zip(required_tasks, worker_ids)
+              },
+          }
+          assert runner_runtime._required_swarm_queue_completed(completed_queue)
+          unfinished_tasks = dict(completed_queue["tasks"])
+          unfinished_tasks["observe_mail"] = {"status": "submitted", "worker": "worker_e"}
+          duplicate_workers = dict(completed_queue["tasks"])
+          duplicate_workers["observe_mail"] = {"status": "completed", "worker": "worker_a"}
+          for unfinished in (
+              {**completed_queue, "status": "active"},
+              {**completed_queue, "tasks": unfinished_tasks},
+              {**completed_queue, "tasks": duplicate_workers},
+          ):
+              assert not runner_runtime._required_swarm_queue_completed(unfinished)
+          preflight = state_runtime.TaskPreflight.model_construct(schema_version=3, stage="design", milestones=[])
+          state_runtime._validate_v3_execution_map(preflight, None, valid_plan, require_swarm=True)
+          try:
+              state_runtime._validate_v3_execution_map(preflight, [{"id": "solo", "acceptance": [], "milestone_ids": []}], None, require_swarm=True)
+          except ValueError:
+              pass
+          else:
+              raise SystemExit("mandatory root swarm accepted state.phases")
+          print("intent-change, five-worker swarm, supervisor identity, queue completion and degraded-host contracts verified")
+          PY
+
   package-smoke:
-    name: Build and install distribution
+    name: Build, install and smoke-test distributions
     runs-on: ubuntu-latest
     needs: quality
     steps:
@@ -76,9 +244,280 @@ jobs:
       - name: Build wheel and source distribution
         run: uv build --no-sources
 
-      - name: Install the built wheel into a clean environment
+      - name: Verify release payloads and exclude test trees
+        run: |
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          from hashlib import sha256
+          import json
+          import tarfile
+          import tomllib
+
+          source = Path('.agent/src/jinx')
+          wheel = next(Path('dist').glob('jinx-*.whl'))
+          sdist = next(Path('dist').glob('jinx-*.tar.gz'))
+          sdist_root = sdist.name.removesuffix('.tar.gz')
+          license_names = ('LICENSE.md', 'LICENSE_RU.md', 'LICENSE_ZH.md')
+          license_bytes = {name: Path(name).read_bytes() for name in license_names}
+
+          # The repository, all localized EULA texts, SPDX notices, package metadata,
+          # and the release payload must describe the same custom JINX license.
+          project = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
+          if project.get('license') != 'LicenseRef-JINX-EULA':
+              raise SystemExit('pyproject.toml must declare LicenseRef-JINX-EULA')
+          if tuple(project.get('license-files', ())) != license_names:
+              raise SystemExit('pyproject.toml must package all three JINX EULA texts')
+          if project.get('urls', {}).get('License') != 'https://github.com/machinegpt/agent/blob/main/LICENSE.md':
+              raise SystemExit('package metadata must link to the canonical English JINX EULA')
+          for readme_name in ('README.md', 'README_RU.md', 'README_ZH.md'):
+              readme = Path(readme_name).read_text(encoding='utf-8')
+              missing_links = [name for name in license_names if f'href="{name}"' not in readme]
+              if missing_links:
+                  raise SystemExit(f'{readme_name} must link to every EULA text: {missing_links}')
+          notice_files = [
+              *source.rglob('*.py'), *source.rglob('*.yaml'),
+              Path('.agent/jinx.py'), Path('setup.py'), Path('pyproject.toml'),
+              Path('.gitignore'), Path('MANIFEST.in'), Path('.github/FUNDING.yml'),
+              Path('.github/workflows/quality.yml'),
+          ]
+          missing_notices = [
+              path.as_posix() for path in notice_files
+              if 'SPDX-License-Identifier: LicenseRef-JINX-EULA' not in
+                 '\n'.join(path.read_text(encoding='utf-8').splitlines()[:10])
+          ]
+          if missing_notices:
+              raise SystemExit(f'first-party source/build files are missing the JINX SPDX notice: {missing_notices}')
+          markdown_notice_files = [
+              path for path in Path('.').glob('*.md') if path.name not in license_names
+          ]
+          for docs_root in (Path('.agents'), Path('.claude')):
+              if docs_root.is_dir():
+                  markdown_notice_files.extend(docs_root.rglob('*.md'))
+          missing_markdown_notices = [
+              path.as_posix() for path in markdown_notice_files
+              if '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in
+                 path.read_text(encoding='utf-8')
+          ]
+          if missing_markdown_notices:
+              raise SystemExit(f'first-party Markdown files are missing the JINX SPDX notice: {missing_markdown_notices}')
+          for license_name, license_data in license_bytes.items():
+              if not license_data.strip():
+                  raise SystemExit(f'{license_name} is empty')
+          english_license = license_bytes['LICENSE.md'].decode('utf-8')
+          if 'LICENSE_RU.md' not in english_license or 'LICENSE_ZH.md' not in english_license:
+              raise SystemExit('the canonical EULA must identify both published translations')
+          with ZipFile(wheel) as archive:
+              wheel_names = set(archive.namelist())
+          leaked_wheel = sorted(
+              name for name in wheel_names
+              if any(part.lower() in {'test', 'tests'} for part in PurePosixPath(name).parts[:-1])
+          )
+          if leaked_wheel:
+              raise SystemExit(f'test trees must never ship in the wheel: {leaked_wheel[:20]}')
+          with tarfile.open(sdist, 'r:gz') as archive:
+              sdist_names = set(archive.getnames())
+
+          source_runtime = {
+              path.relative_to(source).as_posix(): path
+              for path in source.rglob('*')
+              if path.is_file() and path.suffix.lower() in {'.py', '.yaml'}
+              and '_kit' not in path.relative_to(source).parts
+              and '__pycache__' not in path.relative_to(source).parts
+          }
+          if 'supervision.py' not in source_runtime:
+              raise SystemExit('source runtime is missing the required supervision.py module')
+          runtime_files = {f'jinx/{name}' for name in source_runtime}
+          kit_files = {
+              'jinx/_kit/jinx.py', 'jinx/_kit/gitignore',
+              'jinx/_kit/LICENSE.md', 'jinx/_kit/LICENSE_RU.md', 'jinx/_kit/LICENSE_ZH.md',
+              'jinx/_kit/runtime-manifest.json',
+          }
+          missing_wheel = sorted((runtime_files | kit_files) - wheel_names)
+          if missing_wheel:
+              raise SystemExit(f'wheel is missing release runtime assets: {missing_wheel}')
+          if 'jinx/supervision.py' not in wheel_names:
+              raise SystemExit('wheel does not ship the required jinx/supervision.py runtime module')
+          with ZipFile(wheel) as archive:
+              metadata_name = next(name for name in wheel_names if name.endswith('.dist-info/METADATA'))
+              metadata_lines = archive.read(metadata_name).decode('utf-8').splitlines()
+              if 'License-Expression: LicenseRef-JINX-EULA' not in metadata_lines:
+                  raise SystemExit('wheel metadata must declare LicenseRef-JINX-EULA')
+              metadata_license_files = {
+                  line.split(': ', 1)[1] for line in metadata_lines if line.startswith('License-File: ')
+              }
+              if metadata_license_files != set(license_names):
+                  raise SystemExit(f'wheel metadata must list all JINX EULA files: {metadata_license_files}')
+              dist_info_root = metadata_name.rsplit('/', 1)[0]
+              for name, expected_bytes in license_bytes.items():
+                  if archive.read(f'{dist_info_root}/licenses/{name}') != expected_bytes:
+                      raise SystemExit(f'wheel dist-info license copy is stale or altered: {name}')
+                  if archive.read(f'jinx/_kit/{name}') != expected_bytes:
+                      raise SystemExit(f'wheel installer kit contains a stale or altered {name}')
+              manifest = json.loads(archive.read('jinx/_kit/runtime-manifest.json'))
+              declared = manifest.get('files', {})
+              if manifest.get('schema_version') != 1 or set(declared) != set(source_runtime):
+                  raise SystemExit('wheel runtime manifest does not match the complete source runtime inventory')
+              if 'supervision.py' not in declared:
+                  raise SystemExit('wheel runtime manifest omits supervision.py')
+              bad_hashes = [
+                  name for name, expected in declared.items()
+                  if sha256(archive.read(f'jinx/{name}')).hexdigest() != expected
+              ]
+              kit_declared = manifest.get('kit_files', {})
+              required_kit_names = {'jinx.py', 'gitignore', 'LICENSE.md', 'LICENSE_RU.md', 'LICENSE_ZH.md'}
+              if set(kit_declared) != required_kit_names:
+                  raise SystemExit('wheel runtime manifest does not cover the complete launcher/gitignore/license kit')
+              bad_hashes.extend(
+                  f'_kit/{name}' for name, expected in kit_declared.items()
+                  if sha256(archive.read(f'jinx/_kit/{name}')).hexdigest() != expected
+              )
+              if bad_hashes:
+                  raise SystemExit(f'wheel runtime manifest hashes do not match package bytes: {bad_hashes}')
+
+          source_docs = (
+              'AGENTS.md', 'CLAUDE.md', 'GEMINI.md',
+              'CONTRIBUTING.md', 'README.md', 'README_RU.md', 'README_ZH.md',
+          )
+          required_sdist = {
+              f'{sdist_root}/.agent/jinx.py', f'{sdist_root}/.gitignore',
+              f'{sdist_root}/LICENSE.md', f'{sdist_root}/LICENSE_RU.md', f'{sdist_root}/LICENSE_ZH.md',
+              *(f'{sdist_root}/{name}' for name in source_docs),
+              f'{sdist_root}/.agents/skills/jinx/SKILL.md',
+              f'{sdist_root}/.claude/skills/jinx/SKILL.md',
+              *(f'{sdist_root}/.agent/src/jinx/{name}' for name in source_runtime),
+          }
+          missing_sdist = sorted(required_sdist - sdist_names)
+          if missing_sdist:
+              raise SystemExit(f'source distribution is missing release runtime assets: {missing_sdist}')
+          if f'{sdist_root}/.agent/src/jinx/supervision.py' not in sdist_names:
+              raise SystemExit('source distribution does not ship .agent/src/jinx/supervision.py')
+          with tarfile.open(sdist, 'r:gz') as archive:
+              pkg_info = archive.extractfile(f'{sdist_root}/PKG-INFO')
+              if pkg_info is None:
+                  raise SystemExit('source distribution is missing PKG-INFO')
+              pkg_info_lines = pkg_info.read().decode('utf-8').splitlines()
+              if 'License-Expression: LicenseRef-JINX-EULA' not in pkg_info_lines:
+                  raise SystemExit('source distribution metadata must declare LicenseRef-JINX-EULA')
+              pkg_license_files = {
+                  line.split(': ', 1)[1] for line in pkg_info_lines if line.startswith('License-File: ')
+              }
+              if pkg_license_files != set(license_names):
+                  raise SystemExit(f'source distribution metadata must list all JINX EULA files: {pkg_license_files}')
+              for name, expected_bytes in license_bytes.items():
+                  member = archive.extractfile(f'{sdist_root}/{name}')
+                  if member is None or member.read() != expected_bytes:
+                      raise SystemExit(f'source distribution contains a stale or altered {name}')
+              for name in source_docs + ('.agents/skills/jinx/SKILL.md', '.claude/skills/jinx/SKILL.md'):
+                  member = archive.extractfile(f'{sdist_root}/{name}')
+                  if member is None or '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in member.read().decode('utf-8'):
+                      raise SystemExit(f'source distribution is missing a Markdown EULA marker: {name}')
+
+          leaked = sorted(
+              name for name in sdist_names
+              if any(part.lower() in {'test', 'tests'} for part in PurePosixPath(name).parts[1:])
+          )
+          if leaked:
+              raise SystemExit(f'test trees must never ship in the source distribution: {leaked[:20]}')
+          print(f'wheel payload ok ({len(runtime_files | kit_files)} required members)')
+          print(f'sdist payload ok ({len(required_sdist)} required members; no test trees)')
+          PY
+
+      - name: Build a wheel from the source distribution
+        run: uv build --wheel --no-sources --out-dir dist/from-sdist dist/*.tar.gz
+
+      - name: Verify the source-derived wheel retains the EULA
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          expected = {
+              name: Path(name).read_bytes()
+              for name in ('LICENSE.md', 'LICENSE_RU.md', 'LICENSE_ZH.md')
+          }
+          wheel = next(Path('dist/from-sdist').glob('jinx-*.whl'))
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+              metadata_name = next(name for name in names if name.endswith('.dist-info/METADATA'))
+              metadata = archive.read(metadata_name).decode('utf-8').splitlines()
+              if 'License-Expression: LicenseRef-JINX-EULA' not in metadata:
+                  raise SystemExit('wheel built from sdist lost the JINX license expression')
+              if 'jinx/supervision.py' not in names:
+                  raise SystemExit('wheel built from sdist lost jinx/supervision.py')
+              declared = {line.split(': ', 1)[1] for line in metadata if line.startswith('License-File: ')}
+              if declared != set(expected):
+                  raise SystemExit(f'wheel built from sdist has incomplete license metadata: {declared}')
+              dist_info_root = metadata_name.rsplit('/', 1)[0]
+              for name, content in expected.items():
+                  if archive.read(f'{dist_info_root}/licenses/{name}') != content:
+                      raise SystemExit(f'wheel built from sdist has a stale dist-info license: {name}')
+                  if archive.read(f'jinx/_kit/{name}') != content:
+                      raise SystemExit(f'wheel built from sdist has a stale installer license: {name}')
+          print('source-derived wheel contains the complete, byte-identical JINX EULA')
+          PY
+
+      - name: Create clean wheel and sdist-derived environments
         run: |
           uv venv --python 3.15 .wheel-venv
           uv pip install --python .wheel-venv/bin/python dist/*.whl
-          .wheel-venv/bin/jinx --help
-          .wheel-venv/bin/jinx-cli --help
+          uv venv --python 3.15 .sdist-venv
+          uv pip install --python .sdist-venv/bin/python dist/from-sdist/*.whl
+
+      - name: Install both distributions into clean editor projects
+        run: |
+          set -euo pipefail
+          for variant in wheel sdist; do
+            if [ "$variant" = wheel ]; then env_dir=".wheel-venv"; else env_dir=".sdist-venv"; fi
+            project="$(pwd)/.package-smoke/$variant"
+            mkdir -p "$project"
+            printf '# JINX distribution smoke project\n' > "$project/README.md"
+            git -C "$project" init --quiet
+            "$env_dir/bin/jinx" install "$project"
+            "$env_dir/bin/jinx" doctor "$project"
+            "$env_dir/bin/jinx" --help > /dev/null
+            "$env_dir/bin/jinx-cli" --help > /dev/null
+            SMOKE_PROJECT="$project" "$env_dir/bin/python" - <<'PY'
+          import importlib
+          import pkgutil
+          import os
+          from pathlib import Path
+          import yaml
+
+          import jinx
+          from jinx import prompts
+          from jinx.install import digest, find_kit, runtime_files
+
+          project = Path(os.environ['SMOKE_PROJECT'])
+          agent = project / '.agent'
+          installed_supervision = agent / 'src/jinx/supervision.py'
+          if not installed_supervision.is_file():
+              raise SystemExit('jinx install did not copy supervision.py into the project runtime')
+          from jinx import supervision
+          if not supervision.process_birth_token(os.getpid()):
+              raise SystemExit('installed jinx package cannot identify the current process on this platform')
+          kit = find_kit()
+          expected = runtime_files(kit)
+          manifest = yaml.safe_load((agent / '.installed.yaml').read_text(encoding='utf-8'))
+          for rel, content in expected.items():
+              installed = agent / rel
+              assert installed.is_file(), f'missing installed runtime asset: {rel}'
+              assert digest(installed.read_bytes()) == digest(content), f'installed runtime differs: {rel}'
+              assert rel in manifest['files'], f'manifest omitted installed runtime asset: {rel}'
+
+          assert prompts.TASK_PREFLIGHT_PROTOCOL
+          assert prompts.ENGINEERING_REALITY_PROTOCOL
+          assert prompts.CODE_OWNERSHIP_PROTOCOL
+          assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.json').is_file()
+          for module in pkgutil.walk_packages(jinx.__path__, f'{jinx.__name__}.'):
+              importlib.import_module(module.name)
+
+          for name in ('CLAUDE.md', 'AGENTS.md', 'GEMINI.md'):
+              text = (project / name).read_text(encoding='utf-8')
+              assert '<!-- JINX:BEGIN' in text and '<!-- JINX:END -->' in text
+              assert 'FULL is mandatory' in text
+          for name in ('.claude/skills/jinx/SKILL.md', '.agents/skills/jinx/SKILL.md'):
+              assert (project / name).is_file(), f'missing installed editor skill: {name}'
+          print('complete runtime, prompt catalog, editor rules and skills installed')
+          PY
+          done
