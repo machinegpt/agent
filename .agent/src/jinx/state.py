@@ -790,6 +790,7 @@ class TaskPreflight(BaseModel):
     milestones: List[PreflightMilestone] = Field(default_factory=list, max_length=30)
     resources: List[PreflightResource] = Field(default_factory=list, max_length=20)
     parent_contract_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # The default preserves V1/V2 compatibility; V3 requires the model to set it explicitly.
     output_mode: Literal["answer", "artifact", "mixed"] = "answer"
     deliverables: List[PreflightDeliverable] = Field(default_factory=list, max_length=20)
     readiness_note: str = Field(default="", max_length=700)
@@ -824,6 +825,10 @@ class TaskPreflight(BaseModel):
 
     @model_validator(mode="after")
     def validate_readiness_contract(self) -> "TaskPreflight":
+        # V3 must explicitly classify the expected end state. The runtime does
+        # not infer semantic intent from verbs, keywords or regular expressions.
+        if self.schema_version >= 3 and "output_mode" not in self.model_fields_set:
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_requires_an_explicit_output_mode_decision'])
         # A stage is a persisted checkpoint, not a label that can be skipped
         # while the model fills every field in the final `ready` update. Require
         # the artefacts that belong to the current stage before allowing the
@@ -1952,7 +1957,7 @@ def merge_state(
     *, evidence_ledger: Any = None, host_capabilities: Any = None,
     host_capabilities_confirmed: bool = False, parent_contract: Any = None,
     assigned_milestone_ids: Any = None, recovery_ledger: Any = None,
-    require_deliverables: bool = False, execution_round: Optional[int] = None,
+    execution_round: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Merges a parsed update block back into the JINX manifest state.
 
@@ -2038,16 +2043,14 @@ def merge_state(
         effective_preflight = validated_block.preflight
         if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):
             effective_preflight = TaskPreflight.model_validate(existing_state["preflight"])
-        if require_deliverables and effective_preflight is not None and effective_preflight.schema_version >= 3:
-            if effective_preflight.stage in ("design", "ready") and (
-                effective_preflight.output_mode not in ("artifact", "mixed")
-                or not any(item.required for item in effective_preflight.deliverables)
-            ):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.this_task_requires_an_artifact_mixed_output_mode_and_at_least_one_required_deliverable'])
-            if validated_block.exit_ready and any(
-                item.required and item.status != "verified" for item in effective_preflight.deliverables
-            ):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.exit_ready_is_blocked_until_every_required_deliverable_has_a_verified_durable_read_back_receipt'])
+        if (
+            effective_preflight is not None
+            and effective_preflight.schema_version >= 3
+            and effective_preflight.output_mode in ("artifact", "mixed")
+            and validated_block.exit_ready
+            and any(item.required and item.status != "verified" for item in effective_preflight.deliverables)
+        ):
+            raise ValueError(prompts.ERROR_MESSAGES['state.validation.exit_ready_is_blocked_until_every_required_deliverable_has_a_verified_durable_read_back_receipt'])
         validated_dict = validated_block.model_dump(exclude_none=True)
     except Exception as e:
         logger.error(prompts.LOG_MESSAGES['state.state_validation_s_rejecting'], e)

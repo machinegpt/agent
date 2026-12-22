@@ -4,7 +4,7 @@
 
 # Read by setup.py when it builds the installer kit; include repository-facing documentation in the source archive.
 include CLAUDE.md .gitignore .agent/jinx.py LICENSE.md LICENSE_RU.md LICENSE_ZH.md
-include AGENTS.md GEMINI.md HOST_CAPABILITY_PROTOCOL.md CONTRIBUTING.md README.md README_RU.md README_ZH.md
+include AGENTS.md GEMINI.md CONTRIBUTING.md README.md README_RU.md README_ZH.md
 recursive-include .claude/skills *
 recursive-include .agents/skills *
 # Never ship repository test trees in source distributions.

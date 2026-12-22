@@ -731,13 +731,14 @@ def _goal_unresolved(
         jinx, required=True, required_version=(ledger or {}).get("preflight_schema_required"),
     ):
         return True
-    if jinx.get("preflight_output_required") is True:
-        preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    if preflight.get("output_mode") in ("artifact", "mixed"):
         deliverables = preflight.get("deliverables") if isinstance(preflight.get("deliverables"), list) else []
-        if (preflight.get("output_mode") not in ("artifact", "mixed")
-                or not any(item.get("required") is True for item in deliverables if isinstance(item, dict))
-                or any(item.get("required") is True and item.get("status") != "verified"
-                       for item in deliverables if isinstance(item, dict))):
+        required_deliverables = [
+            item for item in deliverables
+            if isinstance(item, dict) and item.get("required") is True
+        ]
+        if not required_deliverables or any(item.get("status") != "verified" for item in required_deliverables):
             return True
     if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
         return True
@@ -1114,16 +1115,6 @@ def _discard_sizing(jinx: Dict[str, Any]) -> None:
     loop.pop(AGENT_SET_KEY, None)
 
 
-def _task_requests_artifact_output(task: str) -> bool:
-    """Conservatively classify requests that must produce a durable project artifact."""
-    value = str(task or "").casefold()
-    patterns = (
-        r"\b(create|build|implement|write|edit|modify|fix|refactor|generate|update|add|remove|patch|ship|compile|package)\b",
-        r"\b(создай|создать|сделай|сделать|реализуй|реализовать|напиши|написать|измени|изменить|исправь|исправить|добавь|добавить|удали|удалить|собери|собрать|подготовь|подготовить|разработай|разработать)\b",
-    )
-    return any(re.search(pattern, value) for pattern in patterns)
-
-
 def _recovery_store() -> recovery.RecoveryStore:
     return recovery.RecoveryStore(project_root=sessions.project_root())
 
@@ -1326,7 +1317,6 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     # worker task must complete its scoped preflight before canonical writes.
     jinx["preflight_required"] = True
     jinx["preflight_schema_required"] = 3
-    jinx["preflight_output_required"] = _task_requests_artifact_output(task)
     jinx["state"].update({
         "task": task, "facts": facts, "scores": [], "debt": [],
         "open": [], "exit_ready": False, "deadlock": False
@@ -1924,7 +1914,6 @@ def _close_round(
             parent_contract=current_run_state.get("parent_preflight_contract"),
             assigned_milestone_ids=current_run_state.get("assigned_milestone_ids"),
             recovery_ledger=current_run_state.get("recovery_ledger"),
-            require_deliverables=jinx.get("preflight_output_required") is True,
             execution_round=rnd,
         )
     base = _declared_base(jinx, min_override, ledger, rnd)
@@ -2999,7 +2988,6 @@ def write_llm_request(
         "recovery_ledger": list(carried.get("recovery_ledger") or []),
         "recovery_notice": str(carried.get("recovery_notice") or ""),
         "recovery_blocked": carried.get("recovery_blocked") is True,
-        "preflight_output_required": bool(jinx_for_gate.get("preflight_output_required") is True or carried.get("preflight_output_required") is True),
     }
     # Do not persist deprecated minimum-cycle settings into new run states.
     ledger = rounds if rounds is not None else carried.get("rounds")
@@ -3051,7 +3039,6 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
             "preflight_required": True, "preflight_schema_required": 3,
-            "preflight_output_required": jinx.get("preflight_output_required") is True,
         }
         recovery_sid = SESSION.sid if SESSION is not None else "shared"
         recovery_notice = _refresh_recovery_state(run_state, session_id=recovery_sid)

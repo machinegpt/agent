@@ -60,6 +60,71 @@ jobs:
           uv run jinx --help
           uv run jinx-cli --help
 
+      - name: Validate mandatory prompt overlays on every work pass
+        run: |
+          uv run python - <<'PY'
+          from jinx import prompts
+
+          protocol = prompts.USER_ACCOUNTABILITY_PROTOCOL
+          required = (
+              "USER_ACCOUNTABILITY|v1",
+              "TASK-RELEVANT AUDIT",
+              "DIRECT CHALLENGE",
+              "MUTUAL ACCOUNTABILITY",
+              "TRANSIENT_USER_CONTEXT",
+              "VISIBLE DELIVERY",
+          )
+          missing = [item for item in required if item not in protocol]
+          if missing:
+              raise SystemExit(f"user-accountability prompt is incomplete: {missing}")
+
+          intent_protocol = prompts.USER_INTENT_CONTEXT_PROTOCOL
+          intent_required = (
+              "TRANSIENT_USER_CONTEXT|v1",
+              "EVIDENCE AND CONFIDENCE",
+              "RECONSTRUCT CHANGING INTENT",
+              "STATE-INFORMED COLLABORATION",
+              "PRIVACY AND SCOPE",
+              "Temporary hypotheses are ephemeral task",
+          )
+          missing_intent = [item for item in intent_required if item not in intent_protocol]
+          if missing_intent:
+              raise SystemExit(f"user-intent context prompt is incomplete: {missing_intent}")
+          for name in ("ENGINEERING_REALITY_PROTOCOL", "ENGINEERING_REALITY_PROTOCOL_STANDARD"):
+              text = getattr(prompts, name)
+              if "USER_INTENT_CONTEXT_PROTOCOL" not in text:
+                  raise SystemExit(f"{name} conflicts with or omits the transient user-context contract")
+          if "infer personality, emotions or hidden motives" in prompts.ENGINEERING_REALITY_PROTOCOL:
+              raise SystemExit("engineering protocol still blanket-forbids task-relevant transient-state context")
+
+          # The same renderer is used for coordinator and worker model passes.
+          # Verify the unconditional overlay survives first/subsequent passes
+          # at every task depth, not just in the source catalog.
+          states = {
+              "light": "preflight:\n  depth: light\n",
+              "standard": "preflight:\n  depth: standard\n",
+              "deep": "preflight:\n  depth: deep\n",
+          }
+          for depth, state in states.items():
+              for work_pass in (1, 2):
+                  rendered = prompts.construct_round_prompt(
+                      work_pass, 0, state, split_capable=True
+                  )
+                  if rendered.count("USER_ACCOUNTABILITY|v1") != 1:
+                      raise SystemExit(
+                          f"user-accountability overlay missing/duplicated: {depth}, pass {work_pass}"
+                      )
+                  if rendered.count("TRANSIENT_USER_CONTEXT|v1") != 1:
+                      raise SystemExit(
+                          f"user-intent context missing/duplicated: {depth}, pass {work_pass}"
+                      )
+                  if "OBSERVATION → CONFLICT/PATTERN → CONSEQUENCE" not in rendered:
+                      raise SystemExit(f"accountability delivery rule missing: {depth}")
+                  if "Classify a change before reacting to it" not in rendered:
+                      raise SystemExit(f"intent-change reasoning missing: {depth}")
+          print("mandatory accountability and transient user-context overlays verified for every depth/pass")
+          PY
+
   package-smoke:
     name: Build, install and smoke-test distributions
     runs-on: ubuntu-latest
@@ -206,7 +271,7 @@ jobs:
                   raise SystemExit(f'wheel runtime manifest hashes do not match package bytes: {bad_hashes}')
 
           source_docs = (
-              'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'HOST_CAPABILITY_PROTOCOL.md',
+              'AGENTS.md', 'CLAUDE.md', 'GEMINI.md',
               'CONTRIBUTING.md', 'README.md', 'README_RU.md', 'README_ZH.md',
           )
           required_sdist = {

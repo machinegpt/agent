@@ -132,6 +132,17 @@ existing template/catalog export groups. Functional modules reference stable
 keys; they do not define duplicate message literals. Keep format placeholders
 explicit and verify that each placeholder is supplied by the call site.
 
+The mandatory `USER_INTENT_CONTEXT_PROTOCOL` and `USER_ACCOUNTABILITY_PROTOCOL`
+are code-owned in `prompts.py` and appended to every model work pass, including
+swarm workers. Update them there; do not add competing tone, intent-inference or
+accountability rules to runner or role-specific modules. The intent layer may
+use only evidence-grounded, tentative and task-local signals of temporary
+interaction state to interpret changing requests and adapt collaboration. It
+must not diagnose, build a psychological profile, persist inferred state or
+claim access to unrelated/inaccessible personal history. The accountability
+layer requires direct challenge of task-relevant premises and decisions while
+forbidding personal abuse and exposure of private reasoning.
+
 `prompts.yaml` is task-local untrusted guidance for one session; it is not the
 source-code catalog for built-in JINX prompts. `config.yaml` is task-local
 configuration/context; it is not the engine configuration implementation.
