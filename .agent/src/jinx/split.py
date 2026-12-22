@@ -364,6 +364,46 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
     return plan
 
 
+def validate_required_swarm_plan(raw: Any) -> Dict[str, Any]:
+    """Validate the mandatory root-swarm shape for a session-backed task.
+
+    A root plan must expose two initially runnable, non-overlapping assignments:
+    one primary role and one independent verification role. This validates
+    declared structure only; it does not infer semantic independence from prose.
+    """
+    plan = validate_plan(raw)
+    tasks = list(plan.get("tasks") or [])
+    concurrency = plan.get("max_concurrency")
+    if (not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency < 2):
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_parallel_capacity"])
+
+    initially_ready = [task for task in tasks if not task.get("depends_on")]
+    if len(initially_ready) < 2:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_two_ready_tasks"])
+
+    for index, left in enumerate(initially_ready):
+        for right in initially_ready[index + 1:]:
+            profiles = {str(left.get("profile") or "general"), str(right.get("profile") or "general")}
+            if "verification" not in profiles or len(profiles) < 2:
+                continue
+            left_description = str(left.get("description") or "").strip().casefold()
+            right_description = str(right.get("description") or "").strip().casefold()
+            if not left_description or left_description == right_description:
+                continue
+            if left.get("acceptance") == right.get("acceptance"):
+                continue
+            if _active_task_conflicts(left, right):
+                continue
+            return plan
+
+    has_distinct_verifier = any(task.get("profile") == "verification" for task in initially_ready) and any(
+        task.get("profile") != "verification" for task in initially_ready
+    )
+    if not has_distinct_verifier:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_verification_profile"])
+    raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_independent_scopes"])
+
+
 def plan_diagnostics(plan: Mapping[str, Any]) -> List[str]:
     """Deterministic preflight critic for common decomposition/ownership defects.
 
@@ -2117,6 +2157,23 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             else len(ready)
         )
         workers = min(len(schedulable), available_members, plan_slots)
+        parent_contract = state.get("parent_preflight_contract")
+        contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
+        required_root_swarm = bool(
+            isinstance(contract_preflight, dict)
+            and contract_preflight.get("schema_version") == 3
+            and contract_preflight.get("stage") == "ready"
+        )
+        initial_worker_dispatch = not any(
+            isinstance(item.get("worker"), str) and item.get("worker")
+            for item in tasks.values()
+        )
+        if required_root_swarm and initial_worker_dispatch and len(ready) >= 2 and workers < 2:
+            raise SplitError(
+                prompts.ERROR_MESSAGES["split.root_swarm_runtime_capacity"].format(
+                    available=available_members, required=2, configured=configured_limit,
+                )
+            )
         # A review-only queue needs a normal coordinator LLM turn, not an empty
         # `team` dispatch with zero workers. digest_message() carries the durable
         # submitted review packets through team.swarm_context(). The legacy

@@ -947,7 +947,7 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 | `JINX_TEAM_SWARM_QUEUE_LIMIT` | `8` | file-based YAML IPC | 共享 swarm 精简上下文中包含的队列条目上限 |
 | `JINX_INSTALL_COMMAND_TIMEOUT_S` | `120` | installer | `install`/`doctor` 执行子进程检查的超时秒数 |
 | `JINX_INSTALL_LOCK_TIMEOUT_S` | `180` | installer | 等待项目级安装锁的最大秒数 |
-| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | 单个 swarm 波次允许的最大会话数，包含协调器（硬上限为 128） |
+| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | 每个 swarm 波次的最大会话数（包含协调器）；最低为 3（一个协调器和两个 worker），上限为 128 |
 
 默认 `JINX_NATIVE_MEMORY=1` 时，本表中的 legacy memory 设置不会生效；只有 `JINX_NATIVE_MEMORY=0` 时才使用。在兼容模式下，scoped lessons 默认启用。除非显式覆盖，`JINX_SCOPED_INJECT_LIMIT` 和 `JINX_SCOPED_BUDGET_CHARS` 分别继承对应的旧版经验限制；`JINX_AWAIT_NUDGE_EVERY_S` 继承邮件提醒间隔。
 

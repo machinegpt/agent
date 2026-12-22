@@ -71,6 +71,20 @@ def enabled() -> bool:
     return SESSIONS_ENABLED
 
 
+def is_swarm_worker(ctx: Optional["Context"]) -> bool:
+    """Recognize assigned split workers and helpers that joined another session's room."""
+    if ctx is None:
+        return False
+    if ctx.split_task or ctx.split_team:
+        return True
+    try:
+        card = ctx.session.card()
+        room = str(card.get("room") or ctx.sid)
+        return room != ctx.sid
+    except (OSError, ValueError, mail.MailError, TypeError):
+        return bool(ctx.briefing or ctx.parent)
+
+
 def ipc_dir() -> Path:
     """The folder of the sessions' files: ``JINX_IPC_DIR``, else ``.agent/ipc``."""
     return Path(os.environ.get("JINX_IPC_DIR") or (AGENT_DIR / "ipc"))
@@ -1240,7 +1254,7 @@ def _waiting_split_ancestor_count(ctx: Context) -> int:
 
 def _prepare_split_plan(ctx: Context) -> None:
     """Publish root work and apply coordinator cancellation requests after each round."""
-    if ctx.split_task:
+    if is_swarm_worker(ctx):
         return
 
     def add_note(note: str) -> None:
@@ -1267,22 +1281,30 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             if existing_phases:
                 add_note(prompts.SESSION_SPLIT_MODE_CONFLICT)
-            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 2:
+            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 3:
                 add_note(prompts.SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION)
             else:
                 try:
-                    plan = split.validate_plan(raw_plan)
+                    parent_preflight = (session_state.get("preflight")
+                                        if isinstance(session_state, dict) else None)
+                    require_swarm = bool(
+                        SESSIONS_ENABLED and isinstance(parent_preflight, dict)
+                        and parent_preflight.get("schema_version") == 3
+                        and parent_preflight.get("stage") in ("design", "ready")
+                    )
+                    plan = (
+                        split.validate_required_swarm_plan(raw_plan)
+                        if require_swarm else split.validate_plan(raw_plan)
+                    )
                     for warning in split.plan_diagnostics(plan):
                         add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
                     ancestors = _waiting_split_ancestor_count(ctx)
                     free_slots = max(0, TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors)
-                    if free_slots < 1:
+                    if free_slots < 2:
                         add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
                             ancestors=ancestors, limit=TEAM_SWARM_MEMBER_LIMIT
                         ))
                     else:
-                        parent_preflight = (session_state.get("preflight")
-                                            if isinstance(session_state, dict) else None)
                         parent_run_state: Dict[str, Any] = {}
                         if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
                             loaded_run_state = load_yaml_document(
@@ -1393,6 +1415,9 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
         command = f'{ctx.office.cmd} --parent {ctx.sid} --split-worker "split worker"'
         return split.handoff_request(ctx.office, ctx.sid, command, force=force)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
+        note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e
+        if note not in ctx.pending_notes:
+            ctx.pending_notes.append(note)
         logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
         return None
 

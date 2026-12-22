@@ -962,7 +962,7 @@ scores:
 | `JINX_INSTALL_COMMAND_TIMEOUT_S` | `120` | installer | Тайм-аут в секундах для subprocess-проверок `install`/`doctor` |
 | `JINX_INSTALL_LOCK_TIMEOUT_S` | `180` | installer | Максимальное время ожидания общей блокировки установки проекта, в секундах |
 | `JINX_TEXT_ITEM_CHARS` | `400` | runtime context | Максимальная длина отдельного текстового элемента, допускаемого в сводку контекста |
-| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | Максимальное число сессий в одной волне swarm, включая координатора (жёсткий предел — 128) |
+| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | Максимум сессий в волне swarm, включая координатора; минимум 3 (координатор и два worker), жёсткий предел — 128 |
 
 Настройки legacy memory из этой таблицы не используются при стандартном `JINX_NATIVE_MEMORY=1`; они применяются при `JINX_NATIVE_MEMORY=0`. В этом режиме scoped-уроки включены по умолчанию. `JINX_SCOPED_INJECT_LIMIT` и `JINX_SCOPED_BUDGET_CHARS` наследуют соответствующие legacy-лимиты, если не переопределены явно. `JINX_AWAIT_NUDGE_EVERY_S` наследует интервал почтовых напоминаний, если не задан отдельно.
 

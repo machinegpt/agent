@@ -972,7 +972,7 @@ The JINX runtime is comprised of the following Python components located in `.ag
 | `JINX_TEAM_SWARM_QUEUE_LIMIT` | `8` | file-based YAML IPC | Maximum queued task entries included in the compact shared swarm context |
 | `JINX_INSTALL_COMMAND_TIMEOUT_S` | `120` | installer | Timeout in seconds for subprocess checks run by install/doctor |
 | `JINX_INSTALL_LOCK_TIMEOUT_S` | `180` | installer | Maximum time in seconds to wait for the project-wide install lock |
-| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | Maximum number of sessions in one swarm wave, including the coordinator (hard cap 128) |
+| `JINX_TEAM_SWARM_MEMBER_LIMIT` | `16` | file-based YAML IPC | Maximum sessions per swarm wave, including the coordinator; minimum 3 (one coordinator plus two workers), hard cap 128 |
 
 Legacy-memory settings in this table are inactive while the default `JINX_NATIVE_MEMORY=1` mode is used; they apply when `JINX_NATIVE_MEMORY=0`. In that compatibility mode, scoped lessons are enabled by default. `JINX_SCOPED_INJECT_LIMIT` and `JINX_SCOPED_BUDGET_CHARS` inherit their corresponding legacy lesson limits unless explicitly overridden. `JINX_AWAIT_NUDGE_EVERY_S` inherits the mail nudge interval unless explicitly overridden.
 

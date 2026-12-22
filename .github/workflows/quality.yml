@@ -120,9 +120,72 @@ jobs:
                       )
                   if "OBSERVATION → CONFLICT/PATTERN → CONSEQUENCE" not in rendered:
                       raise SystemExit(f"accountability delivery rule missing: {depth}")
-                  if "Classify a change before reacting to it" not in rendered:
-                      raise SystemExit(f"intent-change reasoning missing: {depth}")
-          print("mandatory accountability and transient user-context overlays verified for every depth/pass")
+                  change_markers = ("REPLACEMENT", "REFINEMENT", "EXPLORATION", "REACTION", "CONFLICT", "preserve compatible work", "inspect what missed the goal")
+                  missing_change = [marker for marker in change_markers if marker not in rendered]
+                  if missing_change:
+                      raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
+                  if rendered.count("JINX_SWARM_REQUIRED|v1") != 1:
+                      raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
+                  worker_rendered = prompts.construct_round_prompt(work_pass, 0, state, split_capable=True, swarm_worker=True)
+                  if worker_rendered.count("JINX_SWARM_WORKER|v1") != 1 or "JINX_SWARM_REQUIRED|v1" in worker_rendered:
+                      raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
+          unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
+          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v1" not in unavailable:
+              raise SystemExit("single-session capability limitation is not disclosed")
+          from jinx import split as split_runtime, state as state_runtime
+          valid_plan = {"version": 1, "max_concurrency": 2, "tasks": [
+              {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": []},
+              {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
+          ]}
+          split_runtime.validate_required_swarm_plan(valid_plan)
+          for invalid_plan in (
+              {**valid_plan, "max_concurrency": 1},
+              {**valid_plan, "max_concurrency": None},
+              {**valid_plan, "tasks": [valid_plan["tasks"][0], {**valid_plan["tasks"][1], "depends_on": ["primary"]}]},
+              {**valid_plan, "tasks": [{**valid_plan["tasks"][0], "writes": ["docs/constraints.md"]}, valid_plan["tasks"][1]]},
+          ):
+              try:
+                  split_runtime.validate_required_swarm_plan(invalid_plan)
+              except split_runtime.SplitError:
+                  pass
+              else:
+                  raise SystemExit("mandatory root swarm accepted a non-parallel plan")
+          from jinx import runner as runner_runtime, sessions as sessions_runtime
+          from types import SimpleNamespace
+          assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
+          joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
+          root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
+          assert sessions_runtime.is_swarm_worker(assigned_worker)
+          assert sessions_runtime.is_swarm_worker(joined_helper)
+          assert not sessions_runtime.is_swarm_worker(root_coordinator)
+          completed_queue = {
+              "status": "completed",
+              "parent_preflight_contract": {"preflight": {"schema_version": 3, "stage": "ready"}},
+              "plan": {"tasks": [
+                  {"id": "primary", "profile": "research", "depends_on": []},
+                  {"id": "review", "profile": "verification", "depends_on": []},
+              ]},
+              "tasks": {
+                  "primary": {"status": "completed", "worker": "worker_a"},
+                  "review": {"status": "completed", "worker": "worker_b"},
+              },
+          }
+          assert runner_runtime._required_swarm_queue_completed(completed_queue)
+          for unfinished in (
+              {**completed_queue, "status": "active"},
+              {**completed_queue, "tasks": {"primary": {"status": "completed", "worker": "worker_a"}, "review": {"status": "submitted", "worker": "worker_b"}}},
+              {**completed_queue, "tasks": {"primary": {"status": "completed", "worker": "worker_a"}, "review": {"status": "completed", "worker": "worker_a"}}},
+          ):
+              assert not runner_runtime._required_swarm_queue_completed(unfinished)
+          preflight = state_runtime.TaskPreflight.model_construct(schema_version=3, stage="design", milestones=[])
+          state_runtime._validate_v3_execution_map(preflight, None, valid_plan, require_swarm=True)
+          try:
+              state_runtime._validate_v3_execution_map(preflight, [{"id": "solo", "acceptance": [], "milestone_ids": []}], None, require_swarm=True)
+          except ValueError:
+              pass
+          else:
+              raise SystemExit("mandatory root swarm accepted state.phases")
+          print("intent-change, root-swarm, worker and degraded-host contracts verified")
           PY
 
   package-smoke:

@@ -1482,10 +1482,14 @@ def _canonical_url(value: Any) -> Optional[str]:
     return value.strip().rstrip("/")
 
 
-def _validate_v3_execution_map(preflight: TaskPreflight, phases: Any, split_plan: Any) -> None:
+def _validate_v3_execution_map(
+    preflight: TaskPreflight, phases: Any, split_plan: Any, *, require_swarm: bool = False,
+) -> None:
     """Require every strategic milestone to map to one real DAG node."""
     if preflight.schema_version < 3 or preflight.stage not in ("design", "ready"):
         return
+    if require_swarm and (phases or not split_plan):
+        raise ValueError(prompts.ERROR_MESSAGES['state.validation.root_session_requires_protocol_split'])
     if bool(phases) == bool(split_plan):
         raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_ready_requires_exactly_one_execution_dag_phases_or_protocol_split'])
 
@@ -1507,7 +1511,10 @@ def _validate_v3_execution_map(preflight: TaskPreflight, phases: Any, split_plan
             raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
         from . import split as split_module
         try:
-            split_plan = split_module.validate_plan(split_plan)
+            split_plan = (
+                split_module.validate_required_swarm_plan(split_plan)
+                if require_swarm else split_module.validate_plan(split_plan)
+            )
         except Exception as exc:
             raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_is_not_a_valid_execution_dag_value'].format(value=str(exc))) from exc
         tasks = split_plan.get("tasks")
@@ -1957,7 +1964,7 @@ def merge_state(
     *, evidence_ledger: Any = None, host_capabilities: Any = None,
     host_capabilities_confirmed: bool = False, parent_contract: Any = None,
     assigned_milestone_ids: Any = None, recovery_ledger: Any = None,
-    execution_round: Optional[int] = None,
+    execution_round: Optional[int] = None, require_swarm: bool = False,
 ) -> Dict[str, Any]:
     """Merges a parsed update block back into the JINX manifest state.
 
@@ -2039,6 +2046,7 @@ def merge_state(
             )
             _validate_v3_execution_map(
                 validated_block.preflight, effective_phases, effective_split,
+                require_swarm=require_swarm,
             )
         effective_preflight = validated_block.preflight
         if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):

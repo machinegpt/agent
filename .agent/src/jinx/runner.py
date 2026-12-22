@@ -717,9 +717,64 @@ def _quality_review_pending(
         return False
     return not _quality_review_ready(jinx, scores, rnd, ledger)
 
+def _required_swarm_queue_completed(queue_state: Any) -> bool:
+    """Return true only after every root task is accepted and the initial worker pair really ran."""
+    if not isinstance(queue_state, dict) or queue_state.get("status") != "completed":
+        return False
+    contract = queue_state.get("parent_preflight_contract")
+    contract_preflight = contract.get("preflight") if isinstance(contract, dict) else None
+    if not (isinstance(contract_preflight, dict)
+            and contract_preflight.get("schema_version") == 3
+            and contract_preflight.get("stage") == "ready"):
+        return False
+    plan = queue_state.get("plan")
+    task_states = queue_state.get("tasks")
+    plan_tasks = plan.get("tasks") if isinstance(plan, dict) else None
+    if not isinstance(plan_tasks, list) or not isinstance(task_states, dict):
+        return False
+    if not plan_tasks or any(
+        not isinstance(task, dict)
+        or not isinstance(task_states.get(task.get("id")), dict)
+        or task_states[task.get("id")].get("status") != "completed"
+        for task in plan_tasks
+    ):
+        return False
+    initially_ready = [task for task in plan_tasks if not task.get("depends_on")]
+    for index, left in enumerate(initially_ready):
+        for right in initially_ready[index + 1:]:
+            profiles = {str(left.get("profile") or "general"), str(right.get("profile") or "general")}
+            if "verification" not in profiles or len(profiles) < 2:
+                continue
+            left_state = task_states.get(left.get("id"), {})
+            right_state = task_states.get(right.get("id"), {})
+            left_worker = left_state.get("worker")
+            right_worker = right_state.get("worker")
+            if (isinstance(left_worker, str) and left_worker
+                    and isinstance(right_worker, str) and right_worker
+                    and left_worker != right_worker):
+                return True
+    return False
+
+
+def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool:
+    """Prevent schema-v3 root success until the actual worker queue has completed."""
+    if session_ctx is None or sessions.is_swarm_worker(session_ctx) or not sessions.enabled():
+        return False
+    state = jinx.get("state") if isinstance(jinx, dict) else None
+    state = state if isinstance(state, dict) else {}
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
+        return False
+    try:
+        queue_state = split.read_plan(session_ctx.office, session_ctx.sid)
+    except (OSError, ValueError, mail.MailError, split.SplitError):
+        return True
+    return not _required_swarm_queue_completed(queue_state)
+
+
 def _goal_unresolved(
     jinx: Dict[str, Any], scores: List[Any], exit_floor: int, rnd: int,
-    ledger: Optional[Dict[str, Any]] = None,
+    ledger: Optional[Dict[str, Any]] = None, *, session_ctx: Any = None,
 ) -> bool:
     """True when work remains or exit conditions are not satisfied."""
     state = jinx.get("state") or {}
@@ -740,6 +795,8 @@ def _goal_unresolved(
         ]
         if not required_deliverables or any(item.get("status") != "verified" for item in required_deliverables):
             return True
+    if _root_swarm_queue_unresolved(jinx, session_ctx):
+        return True
     if isinstance(state.get("open"), list) and any(str(x).strip() for x in state.get("open") or []):
         return True
     has_scores, latest_all_pass = _latest_scores(scores)
@@ -1915,6 +1972,10 @@ def _close_round(
             assigned_milestone_ids=current_run_state.get("assigned_milestone_ids"),
             recovery_ledger=current_run_state.get("recovery_ledger"),
             execution_round=rnd,
+            require_swarm=bool(
+                SESSION is not None and sessions.enabled()
+                and not sessions.is_swarm_worker(SESSION)
+            ),
         )
     base = _declared_base(jinx, min_override, ledger, rnd)
     if update:
@@ -1979,7 +2040,7 @@ def _round_verdict(
         diagnostics.append(prompts.CONFIRMATION_COMMAND_REQUIRED)
     if (
         flags.get("exit_ready") and not counted_dead
-        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger)
+        and not _goal_unresolved(jinx, scores, exit_floor, rnd, ledger, session_ctx=SESSION)
     ):
         return "exit"
 
@@ -2913,7 +2974,7 @@ def write_llm_request(
         rounds["preflight_required"] = preflight_required
     request_payload = None
     waiting_state = "llm_generate"
-    if SESSION is not None and preflight_ready:
+    if SESSION is not None and preflight_ready and not sessions.is_swarm_worker(SESSION):
         request_payload = sessions.split_handoff(SESSION, force=force_team)
         if request_payload is not None:
             waiting_state = "team"
@@ -3063,6 +3124,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
             split_capable=(SESSION is not None and sessions.enabled()),
+            swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
             preflight_required=jinx.get("preflight_required") is True,
         )
         if recovery_notice:
@@ -3506,6 +3568,7 @@ def _handle_llm_response(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
         split_capable=(SESSION is not None and sessions.enabled()),
+        swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
