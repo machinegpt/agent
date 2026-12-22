@@ -154,7 +154,9 @@ def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
     native editor subagent. A host must explicitly confirm that it exposes a
     native spawn tool and report its supported concurrent child count.
     """
-    if not confirmed or not isinstance(value, dict):
+    # A capability is trusted only after an explicit boolean confirmation.
+    # Truthy strings/integers must not authorize native team dispatch.
+    if confirmed is not True or not isinstance(value, dict):
         return 0
     if value.get("available") is not True or value.get("native") is not True:
         return 0

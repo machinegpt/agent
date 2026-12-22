@@ -1382,7 +1382,10 @@ def create_plan(
         contract = _preflight_contract(parent_preflight, parent_evidence_ledger, parent_host_capabilities)
         if existing:
             previous = existing.get("plan")
-            if plans_equivalent(previous, plan) and existing.get("parent_preflight_contract", {}) == contract:
+            # Compare against the original declaration, not the normalized
+            # internal representation. The latter includes private fields such
+            # as _write_scope_declared, which public plan validation must reject.
+            if plans_equivalent(previous, raw) and existing.get("parent_preflight_contract", {}) == contract:
                 return existing
             if (strict_error is None and existing.get("parent_preflight_contract", {}) == contract
                     and _plan_is_append_only(previous, plan)):
