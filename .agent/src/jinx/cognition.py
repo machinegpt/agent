@@ -180,7 +180,7 @@ def _phase_view(state: Dict[str, Any]) -> str:
         limit=min(COGNITIVE_PHASE_ACCEPTANCE_LIMIT, COGNITIVE_MAX_ITEMS),
     )
     acceptance = (
-        _prompt("COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE", acceptance=", ".join(acceptance_items))
+        _prompt("COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE", acceptance="\n".join(f"- {item}" for item in acceptance_items))
         if acceptance_items else ""
     )
 
@@ -217,15 +217,15 @@ def _phase_view(state: Dict[str, Any]) -> str:
                 blocked_notes.append(_prompt(
                     "COGNITIVE_GOAL_WAITING_PHASE_TEMPLATE",
                     phase_id=_clip(phase.id, COGNITIVE_PHASE_ID_CHARS),
-                    dependencies=", ".join(
-                        _clip(dependency, COGNITIVE_PHASE_ID_CHARS)
+                    dependencies="\n".join(
+                        f"  - {_clip(dependency, COGNITIVE_PHASE_ID_CHARS)}"
                         for dependency in unresolved[:COGNITIVE_DEPENDENCY_PREVIEW_LIMIT]
                     ),
                 ))
         if len(blocked_notes) >= blocker_limit:
             break
     dependency_notes = (
-        _prompt("COGNITIVE_GOAL_DEPENDENCY_TEMPLATE", notes=", ".join(blocked_notes))
+        _prompt("COGNITIVE_GOAL_DEPENDENCY_TEMPLATE", notes="\n".join(f"- {note}" for note in blocked_notes))
         if blocked_notes else ""
     )
 
@@ -341,9 +341,9 @@ def _world_view(state: Dict[str, Any], *, preflight_required: bool = False) -> s
     debt = _items(state.get("debt"), limit=min(COGNITIVE_DEBT_ITEMS_LIMIT, COGNITIVE_MAX_ITEMS))
     rendered = _prompt(
         "COGNITIVE_WORLD_TEMPLATE",
-        facts=", ".join(facts) if facts else empty,
-        open_items=", ".join(open_items) if open_items else empty,
-        debt=", ".join(debt) if debt else empty,
+        facts="\n".join(f"- {item}" for item in facts) if facts else empty,
+        open_items="\n".join(f"- {item}" for item in open_items) if open_items else empty,
+        debt="\n".join(f"- {item}" for item in debt) if debt else empty,
     )
     if preflight_required:
         try:

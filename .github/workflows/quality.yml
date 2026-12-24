@@ -454,8 +454,7 @@ jobs:
 
       - name: Verify release payloads and exclude test trees
         run: |
-          uv pip install --system "pyyaml>=6.0.5"
-          python - <<'PY'
+          uv run --no-project --python 3.15 --with "pyyaml>=6.0.5" python - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
           from hashlib import sha256

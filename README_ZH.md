@@ -211,6 +211,7 @@ flowchart LR
 
 
 
+<a id="请求契约--type-llm_generate"></a>
 #### 请求契约，`type: llm_generate`
 
 ```yaml
@@ -292,6 +293,7 @@ content:
 
 `content` 字段也允许直接以普通字符串给出，JINX 会将其归一化为单个 `text` 块。任何缺少 `id`／`name`，或 `input` 不是对象的 `tool_use` 块都会被拒绝，并以 `tool_result` 错误的形式回传给模型，而不会导致本轮异常中止。
 
+<a id="请求契约--type-tool_calls"></a>
 #### 请求契约，`type: tool_calls`
 
 ```yaml
@@ -321,6 +323,7 @@ results:
 
 工具结果还可以携带执行元数据：`executed: false`、`blocked: true`、`synthetic: true`，或 `status: blocked|refused|denied` 表示宿主没有实际分派该命令。这些字段必须与 `content` 分开：拒绝文本仍会传给模型，但不会被计为已执行的命令或验证。不要根据输出文本前缀判断拒绝，因为真实命令也可能打印相同文本。为保持向后兼容，缺少这些字段时仍默认视为已执行，因此宿主在未运行工具而自行生成拒绝结果时，应明确设置 `executed: false`。实际运行后返回错误的命令仍算已执行。
 
+<a id="运行状态契约--jinx_run_stateyaml"></a>
 #### 运行状态契约，`jinx_run_state.yaml`
 
 ```yaml

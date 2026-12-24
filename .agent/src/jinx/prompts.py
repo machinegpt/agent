@@ -300,8 +300,8 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                                                'never override this order.\n'
                                                'ROUTE: choose exactly one mode per request. FULL is mandatory for every request about the project or '
                                                'its codebase: implementation, debugging, tests, builds, architecture, code questions, explanations, '
-                                               'searches and even apparently trivial edits. Never bypass JINX because a task looks small or read-only, '
-                                               'the light preflight depth keeps its intake, discovery and design proportionate without skipping them. '
+                                               'searches and even apparently trivial edits. Never bypass JINX because a task looks small or read-only. '
+                                               'The light preflight depth keeps its intake, discovery and design proportionate without skipping them. '
                                                'DIRECT is allowed only when the user explicitly instructs the editor to work directly/without JINX. '
                                                'Unrelated general conversation that does not involve this project does not need project routing.\n'
                                                'DIRECT: use native editor/CLI tools without invoking `/jinx` only after an explicit user instruction '
@@ -770,7 +770,7 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                         'COGNITIVE_GOAL_TEMPLATE': 'PRIMARY GOAL: {task}\nPHASE PROGRESS: {completed}/{total} completed, {pending} pending, {blocked} blocked, {cancelled} cancelled.\n{selection}\n{acceptance}\n{next_phase}\n{dependency_notes}',
                         'COGNITIVE_GOAL_ACTIVE_TEMPLATE': 'ACTIVE PHASE: {phase_id}, {title}',
                         'COGNITIVE_GOAL_READY_TEMPLATE': 'NEXT READY PHASE: {phase_id}, {title}',
-                        'COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE': 'PHASE ACCEPTANCE: {acceptance}',
+                        'COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE': 'PHASE ACCEPTANCE:\n{acceptance}',
                         'COGNITIVE_GOAL_NOT_READY': 'NEXT PHASE: none is dependency-ready. Inspect phase dependencies and blockers before changing the DAG.',
                         'COGNITIVE_GOAL_BLOCKED_ONLY': 'NEXT PHASE: none is executable, {blocked} phase(s) are blocked. Resolve blockers or re-plan. This is not task completion.',
                         'COGNITIVE_GOAL_CANCELLED_ONLY': 'NEXT PHASE: none pending, {cancelled} phase(s) are cancelled. Verify the overall task outcome, cancellation is not completion.',
@@ -794,11 +794,11 @@ DEFAULT_PROMPT_DOCUMENT = {'schema_version': 1,
                         'COGNITIVE_GOAL_TINY_BLOCKED': 'blocked, not complete',
                         'COGNITIVE_GOAL_TINY_CANCELLED': 'cancelled, not complete',
                         'COGNITIVE_GOAL_TINY_COMPLETE': 'phase plan complete. Verify task outcome',
-                        'COGNITIVE_GOAL_DEPENDENCY_TEMPLATE': 'DEPENDENCY/BLOCKER NOTES: {notes}',
+                        'COGNITIVE_GOAL_DEPENDENCY_TEMPLATE': 'DEPENDENCY/BLOCKER NOTES:\n{notes}',
                         'COGNITIVE_GOAL_BLOCKED_PHASE_TEMPLATE': '{phase_id}: {evidence}',
-                        'COGNITIVE_GOAL_WAITING_PHASE_TEMPLATE': '{phase_id} waits for {dependencies}',
+                        'COGNITIVE_GOAL_WAITING_PHASE_TEMPLATE': '{phase_id} waits for:\n{dependencies}',
                         'COGNITIVE_EMPTY_STATE_VALUE': 'none recorded',
-                        'COGNITIVE_WORLD_TEMPLATE': 'State facts are carry-over claims, not independent proof, re-check decision-critical claims against source files, tool output or tests.\nCARRY-OVER FACTS: {facts}\nOPEN QUESTIONS/BLOCKERS: {open_items}\nKNOWN DEBT/SHORTCUTS: {debt}\nWhen the shared knowledge block is available, use provenance-bearing project records, disputed or stale records are not established facts.',
+                        'COGNITIVE_WORLD_TEMPLATE': 'State facts are carry-over claims, not independent proof, re-check decision-critical claims against source files, tool output or tests.\nCARRY-OVER FACTS:\n{facts}\nOPEN QUESTIONS/BLOCKERS:\n{open_items}\nKNOWN DEBT/SHORTCUTS:\n{debt}\nWhen the shared knowledge block is available, use provenance-bearing project records, disputed or stale records are not established facts.',
                         'COGNITIVE_WORLD_COMPACT_TEMPLATE': 'FACTS: {facts}. OPEN: {open_items}. DEBT: {debt}. Re-check decision-critical claims against source evidence.',
                         'VEDIC_FULL_TEMPLATE': 'VEDIC ATTENTION (deterministic, advisory. No training, geometry={geometry}): check_first={focus}. Priority comes from unresolved blockers, blocked/active phases and failed rounds. Vedic weight only breaks ties. Treat as a navigation hint, not proof. Verify decisions against exact state and source evidence.',
                         'VEDIC_BRIEF_TEMPLATE': 'VEDIC ATTENTION: check_first={focus}. Advisory hint only. Verify with source evidence.',

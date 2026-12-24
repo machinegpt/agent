@@ -214,6 +214,7 @@ flowchart LR
 
 
 
+<a id="request-contract--type-llm_generate"></a>
 #### Request Contract: `type: llm_generate`
 
 ```yaml
@@ -295,6 +296,7 @@ content:
 
 `content` may also be supplied as a plain string. JINX normalizes it into a single `text` block. Any `tool_use` block that is missing `id`/`name`, or whose `input` is not an object, is rejected and fed back to the model as a `tool_result` error instead of aborting the round.
 
+<a id="request-contract--type-tool_calls"></a>
 #### Request Contract: `type: tool_calls`
 
 ```yaml
@@ -322,6 +324,7 @@ results:
     content: "59 passed in 0.14s"
 ```
 
+<a id="run-state-contract--jinx_run_stateyaml"></a>
 #### Run State Contract: `jinx_run_state.yaml`
 
 ```yaml
@@ -1082,6 +1085,7 @@ Legacy-memory settings in this table are inactive while the default `JINX_NATIVE
 
 JINX can improve itself, but "self-improvement" covers two very different things with very different risk profiles. Conflating them is the main design mistake available here, so they are kept separate.
 
+<a id="4a1-durable-lessons--bounded-scoped-behavioural-memory"></a>
 ### 4a.1 Durable Lessons: bounded, scoped behavioural memory
 
 The working evidence in `prior_failure`, `approach_graph` and `facts`/`debt`/`open` is **per-run** and deliberately bounded to keep per-round cost predictable, `facts` is capped at 60 entries and `prior_failure` keeps the last 5 rounds. Those fields are reset for a new task. They are not the project's persistent memory. When legacy memory is enabled (`JINX_NATIVE_MEMORY=0`), scoped lessons and the shared knowledge store are separate durable layers described below and in §4b.

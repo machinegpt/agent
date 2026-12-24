@@ -2892,7 +2892,7 @@ def make_round_mbox(sid: str, n: int, summary: str, closed: float, tree: str, di
             f"Date: {date}\n"
             f"Subject: [PATCH] {subject}\n"
             "MIME-Version: 1.0\n"
-            "Content-Type: text/plain, charset=UTF-8\n"
+            "Content-Type: text/plain; charset=UTF-8\n"
             "Content-Transfer-Encoding: 8bit\n"
             "\n"
             + "".join(f"{k}: {v}\n" for k, v in trailers)
