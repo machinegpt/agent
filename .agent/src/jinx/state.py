@@ -186,6 +186,10 @@ class QualityReview(BaseModel):
     improvements: List[str] = Field(default_factory=list, max_length=8)
     deferred: List[str] = Field(default_factory=list, max_length=8)
     evidence: List[str] = Field(min_length=1, max_length=10)
+    # Every scored acceptance requirement must point to concrete evidence.
+    # Legacy reviews remain readable; the new runtime gate requires this map
+    # for every preflight-governed task.
+    requirement_evidence: Dict[str, List[str]] = Field(default_factory=dict, max_length=12)
     rationale: str = Field(min_length=20, max_length=700)
 
     @field_validator("findings", "improvements", "deferred", "evidence")
@@ -201,6 +205,29 @@ class QualityReview(BaseModel):
             normalized.append(item)
         if len({item.casefold() for item in normalized}) != len(normalized):
             raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_duplicate"])
+        return normalized
+
+    @field_validator("requirement_evidence", mode="before")
+    @classmethod
+    def normalize_requirement_evidence(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+        normalized: Dict[str, List[str]] = {}
+        for criterion, references in value.items():
+            if (not isinstance(criterion, str) or not criterion.strip() or len(criterion.strip()) > 120
+                    or not isinstance(references, list) or not references or len(references) > 10):
+                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+            refs: List[str] = []
+            for reference in references:
+                if not isinstance(reference, str):
+                    raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                reference = reference.strip()
+                if not reference or len(reference) > 128:
+                    raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                refs.append(reference)
+            if len(set(refs)) != len(refs) or criterion.strip() in normalized:
+                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+            normalized[criterion.strip()] = refs
         return normalized
 
     @field_validator("dimensions")
@@ -1908,6 +1935,71 @@ def _validate_quality_review_progression(
             expected=expected_basis,
         ))
 
+def _validate_quality_review_evidence(
+    review: QualityReview, merged_scores: List[Dict[str, Any]], preflight: TaskPreflight,
+    *, evidence_ledger: Any, parent_contract: Any = None,
+) -> None:
+    """Bind each current acceptance criterion to an executed, retained evidence record."""
+    if preflight.schema_version < 3:
+        return
+
+    current = next((entry for entry in reversed(merged_scores)
+                    if isinstance(entry, dict)
+                    and type(entry.get("round")) is int
+                    and entry.get("round") == review.reviewed_round), None)
+    requirements = current.get("requirements") if isinstance(current, dict) else None
+    if not isinstance(requirements, dict) or not requirements:
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_score_missing"])
+    mapping = review.requirement_evidence
+    if set(mapping) != set(requirements):
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_keys_mismatch"])
+
+    records = evidence_ledger if isinstance(evidence_ledger, list) else []
+    inherited = parent_contract.get("evidence") if isinstance(parent_contract, dict) else []
+    if isinstance(inherited, list):
+        records = records + [item for item in inherited if isinstance(item, dict)]
+    by_id = {
+        item.get("tool_call_id"): item for item in records
+        if isinstance(item, dict) and isinstance(item.get("tool_call_id"), str)
+    }
+    referenced = {reference for references in mapping.values() for reference in references}
+    output_mode = preflight.output_mode
+    if output_mode == "answer":
+        referenced.discard("final_response")
+    if any(reference not in by_id for reference in referenced):
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_unknown_reference"])
+    if any(by_id[reference].get("executed") is not True for reference in referenced):
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_not_executed"])
+    if output_mode == "answer":
+        if any(not refs for refs in mapping.values()):
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+        return
+
+    required_deliverables = [item for item in preflight.deliverables if item.required]
+    required_readbacks = {item.verification_tool_call_id for item in required_deliverables}
+    if None in required_readbacks or not required_readbacks.issubset(referenced):
+        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_evidence_must_cover_every_required_deliverable"])
+
+    code_kinds = {"source", "patch", "build"}
+    requires_shell = any(item.kind in code_kinds for item in required_deliverables)
+    if requires_shell:
+        valid_shell_refs = set()
+        for reference in referenced:
+            record = by_id.get(reference, {})
+            if record.get("name") != "bash_exec":
+                continue
+            execution = record.get("execution") if isinstance(record.get("execution"), dict) else {}
+            params = record.get("params") if isinstance(record.get("params"), dict) else {}
+            script = params.get("script")
+            expected_digest = hashlib.sha256(script.encode("utf-8")).hexdigest() if isinstance(script, str) else ""
+            if (execution.get("executed") is True and type(execution.get("exit_code")) is int
+                    and execution.get("exit_code") == 0
+                    and execution.get("command_sha256") == expected_digest):
+                valid_shell_refs.add(reference)
+        if not valid_shell_refs:
+            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_code_requires_verified_shell_evidence"])
+
+
 def _attach_runtime_score_links(
     update: Dict[str, Any], existing_state: Dict[str, Any], execution_round: int,
 ) -> Dict[str, Any]:
@@ -2051,6 +2143,16 @@ def merge_state(
         effective_preflight = validated_block.preflight
         if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):
             effective_preflight = TaskPreflight.model_validate(existing_state["preflight"])
+        if ("quality_review" in update and validated_block.quality_review is not None
+                and effective_preflight is not None and effective_preflight.schema_version >= 3):
+            review_scores = merge_scores(
+                existing_state.get("scores") if isinstance(existing_state.get("scores"), list) else [],
+                [entry.model_dump(exclude_none=True) for entry in validated_block.scores],
+            )
+            _validate_quality_review_evidence(
+                validated_block.quality_review, review_scores, effective_preflight,
+                evidence_ledger=evidence_ledger, parent_contract=parent_contract,
+            )
         if (
             effective_preflight is not None
             and effective_preflight.schema_version >= 3
