@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Per-session, editable task profiles for configuration and prompt coordination.
 
@@ -62,7 +62,7 @@ def _atomic_create(path: Path, payload: bytes) -> None:
 
 
 def ensure_session_profiles(session_dir: Path | str) -> tuple[Path, Path]:
-    """Create missing session-local config/prompts files; never replace user/agent edits."""
+    """Create missing session-local config/prompts files. Never replace user/agent edits."""
     folder = Path(session_dir)
     config_path = folder / "config.yaml"
     prompts_path = folder / "prompts.yaml"

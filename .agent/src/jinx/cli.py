@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Canonical command-line parser definitions and runtime delegation for JINX.
 
@@ -95,7 +95,7 @@ def add_wait_arguments(
 
 
 def build_runtime_parser() -> argparse.ArgumentParser:
-    """Build the main runtime parser; all JINX CLI options are declared here."""
+    """Build the main runtime parser. All JINX CLI options are declared here."""
     parser = argparse.ArgumentParser(
         description=prompts.CLI_TEXT["cli.jinx_sovereign_agent_cli"],
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,

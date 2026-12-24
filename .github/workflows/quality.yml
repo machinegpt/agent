@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 # Automated correctness checks for every pull request and protected-branch update.
 name: Quality
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS API coverage does not require Apple Silicon; use the supported Intel pool
+        # macOS API coverage does not require Apple Silicon. Use the supported Intel pool
         # while standard hosted macOS ARM64 capacity is constrained.
         os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
@@ -63,7 +63,7 @@ jobs:
           uv run jinx-cli --help
 
       - name: Validate mandatory prompt overlays on every work pass
-        # This step uses a POSIX here-document; PowerShell parses `<<` as redirection.
+        # This step uses a POSIX here-document. PowerShell parses `<<` as redirection.
         shell: bash
         run: |
           uv run python - <<'PY'
@@ -106,7 +106,7 @@ jobs:
               raise SystemExit("task profiles are missing domain-specific specialization guidance")
           if "Select the solution approach from the actual outcome" not in prompts.TASK_PREFLIGHT_PROTOCOL:
               raise SystemExit("preflight is missing outcome-led solution selection")
-          if "do not start from a preferred technology" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+          if "do not start from a preferred technology" not in prompts.TASK_PREFLIGHT_PROTOCOL.casefold():
               raise SystemExit("preflight still permits preferred-stack-first decisions")
           if "target users and their job-to-be-done" not in prompts.TASK_PREFLIGHT_PROTOCOL:
               raise SystemExit("preflight design is missing a product/user outcome contract")
@@ -155,7 +155,8 @@ jobs:
                   if "OBSERVATION → CONFLICT/PATTERN → CONSEQUENCE" not in rendered:
                       raise SystemExit(f"accountability delivery rule missing: {depth}")
                   change_markers = ("REPLACEMENT", "REFINEMENT", "EXPLORATION", "REACTION", "CONFLICT", "preserve compatible work", "inspect what missed the goal")
-                  missing_change = [marker for marker in change_markers if marker not in rendered]
+                  rendered_folded = rendered.casefold()
+                  missing_change = [marker for marker in change_markers if marker.casefold() not in rendered_folded]
                   if missing_change:
                       raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
                   if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
@@ -453,11 +454,11 @@ jobs:
 
       - name: Verify release payloads and exclude test trees
         run: |
-          python - <<'PY'
+          uv run --no-project --python 3.15 --with "pyyaml>=6.0.5" python - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
           from hashlib import sha256
-          import json
+          import yaml
           import tarfile
           import tomllib
 
@@ -538,7 +539,7 @@ jobs:
           kit_files = {
               'jinx/_kit/jinx.py', 'jinx/_kit/gitignore',
               'jinx/_kit/LICENSE.md', 'jinx/_kit/LICENSE_RU.md', 'jinx/_kit/LICENSE_ZH.md',
-              'jinx/_kit/runtime-manifest.json',
+              'jinx/_kit/runtime-manifest.yaml',
           }
           missing_wheel = sorted((runtime_files | kit_files) - wheel_names)
           if missing_wheel:
@@ -561,7 +562,7 @@ jobs:
                       raise SystemExit(f'wheel dist-info license copy is stale or altered: {name}')
                   if archive.read(f'jinx/_kit/{name}') != expected_bytes:
                       raise SystemExit(f'wheel installer kit contains a stale or altered {name}')
-              manifest = json.loads(archive.read('jinx/_kit/runtime-manifest.json'))
+              manifest = yaml.safe_load(archive.read('jinx/_kit/runtime-manifest.yaml'))
               declared = manifest.get('files', {})
               if manifest.get('schema_version') != 1 or set(declared) != set(source_runtime):
                   raise SystemExit('wheel runtime manifest does not match the complete source runtime inventory')
@@ -627,7 +628,7 @@ jobs:
           if leaked:
               raise SystemExit(f'test trees must never ship in the source distribution: {leaked[:20]}')
           print(f'wheel payload ok ({len(runtime_files | kit_files)} required members)')
-          print(f'sdist payload ok ({len(required_sdist)} required members; no test trees)')
+          print(f'sdist payload ok ({len(required_sdist)} required members, no test trees)')
           PY
 
       - name: Build a wheel from the source distribution
@@ -715,7 +716,7 @@ jobs:
           assert prompts.TASK_PREFLIGHT_PROTOCOL
           assert prompts.ENGINEERING_REALITY_PROTOCOL
           assert prompts.CODE_OWNERSHIP_PROTOCOL
-          assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.json').is_file()
+          assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.yaml').is_file()
           for module in pkgutil.walk_packages(jinx.__path__, f'{jinx.__name__}.'):
               importlib.import_module(module.name)
 

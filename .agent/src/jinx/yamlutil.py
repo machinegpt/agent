@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Strict block-style YAML loading shared by the JINX runtime.
 
@@ -141,7 +141,7 @@ def load_yaml_document(
     source: Any, *, Loader: Optional[Type[yaml.Loader]] = None, allow_flow: bool = False,
     max_bytes: Optional[int] = MAX_YAML_DOCUMENT_BYTES,
 ) -> Any:
-    """Load YAML; new protocol documents require block collections unless explicitly reading legacy data."""
+    """Load YAML, new protocol documents require block collections unless explicitly reading legacy data."""
     if max_bytes is not None:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
             raise ValueError(prompts.ERROR_MESSAGES['yaml.max_bytes_invalid'])

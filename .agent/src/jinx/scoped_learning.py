@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 import hashlib
 import logging
@@ -33,7 +33,7 @@ logger = logging.getLogger("jinx.scoped_learning")
 
 
 class ScopedLearningError(RuntimeError):
-    """Existing scoped-learning data could not be read safely; writes must not replace it."""
+    """Existing scoped-learning data could not be read safely, writes must not replace it."""
 
 
 def _session_name(sid: str) -> str:
@@ -80,7 +80,7 @@ def _read(path: Path) -> List[Dict[str, Any]]:
             raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_a_symlink_or_reparse_point'])
         if path.exists() and not path.is_file():
             raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_not_a_regular_file'])
-        # Existing lesson files may contain flow collections from older versions;
+        # Existing lesson files may contain flow collections from older versions,
         # reads remain compatible while retaining strict duplicate-key and size checks.
         raw_bytes = read_bytes(path, MAX_YAML_DOCUMENT_BYTES)
         data = load_yaml_document(raw_bytes, allow_flow=True, max_bytes=MAX_YAML_DOCUMENT_BYTES)

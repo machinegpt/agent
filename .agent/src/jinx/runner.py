@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Cognitive loop orchestration, execution controller, and IDE-IPC layer for JINX."""
 
@@ -54,7 +54,7 @@ logger = logging.getLogger("jinx.runner")
 
 # The full v3 report may legitimately reference up to roughly 190 distinct
 # repository/search/fetch/approval/read-back calls. Keep enough authenticated
-# metadata for a complete swarm handoff; file bodies are represented by hashes.
+# metadata for a complete swarm handoff. File bodies are represented by hashes.
 HOST_EVIDENCE_CAP = 256
 MAX_TERMINAL_CAP = 2_147_483_647
 
@@ -203,7 +203,7 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
     code_matches = _yaml_fenced_blocks(text)
 
     state_keys = {"task", "preflight", "quality_review", "phases", "facts", "scores", "debt", "open", "lessons", "exit_ready", "deadlock"}
-    # Strong markers — these rarely appear in prose so any one of them is a
+    # Strong markers: these rarely appear in prose so any one of them is a
     # reliable signal that the block is a real state update. We deliberately
     # exclude "task" and "open" from this set because they are common English
     # words and would cause false positives when LLMs embed explanatory YAML.
@@ -230,7 +230,7 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
                         return data
             except (yaml.YAMLError, ValueError, RecursionError):
                 # Not only malformed YAML: a date that cannot exist (2026-02-30), an integer past Python's digit
-                # limit, nesting deeper than the parser can follow. A block like that is skipped, as the others are;
+                # limit, nesting deeper than the parser can follow. A block like that is skipped, as the others are,
                 # an earlier fence that holds the real state must not be lost to a later one that does not parse.
                 continue
 
@@ -470,7 +470,7 @@ def _approach_signature(entry: Any) -> str:
 
 
 def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
-    """Conservative lexical similarity; this is not semantic understanding."""
+    """Conservative lexical similarity. This is not semantic understanding."""
     left, right = _approach_text(entry1), _approach_text(entry2)
     if not left or not right:
         return 1.0 if left == right and bool(left) else 0.0
@@ -495,7 +495,7 @@ def _text_strategy_similarity(entry1: Any, entry2: Any) -> float:
 
 
 def _are_approaches_similar(entry1: Any, entry2: Any) -> bool:
-    """Compare complete graphs first; otherwise catch near-identical prose variants."""
+    """Compare complete graphs first, otherwise catch near-identical prose variants."""
     graph1 = _extract_graph_data(_get_val(entry1, "approach_graph"))
     graph2 = _extract_graph_data(_get_val(entry2, "approach_graph"))
 
@@ -1101,7 +1101,7 @@ def _clear_jinx_gate() -> None:
                         return
                 JINX_GATE_PATH.unlink(missing_ok=True)
     except Exception:
-        # A failed write leaves a stale entry behind, which the TTL in ``_gate_keep`` drops; the file
+        # A failed write leaves a stale entry behind, which the TTL in ``_gate_keep`` drops. The file
         # itself must stay, or the entries of the sessions that are still running would go with it.
         pass
     _JINX_GATE_TOKEN = None
@@ -1188,9 +1188,9 @@ def _install_signal_handlers() -> None:
     integrations and lint tooling, and the handler ends the process with
     ``os._exit`` while deleting the IPC files. Installed on import, it silently
     disarmed Ctrl+C in every one of those processes and removed files they had
-    no business removing; the agent is supposed to be stopped, not to vanish.
+    no business removing. The agent is supposed to be stopped, not to vanish.
     """
-    # SIGBREAK is the one Windows actually adds (Ctrl+Break); SIGHUP is the one
+    # SIGBREAK is the one Windows actually adds (Ctrl+Break). SIGHUP is the one
     # POSIX hosts have and Windows lacks. Listing both keeps each platform's
     # interrupt path registered instead of relying on getattr to fail.
     for sig in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):
@@ -1229,7 +1229,7 @@ def _discard_sizing(jinx: Dict[str, Any]) -> None:
     """Remove legacy model-authored sizing markers from older manifests.
 
     Older releases allowed the model to write ``protocol.loop.min``. Restore the
-    saved value only as inert legacy configuration; current execution ignores it.
+    saved value only as inert legacy configuration, current execution ignores it.
     """
     loop = _loop_of(jinx)
     if not loop.get(AGENT_SET_KEY):
@@ -1321,41 +1321,41 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
                     if isinstance(alternative, dict):
                         facts.append(
                             "PARENT_ALTERNATIVE=" + str(alternative.get("name", ""))[:120]
-                            + "; summary=" + str(alternative.get("summary", ""))[:400]
-                            + "; benefits=" + ", ".join(str(item)[:180] for item in alternative.get("benefits", [])[:5])
-                            + "; tradeoffs=" + ", ".join(str(item)[:180] for item in alternative.get("tradeoffs", [])[:5])
+                            + ", summary=" + str(alternative.get("summary", ""))[:400]
+                            + ", benefits=" + ", ".join(str(item)[:180] for item in alternative.get("benefits", [])[:5])
+                            + ", tradeoffs=" + ", ".join(str(item)[:180] for item in alternative.get("tradeoffs", [])[:5])
                         )
                 for criterion in parent_report.get("decision_criteria", [])[:4]:
                     if isinstance(criterion, dict):
                         facts.append(
                             "PARENT_DECISION_CRITERION=" + str(criterion.get("name", ""))[:160]
-                            + "; weight=" + str(criterion.get("weight", ""))
-                            + "; scores=" + str(criterion.get("scores", {}))[:600]
-                            + "; rationale=" + str(criterion.get("rationale", {}))[:900]
+                            + ", weight=" + str(criterion.get("weight", ""))
+                            + ", scores=" + str(criterion.get("scores", {}))[:600]
+                            + ", rationale=" + str(criterion.get("rationale", {}))[:900]
                         )
                 for source in parent_report.get("sources", [])[:8]:
                     if isinstance(source, dict):
                         facts.append(
                             "PARENT_RESEARCH_SOURCE=" + str(source.get("title", ""))[:180]
-                            + "; url=" + str(source.get("url", ""))[:1000]
-                            + "; publisher=" + str(source.get("publisher", ""))[:120]
-                            + "; accessed_at=" + str(source.get("accessed_at", ""))[:32]
-                            + "; finding=" + str(source.get("finding", ""))[:500]
+                            + ", url=" + str(source.get("url", ""))[:1000]
+                            + ", publisher=" + str(source.get("publisher", ""))[:120]
+                            + ", accessed_at=" + str(source.get("accessed_at", ""))[:32]
+                            + ", finding=" + str(source.get("finding", ""))[:500]
                         )
                 for search in parent_report.get("research_searches", [])[:6]:
                     if isinstance(search, dict):
                         facts.append(
                             "PARENT_RESEARCH_SEARCH=" + str(search.get("kind", ""))
-                            + "; query=" + str(search.get("query", ""))[:500]
-                            + "; purpose=" + str(search.get("purpose", ""))[:300]
-                            + "; results=" + ", ".join(str(item)[:500] for item in search.get("source_urls", [])[:10])
+                            + ", query=" + str(search.get("query", ""))[:500]
+                            + ", purpose=" + str(search.get("purpose", ""))[:300]
+                            + ", results=" + ", ".join(str(item)[:500] for item in search.get("source_urls", [])[:10])
                         )
                 for finding in parent_report.get("repository_findings", [])[:10]:
                     if isinstance(finding, dict):
                         facts.append(
                             "PARENT_REPOSITORY_FINDING=" + str(finding.get("path", ""))[:500]
-                            + "; sha256=" + str(finding.get("content_sha256", ""))
-                            + "; finding=" + str(finding.get("finding", ""))[:700]
+                            + ", sha256=" + str(finding.get("content_sha256", ""))
+                            + ", finding=" + str(finding.get("finding", ""))[:700]
                         )
                 milestone_records = [item for item in parent_report.get("milestones", []) if isinstance(item, dict)]
                 milestone_by_id = {str(item.get("id")): item for item in milestone_records if item.get("id")}
@@ -1377,16 +1377,16 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
                     if str(milestone.get("id")) in relevant_ids:
                         facts.append(
                             "PARENT_MILESTONE=" + str(milestone.get("id", ""))
-                            + "; owner=" + str(milestone.get("owner_id", ""))
-                            + "; title=" + str(milestone.get("title", ""))[:180]
-                            + "; depends_on=" + ",".join(str(item) for item in milestone.get("depends_on", [])[:20])
-                            + "; acceptance=" + " | ".join(str(item)[:240] for item in milestone.get("acceptance", [])[:8])
-                            + "; estimate=" + str(milestone.get("estimate", {}))[:400]
+                            + ", owner=" + str(milestone.get("owner_id", ""))
+                            + ", title=" + str(milestone.get("title", ""))[:180]
+                            + ", depends_on=" + ",".join(str(item) for item in milestone.get("depends_on", [])[:20])
+                            + ", acceptance=" + " | ".join(str(item)[:240] for item in milestone.get("acceptance", [])[:8])
+                            + ", estimate=" + str(milestone.get("estimate", {}))[:400]
                         )
                 evidence_records = [item for item in parent_contract.get("evidence", []) if isinstance(item, dict)]
                 if evidence_records:
                     # The full evidence records remain in the digest-bound
-                    # assignment contract; summarize their identities in facts
+                    # assignment contract, summarize their identities in facts
                     # so a worker can connect every report claim to its receipt.
                     for offset in range(0, min(len(evidence_records), 48), 8):
                         chunk = evidence_records[offset:offset + 8]
@@ -1435,12 +1435,12 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     if not isinstance(jinx.get("state"), dict):
         jinx["state"] = {}
     # Phases belong to one task. A fresh task must not inherit the previous
-    # task's immutable phase history or hit the phase-count cap; resumed sessions
+    # task's immutable phase history or hit the phase-count cap, resumed sessions
     # do not enter this initializer and therefore retain their existing plan.
     jinx["state"].pop("phases", None)
     jinx["state"].pop("preflight", None)
     jinx["state"].pop("quality_review", None)
-    # This code-owned flag survives model state merges; every fresh root or
+    # This code-owned flag survives model state merges. Every fresh root or
     # worker task must complete its scoped preflight before canonical writes.
     jinx["preflight_required"] = True
     jinx["preflight_schema_required"] = 3
@@ -1452,7 +1452,7 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
     write_jinx(jinx)
     # NOTE: the durable lesson ledger in .agent/lessons.yaml is deliberately left
     # untouched. A new task wipes working memory, but what was learned is exactly
-    # what should carry over; resetting it here would make the store decay at the
+    # what should carry over, resetting it here would make the store decay at the
     # same rate as the state it is supposed to outlast.
 
 
@@ -1589,7 +1589,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
     terminal_cap = raw.get("terminal_cap") if versioned_progress else None
     # The terminal value is a rolling safety-window boundary, not a lifetime
     # round budget. It can advance only when the durable progress ledger proves
-    # recent material work; this prevents tool-call/status-only loops.
+    # recent material work. This prevents tool-call/status-only loops.
     ledger["terminal_cap"] = (
         terminal_cap
         if is_count(terminal_cap) and FINAL_HARD_CAP <= terminal_cap <= MAX_TERMINAL_CAP
@@ -1618,7 +1618,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _terminal_cap_for(min_rounds: int = 0) -> int:
-    """Return the inactivity safety window; task size is not a cycle-count budget."""
+    """Return the inactivity safety window. Task size is not a cycle-count budget."""
     del min_rounds
     return FINAL_HARD_CAP
 
@@ -1670,7 +1670,7 @@ def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
 
     Newer editor bridges may report ``executed: false`` or ``blocked: true``
     when a tool request was synthetically refused. Older bridges omit these
-    fields; those results remain treated as executed for backward compatibility.
+    fields. Those results remain treated as executed for backward compatibility.
     A command's stdout is never parsed for refusal-looking prefixes.
     """
     if result.get("executed") is False or result.get("blocked") is True or result.get("synthetic") is True:
@@ -1717,7 +1717,7 @@ def _shell_execution_receipt(
 def _tool_result_succeeded(result: Dict[str, Any]) -> bool:
     """Return whether the host reports a result as successful.
 
-    Older bridges omit structured status; those results remain compatible
+    Older bridges omit structured status. Those results remain compatible
     with the historical success assumption.
     """
     if not _tool_result_was_executed(result):
@@ -1848,7 +1848,7 @@ def _record_tool_results(
                 while len(payloads) > FILE_PROGRESS_LEDGER_CAP:
                     payloads.pop(next(iter(payloads)))
         if same in (REPEAT_NOTICE_AFTER, REPEAT_CALL_HARD):
-            # Emit stable one-shot notices; a changing counter on every retry
+            # Emit stable one-shot notices. A changing counter on every retry
             # was itself creating needless prompt noise.
             repeats.append((_call_label(call), same))
     while len(seen) > CALL_LEDGER_CAP:
@@ -1861,7 +1861,7 @@ def _record_shell_write_generation(ledger: Dict[str, Any], generation: Any) -> i
 
     The generation is stored in the session's round.yaml and this watermark is
     stored in run_state. If the host crashes between the two writes, replay sees
-    the same generation and does not double-count it; if it crashes before the
+    the same generation and does not double-count it, if it crashes before the
     ledger is durable, the larger generation remains available for the retry.
     """
     if not is_count(generation) or generation < 0:
@@ -1884,7 +1884,7 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     A failed score makes the next round a fixing round: it is dead if no new tool
     result was produced. A pass after a failure or any file mutation needs a *later*
     write-free round with at least one shell check. That confirmation remains
-    pending across further no-command rounds; reducing debt or rewriting state
+    pending across further no-command rounds, reducing debt or rewriting state
     cannot discharge it.
     """
     fixing = bool(prior_scores) and not _score_entry_passes(prior_scores[-1])
@@ -1984,7 +1984,7 @@ def _declared_base(
 
 
 def _store_declared(jinx: Dict[str, Any], min_override: Optional[int], base: int) -> None:
-    """Retained as a compatibility no-op; runtime counters never write into JINX.yaml."""
+    """Retained as a compatibility no-op. Runtime counters never write into JINX.yaml."""
     return None
 
 
@@ -1998,7 +1998,7 @@ def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
     separately in ``confirmation_pending_round``. These gates apply to exit only:
     a deadlock is, by definition, a run that is still failing, so a floor that moved
     with every failure would put it forever out of reach. The floor is runtime
-    policy; it is not a model planning target and is never included in prompts.
+    policy. It is not a model planning target and is never included in prompts.
 
     Confirmation is never clamped to the current checkpoint: when a failure
     happens near a checkpoint, its fresh verification may fall in the next one.
@@ -2042,7 +2042,7 @@ def _progress_state_signature(jinx: Dict[str, Any]) -> Tuple[int, ...]:
 
 
 def _objective_progressed(before: Tuple[int, ...], after: Tuple[int, ...]) -> bool:
-    """Count monotonic, validated task evidence; ignore mutable task bookkeeping."""
+    """Count monotonic, validated task evidence, ignore mutable task bookkeeping."""
     if len(before) != 6 or len(after) != 6:
         return False
     return any(after[index] > before[index] for index in range(6))
@@ -2067,7 +2067,7 @@ def _state_has_work_due(
 
 
 def _advance_round_checkpoint(ledger: Dict[str, Any], rnd: int) -> Tuple[bool, Optional[str]]:
-    """Extend the safety window while durable progress is recent; never call a timeout success."""
+    """Extend the safety window while durable progress is recent. Never call a timeout success."""
     terminal = max(HARD_CAP, int(ledger.get("terminal_cap", FINAL_HARD_CAP)))
     checkpoint = max(HARD_CAP, int(ledger.get("hard_cap", HARD_CAP)))
     if rnd >= terminal:
@@ -2218,7 +2218,7 @@ def _adaptive_info(
     jinx: Dict[str, Any], base: int, ledger: Dict[str, Any], floor: int,
     exit_floor: int, dead: bool, next_round: int, min_override: Optional[int],
 ) -> Dict[str, Any]:
-    """Expose only actionable recovery facts; internal round floors stay private."""
+    """Expose only actionable recovery facts, internal round floors stay private."""
     return {
         "last_dead": dead,
         "dead_streak": ledger.get("dead_streak", 0),
@@ -2246,7 +2246,7 @@ def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
 
     In the default mode, the host CLI owns the durable session archive and its
     native memory layer. Avoid reading or rewriting JINX lesson/knowledge files
-    on every round; the current task state remains in JINX.yaml for IPC recovery.
+    on every round. The current task state remains in JINX.yaml for IPC recovery.
     """
     if NATIVE_MEMORY_ENABLED:
         run_state["applied_lessons"] = []
@@ -2364,7 +2364,7 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
     """Extracts the latest tool_use blocks that have no result yet.
 
     A call that already has a ``tool_result`` further down the history was already
-    answered; re-issuing it would duplicate an executed tool call.
+    answered, re-issuing it would duplicate an executed tool call.
     """
     answered = set()
     for msg in reversed(history):
@@ -2393,7 +2393,7 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
 
 # A past tool call can carry a whole file (``file_write``), and the window ships it
 # again in every request until it scrolls out. Strings in the ``tool_use`` inputs of
-# the REQUEST window are cut to this many characters; 0 disables the cut. The run
+# the REQUEST window are cut to this many characters. 0 disables the cut. The run
 # state keeps full inputs, because a call that has to be re-issued needs them.
 # Bound on the memoized tool results kept in the run state. Large enough to cover
 # a deep tool loop, small enough that the cache never dominates the file.
@@ -2588,7 +2588,7 @@ def _elide_state_echo_text(text: str) -> str:
     accepts a normal update containing ``facts``/``scores``/``debt``. That left
     the largest part of many assistant replies in history, where the following
     ROUND prompt repeated it as CURRENT STATE. Only an explicitly YAML-labelled
-    fence with a state wrapper or strong state key is elided; ordinary
+    fence with a state wrapper or strong state key is elided, ordinary
     examples and unrelated YAML remain intact.
     """
     if not text or not ("```" in text or "~~~" in text):
@@ -2634,7 +2634,7 @@ def _elide_state_echoes(message: Dict[str, Any]) -> Dict[str, Any]:
     """Strips the applied state block from an assistant reply kept in the history.
 
     The reply's final `yaml` block repeats the whole state the runner has just
-    merged; the next round's ``CURRENT STATE`` says the same thing with newer
+    merged. The next round's ``CURRENT STATE`` says the same thing with newer
     values. The prose around the block is kept, and a reply with no state block
     (a tool-call turn, whose block was ignored anyway) is untouched.
     """
@@ -2722,7 +2722,7 @@ def _persist_window(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     The round anchor may add one message beyond ``HISTORY_PERSIST_WINDOW``. It
     prevents a long tool-heavy round from resuming with results but without the
     task/state that gave those results meaning. The tail still keeps a dangling
-    assistant ``tool_use`` for stale-wait retry; only leading orphan results at
+    assistant ``tool_use`` for stale-wait retry. Only leading orphan results at
     the tail boundary are removed.
     """
     limit = HISTORY_PERSIST_WINDOW
@@ -2740,7 +2740,7 @@ def _shrink_tool_inputs(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Copies ``messages`` with oversized ``tool_use`` string inputs shortened.
 
     The model wrote those inputs and the host already ran them, so a request only
-    needs enough to recognise the call. The marker says how much was left out; the
+    needs enough to recognise the call. The marker says how much was left out. The
     ``id``, ``name`` and ``input`` object stay valid. Nothing is mutated, so the
     history that is persisted and re-issued keeps the full inputs.
     """
@@ -2819,7 +2819,7 @@ def _request_messages(
     notice = summarize_dropped_history(dropped)
     if notice:
         # The elision notice is part of the actual request too. Reserve space for
-        # it and compact once more; previously it was inserted after compaction,
+        # it and compact once more, previously it was inserted after compaction,
         # making the configured budget a guaranteed undercount whenever history
         # had been dropped.
         reserve = runtime_context._message_size(notice) + 64
@@ -2868,7 +2868,7 @@ def _patch_tracking_status() -> str:
     if notes.get("includes_unrecorded"):
         warnings.append(prompts.PATCH_TRACKING_TEXT["outside_observed_batch"])
     suffix = (
-        prompts.PATCH_TRACKING_TEXT["warning_prefix"] + "; ".join(warnings)
+        prompts.PATCH_TRACKING_TEXT["warning_prefix"] + ", ".join(warnings)
         + prompts.PATCH_TRACKING_TEXT["warning_suffix"]
     ) if warnings else ""
     return prompts.PATCH_TRACKING_TEXT["auto"].format(warnings=suffix)
@@ -2901,7 +2901,7 @@ def _update_tool_result_cache(
     processed but is given no way to recover what it produced, so the safe
     response is to skip the call and lose the result.
 
-    The cache is capped because it is persisted in the run state; without a bound
+    The cache is capped because it is persisted in the run state, without a bound
     it would simply relocate the unbounded-growth problem this work removed.
     Re-recording an id moves it to the newest slot so eviction keeps live calls.
     """
@@ -2975,7 +2975,7 @@ def _tool_execution_cache_for_calls(
 
 
 def _clean_processed_tool_ids(value: Any) -> List[str]:
-    """Return unique tool-use IDs in arrival order; history filtering bounds storage."""
+    """Return unique tool-use IDs in arrival order. History filtering bounds storage."""
     if not isinstance(value, (list, tuple)):
         return []
     cleaned: List[str] = []
@@ -2987,7 +2987,7 @@ def _clean_processed_tool_ids(value: Any) -> List[str]:
         cleaned.append(item)
     # Do not apply the result-cache cap here. The ID list is the host's fallback
     # dedupe ledger for every tool_use still visible in persisted history. It is
-    # already bounded by that history window; truncating it independently could
+    # already bounded by that history window, truncating it independently could
     # re-run an older side effect whose tool_use remains in the window.
     return cleaned
 
@@ -3005,7 +3005,7 @@ def _compact_run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
     in the bounded persisted history. Pruning all three caches against that same
     set prevents IDs from growing for the lifetime of a long run while preserving
     the retry path for every call that can still be re-issued. The call ledger's
-    internal three-value rows are encoded as a single scalar; ``_ledger_of`` reads
+    internal three-value rows are encoded as a single scalar, ``_ledger_of`` reads
     both this encoding and the legacy YAML list format.
     """
     stored = dict(run_state)
@@ -3093,7 +3093,7 @@ def write_llm_request(
 
     ``rounds`` is the progress/recovery ledger (see ``_ledger_of``). It is rebuilt
     from an explicit key list like everything else here, so a caller that has
-    updated the ledger in memory has to hand it over; None keeps the stored one.
+    updated the ledger in memory has to hand it over. None keeps the stored one.
     """
     _supervisor_guard_or_exit()
     carried: Dict[str, Any] = {}
@@ -3133,9 +3133,9 @@ def write_llm_request(
             waiting_state = "team"
 
     # The notice describes what the MODEL was not shown, so it is measured against
-    # the send window; the persist window is deliberately larger. A processed ID
+    # the send window. The persist window is deliberately larger. A processed ID
     # needs to cross the host boundary only while its matching call is in the
-    # actual request window; the wider retry cache is kept in run_state separately.
+    # actual request window. The wider retry cache is kept in run_state separately.
     mail_msg = None
     fresh_messages: List[Dict[str, Any]] = []
     if request_payload is None:
@@ -3255,7 +3255,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
         jinx = read_jinx()
         _init_new_session(task, jinx)
-        min_rounds = 0  # legacy run-state field; completion is evidence-driven
+        min_rounds = 0  # legacy run-state field. Completion is evidence-driven
         # Only the files: with sessions, clean_up_ipc_files() would end the session just opened.
         _remove_ipc_files()
 
@@ -3390,7 +3390,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         except Exception:
             logger.debug(prompts.LOG_MESSAGES["runner.supervisor_notice_failed"], exc_info=True)
     waiting_for = run_state["waiting_for"]
-    min_rounds = 0  # legacy run-state field; no fixed cycle floor is enforced
+    min_rounds = 0  # legacy run-state field. No fixed cycle floor is enforced
     if SESSION is not None:
         sessions.heartbeat(SESSION, rnd)
 
@@ -3471,7 +3471,7 @@ def _record_swarm_usage(response_data: Any) -> None:
 
 
 def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> None:
-    """Accept only explicit host capability metadata; absence means handshake pending."""
+    """Accept only explicit host capability metadata, absence means handshake pending."""
     if not isinstance(response_data, dict) or "host_capabilities" not in response_data:
         return
     raw = response_data.get("host_capabilities")
@@ -3692,7 +3692,7 @@ def _handle_llm_response(
             sys.exit(1)
         return
 
-    # No tool calls — parse state block
+    # No tool calls: parse state block
     update = parse_state_block(full_text)
     if NATIVE_MEMORY_ENABLED and isinstance(update, dict):
         # In native-memory mode, durable lessons belong in the host editor's
@@ -3720,7 +3720,7 @@ def _handle_llm_response(
         said = scores if closed["applied"] else []
         sessions.round_closed(SESSION, rnd, _round_summary(said), _round_evidence(said))
         if closed["applied"]:
-            # Discard obsolete numeric scope metadata from older manifests; it no longer limits child launches.
+            # Discard obsolete numeric scope metadata from older manifests. It no longer limits child launches.
             sessions.declare_scope(SESSION, jinx.get("protocol"))
     if update:
         outcome: Dict[str, Any] = closed["outcome"]
@@ -3750,7 +3750,7 @@ def _handle_llm_response(
                 # closed with it. Not when no round is left to read the line in: the run would end as a hard
                 # cap (exit 2) although it did what it was asked, and an exit has to stay reachable.
                 # Check child readiness even on the last permitted round. If a
-                # child is still open, keep the parent unfinished; the terminal
+                # child is still open, keep the parent unfinished. The terminal
                 # cap must not turn a skipped wait into a false successful exit.
                 held = sessions.hold_exit(SESSION) if SESSION is not None else None
                 if held is None:
@@ -3865,7 +3865,7 @@ def _handle_tool_response(
 ) -> None:
     """Handles the response from tool execution."""
     # Written by hand, like the reply: a list of results with no mapping around it, or a single result, is
-    # understood; whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
+    # understood, whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
     _update_host_capabilities(run_state, response_data)
     _update_host_team_capability(run_state, response_data)
     raw_results = response_data.get("results") if isinstance(response_data, dict) else response_data
@@ -3957,7 +3957,7 @@ def _handle_tool_response(
 
     # Persist processed ids AND the results themselves. Ids alone tell a host that
     # a call ran but not what it produced, so a retry could only skip it and lose
-    # the output; with the cache the retry can be answered from memory.
+    # the output, with the cache the retry can be answered from memory.
     try:
         processed = _clean_processed_tool_ids(run_state.get("processed_tool_use_ids"))
         for r in results:

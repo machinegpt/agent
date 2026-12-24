@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Several JINX sessions in one project at the same time.
 
@@ -16,7 +16,7 @@ short-lived task operations, and exchange short YAML messages.
 
 The runner is the only caller. Most functions return model-facing diagnostics or do bookkeeping.
 Session locks and atomic state updates coordinate concurrent runs. Project file reads and writes
-are dispatched directly through the editor tools; session tracking is observational.
+are dispatched directly through the editor tools. Session tracking is observational.
 """
 
 import contextlib
@@ -63,11 +63,11 @@ MANIFEST_NAME = "JINX.yaml"
 
 
 class SessionError(Exception):
-    """A problem with the way the session was asked for; the message is for the person at the CLI."""
+    """A problem with the way the session was asked for. The message is for the person at the CLI."""
 
 
 def enabled() -> bool:
-    """Multi-session mode is the default; JINX_SESSIONS=0 restores the single shared set of files."""
+    """Multi-session mode is the default. JINX_SESSIONS=0 restores the single shared set of files."""
     return SESSIONS_ENABLED
 
 
@@ -170,7 +170,7 @@ def _active(office: mail.Office) -> List[str]:
 
 
 def _seed(ctx: Context, office: mail.Office) -> None:
-    """A manifest a person configured seeds every new session; old finished sessions are tidied away."""
+    """A manifest a person configured seeds every new session, old finished sessions are tidied away."""
     base = AGENT_DIR / MANIFEST_NAME
     if base.is_file():
         try:
@@ -204,7 +204,7 @@ def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Opt
             continue
         card = office.card(sid)
         if not office.alive(sid, card):
-            # `_active` only says a run-state file exists; a session nobody has driven for its lease is not a
+            # `_active` only says a run-state file exists. A session nobody has driven for its lease is not a
             # peer to join. Joining it would brief a helper about work that is not being advanced.
             continue
         candidates.append((int(card.get("round") or 0), sid))
@@ -257,7 +257,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
     with scope.admission(office):
-        scope.admit({}, text, None)  # a joined helper has no lineage; session ceilings are disabled
+        scope.admit({}, text, None)  # a joined helper has no lineage. Session ceilings are disabled
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
                                   lease_s=_lease(), room=hcard.get("room") or host, who=who)
     ctx = Context(office, sess)
@@ -274,7 +274,7 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
 
 
 def _lineage_room(office: mail.Office, lineage: Dict[str, Any]) -> Optional[str]:
-    """Return the parent's shared room for a nested run; independent runs keep their own room.
+    """Return the parent's shared room for a nested run, independent runs keep their own room.
 
     ``root`` describes ancestry, while ``room`` describes the actual collaboration group. They
     are not always the same: a helper can join an existing room without becoming its root. The
@@ -288,10 +288,10 @@ def _lineage_room(office: mail.Office, lineage: Dict[str, Any]) -> Optional[str]
 
 
 def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str, Any]:
-    """The lineage fields for the card of a new session (``parent``, ``root``, ``depth``, ``via``); {} for an independent one.
+    """The lineage fields for the card of a new session (``parent``, ``root``, ``depth``, ``via``), or {} for an independent one.
 
     Raises ``scope.Refused`` only when the launch repeats an ancestor task and would recurse indefinitely. Child count,
-    nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``; ``JINX_PARENT`` is
+    nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``, ``JINX_PARENT`` is
     read here too (see scope.resolve_parent).
     """
     env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
@@ -303,7 +303,7 @@ def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str,
         cards = scope.ancestry_cards(office, parent)
     elif env_parent:
         # Dynamic launch scripts often identify their caller only through JINX_PARENT.
-        # When that exact caller is live and waiting, its ancestry is enough; otherwise keep
+        # When that exact caller is live and waiting, its ancestry is enough, otherwise keep
         # the full project scan so unambiguous pending-batch discovery remains available.
         hinted = office.card(env_parent)
         try:
@@ -344,8 +344,8 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
     """Finds or creates the session for this invocation.
 
     The launch command is the same for every agent. A task starts a new session (``join`` makes it a helper
-    in the team of another one; ``parent`` says it runs inside that session, see scope.py). Without a task the
-    session is the one named with ``--session`` (or JINX_SESSION); with neither, the session the runtime
+    in the team of another one, ``parent`` says it runs inside that session, see scope.py). Without a task the
+    session is the one named with ``--session`` (or JINX_SESSION), with neither, the session the runtime
     recognises as this editor's, which is the only unfinished one when there is just one.
 
     ``ambient`` says that ``session_id`` came from the JINX_SESSION environment variable and not from ``--session``.
@@ -375,7 +375,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
                 logger.info(prompts.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
                 session_id = None
-            with scope.admission(office):        # serialize card publication; admission no longer applies a count ceiling
+            with scope.admission(office):        # serialize card publication, admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent)
                 # A child keeps its private session directory but joins the parent's room. This
                 # makes nested workers visible to the same board and reachable via to: room.
@@ -548,7 +548,7 @@ def _vedic_presence(ctx: Context, rnd: Optional[int]) -> Dict[str, Any]:
     """Publish this session's bounded Vedic focus on its existing public presence card.
 
     A session reads only its own canonical manifest. Peers consume the resulting
-    summary from ``card.yaml``; they never need to open another session's private
+    summary from ``card.yaml``. They never need to open another session's private
     ``JINX.yaml``. The round marker avoids recomputing the projection on every
     host heartbeat within the same round.
     """
@@ -613,8 +613,8 @@ def mark_waiting(ctx: Context, kind: str) -> None:
 def declare_scope(ctx: Context, protocol: Any) -> None:
     """Puts what the model asked for in ``protocol.scope`` on the card, where the launches of the runs inside this one read it.
 
-    The model sizes its rounds in its state block; legacy numeric scope limits are ignored. A run that never asks has no
-    ``scope`` in its manifest and costs nothing here; a failure to write
+    The model sizes its rounds in its state block, legacy numeric scope limits are ignored. A run that never asks has no
+    ``scope`` in its manifest and costs nothing here. A failure to write
     is only logged, and the defaults go on applying.
     """
     try:
@@ -648,14 +648,14 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
     Do not create a mutual readiness deadlock between a parent and its helper:
     the child should not require its parent's `exit_ready`, and a parent should
     not require a helper that is itself waiting for the parent. Pending IPC and
-    unread peer mail still hold; protected scope/mail rules are unchanged.
+    unread peer mail still hold, protected scope/mail rules are unchanged.
     """
     out: List[str] = []
     try:
         own_card = ctx.session.card()
         room = str(own_card.get("room") or ctx.sid)
         # A joined helper shares its host's room. Only the room owner coordinates
-        # team readiness; helpers must not wait for that owner to finish first.
+        # team readiness, helpers must not wait for that owner to finish first.
         if room != ctx.sid:
             return out
         mates = ctx.office.teammates(ctx.sid)
@@ -698,7 +698,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     """Keep a coordinator alive until its durable split queue is terminal.
 
     This is deliberately checked at the existing session exit barrier, rather
-    than in the runner loop. A plan is first persisted by ``round_closed``;
+    than in the runner loop. A plan is first persisted by ``round_closed``,
     without this barrier the coordinator could set ``exit_ready`` in that same
     round and terminate before the editor host ever receives the first worker
     handoff. Split workers are owned by another coordinator and must not wait on
@@ -756,7 +756,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
 
     # A model-declared split plan is not executable until it has been durably
     # published. This catches disabled multi-session mode and plan-validation or
-    # persistence failures; otherwise the coordinator could finish after merely
+    # persistence failures, otherwise the coordinator could finish after merely
     # receiving a warning, silently dropping the requested work.
     manifest_path = getattr(ctx, "manifest", None)
     if manifest_path is not None:
@@ -803,8 +803,8 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
 def hold_exit(ctx: Context) -> Optional[str]:
     """The note that holds back the end while peer mail, swarm work, or runs it started are open.
 
-    Unread mail and unanswered asks are held first; swarm mode does not release peer-mail holds after N rounds.
-    Open child runs are awaited by inspecting their live state; no per-round release counter is used.
+    Unread mail and unanswered asks are held first. Swarm mode does not release peer-mail holds after N rounds.
+    Open child runs are awaited by inspecting their live state. No per-round release counter is used.
     The session's own outbox is flushed first, and answered asks are reconciled, so a model does not need
     to ask the user to relay agent-to-agent mail. Swarm work is checked before any bounded mail release:
     no final message while an active teammate is working or not ready.
@@ -833,7 +833,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
         kids = scope.children(ctx.office, scope.cards_of(ctx.office), ctx.sid)
         if not kids:
             return None
-        # No bounded release for open children in swarm mode; wait for collective completion.
+        # No bounded release for open children in swarm mode. Wait for collective completion.
         ctx.session.beat(exit_held=held + 1)
         return scope.hold_note(ctx.office, kids)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
@@ -1038,14 +1038,14 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             except Exception:
                 release(message_id, reservation_id, rollback=True)
                 continue
-            # A successful delivery consumes this nudge slot; last_nudge remains
+            # A successful delivery consumes this nudge slot, last_nudge remains
             # only the cooldown timestamp, never the reservation owner token.
             release(message_id, reservation_id, rollback=not bool(receipt.delivered))
     except Exception as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
 
 def flush_outbox(ctx: Context) -> None:
-    """Delivers the drafts in the outbox of this session; the ones that are refused are reported with the next
+    """Delivers the drafts in the outbox of this session. The ones that are refused are reported with the next
     request."""
     try:
         for item in ctx.session.flush_outbox():
@@ -1085,7 +1085,7 @@ def _in_ipc(ctx: Context, rel: str) -> bool:
 
 
 def record_file_read(ctx: Context, params: Dict[str, Any]) -> None:
-    """Record a project read for round summaries; never gate editor access."""
+    """Record a project read for round summaries. Never gate editor access."""
     raw = params.get("path")
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1152,7 +1152,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
 def _mentions(script: str, rel: str) -> bool:
     """Whether a shell script names this path, whole or just its file name, as a word of its own.
 
-    ("a.txt" is not named by "data.txt" or "a.txt.bak"; "bash/a.txt" is named by "./bash/a.txt".)
+    ("a.txt" is not named by "data.txt" or "a.txt.bak", "bash/a.txt" is named by "./bash/a.txt".)
     """
     for name in {rel, Path(rel).name}:
         if name and re.search(r"(?<![\w.\-])" + re.escape(name) + r"(?![\w\-]|\.\w)", script):
@@ -1237,7 +1237,7 @@ def after_batch(ctx: Context) -> None:
             if overlap and not named:
                 unattributed.append(path)
                 continue
-            # This snapshot is only for the round patch; it never gates editor access.
+            # This snapshot is only for the round patch. It never gates editor access.
             if overlap:
                 rnd.adopt(path, before, mail.head_entry(ctx.root, path))
             else:
@@ -1257,7 +1257,7 @@ def _waiting_split_ancestor_count(ctx: Context) -> int:
 
     A nested coordinator and its parent share one room. The parent is therefore
     a mandatory occupied member, not a worker slot. Count only live ancestors
-    waiting for their tool batch; unrelated workers in the room are deliberately
+    waiting for their tool batch. Unrelated workers in the room are deliberately
     excluded because their temporary occupancy should defer dispatch, not reject
     publication of an otherwise useful durable queue.
     """
@@ -1357,7 +1357,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                         add_note(
                             "[JINX_TEAM] Split plan was not published: the editor has not confirmed "
                             "a native child-agent API with capacity for at least five concurrent workers. "
-                            "Do not emulate workers with shell processes or extra terminals; keep the task "
+                            "Do not emulate workers with shell processes or extra terminals. Keep the task "
                             "in state.phases until the host capability is verified."
                         )
                     elif (isinstance(parent_preflight, dict)
@@ -1459,7 +1459,7 @@ def _prepare_split_plan(ctx: Context) -> None:
 
         if manifest_changed:
             # Queue transitions are durable before request acknowledgements are
-            # cleared; a crash between these writes is safe to replay.
+            # cleared. A crash between these writes is safe to replay.
             try:
                 mail.atomic_write(ctx.manifest, mail.dump_yaml(raw_state), ctx.office.fsync)
             except (OSError, ValueError, mail.MailError) as exc:
@@ -1546,7 +1546,7 @@ def split_status(ctx: Context) -> str:
 def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[str, Any]] = None) -> Optional[Path]:
     """The model's round ended: record it as rounds/NNNN.mbox + NNNN.yaml and update the card.
 
-    ``evidence`` is what the model said about the round (see runner._round_evidence); it goes into the .yaml.
+    ``evidence`` is what the model said about the round (see runner._round_evidence). It goes into the .yaml.
     """
     out: Optional[Path] = None
     ctx.round.last_touched = []
@@ -1724,7 +1724,7 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     try:
         return split._normalize_report(report, fallback=mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS))
     except split.SplitError as exc:
-        # Keep the durable queue moving to the review state; the coordinator will
+        # Keep the durable queue moving to the review state. The coordinator will
         # see the malformed report as an unresolved issue and must not accept it.
         return split._normalize_report({
             "summary": mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
@@ -1738,7 +1738,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     """The session is over (finished, deadlocked, aborted): free everything it held and say goodbye.
 
     ``completed`` is True for a run that ended on its own terms (``status``: exit, deadlock,
-    hard_cap); its team (the host it joined, the helpers that joined it) is told so, with a pointer to the
+    hard_cap). Its team (the host it joined, the helpers that joined it) is told so, with a pointer to the
     .mbox of its last rounds. Everybody else sees it leave the board (``gone``) at their next round
     start: the notice would cost them tokens for a session they do not work with. Any other end (an
     error, a signal) just frees the leases and marks the session done.
@@ -1746,14 +1746,14 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     A completed run that changed files also has its rounds collected into one .mbox and .yaml
     (export.py). What comes back is the ``[JINX_EXPORT]`` line for the editor to pass on, or "".
 
-    ``close_children`` (default True) closes still-unfinished child runs; a
+    ``close_children`` (default True) closes still-unfinished child runs. A
     no-progress stop passes False so it cannot orphan children (in particular
     any held for exit).
     """
     if completed:
         # Any orderly terminal stop (exit, deadlock or hard_cap) may leave live
         # teammates behind. Hand off to an unfinished host before closing this
-        # session; aborted/error/signal exits still must not start new work.
+        # session, aborted/error/signal exits still must not start new work.
         try:
             from . import barrier as _barrier
             _barrier.handoff(ctx)
@@ -1796,7 +1796,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
     # No scope outlives the one it was started in: runs that are still open inside this one are closed with it.
     # A no-progress stop (close_children=False) does NOT orphan still-unfinished
-    # children, in particular any child held for exit; they are left for their own
+    # children, in particular any child held for exit. They are left for their own
     # drivers (and anything started after this snapshot sees the closed parent).
     try:
         closed, busy = (

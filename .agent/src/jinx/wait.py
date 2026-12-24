@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Wait for JINX mail replies with one command instead of hand-written polling scripts."""
 
@@ -123,7 +123,7 @@ def _scan(session: mail.Session) -> List[Tuple[Path, mail.Message]]:
 
 
 def _clear_await(session: mail.Session, matched: Sequence[Tuple[Path, mail.Message]]) -> List[str]:
-    """Reconcile response contracts; never clear a group ack after only one receipt."""
+    """Reconcile response contracts. Never clear a group ack after only one receipt."""
     before_raw = session._mail_state().get("awaiting")
     before = before_raw if isinstance(before_raw, dict) else {}
     candidates = {_resolved_id(message.env) for _folder, message in matched}
@@ -326,7 +326,7 @@ def _record(session: mail.Session, folder: Path, msg: mail.Message) -> Dict[str,
 
 
 def _pending_host(office: mail.Office, targets: Sequence[str]) -> bool:
-    """Whether any target is waiting for host drive; read-only."""
+    """Whether any target is waiting for host drive. Read-only."""
     for target in targets:
         d = office.sessions_dir / target
         req = d / "jinx_request.yaml"
@@ -351,7 +351,7 @@ def _text(result: Dict[str, Any]) -> str:
         ))
         if result.get("ack_receipt_errors"):
             ack_lines.append(prompts.WAIT_ACK_RECEIPT_ERRORS.format(
-                errors="; ".join(str(x) for x in result["ack_receipt_errors"])[:500],
+                errors=", ".join(str(x) for x in result["ack_receipt_errors"])[:500],
             ))
         if result.get("ack_operation_error"):
             ack_lines.append(prompts.WAIT_ACK_OPERATION_ERROR.format(error=result["ack_operation_error"]))
@@ -476,7 +476,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
                 )
             except mail.InvalidMail as exc:
                 # The inbox rename may have happened before a receipt validation
-                # failed. Report the two states separately; never claim unread.
+                # failed. Report the two states separately. Never claim unread.
                 ack_operation_error = str(exc)
             ack_moved = max(ack_moved, (ack_receipt_status or {}).get("moved", 0))
             try:
@@ -488,7 +488,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
             cleared = _clear_await(session, found)
             if cleared or not (answered & set(_awaiting_ids(session))):
                 break                                  # cleared, or nothing was left to clear
-            # Clearing takes the session's step lock; while another call holds it, _clear_await returns []
+            # Clearing takes the session's step lock, while another call holds it, _clear_await returns []
             # without saying why. Reading the state again is what tells "nothing to clear" from "not yet".
             time.sleep(0.1 * (attempt + 1))
         cleared_pending = bool(answered & set(_awaiting_ids(session))) and not cleared

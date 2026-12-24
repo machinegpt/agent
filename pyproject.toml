@@ -1,9 +1,9 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 [build-system]
-requires = ["setuptools>=84.2.1"]
+requires = ["setuptools>=84.2.1", "pyyaml>=6.0.5"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -55,12 +55,12 @@ version = { attr = "jinx.__version__" }
 src = [".agent/src"]
 
 [tool.ruff.lint]
-# Ruff reports syntax errors unconditionally; select only undefined-name checks here.
+# Ruff reports syntax errors unconditionally, select only undefined-name checks here.
 # Expand the rule set deliberately as the existing codebase is cleaned up.
 select = ["F821", "F822", "F823"]
 
 [tool.pyright]
-# JINX uses a src layout under .agent; expose it to Pylance/Pyright in a source checkout.
+# JINX uses a src layout under .agent, expose it to Pylance/Pyright in a source checkout.
 extraPaths = [".agent/src"]
 pythonVersion = "3.15"
 typeCheckingMode = "basic"

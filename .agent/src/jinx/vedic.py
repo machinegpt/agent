@@ -1,12 +1,12 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Deterministic Vedic state projection and addressed arithmetic for JINX.
 
 This inference-time, pure-Python kernel does not train parameters, run a
 neural network, start a worker, or persist changes. Numeric transforms live
-here; semantic priority policy is isolated in :mod:`jinx.attention`, while
+here, semantic priority policy is isolated in :mod:`jinx.attention`, while
 model-facing prompt composition belongs to :mod:`jinx.cognition`.
 """
 
@@ -20,7 +20,7 @@ from . import prompts
 
 
 BASE_DIGIT = 9
-SYMBOL_DIGIT_COUNT = 3  # 9**3 = 729 coordinate codes; covers byte values.
+SYMBOL_DIGIT_COUNT = 3  # 9**3 = 729 coordinate codes, covers byte values.
 MIND_FIELD_ROWS = 192
 MIND_FIELD_COLS = 9
 
@@ -287,7 +287,7 @@ def _embedding_digest(embedding: Sequence[Sequence[int]]) -> bytes:
 def _steps_digest(steps: Sequence[_SweepStep]) -> bytes:
     digest = blake2b(digest_size=32, person=b"jinx-vedic-trace")
     for step in steps:
-        # repr also hashes malformed/tampered values safely; structural and
+        # repr also hashes malformed/tampered values safely, structural and
         # digit validation below can then raise a controlled ValueError.
         digest.update(repr(step).encode("utf-8", errors="backslashreplace"))
         digest.update(b"\0")
@@ -423,7 +423,7 @@ def sweep_erase_pass(
 
 
 def _compute_instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
-    """Compute the deterministic one-pass signal; never train or persist state."""
+    """Compute the deterministic one-pass signal. Never train or persist state."""
     embedding = state_embedding(state)
     learned, trace, order, weights = sweep_learn_pass(embedding)
 
@@ -469,14 +469,14 @@ def instant_sweep(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def render_state(state: dict[str, Any]) -> str:
-    """Backward-compatible delegate; cognitive prompt rendering lives in cognition."""
+    """Backward-compatible delegate, cognitive prompt rendering lives in cognition."""
     from .cognition import render_vedic_state
 
     return render_vedic_state(state)
 
 
 def render_state_brief(state: dict[str, Any]) -> str:
-    """Backward-compatible delegate; cognitive prompt rendering lives in cognition."""
+    """Backward-compatible delegate, cognitive prompt rendering lives in cognition."""
     from .cognition import render_vedic_state_brief
 
     return render_vedic_state_brief(state)

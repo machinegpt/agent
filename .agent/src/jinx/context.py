@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """JINX runtime context compiler.
 
@@ -173,7 +173,7 @@ def _shrink_string_tree(
     Earlier compaction only shortened long string leaves. A result containing
     tens of thousands of short strings, numbers or small mappings could therefore
     bypass the request budget entirely. Lists/dicts now keep bounded head/tail
-    samples with an explicit omission marker; nested values receive a share of
+    samples with an explicit omission marker, nested values receive a share of
     the remaining serialized budget. This operates only on historical payloads,
     never on the active unanswered tool call.
     """
@@ -190,7 +190,7 @@ def _shrink_string_tree(
         count = len(value)
         if count == 0:
             return value, 0
-        # Try a small balanced sample first; if nested items are still large,
+        # Try a small balanced sample first, if nested items are still large,
         # shrink them recursively and then reduce the sample until it fits.
         max_keep = min(count, max(1, min(32, cap // 48)))
         marker_text = _structure_marker(kind, max(1, count - max_keep), "item(s)")
@@ -334,7 +334,7 @@ def _shrink_payloads(
     messages: List[Dict[str, Any]], budget: int, round_index: int,
     protected_indices: Optional[set[int]] = None,
 ) -> int:
-    """Fit the whole tool batch and old prose; fresh packets stay intact."""
+    """Fit the whole tool batch and old prose, fresh packets stay intact."""
     protected = protected_indices or set()
     shortened = 0
 
@@ -454,7 +454,7 @@ def compact_request_messages(
     """Fit a recent history window to a character budget without losing its anchor.
 
     The newest ROUND prompt is the canonical task/state anchor and is never
-    removed or truncated. The oldest complete exchanges are discarded first;
+    removed or truncated. The oldest complete exchanges are discarded first,
     then historic tool inputs, outputs and narrative blocks share the remaining
     budget. The caller retains full run state and result caches.
     """

@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Compile an evidence-grounded cognitive view from JINX's canonical task state.
 
@@ -107,7 +107,7 @@ def _phase_data(state: Dict[str, Any]) -> tuple[Optional[List[Any]], str]:
     Cognitive summaries must never "repair" malformed plans by filtering entries,
     truncating an over-limit list, or accepting duplicate IDs. StateBlock is the
     canonical schema and graph validator used when JINX applies state updates.
-    ``None`` means no plan was supplied; an empty list is a valid no-plan state.
+    ``None`` means no plan was supplied. An empty list is a valid no-plan state.
     """
     if "phases" not in state:
         return None, ""
@@ -132,7 +132,7 @@ def _phase_data(state: Dict[str, Any]) -> tuple[Optional[List[Any]], str]:
 
 
 def _phase_view(state: Dict[str, Any]) -> str:
-    """Summarize only a phase DAG accepted by StateBlock; never infer completion."""
+    """Summarize only a phase DAG accepted by StateBlock. Never infer completion."""
     task = _clip(state.get("task"), COGNITIVE_TASK_CHARS) or _prompt("COGNITIVE_GOAL_UNSPECIFIED_TASK")
     phases, invalid_reason = _phase_data(state)
     if invalid_reason:
@@ -180,7 +180,7 @@ def _phase_view(state: Dict[str, Any]) -> str:
         limit=min(COGNITIVE_PHASE_ACCEPTANCE_LIMIT, COGNITIVE_MAX_ITEMS),
     )
     acceptance = (
-        _prompt("COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE", acceptance="; ".join(acceptance_items))
+        _prompt("COGNITIVE_GOAL_ACCEPTANCE_TEMPLATE", acceptance="\n".join(f"- {item}" for item in acceptance_items))
         if acceptance_items else ""
     )
 
@@ -194,7 +194,7 @@ def _phase_view(state: Dict[str, Any]) -> str:
         next_phase = _prompt("COGNITIVE_GOAL_CANCELLED_ONLY", cancelled=cancelled)
     else:
         # Every phase is completed. This is phase-plan completion, not proof of
-        # the task's overall acceptance criteria; the protocol keeps that check.
+        # the task's overall acceptance criteria. The protocol keeps that check.
         next_phase = _prompt("COGNITIVE_GOAL_COMPLETE")
 
     blocker_limit = min(COGNITIVE_PHASE_BLOCKER_LIMIT, COGNITIVE_MAX_ITEMS)
@@ -217,15 +217,15 @@ def _phase_view(state: Dict[str, Any]) -> str:
                 blocked_notes.append(_prompt(
                     "COGNITIVE_GOAL_WAITING_PHASE_TEMPLATE",
                     phase_id=_clip(phase.id, COGNITIVE_PHASE_ID_CHARS),
-                    dependencies=", ".join(
-                        _clip(dependency, COGNITIVE_PHASE_ID_CHARS)
+                    dependencies="\n".join(
+                        f"  - {_clip(dependency, COGNITIVE_PHASE_ID_CHARS)}"
                         for dependency in unresolved[:COGNITIVE_DEPENDENCY_PREVIEW_LIMIT]
                     ),
                 ))
         if len(blocked_notes) >= blocker_limit:
             break
     dependency_notes = (
-        _prompt("COGNITIVE_GOAL_DEPENDENCY_TEMPLATE", notes="; ".join(blocked_notes))
+        _prompt("COGNITIVE_GOAL_DEPENDENCY_TEMPLATE", notes="\n".join(f"- {note}" for note in blocked_notes))
         if blocked_notes else ""
     )
 
@@ -341,15 +341,15 @@ def _world_view(state: Dict[str, Any], *, preflight_required: bool = False) -> s
     debt = _items(state.get("debt"), limit=min(COGNITIVE_DEBT_ITEMS_LIMIT, COGNITIVE_MAX_ITEMS))
     rendered = _prompt(
         "COGNITIVE_WORLD_TEMPLATE",
-        facts="; ".join(facts) if facts else empty,
-        open_items="; ".join(open_items) if open_items else empty,
-        debt="; ".join(debt) if debt else empty,
+        facts="\n".join(f"- {item}" for item in facts) if facts else empty,
+        open_items="\n".join(f"- {item}" for item in open_items) if open_items else empty,
+        debt="\n".join(f"- {item}" for item in debt) if debt else empty,
     )
     if preflight_required:
         try:
             from .state import TaskPreflight
             report = TaskPreflight.model_validate(state.get("preflight") or {})
-            status = "%s/%s; research=%s" % (
+            status = "%s/%s, research=%s" % (
                 report.stage, report.depth, report.research_status,
             )
             detail = _clip(report.objective, 220) or "objective not yet recorded"
@@ -360,7 +360,7 @@ def _world_view(state: Dict[str, Any], *, preflight_required: bool = False) -> s
             "COGNITIVE_PREFLIGHT_TEMPLATE", status=status, detail=detail,
         )
     # The Vedic kernel is a deterministic mathematical view of the current
-    # canonical state. It is advisory only; exact state and source evidence
+    # canonical state. It is advisory only, exact state and source evidence
     # remain authoritative. Keep prompt rendering failure-safe.
     try:
         rendered += "\n" + render_vedic_state(state)
@@ -417,7 +417,7 @@ def _world_compact_view(state: Dict[str, Any], limit: int, *, preflight_required
         try:
             from .state import TaskPreflight
             report = TaskPreflight.model_validate(state.get("preflight") or {})
-            status = "%s/%s; research=%s" % (report.stage, report.depth, report.research_status)
+            status = "%s/%s, research=%s" % (report.stage, report.depth, report.research_status)
             detail = _clip(report.objective, 100) or "objective pending"
         except Exception:
             status, detail = "not recorded", "complete task preflight"
@@ -647,7 +647,7 @@ def render_cognitive_context(
                 _calibration_view(state),
             ]
         except Exception:
-            # The cognitive summary is advisory; keep the fallback snapshot.
+            # The cognitive summary is advisory. Keep the fallback snapshot.
             state = {}
         rendered = prompts.COGNITIVE_CONTEXT_TEMPLATE.format(
             goals=sections[0],

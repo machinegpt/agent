@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Shared, cross-session knowledge store for JINX.
 
@@ -14,21 +14,21 @@ where two sessions can build one durable, typed picture of the project.
 This module adds that third layer without replacing either:
 
 * records are structured (subject/relation/object plus an optional body) and
-  carry provenance, confidence, tags, context and lifecycle state;
+  carry provenance, confidence, tags, context and lifecycle state,
 * relations form a small graph (confirms, contradicts, derived_from,
   depends_on, used_in, supersedes, refines, related_to, plus project-specific
-  predicates);
+  predicates),
 * revision and retraction never delete history: they supersede/retract a record
-  and mark its dependants stale so the next reader knows what needs review;
+  and mark its dependants stale so the next reader knows what needs review,
 * search uses field-weighted BM25, corpus-derived term rarity, cautious word-form
   matching, context/type/status filters, recency, confidence and relation expansion.
-  It does not discard words through language-specific stopword lists;
+  It does not discard words through language-specific stopword lists,
 * the store is one project-level YAML file guarded by an OS file lock and an
   atomic replace, so every session sees the same knowledge.
 
 The model writes through ``jinx knowledge apply --file ...``
 (or directly through :func:`apply_ops` from the runtime). The CLI resolves the
-nearest installed project from the current directory; a malformed operation is
+nearest installed project from the current directory. A malformed operation is
 rejected without losing the store.
 """
 
@@ -83,7 +83,7 @@ logger = logging.getLogger("jinx.knowledge")
 
 # The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
 # one memory a project shares across sessions, not a per-run file. Engine settings
-# are code-owned in ``config.py``; aliases above preserve this module's public API.
+# are code-owned in ``config.py``, aliases above preserve this module's public API.
 
 VALID_STATUSES: Tuple[str, ...] = (
     "active", "disputed", "superseded", "retracted", "archived",
@@ -92,7 +92,7 @@ DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
 SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
 STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
 # Search deliberately has no language-specific stopword list. Every query token
-# is retained; corpus statistics decide how informative it is.
+# is retained, corpus statistics decide how informative it is.
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -119,13 +119,13 @@ _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def _tokens(text: Any) -> List[str]:
-    """Unicode-normalized words; no language-dependent words are discarded."""
+    """Unicode-normalized words. No language-dependent words are discarded."""
     normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
     return _TOKEN_RE.findall(normalized)
 
 
 def _content_tokens(text: Any) -> List[str]:
-    """Compatibility name retained for callers; returns every token."""
+    """Compatibility name retained for callers. Returns every token."""
     return _tokens(text)
 
 
@@ -304,7 +304,7 @@ class KnowledgeRecord(BaseModel):
     """One durable piece of project knowledge.
 
     ``subject relation object`` is the compact triple (``database uses
-    PostgreSQL``); ``body`` carries longer prose when a triple is not enough.
+    PostgreSQL``), ``body`` carries longer prose when a triple is not enough.
     ``context`` distinguishes otherwise identical statements in different
     projects/components. ``provenance`` and ``state`` make trust explicit.
     """
@@ -347,7 +347,7 @@ class KnowledgeRecord(BaseModel):
         The model may write ``state: {status, confidence}`` (the documented
         example) or put ``status``/``confidence`` at the top. It may nest
         provenance or write ``source``/``evidence`` beside the record. Both are
-        the same operation; rejecting one for shape alone would teach the model
+        the same operation. Rejecting one for shape alone would teach the model
         the wrong lesson.
         """
         if not isinstance(data, dict):
@@ -473,7 +473,7 @@ class KnowledgeRecord(BaseModel):
             raise ValueError(prompts.KNOWLEDGE_RECORD_CONTENT_REQUIRED)
         if self.subject and self.relation and not self.object:
             raise ValueError(prompts.KNOWLEDGE_RELATION_OBJECT_REQUIRED)
-        # Deduplicate edges by (predicate, target); keep the first note.
+        # Deduplicate edges by (predicate, target). Keep the first note.
         seen: set = set()
         edges: List[Relation] = []
         for edge in self.relations:
@@ -537,7 +537,7 @@ def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
     Flat ``project`` / ``component`` / ``scope`` on the op payload are folded
     into ``context`` before the default project is applied. Both ``_new_record``
     and the upsert identity probe call this so a fact hashed at lookup time is
-    the same fact hashed at insert time — otherwise a second upsert without an
+    the same fact hashed at insert time, otherwise a second upsert without an
     explicit id creates a twin instead of merging.
     """
     value = dict(payload)
@@ -571,7 +571,7 @@ def _unwritable_empty_store() -> StoreData:
 
 
 def _load(path: Path, *, strict: bool = False) -> StoreData:
-    """Read the store; malformed or unsupported data is never silently rewritten."""
+    """Read the store. Malformed or unsupported data is never silently rewritten."""
     try:
         if is_link_or_reparse_point(path):
             raise ValueError(prompts.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
@@ -637,7 +637,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     records: List[KnowledgeRecord] = []
     by_id: Dict[str, KnowledgeRecord] = {}
     # Schema 1 has a closed top-level and record shape. Pydantic intentionally
-    # ignores extra fields in several models for normal input compatibility;
+    # ignores extra fields in several models for normal input compatibility,
     # the durable store must nevertheless refuse a later rewrite that would
     # erase fields this runtime does not understand.
     root_fields = {"schema", "schema_version", "records", "history", "updated_at"}
@@ -882,7 +882,7 @@ def _build_search_index(records: Sequence[KnowledgeRecord]) -> _SearchIndex:
 
 
 def _idf(document_frequency: int, document_count: int) -> float:
-    """Positive BM25 inverse-document-frequency; common words fade naturally."""
+    """Positive BM25 inverse-document-frequency, common words fade naturally."""
     if document_count <= 0:
         return 0.0
     df = max(0, min(document_count, int(document_frequency)))
@@ -913,7 +913,7 @@ def _token_similarity(left: str, right: str) -> float:
             break
         prefix += 1
     # Require both a meaningful shared beginning and substantial character
-    # overlap; this catches endings such as память/памяти but avoids loose matches.
+    # overlap. This catches endings such as память/памяти but avoids loose matches.
     if prefix >= 3 and dice >= 0.55:
         return min(0.84, max(0.60, dice))
     if len(left) >= 6 and len(right) >= 6 and dice >= 0.72:
@@ -1123,7 +1123,7 @@ def search(
     expand: bool = True,
     prefer_project: str = "",
 ) -> List[Hit]:
-    """Search with field-weighted BM25; no stopword lists or language tables.
+    """Search with field-weighted BM25. No stopword lists or language tables.
 
     Corpus IDF automatically downweights ubiquitous terms. Similar surface forms
     can match through conservative character overlap, while exact field matches
@@ -1237,7 +1237,7 @@ def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_
     used = len(header)
     for hit in hits:
         record = hit.record
-        # `!` = disputed OR stale — matches SHARED_KNOWLEDGE_HEADER so the model
+        # `!` = disputed OR stale: matches SHARED_KNOWLEDGE_HEADER so the model
         # does not treat a stale dependency as a quiet dash.
         marker = "!" if (record.state.status == "disputed" or record.state.stale) else "-"
         meta = "[%s] conf=%.2f %s" % (record.type, record.state.confidence, record.state.status)
@@ -1511,7 +1511,7 @@ class KnowledgeStore:
                 elif key == "relations":
                     # Upsert is a merge, not a graph replacement. Keep the
                     # existing edges and append only new (predicate, target)
-                    # pairs; explicit relation edits belong to revise/link.
+                    # pairs, explicit relation edits belong to revise/link.
                     state = list(base.get("relations") or [])
                     incoming_edges = list(value) if isinstance(value, (list, tuple, set)) else [value]
                     seen = set()
@@ -1754,7 +1754,7 @@ class KnowledgeStore:
     def apply_ops(self, ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str, Any]:
         """Validate and apply a list of operations under one lock.
 
-        Invalid operations are reported per index and skipped; valid ones in the
+        Invalid operations are reported per index and skipped, valid ones in the
         same batch still apply. A corrupt store is never overwritten: the batch
         fails with an error instead, so a bad file cannot be "fixed" by erasing
         the knowledge it still contains.
@@ -1791,7 +1791,7 @@ class KnowledgeStore:
                 for index, raw in enumerate(ops):
                     op_name = str((raw or {}).get("op") if isinstance(raw, dict) else "") or "?"
                     # Apply each operation to an isolated snapshot. Some handlers
-                    # touch several records before discovering an invalid target;
+                    # touch several records before discovering an invalid target,
                     # mutating the shared batch object would otherwise leak those
                     # partial changes when that operation is rejected.
                     candidate = data.model_copy(deep=True)
@@ -1806,7 +1806,7 @@ class KnowledgeStore:
                         continue
                     data = candidate
                     pending.append(result)
-                # Durability first — same honesty the lessons ledger keeps: an
+                # Durability first: same honesty the lessons ledger keeps: an
                 # op is "applied" only when the file on disk reflects it. A
                 # failed atomic replace must not report success for in-memory
                 # mutations the next session will never see.

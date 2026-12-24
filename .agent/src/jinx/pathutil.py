@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Path presentation helpers shared by project-facing JINX commands."""
 
@@ -19,7 +19,7 @@ def relative_posix(path: PathLike, root: PathLike) -> str:
 
     On Windows, paths on different drives cannot be made relative. In that case
     preserve the original path text rather than raising from a status/export view.
-    This is presentation only; security decisions must use resolved-path checks.
+    This is presentation only, security decisions must use resolved-path checks.
     """
     try:
         return Path(os.path.relpath(path, root)).as_posix()
@@ -32,7 +32,7 @@ def is_link_or_reparse_point(path: PathLike) -> bool:
 
     ``Path.is_symlink()`` does not identify every Windows junction/reparse point.
     ``lstat()`` exposes the Windows file attributes, so check both representations.
-    Inspection errors fail closed; a missing path is not a link.
+    Inspection errors fail closed. A missing path is not a link.
     """
     candidate = Path(path)
     try:

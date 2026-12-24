@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Build hook: put the files installed into a project next to the package inside the wheel.
 
@@ -10,9 +10,10 @@ Everything else comes from ``pyproject.toml``. ``.agent/jinx.py`` is the entry p
 runtime manifest records every packaged Python/YAML module and its SHA-256.
 """
 import hashlib
-import json
 import shutil
 from pathlib import Path
+
+import yaml
 
 from setuptools import setup
 from setuptools.command.build_py import build_py
@@ -60,12 +61,14 @@ class BuildPy(build_py):
         kit_hashes = {
             name: hashlib.sha256((kit / name).read_bytes()).hexdigest()
             for name in sorted(path.name for path in kit.iterdir() if path.is_file())
-            if name != "runtime-manifest.json"
+            if name != "runtime-manifest.yaml"
         }
         manifest = {"schema_version": 1, "files": runtime, "kit_files": kit_hashes}
-        manifest_path = kit / "runtime-manifest.json"
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-                                 encoding="utf-8")
+        manifest_path = kit / "runtime-manifest.yaml"
+        manifest_path.write_text(
+            yaml.safe_dump(manifest, allow_unicode=True, sort_keys=True, default_flow_style=False),
+            encoding="utf-8",
+        )
 
     def get_outputs(self, include_bytecode=1):
         outputs = list(super().get_outputs(include_bytecode))

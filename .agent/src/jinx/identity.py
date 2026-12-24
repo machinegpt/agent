@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Which editor is calling? A bare ``/jinx`` has to find the caller's own session.
 
@@ -13,9 +13,9 @@ is matched against those fingerprints.
 
 The match is deliberately strict, because a wrong answer would hand one agent another agent's work:
 
-* a session matches only when *all* of its distinguishing tokens are present in the caller's;
+* a session matches only when *all* of its distinguishing tokens are present in the caller's,
 * tokens every unfinished session has (the terminal multiplexer, the shell, the host's own manager)
-  distinguish nobody and are ignored;
+  distinguish nobody and are ignored,
 * two sessions of one editor process (sub-agents of one window share it) cannot be told apart, so
   neither matches: the caller is asked for ``--session <id>`` instead of being guessed. The same goes for
   a session whose tokens another session's tokens contain (see :func:`identify`).
@@ -44,7 +44,7 @@ HINT_ENV = (
 
 
 def _read_proc(pid: int) -> Optional[Tuple[int, int]]:
-    """(parent pid, start time) of a process, from /proc; None when it is gone or unreadable."""
+    """(parent pid, start time) of a process, from /proc. None when it is gone or unreadable."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             raw = f.read().decode("utf-8", "replace")
@@ -93,7 +93,7 @@ def ancestors(pid: int) -> List[Tuple[int, int]]:
 
 
 def fingerprint(pid: Optional[int] = None) -> List[str]:
-    """What identifies the editor behind this process; empty when nothing can be told.
+    """What identifies the editor behind this process, empty when nothing can be told.
 
     The process itself is left out (it is new on every call). Its parent is kept: for an editor that
     starts JINX directly it *is* the editor, and for one that goes through a shell per command that
