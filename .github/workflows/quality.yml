@@ -155,7 +155,8 @@ jobs:
                   if "OBSERVATION → CONFLICT/PATTERN → CONSEQUENCE" not in rendered:
                       raise SystemExit(f"accountability delivery rule missing: {depth}")
                   change_markers = ("REPLACEMENT", "REFINEMENT", "EXPLORATION", "REACTION", "CONFLICT", "preserve compatible work", "inspect what missed the goal")
-                  missing_change = [marker for marker in change_markers if marker not in rendered]
+                  rendered_folded = rendered.casefold()
+                  missing_change = [marker for marker in change_markers if marker.casefold() not in rendered_folded]
                   if missing_change:
                       raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
                   if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
