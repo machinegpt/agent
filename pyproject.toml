@@ -3,7 +3,7 @@
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 [build-system]
-requires = ["setuptools>=84.2.1"]
+requires = ["setuptools>=84.2.1", "pyyaml>=6.0.5"]
 build-backend = "setuptools.build_meta"
 
 [project]

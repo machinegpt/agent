@@ -4,20 +4,23 @@
 
 """Bounded, cross-process telemetry for split-task coordination.
 
-The module owns event semantics and persistence. Every operational limit is
-owned by :mod:`jinx.config`, user-facing diagnostics are owned by
-:mod:`jinx.prompts`. Telemetry is observational only and never authorizes a
-queue transition or blocks task execution when it cannot be recorded.
+New records use a block-style YAML document stream. Pre-existing JSONL logs
+remain read-only inputs during upgrades. The module owns event semantics and
+persistence. Every operational limit is owned by :mod:`jinx.config`,
+user-facing diagnostics are owned by :mod:`jinx.prompts`. Telemetry is
+observational only and never authorizes a queue transition or blocks task
+execution when it cannot be recorded.
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping
+
+import yaml
 
 from . import mail, prompts
 from .config import (
@@ -38,6 +41,7 @@ from .config import (
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
+from .yamlutil import load_yaml_document
 
 
 def _path(office: mail.Office, parent_sid: str) -> Path:
@@ -46,7 +50,7 @@ def _path(office: mail.Office, parent_sid: str) -> Path:
     folder = office.sessions_dir / parent_sid
     if is_link_or_reparse_point(folder) or not folder.is_dir():
         raise ValueError(prompts.ERROR_MESSAGES["metrics.unsafe_session_directory"])
-    path = folder / "swarm_events.jsonl"
+    path = folder / "swarm_events.yaml"
     if is_link_or_reparse_point(path):
         raise ValueError(prompts.ERROR_MESSAGES["metrics.unsafe_event_log"])
     return path
@@ -57,7 +61,7 @@ def _backup_path(path: Path, generation: int) -> Path:
 
 
 def _nonnegative_number(value: Any, maximum: float) -> float | None:
-    """Normalize untrusted JSON numbers without overflowing on enormous integers."""
+    """Normalize untrusted numeric values without overflowing on enormous integers."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -123,7 +127,7 @@ def _safe_field_value(key: str, value: Any) -> tuple[bool, Any]:
 
 
 def record(office: mail.Office, parent_sid: str, event: str, **fields: Any) -> None:
-    """Append one compact event, telemetry failure must not break task execution."""
+    """Append one bounded YAML event document. Telemetry failure never blocks task execution."""
     if not isinstance(event, str) or not event or len(event) > SWARM_METRICS_STRING_CHARS:
         return
     safe: dict[str, Any] = {"ts": round(time.time(), 3), "event": event[:SWARM_METRICS_STRING_CHARS]}
@@ -134,7 +138,9 @@ def record(office: mail.Office, parent_sid: str, event: str, **fields: Any) -> N
             accepted, normalized = _safe_field_value(key, value)
             if accepted:
                 safe[key] = normalized
-        payload = (json.dumps(safe, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = yaml.safe_dump(
+            safe, allow_unicode=True, sort_keys=False, default_flow_style=False, explicit_start=True,
+        ).encode("utf-8")
         if len(payload) > SWARM_METRICS_EVENT_MAX_BYTES:
             return
         path = _path(office, parent_sid)
@@ -176,6 +182,38 @@ def record_usage(
         record(office, parent_sid, "llm_usage", **fields)
 
 
+def _yaml_documents(raw: bytes) -> list[bytes]:
+    """Split the explicit-start YAML stream into independently parseable event documents."""
+    documents: list[bytes] = []
+    current = bytearray()
+    for line in raw.splitlines(keepends=True):
+        if line.rstrip(b"\r\n") == b"---":
+            if current:
+                documents.append(bytes(current))
+            current = bytearray(line)
+        elif current:
+            current.extend(line)
+    if current and current.endswith(b"\n"):
+        documents.append(bytes(current))
+    return documents
+
+
+def _log_candidates(path: Path) -> list[tuple[Path, bool]]:
+    """Return current YAML generations plus read-only legacy JSONL generations."""
+    candidates = [(path, False)]
+    candidates.extend(
+        (_backup_path(path, generation), False)
+        for generation in range(1, SWARM_METRICS_BACKUP_COUNT + 1)
+    )
+    legacy = path.with_name("swarm_events.jsonl")
+    candidates.append((legacy, True))
+    candidates.extend(
+        (_backup_path(legacy, generation), True)
+        for generation in range(1, SWARM_METRICS_BACKUP_COUNT + 1)
+    )
+    return candidates
+
+
 def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
     """Return a consistent bounded view of rotated event generations."""
     result: dict[str, Any] = {
@@ -196,10 +234,7 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
     with process_lock(path.with_suffix(".lock"), SWARM_METRICS_LOCK_TIMEOUT_S, create_parent=False) as held:
         if not held:
             return result
-        candidates = [path] + [
-            _backup_path(path, generation)
-            for generation in range(1, SWARM_METRICS_BACKUP_COUNT + 1)
-        ]
+        candidates = _log_candidates(path)
         counter: Counter[str] = Counter()
         worker_seconds = 0.0
         input_tokens = 0
@@ -207,7 +242,7 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
         provider_cost = 0.0
         provider_duration_ms = 0.0
         seen = 0
-        for candidate in candidates:
+        for candidate, legacy_jsonl in candidates:
             if seen >= SWARM_METRICS_SUMMARY_MAX_EVENTS:
                 break
             try:
@@ -219,12 +254,25 @@ def summary(office: mail.Office, parent_sid: str) -> dict[str, Any]:
                 # already read from the active generation or other backups.
                 continue
             remaining = SWARM_METRICS_SUMMARY_MAX_EVENTS - seen
-            for line in raw.splitlines()[-remaining:]:
-                if len(line) > SWARM_METRICS_EVENT_MAX_BYTES:
+            if legacy_jsonl:
+                entries = raw.splitlines()[-remaining:]
+            else:
+                # Ignore a possibly torn final append, retaining all complete documents.
+                if not raw.endswith(b"\n"):
+                    last_newline = raw.rfind(b"\n")
+                    raw = raw[:last_newline + 1] if last_newline >= 0 else b""
+                entries = _yaml_documents(raw)[-remaining:]
+            for entry in entries:
+                if len(entry) > SWARM_METRICS_EVENT_MAX_BYTES:
                     continue
                 try:
-                    item = json.loads(line)
-                except (UnicodeError, ValueError, TypeError, RecursionError):
+                    if legacy_jsonl:
+                        import json  # Read-only support for telemetry written by older releases.
+
+                        item = json.loads(entry)
+                    else:
+                        item = load_yaml_document(entry, max_bytes=SWARM_METRICS_EVENT_MAX_BYTES)
+                except (UnicodeError, ValueError, TypeError, yaml.YAMLError, RecursionError):
                     continue
                 if not isinstance(item, dict) or not isinstance(item.get("event"), str):
                     continue

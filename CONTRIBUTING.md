@@ -41,7 +41,7 @@ their own notices and terms.
   environments and runs `jinx install`, `jinx doctor`, both CLI entry points,
   every packaged module import, the prompt catalog and the generated editor
   rules/skills in fresh Git projects.
-  The wheel build generates `jinx/_kit/runtime-manifest.json` from the exact
+  The wheel build generates `jinx/_kit/runtime-manifest.yaml` from the exact
   package bytes. It records every Python/YAML runtime file and its SHA-256,
   `find_kit()` validates the complete inventory before install/doctor may use it.
   A missing, unlisted or modified module is a broken release kit, not a partial

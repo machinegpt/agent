@@ -99,7 +99,7 @@ jinx doctor
 
 **`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能，宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
 
-发布 wheel 还包含构建时生成的 `runtime-manifest.json`，其中记录完整的 Python/YAML 模块清单及每个文件的 SHA-256。安装或诊断前，安装器会将该清单与软件包中的实际字节逐项核对，缺失、多余或被修改的运行时模块会使 release kit 被判定为不完整，而不会静默地产生部分安装。
+发布 wheel 还包含构建时生成的 `runtime-manifest.yaml`，其中记录完整的 Python/YAML 模块清单及每个文件的 SHA-256。安装或诊断前，安装器会将该清单与软件包中的实际字节逐项核对，缺失、多余或被修改的运行时模块会使 release kit 被判定为不完整，而不会静默地产生部分安装。
 
 `jinx doctor` 可随时运行：它会通过 `PATH`、`UV_INSTALL_DIR` 和标准用户安装目录查找 uv，检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.15 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。`doctor` 还会将每个已安装的 runtime 模块/资源以及全部三份许可证与当前 release kit 逐项核对：缺失或不安全的 runtime 路径会报告 `FAIL`，本地修改过的文件则会保留并报告警告。它还会将 `.gitignore` 中由 JINX 管理的两个区块与当前版本进行比较，如果区块过时，会发出提示但不会覆盖手动修改，并将新版本分别保存在 `.agent/gitignore.new` 或 `.agent/gitignore-runtime.new`。JINX 还会报告已被 Git 跟踪的 runtime 文件，因为 ignore 规则不会自动取消索引中已有的文件。如果已安装的 JINX 启动器目录不在 `PATH` 中，CLI 会将其加入子进程 `PATH`，并调用 `uv tool update-shell` 修复持久 shell 配置。由于子进程无法修改已运行的父进程环境，持久更新成功后会先显示警告，直到重启编辑器，如果 uv 无法持久保存修复，则 `doctor` 会报告 `FAIL`。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`，结束时也会给出同样的报告（`JINX is ready`）。
 同一项目中的并发 `jinx install` 和 `jinx doctor` 会通过 `.agent/.install.lock` 串行执行，避免 runtime、manifest 和技能文件更新互相覆盖。默认等待 180 秒，可通过 `JINX_INSTALL_LOCK_TIMEOUT_S` 调整，超时后命令会安全退出并提示重试。
@@ -1431,7 +1431,7 @@ DIRECT 模式下，只有用户明确要求绕过 JINX 时，编辑器才使用�
 
 在多会话文件 IPC 模式下，父会话发送 `type: team` 请求，其中包含 `worker_command`、`workers`、`resume_sessions`、计划、队列状态、诊断信息、`max_concurrency` 和共享 IPC 目录。宿主仅启动/恢复请求数量的 worker，并并行处理其 `llm_generate` / `tool_calls` 循环。如果选择 `workspace_mode: worktree`，宿主必须为每个新 worker 创建唯一 worktree/分支，将 `JINX_PROJECT_ROOT` 指向对应 checkout，并将 `JINX_IPC_DIR` 指向相同的绝对共享 IPC 目录，恢复时必须使用存储的确切 worktree 路径，报告分支/commit，并在解锁依赖任务前集成已接受的 commit。直到最终验证完成前，不得删除 worktree。JINX 本身不会创建 worktree，也不会拦截宿主的文件写入，若宿主无法保证该生命周期，请使用 `workspace_mode: shared`。没有有效拆分计划时，继续使用常规 `llm_generate` 或 `tool_calls` 请求。
 
-操作事件保存在父会话有大小上限的 `swarm_events.jsonl` 中。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。GitHub Quality workflow 会运行 Ruff 和 Pyright、编译并导入 runtime、检查 CLI 入口和 prompt/protocol 契约，然后构建并检查 wheel/source distribution，并在干净的 CPython 3.15 环境中执行安装 smoke test。它是静态分析、协议和打包 smoke workflow，并非随发行包提供的 unit/integration 测试套件，测试目录会被有意排除在 source distribution 之外。具体任务的功能检查仍由编辑器宿主选择和执行，模型质量对比则需要真实编辑器和 provider。
+操作事件以独立 YAML 文档形式保存在父会话有大小上限的 `swarm_events.yaml` 中。升级期间，旧 JSONL 文件仅保留为只读输入。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。GitHub Quality workflow 会运行 Ruff 和 Pyright、编译并导入 runtime、检查 CLI 入口和 prompt/protocol 契约，然后构建并检查 wheel/source distribution，并在干净的 CPython 3.15 环境中执行安装 smoke test。它是静态分析、协议和打包 smoke workflow，并非随发行包提供的 unit/integration 测试套件，测试目录会被有意排除在 source distribution 之外。具体任务的功能检查仍由编辑器宿主选择和执行，模型质量对比则需要真实编辑器和 provider。
 
 ### 搜索覆盖与证据来源
 

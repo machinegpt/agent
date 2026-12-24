@@ -454,11 +454,12 @@ jobs:
 
       - name: Verify release payloads and exclude test trees
         run: |
+          uv pip install --system "pyyaml>=6.0.5"
           python - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
           from hashlib import sha256
-          import json
+          import yaml
           import tarfile
           import tomllib
 
@@ -539,7 +540,7 @@ jobs:
           kit_files = {
               'jinx/_kit/jinx.py', 'jinx/_kit/gitignore',
               'jinx/_kit/LICENSE.md', 'jinx/_kit/LICENSE_RU.md', 'jinx/_kit/LICENSE_ZH.md',
-              'jinx/_kit/runtime-manifest.json',
+              'jinx/_kit/runtime-manifest.yaml',
           }
           missing_wheel = sorted((runtime_files | kit_files) - wheel_names)
           if missing_wheel:
@@ -562,7 +563,7 @@ jobs:
                       raise SystemExit(f'wheel dist-info license copy is stale or altered: {name}')
                   if archive.read(f'jinx/_kit/{name}') != expected_bytes:
                       raise SystemExit(f'wheel installer kit contains a stale or altered {name}')
-              manifest = json.loads(archive.read('jinx/_kit/runtime-manifest.json'))
+              manifest = yaml.safe_load(archive.read('jinx/_kit/runtime-manifest.yaml'))
               declared = manifest.get('files', {})
               if manifest.get('schema_version') != 1 or set(declared) != set(source_runtime):
                   raise SystemExit('wheel runtime manifest does not match the complete source runtime inventory')
@@ -716,7 +717,7 @@ jobs:
           assert prompts.TASK_PREFLIGHT_PROTOCOL
           assert prompts.ENGINEERING_REALITY_PROTOCOL
           assert prompts.CODE_OWNERSHIP_PROTOCOL
-          assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.json').is_file()
+          assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.yaml').is_file()
           for module in pkgutil.walk_packages(jinx.__path__, f'{jinx.__name__}.'):
               importlib.import_module(module.name)
 

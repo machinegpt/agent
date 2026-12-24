@@ -29,7 +29,6 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -37,9 +36,9 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import yaml
-from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import prompts
 from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
@@ -50,7 +49,7 @@ from .yamlutil import load_yaml_document
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
 MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
-RELEASE_RUNTIME_MANIFEST = "runtime-manifest.json"  # in jinx/_kit/: exact files and hashes shipped in this release
+RELEASE_RUNTIME_MANIFEST = "runtime-manifest.yaml"  # in jinx/_kit/: exact files and hashes shipped in this release
 # The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
 _RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
 _IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
@@ -398,8 +397,8 @@ def _release_runtime_inventory(kit: Kit) -> Dict[str, str]:
     else:
         try:
             raw = kit.runtime_manifest.read_text(encoding="utf-8")
-            document = json.loads(raw)
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            document = load_yaml_document(raw)
+        except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError, RecursionError) as exc:
             raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
                 missing=f"invalid _kit/{RELEASE_RUNTIME_MANIFEST}: {exc}")) from exc
         inventory = document.get("files") if isinstance(document, dict) else None
@@ -521,6 +520,8 @@ def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
         if not legacy.exists():
             return out
         try:
+            import json  # Read-only migration support for pre-YAML install manifests.
+
             raw = legacy.read_text(encoding="utf-8-sig")
             if len(raw.encode("utf-8")) > 2_000_000:
                 return out
@@ -1143,23 +1144,20 @@ def _skill_interpreters(root: Path) -> List[PythonCommand]:
 def _python_version(command: Sequence[str], cwd: Path) -> Optional[Tuple[int, int, int]]:
     """Return a version only when the exact skill command starts a working CPython."""
     probe = (
-        "import json,platform,sys; "
-        "print(json.dumps({'implementation': platform.python_implementation(), "
-        "'version': list(sys.version_info[:3])}))"
+        "import platform, sys\n"
+        "print(platform.python_implementation())\n"
+        "print('.'.join(str(part) for part in sys.version_info[:3]))\n"
     )
     code, stdout, _stderr = _run_full([*command, "-c", probe], cwd, 30)
     if code != 0:
         return None
-    try:
-        result = json.loads(stdout)
-        if not isinstance(result, dict) or result.get("implementation") != "CPython":
-            return None
-        version = result.get("version")
-        if not isinstance(version, list) or len(version) != 3:
-            return None
-        return tuple(int(part) for part in version)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    lines = stdout.strip().splitlines()
+    if len(lines) != 2 or lines[0].strip() != "CPython":
         return None
+    parts = lines[1].strip().split(".")
+    if len(parts) != 3 or any(not part.isdecimal() for part in parts):
+        return None
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 
 def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include_fallback: bool = True) -> List[PythonCommand]:

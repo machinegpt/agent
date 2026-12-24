@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
-import json
 import logging
 import os
 import signal
@@ -1214,12 +1213,17 @@ def consume_notice(office: mail.Office, sid: str) -> str:
     return prompts.SUPERVISOR_MODEL_NUDGE.format(reason=data.get("reason", ""), task_id=data.get("task_id", ""))
 
 
+def _print_command_result(result: Any) -> None:
+    """Print machine-readable supervisor results using JINX block-style YAML."""
+    print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False, default_flow_style=False), end="")
+
+
 def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str], action: str,
                  actor_sid: Optional[str] = None, observer_kind: Optional[str] = None,
                  reason: str = "") -> int:
     parent_sid = _sid(parent_sid)
     if not _authorized_actor(office, parent_sid, actor_sid or parent_sid):
-        print(json.dumps({"status": "denied", "reason": prompts.SUPERVISOR_COMMAND_DENIED}, ensure_ascii=False))
+        _print_command_result({"status": "denied", "reason": prompts.SUPERVISOR_COMMAND_DENIED})
         return 2
     try:
         if action == "inspect":
@@ -1231,10 +1235,10 @@ def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str]
                 office, parent_sid, actor_sid or parent_sid, observer_kind, reason,
             )
         else:
-            print(json.dumps({"status": "invalid_request"}, ensure_ascii=False))
+            _print_command_result({"status": "invalid_request"})
             return 2
     except (OSError, ValueError, TypeError, mail.MailError, split.SplitError, SupervisorError) as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        _print_command_result({"status": "error", "error": str(exc)})
         return 1
-    print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    _print_command_result(result)
     return 0
