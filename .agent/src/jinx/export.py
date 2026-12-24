@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """The rounds of JINX sessions as one .mbox and one .yaml: what ``jinx.py --export`` writes.
 
@@ -12,7 +12,7 @@ Every round that changed files leaves ``rounds/NNNN.mbox`` and ``rounds/NNNN.yam
 
     /jinx --export [SESSION ...] [--out DIR]
 
-With no session every session of the project that is not archived is collected (``jinx-all``); an archived
+With no session every session of the project that is not archived is collected (``jinx-all``). An archived
 one can be named. A session whose run ended on its own terms is exported by itself, without being asked
 (``sessions.end``), and the runner prints one ``[JINX_EXPORT]`` line for the editor to pass on.
 
@@ -150,7 +150,7 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
 
 # --------------------------------------------------------------------------- does the series apply?
 def _git_run(repo: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-    """Run a read-only git probe; failures remain distinguishable from valid empty states."""
+    """Run a read-only git probe, failures remain distinguishable from valid empty states."""
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args], capture_output=True, env=env,
@@ -167,7 +167,7 @@ def _git_run(repo: Path, *args: str, env: Optional[Dict[str, str]] = None) -> su
 
 
 def _head_exists(repo: Path) -> bool:
-    """Return False only for a valid unborn symbolic branch; probe failures are errors."""
+    """Return False only for a valid unborn symbolic branch, probe failures are errors."""
     probe = _git_run(repo, "rev-parse", "--show-toplevel")
     if probe.returncode != 0:
         raise mail.MailError(prompts.ERROR_MESSAGES['export.git_repository_probe_failed'].format(
@@ -201,11 +201,11 @@ def _head_exists(repo: Path) -> bool:
 def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
                  three_way: bool = False) -> Tuple[Optional[Tuple[int, str]], List[int]]:
     """(failure, no-ops): failure is None when every diff applies in turn to a private copy of HEAD's index, else
-    (position, git's complaint); no-ops are the positions of diffs that changed nothing (only looked for with
+    (position, git's complaint). No-ops are the positions of diffs that changed nothing (only looked for with
     ``three_way``).
 
     ``three_way`` lets a diff whose context has moved still apply, by a merge on the blobs it names (the
-    fallback of ``git am --3way``); what git cannot merge cleanly counts as not applying. A change HEAD holds
+    fallback of ``git am --3way``), what git cannot merge cleanly counts as not applying. A change HEAD holds
     already merges "cleanly" into nothing, which is why the no-ops are reported: ``git am`` stops at such a patch.
     """
     noops: List[int] = []
@@ -276,7 +276,7 @@ def check_series(repo: Path, rounds: Sequence[Found]) -> Tuple[str, str, bool]:
 
     A diff is made from the bytes of the files, so it carries CR line endings where a file has them. ``git am``
     drops them unless told ``--keep-cr``, which is wanted when the repository holds CRLF files as they are, and
-    wrong when it holds LF and a checkout converts (``core.autocrlf``). Both readings are tried; ``keep_cr`` is
+    wrong when it holds LF and a checkout converts (``core.autocrlf``). Both readings are tried, ``keep_cr`` is
     the one that fits HEAD, and the plain one when both do. "Already" is asked before the merge is tried,
     because a merge of a change HEAD holds already "succeeds" and changes nothing.
     """
@@ -322,7 +322,7 @@ def label_of(sids: Sequence[str]) -> str:
 
 def _entry(f: Found) -> Dict[str, Any]:
     """The .yaml entry of one round: its session and number, then what its own record says without what the series
-    does not need to repeat (``_DROP``); a round with no record of its own is marked unverified."""
+    does not need to repeat (``_DROP``). A round with no record of its own is marked unverified."""
     rest = {k: v for k, v in f.record.items() if k not in _DROP and k not in ("session", "round")}
     out: Dict[str, Any] = {"session": f.sid, "round": f.n, **rest}
     if not f.verified:

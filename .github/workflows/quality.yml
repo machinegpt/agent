@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 # Automated correctness checks for every pull request and protected-branch update.
 name: Quality
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS API coverage does not require Apple Silicon; use the supported Intel pool
+        # macOS API coverage does not require Apple Silicon. Use the supported Intel pool
         # while standard hosted macOS ARM64 capacity is constrained.
         os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
@@ -63,7 +63,7 @@ jobs:
           uv run jinx-cli --help
 
       - name: Validate mandatory prompt overlays on every work pass
-        # This step uses a POSIX here-document; PowerShell parses `<<` as redirection.
+        # This step uses a POSIX here-document. PowerShell parses `<<` as redirection.
         shell: bash
         run: |
           uv run python - <<'PY'
@@ -627,7 +627,7 @@ jobs:
           if leaked:
               raise SystemExit(f'test trees must never ship in the source distribution: {leaked[:20]}')
           print(f'wheel payload ok ({len(runtime_files | kit_files)} required members)')
-          print(f'sdist payload ok ({len(required_sdist)} required members; no test trees)')
+          print(f'sdist payload ok ({len(required_sdist)} required members, no test trees)')
           PY
 
       - name: Build a wheel from the source distribution

@@ -1,6 +1,6 @@
 # JINX END USER LICENSE AGREEMENT (EULA)
 
-- **Product:** JINX — Enterprise Sovereign Agent Runtime
+- **Product:** JINX Enterprise Sovereign Agent Runtime
 - **Licensor:** JINX Enterprise Team
 - **License version:** 1.0
 - **Effective date:** 7 November 2026
@@ -20,13 +20,13 @@ The Program is a runtime environment for AI agents (an Agent Runtime) designed f
 
 The Program includes:
 
-- the Runtime Engine and the mechanisms that execute the agent loop;
-- the system for managing state and preserving context;
-- the inter-process communication (IPC) mechanisms;
-- the protocols for exchanging data with host applications;
-- the systems for managing tools and function calls;
-- the interfaces for integration with language models;
-- the source code, executable components and documentation distributed by the Licensor.
+- The Runtime Engine and the mechanisms that execute the agent loop.
+- The system for managing state and preserving context.
+- The inter-process communication (IPC) mechanisms.
+- The protocols for exchanging data with host applications.
+- The systems for managing tools and function calls.
+- The interfaces for integration with language models.
+- The source code, executable components and documentation distributed by the Licensor.
 
 By installing, copying, running or otherwise using the Program, the User confirms that the User agrees to this Agreement.
 
@@ -38,7 +38,7 @@ This Agreement applies to each JINX release that the Licensor distributes togeth
 
 The English text of this Agreement is published as `LICENSE.md` in the repository https://github.com/machinegpt/agent. Its Russian and Chinese translations are provided as `LICENSE_RU.md` and `LICENSE_ZH.md`. When JINX is installed into a project, all three files are copied into the project's `.agent` directory.
 
-In this Agreement, "Licensor" is the holder of the rights in JINX, who publishes it under the name "JINX Enterprise Team" (the Licensor gives its legal name and address to a User in writing, on a request sent to the contact address in section 20, where this is needed to conclude a Commercial License or to enforce this Agreement); "User" (or "you") is the individual or legal entity that installs, runs or otherwise uses the Program; "Commercial Use" is any use that falls outside the free uses listed in section 2.1, including use in the commercial activity of a company or other organization (section 2.2); "Commercial License" is a license issued or documented by the Licensor under section 2.2; "Output" is the result of the Program's work, including generated source code, text, configurations, files and other materials (section 7).
+In this Agreement, "Licensor" is the holder of the rights in JINX, who publishes it under the name "JINX Enterprise Team" (the Licensor gives its legal name and address to a User in writing, on a request sent to the contact address in section 20, where this is needed to conclude a Commercial License or to enforce this Agreement). "User" (or "you") is the individual or legal entity that installs, runs or otherwise uses the Program. "Commercial Use" is any use that falls outside the free uses listed in section 2.1, including use in the commercial activity of a company or other organization (section 2.2). "Commercial License" is a license issued or documented by the Licensor under section 2.2. "Output" is the result of the Program's work, including generated source code, text, configurations, files and other materials (section 7).
 
 ## 2. Grant of License
 
@@ -50,13 +50,13 @@ The license is granted on the following terms.
 
 The free license permits:
 
-- personal use of the Program;
-- studying its architecture and principles of operation;
-- educational use;
-- testing and evaluating its functionality, including evaluation by a company or other organization for up to 30 days in a non-production environment, before it decides whether to buy a Commercial License;
-- developing non-commercial projects;
-- use for non-commercial research;
-- developing and testing your own extensions for personal use.
+- Personal use of the Program.
+- Studying its architecture and principles of operation.
+- Educational use.
+- Testing and evaluating its functionality, including evaluation by a company or other organization for up to 30 days in a non-production environment, before it decides whether to buy a Commercial License.
+- Developing non-commercial projects.
+- Use for non-commercial research.
+- Developing and testing your own extensions for personal use.
 
 A use is non-commercial if it is not directed toward commercial advantage or monetary compensation and is not part of the work of a business.
 
@@ -68,21 +68,21 @@ Commercial Use is permitted if you hold a valid Commercial License issued or doc
 
 A Commercial License may take the form of:
 
-- an individual developer license;
-- a development team license;
-- a corporate license;
-- a license for integration into third-party software;
-- a license for the distribution of embedded components;
-- a special OEM and White Label license.
+- An individual developer license.
+- A development team license.
+- A corporate license.
+- A license for integration into third-party software.
+- A license for the distribution of embedded components.
+- A special OEM and White Label license.
 
 The specific terms, price, number of users, term and permitted scale of use are set by a separate order, contract or commercial offer.
 
 Commercial Use includes, in particular, use of the Program:
 
-- in the business of a company, an individual entrepreneur or another organization that carries on commercial activity, by that organization or by its employees and contractors;
-- to develop, maintain or deliver software or services for clients for a fee or other consideration;
-- to offer the Program or its functions to third parties for a fee, including as a hosted or managed service;
-- as part of a product or service that is sold, licensed or otherwise offered for a fee (see also section 6).
+- In the business of a company, an individual entrepreneur or another organization that carries on commercial activity, by that organization or by its employees and contractors.
+- To develop, maintain or deliver software or services for clients for a fee or other consideration.
+- To offer the Program or its functions to third parties for a fee, including as a hosted or managed service.
+- As part of a product or service that is sold, licensed or otherwise offered for a fee (see also section 6).
 
 Use of the Program in the commercial activity of a company is Commercial Use even if running the Program does not itself bring separate revenue, except for the evaluation permitted by section 2.1.
 
@@ -112,28 +112,28 @@ The User may not sublicense the rights granted by this Agreement unless a Commer
 
 Under an applicable license, the User may:
 
-1. install and run the Program on compatible devices;
-2. use JINX as part of the User's own software projects;
-3. integrate the Runtime into IDEs, CLI tools, code editors and other applications;
-4. connect the User's own and third-party language models through the supported integration mechanisms;
-5. use the IPC protocols to interact with external host applications;
-6. create the User's own tools, extensions and integrations;
-7. modify the software components for internal use within the limits of the User's license;
-8. create the User's own applications using the JINX APIs and interfaces;
-9. use source code created with the help of JINX in personal and commercial projects, subject to all other applicable licenses.
+1. Install and run the Program on compatible devices.
+2. Use JINX as part of the User's own software projects.
+3. Integrate the Runtime into IDEs, CLI tools, code editors and other applications.
+4. Connect the User's own and third-party language models through the supported integration mechanisms.
+5. Use the IPC protocols to interact with external host applications.
+6. Create the User's own tools, extensions and integrations.
+7. Modify the software components for internal use within the limits of the User's license.
+8. Create the User's own applications using the JINX APIs and interfaces.
+9. Use source code created with the help of JINX in personal and commercial projects, subject to all other applicable licenses.
 
 ## 4. Restrictions
 
 Without the Licensor's prior written permission, the User may not:
 
-1. sell, rent out or give third parties standalone access to a licensed version of JINX;
-2. distribute the source code of the Program, unless the User's license grants that right;
-3. publish modified versions of JINX as standalone products;
-4. create derivative commercial products whose main function is to resell or provide JINX itself;
-5. remove, alter or obscure copyright notices and notices of ownership of the Program;
-6. use the JINX name, logos and trademarks in a way that implies official support or endorsement by the Licensor;
-7. circumvent technical licensing restrictions, authorization mechanisms or limits on the number of permitted users;
-8. use the Program to violate applicable law or the rights of third parties.
+1. Sell, rent out or give third parties standalone access to a licensed version of JINX.
+2. Distribute the source code of the Program, unless the User's license grants that right.
+3. Publish modified versions of JINX as standalone products.
+4. Create derivative commercial products whose main function is to resell or provide JINX itself.
+5. Remove, alter or obscure copyright notices and notices of ownership of the Program.
+6. Use the JINX name, logos and trademarks in a way that implies official support or endorsement by the Licensor.
+7. Circumvent technical licensing restrictions, authorization mechanisms or limits on the number of permitted users.
+8. Use the Program to violate applicable law or the rights of third parties.
 
 The restrictions of this section do not limit any right of the User that cannot be limited under mandatory provisions of applicable law.
 
@@ -163,11 +163,11 @@ JINX may be distributed as part of third-party software only under a license tha
 
 A commercial integration license may permit:
 
-- including executable JINX components in an application;
-- shipping JINX together with the User's own software;
-- internal corporate deployment;
-- distributing binary components to end users;
-- using JINX as part of a commercial platform.
+- Including executable JINX components in an application.
+- Shipping JINX together with the User's own software.
+- Internal corporate deployment.
+- Distributing binary components to end users.
+- Using JINX as part of a commercial platform.
 
 Unless a separate license expressly provides for distribution of source code, the User has no right to distribute it.
 
@@ -183,11 +183,11 @@ To the maximum extent permitted by applicable law, the Licensor makes no claim t
 
 At the same time:
 
-- the User is solely responsible for the lawfulness of the use of Output;
-- the User must review Output before using it;
-- the User is solely responsible for complying with the licenses of third-party libraries and components;
-- Output produced by external language models may be subject to the additional terms of the providers of those models;
-- the Licensor does not guarantee that Output is unique.
+- The User is solely responsible for the lawfulness of the use of Output.
+- The User must review Output before using it.
+- The User is solely responsible for complying with the licenses of third-party libraries and components.
+- Output produced by external language models may be subject to the additional terms of the providers of those models.
+- The Licensor does not guarantee that Output is unique.
 
 ## 8. Interaction with External Systems and Security
 
@@ -195,22 +195,22 @@ JINX is designed to work inside a host environment and may interact with it thro
 
 Depending on the integration, the host application may give JINX access to:
 
-- the file system;
-- the execution of operating system commands;
-- developer tools;
-- external language models;
-- databases and other connected services.
+- The file system.
+- The execution of operating system commands.
+- Developer tools.
+- External language models.
+- Databases and other connected services.
 
 The User understands and accepts that such operations may change files, run commands and affect the working environment.
 
 The User is solely responsible for:
 
-1. choosing the permissions granted to the agent;
-2. configuring access rights;
-3. protecting API keys and credentials;
-4. reviewing commands and changes before they are applied;
-5. keeping backups of important data;
-6. setting up an isolated execution environment where one is needed.
+1. Choosing the permissions granted to the agent.
+2. Configuring access rights.
+3. Protecting API keys and credentials.
+4. Reviewing commands and changes before they are applied.
+5. Keeping backups of important data.
+6. Setting up an isolated execution environment where one is needed.
 
 The Licensor does not guarantee the absolute safety of decisions, actions and results obtained using AI agents.
 
@@ -254,9 +254,9 @@ The User may end this Agreement at any time by deleting all copies of the Progra
 
 On termination of the license, the User must:
 
-1. stop using the relevant licensed version of the Program;
-2. delete its copies, unless a separate agreement or mandatory law provides otherwise;
-3. stop distributing components that the User has no right to distribute.
+1. Stop using the relevant licensed version of the Program.
+2. Delete its copies, unless a separate agreement or mandatory law provides otherwise.
+3. Stop distributing components that the User has no right to distribute.
 
 Termination of the license does not deprive the User of rights in the independent programs, source data and results of work that the User created.
 
@@ -268,14 +268,14 @@ To the maximum extent permitted by applicable law, the Program is provided "AS I
 
 The Licensor does not warrant:
 
-- uninterrupted operation of the Program;
-- the absence of software errors;
-- compatibility with every development environment;
-- that an AI agent will achieve any particular result;
-- the correctness and completeness of generated code;
-- the absence of errors in the actions of external language models;
-- that the Program meets the User's particular requirements;
-- that the Program does not infringe the rights of third parties.
+- Uninterrupted operation of the Program.
+- The absence of software errors.
+- Compatibility with every development environment.
+- That an AI agent will achieve any particular result.
+- The correctness and completeness of generated code.
+- The absence of errors in the actions of external language models.
+- That the Program meets the User's particular requirements.
+- That the Program does not infringe the rights of third parties.
 
 Nothing in this section limits warranties that cannot be excluded under applicable law, or warranties that a Commercial License expressly gives.
 
@@ -283,15 +283,15 @@ Nothing in this section limits warranties that cannot be excluded under applicab
 
 To the maximum extent permitted by applicable law, the Licensor is not liable for indirect, incidental, special or consequential damages, including:
 
-- loss of data;
-- loss of profit;
-- downtime of production processes;
-- damage to software;
-- failures of information systems;
-- the consequences of commands executed by an AI agent;
-- losses caused by the use of external language models and third-party services.
+- Loss of data.
+- Loss of profit.
+- Downtime of production processes.
+- Damage to software.
+- Failures of information systems.
+- The consequences of commands executed by an AI agent.
+- Losses caused by the use of external language models and third-party services.
 
-The Licensor's total liability under this Agreement, for all claims taken together and whatever their legal basis, may not exceed the greater of: (a) the total amount that the User actually paid to the Licensor for the Licensed Version concerned in the 12 months before the event that gave rise to the claim; and (b) 100 US dollars (or the equivalent in another currency at the official exchange rate of the Central Bank of the Russian Federation on the date the claim is made). A User who has paid nothing may therefore claim no more than the amount in (b). This applies within the limits permitted by applicable law.
+The Licensor's total liability under this Agreement, for all claims taken together and whatever their legal basis, may not exceed the greater of: (a) the total amount that the User actually paid to the Licensor for the Licensed Version concerned in the 12 months before the event that gave rise to the claim, and (b) 100 US dollars (or the equivalent in another currency at the official exchange rate of the Central Bank of the Russian Federation on the date the claim is made). A User who has paid nothing may therefore claim no more than the amount in (b). This applies within the limits permitted by applicable law.
 
 This section does not exclude liability where the law prohibits such an exclusion, including cases of intentional breach, fraud, or liability that cannot be limited by contract.
 
@@ -301,11 +301,11 @@ The User undertakes to use the Program in accordance with applicable law.
 
 The User is solely responsible for:
 
-- complying with data protection law;
-- the lawfulness of processing personal information;
-- holding the necessary rights in the materials used;
-- complying with the requirements that apply to the use of AI systems;
-- complying with the export and sanctions restrictions that apply to the User.
+- Complying with data protection law.
+- The lawfulness of processing personal information.
+- Holding the necessary rights in the materials used.
+- Complying with the requirements that apply to the use of AI systems.
+- Complying with the export and sanctions restrictions that apply to the User.
 
 ## 16. Trademarks and Name
 
@@ -345,13 +345,13 @@ This Agreement contains the basic licensing terms of the relevant version of JIN
 
 **Notices.** The User sends notices to the Licensor at the contact address in section 20. The Licensor may send a notice to a User at an e-mail address that the User has given to the Licensor, and may publish a general notice in the repository https://github.com/machinegpt/agent. An e-mail notice is considered received on the day after it is sent, unless the sender gets a message that it was not delivered.
 
-**Assignment.** The User may not assign this Agreement or any right under it without the Licensor's written consent. The Licensor may assign this Agreement and its rights in JINX to another person, including in a merger, sale or reorganization; the User's rights under this Agreement stay in force after that.
+**Assignment.** The User may not assign this Agreement or any right under it without the Licensor's written consent. The Licensor may assign this Agreement and its rights in JINX to another person, including in a merger, sale or reorganization. The User's rights under this Agreement stay in force after that.
 
 ---
 
 ## 20. Contact Information
 
-**Software product:** JINX — Enterprise Sovereign Agent Runtime
+**Software product:** JINX Enterprise Sovereign Agent Runtime
 
 **Email:** hardincorporated@gmail.com (requests for a Commercial License, notices under this Agreement and questions about it)
 

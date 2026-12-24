@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """The lifecycle of a session as a *scope*, and what follows from it for runs that are started inside other runs.
 
@@ -24,14 +24,14 @@ lineage
     A launch that cannot be linked is an ordinary, unrelated session, as it always was.
 
 rules (all enforced here, in code)
-    * recursive repetition of an ancestor task is refused; there is no runtime ceiling on child count,
-      nesting depth or project-wide session count;
+    * recursive repetition of an ancestor task is refused. There is no runtime ceiling on child count,
+      nesting depth or project-wide session count,
     * two calls never advance one session at the same moment (:func:`step_lock`), and launches that start together publish
-      their session cards one at a time (:func:`admission`);
+      their session cards one at a time (:func:`admission`),
     * a run that is ready to end waits (a bounded number of rounds) for the children that are still open, and when it
       ends, the children that are left are closed with it (:func:`close_tree`): no scope outlives the one it was
       started in. A child that a call was advancing at that moment, or that was admitted a moment before, finds out
-      at its next call and ends there (:func:`orphan_close`);
+      at its next call and ends there (:func:`orphan_close`),
     * a child that nobody has driven for a long time, whose parent is gone too, is closed as ``lost`` instead of
       staying "unfinished" for a week (:func:`reap`).
 
@@ -72,7 +72,7 @@ from .fileops import read_bytes
 
 logger = logging.getLogger("jinx.scope")
 
-# Legacy protocol.scope and card limit fields are ignored; admission enforces only
+# Legacy protocol.scope and card limit fields are ignored, admission enforces only
 # parent and ancestor-task rules. The normalized task-key bounds are configurable
 # in config.py so all operational limits have one source of truth.
 LOCK_NAME = mail.SESSION_STEP_LOCK_NAME
@@ -113,7 +113,7 @@ def cards_of(office: mail.Office) -> Dict[str, Dict[str, Any]]:
 
 
 def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
-    """Read only ``sid`` and its ancestors; missing cards and malformed cycles stop the walk."""
+    """Read only ``sid`` and its ancestors, missing cards and malformed cycles stop the walk."""
     out: Dict[str, Dict[str, Any]] = {}
     seen: set[str] = set()
     while sid and mail._SID_RE.fullmatch(sid) and sid not in seen:
@@ -127,7 +127,7 @@ def ancestry_cards(office: mail.Office, sid: str) -> Dict[str, Dict[str, Any]]:
 
 
 def _num(value: Any, default: float = 0.0) -> float:
-    """``value`` as a number; ``default`` for what a card should never hold (a hand-edited or damaged card)."""
+    """``value`` as a number, ``default`` for what a card should never hold (a hand-edited or damaged card)."""
     if isinstance(value, bool):
         return default
     try:
@@ -138,7 +138,7 @@ def _num(value: Any, default: float = 0.0) -> float:
 
 
 def _alive(office: mail.Office, sid: str, card: Dict[str, Any], now: Optional[float] = None) -> bool:
-    """Whether the session was heard from within its lease; a card that cannot tell it says no."""
+    """Whether the session was heard from within its lease. A card that cannot tell it says no."""
     try:
         return office.alive(sid, card, now)
     except (TypeError, ValueError, OverflowError):
@@ -245,7 +245,7 @@ def _card_task(task: Any) -> str:
 
 
 def _load_capped(path: Path) -> Any:
-    """A YAML file as data; None when it is missing, unreadable, malformed or larger than ``REQUEST_READ_CAP``."""
+    """A YAML file as data. None when it is missing, unreadable, malformed or larger than ``REQUEST_READ_CAP``."""
     try:
         if is_link_or_reparse_point(path):
             return None
@@ -290,7 +290,7 @@ def _unanswered_calls(history: Any) -> List[Tuple[Any, Any]]:
 
 
 def pending_launches(office: mail.Office, sid: str) -> List[str]:
-    """The shell scripts of the tool batch that ``sid`` is waiting for which start JINX; none when it waits for nothing.
+    """The shell scripts of the tool batch that ``sid`` is waiting for which start JINX, none when it waits for nothing.
 
     The batch is the request the runner wrote for the editor: the one place where it is certain what the editor was
     asked to run on behalf of that session. A host that deletes the request before it runs the batch (the loop in the
@@ -491,7 +491,7 @@ def _close_one(office: mail.Office, sid: str, ended: str, by: str, wait: float,
 
 
 def closed_above(office: mail.Office, card: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """The nearest run above the session of ``card`` that is closed, with its card; None when none is (or it is gone).
+    """The nearest run above the session of ``card`` that is closed, with its card. None when none is (or it is gone).
 
     Read from the files as they are now: the question is asked when a session is resumed, and a close can have been
     made a moment ago.
@@ -534,7 +534,7 @@ def close_tree(office: mail.Office, sid: str, *, ended: str, by: str, kids_ended
 
     Returns ``(closed, busy)``: the ids that were closed now, and those that could not be because a call was
     advancing them for the whole ``wait``. Those stay open, and so does anything started after the snapshot of the
-    cards that this works from; each finds that a run above it is closed at its next call, and ends there
+    cards that this works from. Each finds that a run above it is closed at its next call, and ends there
     (:func:`orphan_close`). A session that is closed already is not named in either list.
     """
     cards = cards_of(office)
@@ -589,9 +589,9 @@ def reap(office: mail.Office, now: Optional[float] = None) -> List[str]:
 # --------------------------------------------------------------------------- a run that wants to end with open children
 def hold_note(office: mail.Office, kids: Sequence[str]) -> str:
     """The one line the model reads in the round whose exit is held back (model-facing text)."""
-    shown = "; ".join(f'{k} ("{mail._short(office.card(k).get("task"), 30)}")' for k in kids[:3])
+    shown = ", ".join(f'{k} ("{mail._short(office.card(k).get("task"), 30)}")' for k in kids[:3])
     if len(kids) > 3:
-        shown += f"; +{len(kids) - 3} more"
+        shown += f", +{len(kids) - 3} more"
     return prompts.SCOPE_HOLD_NOTE % {"shown": shown, "cmd": office.cmd}
 
 
@@ -793,7 +793,7 @@ def _close_shared(agent_dir: Path, ids: Sequence[str], force: bool, cmd: str) ->
                 ))
                 return 1
         # All three files are removed under the same OS lock used by shared CLI transitions. A forced close is
-        # explicit data loss; a malformed state is never interpreted as an old/empty run by default.
+        # explicit data loss. A malformed state is never interpreted as an old/empty run by default.
         for f in files:
             _remove(f)
         print(prompts.SCOPE_CLOSED_LINE.format(session="-", ended=CANCELLED))

@@ -1,17 +1,17 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 #
 # Use of this software is governed by the JINX End User License Agreement (EULA): the LICENSE.md file
 # at the root of the JINX repository (https://github.com/machinegpt/agent), and in the `.agent` folder of
 # a project where JINX is installed. It is free for personal, educational and non-commercial use,
-# including non-commercial research; commercial use needs a commercial license (section 2 of the EULA).
+# including non-commercial research, commercial use needs a commercial license (section 2 of the EULA).
 # ==============================================================================
 """Living-memory rebuild for the cross-run lesson ledger.
 
 Scoped mode (JINX_SCOPED_LESSONS=1, default): delegates to scoped_learning so agents
 get bounded relevant lessons (core+project+session) without scanning global lessons.yaml.
-Injected text omits timestamps/metadata; only actionable rule/skill/antipattern lines.
+Injected text omits timestamps/metadata. Only actionable rule/skill/antipattern lines.
 """
 import copyimport logging
 import math
@@ -272,7 +272,7 @@ def append_delta(text: str, delta: Optional[List[str]]) -> str:
     changes = [str(x) for x in delta[:5]]
     if not changes:
         return text
-    return text + "\n~ memory: " + "; ".join(changes)[:180]
+    return text + "\n~ memory: " + ", ".join(changes)[:180]
 
 
 # --------------------------------------------------------------------------- scoped integration

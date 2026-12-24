@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """mail - a daemonless local post office for AI agents, built from files only.
 
@@ -16,7 +16,7 @@ Everything stored on disk is one of two formats:
 There is no database and no server process. The file system is the broker, and
 four rules make it safe for any number of agents on one machine:
 
-  1. ONE WRITER PER FILE. Mail is published as immutable, uniquely named files;
+  1. ONE WRITER PER FILE. Mail is published as immutable, uniquely named files,
      mutable session metadata is updated by a read/modify/write under a
      cross-process OS lock (`card.yaml` and `mail.yaml` have separate locks).
   2. PUBLISH BY LINK. A file is written completely under a hidden temporary name
@@ -40,7 +40,7 @@ Layout under the office root (JINX uses .agent/ipc/):
     sessions/<sid>/mail.yaml          what the session has been shown and outstanding response contracts
     sessions/<sid>/round.yaml         the round in progress: first-observed file snapshots for patch attribution
     sessions/<sid>/inbox/{new,cur,bad}/   mail for <sid>: many writers, one reader
-    sessions/<sid>/outbox/            drafts the agent writes; the runner delivers
+    sessions/<sid>/outbox/            drafts the agent writes. The runner delivers
     sessions/.<sid>.mail-send.lock    serialises message-id preflight and publication for a sender
     sessions/<sid>/rounds/NNNN.mbox   the change of one round, as one mail message (`git am` applies it)
     sessions/<sid>/rounds/NNNN.yaml   its record: tree ids, checksum, files, flags, what the model said
@@ -239,7 +239,7 @@ def _content_signature(draft: "Draft") -> str:
 
     This is not a cross-message deduplicator: independent sends with different
     ids remain distinct even when their text is identical. Volatile fields
-    (``id``, ``sent``, ``ttl``) are excluded; recipients, content and refs remain.
+    (``id``, ``sent``, ``ttl``) are excluded, recipients, content and refs remain.
     """
     raw = _signature_parts(to=draft.to, kind=draft.kind, summary=draft.summary, needs=draft.needs,
                            re=draft.re, thread=draft.thread, body=draft.body, refs=draft.refs)
@@ -250,7 +250,7 @@ def _envelope_signature(env: "Envelope") -> str:
     """Delivery-time signature, including the sender identity.
 
     Identical content from two sessions remains two independent messages. This
-    helper is retained for diagnostics and legacy tooling; inbox uniqueness is
+    helper is retained for diagnostics and legacy tooling, inbox uniqueness is
     enforced by immutable message ids, not content equality.
     """
     raw = _signature_parts(to=env.to, kind=env.kind, summary=env.summary, needs=env.needs,
@@ -339,7 +339,7 @@ def _write_new(path: Path, data: bytes, fsync: bool = False) -> None:
 
 
 # A fixed set of locks avoids a table that grows with every file written by a long-lived process. A fixed set, picked by the path's hash, serialises writers of the same path just as
-# well; two different paths that share a lock only wait for each other for the length of one small write.
+# well, two different paths that share a lock only wait for each other for the length of one small write.
 _ATOMIC_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 _CARD_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 
@@ -355,7 +355,7 @@ def atomic_write(path: Path, text: "str | bytes", fsync: bool = False) -> None:
             try:
                 _write_new(tmp, text if isinstance(text, bytes) else text.encode("utf-8"), fsync)
             except FileExistsError:
-                # A random temporary-name collision did not create ``tmp``;
+                # A random temporary-name collision did not create ``tmp``,
                 # leave the existing file alone and choose another name.
                 if attempt >= 24:
                     raise
@@ -401,7 +401,7 @@ def _exclusive_file_lock(path: Path, timeout: float = DEFAULT_FILE_LOCK_TIMEOUT_
     sessions can still read the same old card and atomically replace one another's
     unrelated fields. The lock file is deliberately persistent so a waiter never locks
     an inode that another process has unlinked and replaced. A busy lock times out rather
-    than hanging a session forever; a lock that cannot be provided fails closed, because
+    than hanging a session forever. A lock that cannot be provided fails closed, because
     proceeding unlocked would silently lose another session's card fields.
     """
     with process_lock(path, timeout) as held:
@@ -433,7 +433,7 @@ def link_new(src: Path, dst: Path, *, exclusive: bool = True) -> bool:
     delivered to many inboxes. A file system without them gets a copy instead, and then
     the two guarantees can no longer both be kept with what every platform offers:
 
-    * ``exclusive=True`` (the default; a coordination-claim generation, where two claimers must never
+    * ``exclusive=True`` (the default. A coordination-claim generation, where two claimers must never
       both get the same name) creates dst with O_EXCL and writes into it, so a reader can
       see it half written for the length of one small write. A reader of such a file already
       treats an unreadable one as a claim nobody holds. ``os.rename`` would not do:
@@ -499,7 +499,7 @@ def _repr_str(dumper, data: str):
 
 
 def _repr_list(dumper, data: list):
-    """Always emit block sequences; compact flow lists violate the project YAML contract."""
+    """Always emit block sequences, compact flow lists violate the project YAML contract."""
     return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=False)
 
 
@@ -549,7 +549,7 @@ def _problems(e: ValidationError) -> str:
     for err in e.errors():
         loc = ".".join(str(x) for x in err["loc"]) or "(message)"
         out.append(f"{loc}: {err['msg']}")
-    return "; ".join(out)
+    return ", ".join(out)
 
 
 # --------------------------------------------------------------------------- schema
@@ -624,7 +624,7 @@ class Draft(BaseModel):
 
 class Envelope(BaseModel):
     """The stored form. Reading is lenient (unknown keys ignored) so a newer sender cannot
-    make an older reader quarantine its mail; writing is strict (see Draft)."""
+    make an older reader quarantine its mail, writing is strict (see Draft)."""
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     jinx: int = PROTOCOL
@@ -744,7 +744,7 @@ def parse_draft(text: "str | bytes") -> Draft:
 class Message:
     name: str            # inbox file basename (new/ or cur/)
     env: Envelope
-    folder: str = "new"  # inbox/new or inbox/cur; used by CLI wait without re-parsing paths
+    folder: str = "new"  # inbox/new or inbox/cur, used by CLI wait without re-parsing paths
 
     @property
     def id(self) -> str:
@@ -829,7 +829,7 @@ def _host_shell() -> str:
 
 
 def _interpreter() -> str:
-    """Quote this exact interpreter for the selected host shell; never search PATH."""
+    """Quote this exact interpreter for the selected host shell. Never search PATH."""
     executable = os.path.abspath(sys.executable)
     shell = _host_shell()
     if shell == "powershell":
@@ -964,7 +964,7 @@ class Office:
     def new_session(self, task: str = "", *, sid: Optional[str] = None, editor: str = "",
                     lease_s: int = DEFAULT_LEASE_S, room: Optional[str] = None,
                     who: Optional[Sequence[str]] = None, extra: Optional[Dict[str, Any]] = None) -> "Session":
-        """Create a session. ``room`` joins it to the team of another session (default: a room of its own);
+        """Create a session. ``room`` joins it to the team of another session (default: a room of its own),
         ``who`` is the fingerprint of the editor that starts it (see identity.py). ``extra`` are more fields of
         its first card (the lineage of a run that was started inside another one, see scope.py): they are there
         from the first moment the session exists, never added later."""
@@ -996,7 +996,7 @@ class Office:
         ):
             raise MailError(prompts.ERROR_MESSAGES['mail.ipc_root_sessions_and_claims_directories_must_be_real_dire'])
         while True:
-            cand = sid or "s" + secrets.token_hex(12)  # 96 random bits; starts with a letter and remains YAML-safe
+            cand = sid or "s" + secrets.token_hex(12)  # 96 random bits, starts with a letter and remains YAML-safe
             if not _SID_RE.match(cand):
                 raise ValueError(prompts.MAIL_BAD_SESSION_ID.format(session_id=cand))
             try:
@@ -1223,7 +1223,7 @@ def _count_capped(d: Path, cap: Optional[int]) -> int:
 
 # --------------------------------------------------------------------------- the board: who runs, doing what
 def _short(text: Any, n: int) -> str:
-    """One line of at most ``n`` characters; an ellipsis marks a cut."""
+    """One line of at most ``n`` characters. An ellipsis marks a cut."""
     s = " ".join(str(text or "").split())
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
@@ -1290,7 +1290,7 @@ def peer_line(p: Dict[str, Any], mine: Iterable[str] = (), reader: str = "", par
             focus_bits.append(f"{label} ({reason})")
     if focus_bits:
         bits.append("Vedic focus: " + ", ".join(focus_bits))
-    return "; ".join(bits)
+    return ", ".join(bits)
 
 
 def _snapshot(peers: Sequence[Dict[str, Any]], mine: Set[str]) -> Dict[str, Dict[str, Any]]:
@@ -1331,7 +1331,7 @@ def _news(prev: Dict[str, Any], now: Dict[str, Dict[str, Any]]) -> List[str]:
             ]
             bits.append("Vedic focus: " + (", ".join(focus_bits) if focus_bits else "cleared"))
         if bits:
-            out.append(f"{sid} " + "; ".join(bits))
+            out.append(f"{sid} " + ", ".join(bits))
     return out
 
 
@@ -1369,7 +1369,7 @@ class Session:
 
         Most card writes come from the session's own step, but handoff and recovery
         paths can update a peer's card from a different process. Serialize the entire
-        read/merge/write transaction; an atomic replace alone only prevents torn YAML.
+        read/merge/write transaction. An atomic replace alone only prevents torn YAML.
         A field given as None is removed.
         """
         if self.office._session_dir(self.sid) is None:
@@ -1715,7 +1715,7 @@ class Session:
 
         retry_targets: Set[str] = set()
         # Preflight every copy before publishing anything. The inbox file name is
-        # an index; the envelope id and payload remain the authoritative identity.
+        # an index. The envelope id and payload remain the authoritative identity.
         for recipient in targets:
             inbox = self.office.sessions_dir / recipient / "inbox"
             existing = _messages_with_id(inbox / "new", msg_id) + _messages_with_id(inbox / "cur", msg_id)
@@ -1789,7 +1789,7 @@ class Session:
             return self._flush_outbox_locked()
 
     def _flush_outbox_locked(self) -> List[Tuple[str, bool, str]]:
-        """Deliver every draft the agent wrote into its outbox; report each outcome.
+        """Deliver every draft the agent wrote into its outbox. Report each outcome.
 
         The agent only needs file_write to send mail. A draft that fails validation is moved
         to outbox/rejected/ with the reason, so the agent gets an exact error to fix.
@@ -1929,7 +1929,7 @@ class Session:
 
     # -- receiving ----------------------------------------------------------------
     def _read_inbox_entry(self, folder: str, name: str, now: float) -> Optional[Message]:
-        """Read and validate one inbox entry; invalid files are quarantined in place."""
+        """Read and validate one inbox entry, invalid files are quarantined in place."""
         identity = _inbox_name_identity(name)
         if identity is None:
             return None
@@ -2073,7 +2073,7 @@ class Session:
         return removed
 
     def receive(self, limit: Optional[int] = None, now: Optional[float] = None) -> List[Message]:
-        """Return unread mail. Reading does not consume; call ack after acting on it."""
+        """Return unread mail. Reading does not consume, call ack after acting on it."""
         messages = self.scan_inbox(folders=("cur", "new"), now=now)
         unread = [message for message in messages if message.folder == "new"]
         if limit is None:
@@ -2430,7 +2430,7 @@ class Session:
         * as a few lines of ``news`` when something changed in a file this session works with: another
           session took it, changed it or let go of it (at any request, so the model hears it in time).
 
-        ``working`` returns the files this session is busy with; without it only the first two apply.
+        ``working`` returns the files this session is busy with, without it only the first two apply.
         The model sees a digest in the one request that carries it (it is not kept in the history), which
         is why every digest that can lead to an action ends with the short how-to (``use``).
         """
@@ -2580,7 +2580,7 @@ class Session:
                       board_round=rnd if due else None, receipts=receipts)
 
     def _gone_line(self, sid: str) -> str:
-        """'s7f3a finished; changed a.py, b.py': one line for a session that has left the board.
+        """'s7f3a finished. Changed a.py, b.py': one line for a session that has left the board.
 
         What it left behind matters more to the others than what it was thinking: the files of its
         latest rounds, newest first. The rest is one ``--peek`` away.
@@ -2672,7 +2672,7 @@ class Session:
 
         Each claim uses an immutable generation file created with an exclusive link, so
         simultaneous callers cannot both acquire the same generation. Claims coordinate
-        queue and handoff updates only; editor file access is never gated by them.
+        queue and handoff updates only. Editor file access is never gated by them.
         """
         p = check_relpath(path)
         d = self.office.claims_dir / self._claim_key(p)
@@ -2699,15 +2699,15 @@ class Session:
             try:
                 _write_new(tmp, body, self.office.fsync)
             except FileNotFoundError:
-                continue                      # directory pruned under us; recreate it
+                continue                      # directory pruned under us. Recreate it
             try:
                 won = link_new(tmp, d / f"{nxt:08d}.yaml")
             except FileNotFoundError:
-                continue                      # directory pruned under us; recreate it
+                continue                      # directory pruned under us. Recreate it
             finally:
                 _unlink(tmp)
             if not won:
-                continue                      # somebody else took this generation; look again
+                continue                      # somebody else took this generation, look again
             after = self._top_claim(d)
             if after and after[0] == nxt and after[1].get("owner") == self.sid:
                 self._prune(d, nxt)
@@ -2734,7 +2734,7 @@ class Session:
             self.beat(holds=holds)
 
     def release(self, path: str, record: Optional[Dict[str, Any]] = None) -> bool:
-        """Release a coordination claim; optional metadata remains on its generation record."""
+        """Release a coordination claim, optional metadata remains on its generation record."""
         p = check_relpath(path)
         d = self.office.claims_dir / self._claim_key(p)
         released = False
@@ -2815,7 +2815,7 @@ def _git(repo: "str | Path", *args: str, env: Optional[Dict[str, str]] = None,
 # --------------------------------------------------------------------------- round files: .mbox + .yaml
 # A round that changed files leaves two files in the session's rounds/ folder, written together when the round
 # closes. NNNN.mbox is the change, as one mail message in the layout `git format-patch` makes: `git am` applies it
-# and makes a commit of it (subject: what the round tried; trailers: the session, the round and the flags below).
+# and makes a commit of it (subject: what the round tried, trailers: the session, the round and the flags below).
 # NNNN.yaml is its record: where the change starts and ends (tree ids), the commit the project was at when the round
 # began, a checksum of the .mbox, the files, and what the model said about the round. Beyond the summary, which both
 # name, they do not repeat each other. A round that changed files but could not be written leaves a .yaml with
@@ -2831,7 +2831,7 @@ def checksum(data: bytes) -> str:
     """sha256 of a file's content with every line ending made ``\\n``.
 
     A round file that was opened and saved again by something that converts line endings (a Windows editor,
-    a mail client) is still the round its record describes; one whose text changed is not. What is stored is
+    a mail client) is still the round its record describes. One whose text changed is not. What is stored is
     never converted: the patch of a file with CRLF line endings has to keep them to apply to it.
     """
     return sha256_hex(data.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
@@ -2892,7 +2892,7 @@ def make_round_mbox(sid: str, n: int, summary: str, closed: float, tree: str, di
             f"Date: {date}\n"
             f"Subject: [PATCH] {subject}\n"
             "MIME-Version: 1.0\n"
-            "Content-Type: text/plain; charset=UTF-8\n"
+            "Content-Type: text/plain, charset=UTF-8\n"
             "Content-Transfer-Encoding: 8bit\n"
             "\n"
             + "".join(f"{k}: {v}\n" for k, v in trailers)
@@ -2913,7 +2913,7 @@ def split_mbox(data: bytes) -> Tuple[Dict[str, str], bytes]:
 
 
 def read_record(path: "str | Path") -> Dict[str, Any]:
-    """The .yaml record of a round; {} when it is missing or cannot be read."""
+    """The .yaml record of a round, or {} when it is missing or cannot be read."""
     try:
         target = Path(path)
         if is_link_or_reparse_point(target) or not _is_regular_file(target):
@@ -2934,10 +2934,10 @@ def head_commit(repo: "str | Path") -> Optional[str]:
 def write_round(session: "Session", repo: "str | Path", n: int, summary: str, t0: str, t1: str,
                 flags: Optional[Dict[str, Any]] = None, evidence: Optional[Dict[str, Any]] = None,
                 head: Optional[str] = None) -> Path:
-    """Write rounds/NNNN.mbox and rounds/NNNN.yaml for the change from tree ``t0`` to tree ``t1``; returns the .mbox.
+    """Write rounds/NNNN.mbox and rounds/NNNN.yaml for the change from tree ``t0`` to tree ``t1``. Returns the .mbox.
 
-    ``head`` is the commit the project was at when the round began (a round can commit; HEAD as it is now would
-    then already hold the change), "" when there was none; None means "not known", and the commit HEAD is at now is
+    ``head`` is the commit the project was at when the round began (a round can commit. HEAD as it is now would
+    then already hold the change), "" when there was none. None means "not known", and the commit HEAD is at now is
     taken. The .mbox goes first and the .yaml last: a record is only there once the file it describes is.
     """
     diff, stat, touches = round_diff(repo, t0, t1)
@@ -2992,7 +2992,7 @@ def _blob_id(data: bytes) -> str:
 
 
 def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[Tuple[str, str]]:
-    """(mode, blob id) of a working-tree file; None if absent.
+    """(mode, blob id) of a working-tree file. None if absent.
 
     ``store=True`` also writes the blob into git's object database, which a patch needs later,
     when the file will have changed. A plain observational read passes ``store=False``:
@@ -3026,7 +3026,7 @@ def blob_entry(repo: "str | Path", rel: str, *, store: bool = True) -> Optional[
 
 
 def blob_bytes(repo: "str | Path", blob_id: str, limit: int = MAIL_BLOB_MAX_BYTES) -> Optional[bytes]:
-    """The content of a stored blob; None when it is missing or larger than ``limit`` bytes."""
+    """The content of a stored blob. None when it is missing or larger than ``limit`` bytes."""
     size = _git(repo, "cat-file", "-s", blob_id, check=False)
     if size.returncode != 0 or not size.stdout.strip().isdigit() or int(size.stdout) > limit:
         return None
@@ -3043,11 +3043,11 @@ def is_git_root(repo: "str | Path") -> bool:
         return False
 
 
-Entry = Optional[Tuple[str, str]]          # (mode, blob id) of a file; None when it does not exist
+Entry = Optional[Tuple[str, str]]          # (mode, blob id) of a file. None when it does not exist
 
 
 def head_entry(repo: "str | Path", rel: str) -> Entry:
-    """(mode, blob id) of a file as committed in HEAD; None if it is not tracked there (or there is no HEAD)."""
+    """(mode, blob id) of a file as committed in HEAD. None if it is not tracked there (or there is no HEAD)."""
     r = _git(repo, "ls-tree", "-z", "HEAD", "--", rel, check=False)
     if r.returncode != 0 or not r.stdout:
         return None
@@ -3107,7 +3107,7 @@ class Round:
     project file or controls whether an editor operation is allowed.
     """
 
-    SEEN_CAP = MAIL_SEEN_CAP       # paths remembered across rounds; oldest are forgotten first
+    SEEN_CAP = MAIL_SEEN_CAP       # paths remembered across rounds, oldest are forgotten first
 
     def __init__(self, session: Session, repo: "str | Path", tmp_dir: "str | Path"):
         self.s, self.repo, self.tmp = session, Path(repo), Path(tmp_dir)
@@ -3131,11 +3131,11 @@ class Round:
             else 0
         )
         # While a batch with a shell command is out with the editor: when it began, what the tree looked like,
-        # and the script (sessions.before_batch). Private to this session; the others only see ``shell`` on its card.
+        # and the script (sessions.before_batch). Private to this session. The others only see ``shell`` on its card.
         self.shell: Optional[Dict[str, Any]] = data["shell"] if isinstance(data.get("shell"), dict) else None
         self.started: str = data.get("started") or utc_iso()
         # The commit the project was at when this round began (see begin): what a round's files say it applies to.
-        # None: not noted yet; "": noted, and there was no commit yet.
+        # None means not noted yet, while "" means noted with no commit yet.
         self.head: Optional[str] = data["head"] if isinstance(data.get("head"), str) else None
         # Round patches need the project root to be a git repository. Without it,
         # snapshots are skipped and no .mbox is produced.
@@ -3181,7 +3181,7 @@ class Round:
             self.notes["includes_unrecorded"] = sorted(lst + [p])[:20]
 
     def adopt(self, path: str, before: Entry, head: Any = _NO_HEAD) -> str:
-        """Record a file changed by a completed shell command; this never controls file access.
+        """Record a file changed by a completed shell command. This never controls file access.
 
         ``before`` is the observed pre-command state. During overlapping shell activity,
         ``head`` can provide a conservative baseline so another worker's unrecorded edits
@@ -3209,7 +3209,7 @@ class Round:
         """Write the round patch and summary, then clear the local snapshots.
 
         ``evidence`` is what the model said about the round. Failure leaves a note for
-        ``jinx.py --export``; no project-file locks need releasing.
+        ``jinx.py --export``. No project-file locks need releasing.
         """
         after: Dict[str, Entry] = {}
         out: Optional[Path] = None

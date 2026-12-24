@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Cross-process locks for synchronous JINX state transitions."""
 from __future__ import annotations
@@ -19,7 +19,7 @@ PathLike = Union[str, Path]
 
 
 def _timeout(value: Optional[float]) -> float:
-    """filelock uses -1 for an unbounded wait; zero means one non-blocking attempt."""
+    """filelock uses -1 for an unbounded wait, zero means one non-blocking attempt."""
     if value is None:
         return -1.0
     if isinstance(value, bool):
@@ -36,7 +36,7 @@ def _timeout(value: Optional[float]) -> float:
 @contextmanager
 def process_lock(path: PathLike, timeout: Optional[float] = DEFAULT_FILE_LOCK_TIMEOUT_S,
                  *, create_parent: bool = True) -> Iterator[bool]:
-    """Acquire an OS-backed lock; yield False on contention or lock setup failure.
+    """Acquire an OS-backed lock, yield False on contention or lock setup failure.
 
     Lock acquisition is deliberately fail-closed. A caller must never enter a
     read/modify/write critical section merely because the filesystem or platform

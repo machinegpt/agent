@@ -1,11 +1,11 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Bounded, cross-process telemetry for split-task coordination.
 
 The module owns event semantics and persistence. Every operational limit is
-owned by :mod:`jinx.config`; user-facing diagnostics are owned by
+owned by :mod:`jinx.config`, user-facing diagnostics are owned by
 :mod:`jinx.prompts`. Telemetry is observational only and never authorizes a
 queue transition or blocks task execution when it cannot be recorded.
 """
@@ -123,7 +123,7 @@ def _safe_field_value(key: str, value: Any) -> tuple[bool, Any]:
 
 
 def record(office: mail.Office, parent_sid: str, event: str, **fields: Any) -> None:
-    """Append one compact event; telemetry failure must not break task execution."""
+    """Append one compact event, telemetry failure must not break task execution."""
     if not isinstance(event, str) or not event or len(event) > SWARM_METRICS_STRING_CHARS:
         return
     safe: dict[str, Any] = {"ts": round(time.time(), 3), "event": event[:SWARM_METRICS_STRING_CHARS]}
@@ -160,7 +160,7 @@ def record_usage(
     worker_sid: str,
     response_data: Mapping[str, Any],
 ) -> None:
-    """Extract provider usage from a host reply; ``record`` owns validation."""
+    """Extract provider usage from a host reply, ``record`` owns validation."""
     usage = response_data.get("usage")
     if not isinstance(usage, Mapping):
         return

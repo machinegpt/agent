@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 # JINX Project Git Ignore Configurations
 __pycache__/
@@ -55,7 +55,7 @@ Thumbs.db
 /tests/
 .agent/tests/
 
-# >>> JINX >>> (kept up to date by `jinx install`; write your own lines outside these markers)
+# >>> JINX >>> (kept up to date by `jinx install`. Write your own lines outside these markers)
 # --- JINX Runtime State ---
 # Project-local configuration and per-run IPC state.
 .agent/JINX.yaml

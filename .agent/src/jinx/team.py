@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Looking at the other sessions: what each one does, what it changed, and the briefing for a helper.
 
@@ -11,7 +11,7 @@ progress) and prints a short text. An agent asks for it with one command,
     /jinx --peek <id> [--diff] [--full]
 
 so the tokens are spent only when it wants to know (``/jinx`` is the command of the editor, see
-``mail.jinx_command``). A bare ``--peek`` shows a compact preview; ``--peek --all`` lists every session,
+``mail.jinx_command``). A bare ``--peek`` shows a compact preview, ``--peek --all`` lists every session,
 including working, silent and finished sessions. ``--peek --stalled`` identifies sessions waiting for a
 host/editor to resume a pending request.
 
@@ -74,7 +74,7 @@ def session_dir(office: mail.Office, sid: str) -> Optional[Path]:
 
 
 def _load(path: Path, limit: int = TEAM_METADATA_MAX_BYTES) -> Dict[str, Any]:
-    """The mapping in a YAML file of a session; {} where the file cannot be read, is not valid or holds something else."""
+    """The mapping in a YAML file of a session, or {} when the file cannot be read, is invalid or holds something else."""
     try:
         data = mail.load_yaml(read_bytes(path, limit), limit=limit)
     except (OSError, ValueError, mail.InvalidMail):
@@ -187,7 +187,7 @@ def _is_binary(data: bytes) -> bool:
 
 
 def _udiff(rel: str, before: Optional[bytes], after: Optional[bytes]) -> str:
-    """A unified diff of two versions of a file; '' when they are the same."""
+    """A unified diff of two versions of a file, or '' when they are the same."""
     if before == after:
         return ""
     if (before is not None and _is_binary(before)) or (after is not None and _is_binary(after)):
@@ -201,7 +201,7 @@ def _udiff(rel: str, before: Optional[bytes], after: Optional[bytes]) -> str:
 
 
 def in_progress(root: Path, d: Path) -> List[Tuple[str, str]]:
-    """What the session has changed in the round it is still in, as [(path, diff)]; not in a round file yet.
+    """What the session has changed in the round it is still in, as [(path, diff)], not in a round file yet.
 
     The round remembers the state of every file at the moment the session took it. Comparing that with the
     file now is the whole answer: nothing is written, and nothing about it needs git except reading the
@@ -315,7 +315,7 @@ def board(office: mail.Office, *, now: Optional[float] = None, cmd: Optional[str
 
 def _emit(lines: List[str], text_lines: List[str], budget: List[Optional[int]], per_file: Optional[int],
           cut: List[bool]) -> bool:
-    """Append diff lines within the budget (``cut[0]`` records that something was left out); False once it is spent."""
+    """Append diff lines within the budget (``cut[0]`` records that something was left out). False once it is spent."""
     left = budget[0]
     cap = len(text_lines) if per_file is None else min(len(text_lines), per_file)
     if left is not None:
@@ -362,7 +362,7 @@ def _host_drive(office: mail.Office, d: Path, card: Dict[str, Any], now: float, 
 
 def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, full: bool = False,
            now: Optional[float] = None, cmd: Optional[str] = None) -> str:
-    """What one session does and has done; with ``diff`` also what it changed, newest first.
+    """What one session does and has done, with ``diff`` also what it changed, newest first.
 
     Raises KeyError for a session that does not exist.
     """
@@ -472,7 +472,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
 
 
 def _swarm_context_budget() -> int:
-    """Character budget for the live room snapshot; malformed settings use the safe default."""
+    """Character budget for the live room snapshot. Malformed settings use the safe default."""
     return SWARM_CONTEXT_CHARS
 
 
@@ -609,7 +609,7 @@ def _bound_swarm_context(
         return result
 
     # Final progressive reduction: retain identity, mission, this assignment's
-    # id/attempt and a pointer to every omitted durable list; drop secondary peers
+    # id/attempt and a pointer to every omitted durable list, drop secondary peers
     # and queue prose before ever clipping the current agent's task identity.
     result["members"] = pinned[:2]
     result.pop("more_members", None)
@@ -683,7 +683,7 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
                   task_limit: int = TEAM_SWARM_TASK_LIMIT, queue_limit: int = TEAM_SWARM_QUEUE_LIMIT) -> Optional[Dict[str, Any]]:
     """Build a compact, live view of the shared room and its split queues.
 
-    Every session keeps its own transcript and run state; this snapshot supplies the common
+    Every session keeps its own transcript and run state. This snapshot supplies the common
     mission, live roster, ownership lanes and queue status so that those private contexts stay
     coordinated. It is intentionally read-only and is refreshed at each round start.
     """
@@ -1050,7 +1050,7 @@ def _driver_pid(d: Path, card: Dict[str, Any]) -> int:
 
 
 def _pid_alive(pid: int) -> Optional[bool]:
-    """Whether ``pid`` is alive; None means cannot tell. On Windows never sends a signal."""
+    """Whether ``pid`` is alive. None means cannot tell. On Windows never sends a signal."""
     if not pid or pid <= 0:
         return None
     if os.name == "nt":
@@ -1088,7 +1088,7 @@ def stalled_rows(
     now: Optional[float] = None,
     min_age_s: float = TEAM_STALLED_MIN_AGE_S,
 ) -> List[Dict[str, Any]]:
-    """Host-pending rows plus no-double-drive safety; pure read, no closing/completion."""
+    """Host-pending rows plus no-double-drive safety, pure read, no closing/completion."""
     now = time.time() if now is None else now
     rows: List[Dict[str, Any]] = []
     for sid in office.session_ids():

@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Deterministic semantic attention ranking over JINX canonical task state.
 
@@ -16,7 +16,7 @@ from typing import Any, Sequence
 def rank_attention(
     state: dict[str, Any], weights: Sequence[int], record_labels: Sequence[str],
 ) -> list[tuple[str, str, int]]:
-    """Rank canonical records by unresolved work; use Vedic weights only for ties."""
+    """Rank canonical records by unresolved work. Use Vedic weights only for ties."""
     row_of = {label: row_id for row_id, label in enumerate(record_labels)}
     best: dict[str, tuple[int, str]] = {}
 

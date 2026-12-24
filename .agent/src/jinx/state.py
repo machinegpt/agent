@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """State management and file-system serialization layer for JINX."""
 
@@ -128,7 +128,7 @@ class ScoreEntry(BaseModel):
     @field_validator("requirements", mode="before")
     @classmethod
     def _requirements_literal_bools(cls, value: Any) -> Any:
-        """Keep score evidence literal; bool coercion would turn 1/"yes" into a pass."""
+        """Keep score evidence literal, bool coercion would turn 1/"yes" into a pass."""
         if isinstance(value, dict):
             if any(not isinstance(key, str) for key in value):
                 raise ValueError(prompts.ERROR_MESSAGES['state.requirement_names_must_be_strings'])
@@ -172,7 +172,7 @@ class QualityReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # These linkage fields are runtime-owned. Defaults keep the model-facing
-    # payload small; merge_state replaces them with trusted execution metadata.
+    # payload small, merge_state replaces them with trusted execution metadata.
     iteration: int = Field(default=1, ge=1, le=10000, strict=True)
     basis_round: int = Field(default=1, ge=1, strict=True)
     reviewed_round: int = Field(default=1, ge=1, strict=True)
@@ -187,7 +187,7 @@ class QualityReview(BaseModel):
     deferred: List[str] = Field(default_factory=list, max_length=8)
     evidence: List[str] = Field(min_length=1, max_length=10)
     # Every scored acceptance requirement must point to concrete evidence.
-    # Legacy reviews remain readable; the new runtime gate requires this map
+    # Legacy reviews remain readable. The new runtime gate requires this map
     # for every preflight-governed task.
     requirement_evidence: Dict[str, List[str]] = Field(default_factory=dict, max_length=12)
     rationale: str = Field(min_length=20, max_length=700)
@@ -258,7 +258,7 @@ class TaskPhase(BaseModel):
     """One verifiable phase in a single-session task plan.
 
     This is deliberately part of the existing run state, rather than a second
-    filesystem queue. The editor/runner still drives one session; the model
+    filesystem queue. The editor/runner still drives one session. The model
     advances at most one phase at a time and records direct evidence on closure.
     """
 
@@ -787,7 +787,7 @@ class TaskPreflight(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # 1 is the original accepted V1 contract. V2/V3 are explicit opt-ins;
+    # 1 is the original accepted V1 contract. V2/V3 are explicit opt-ins,
     # missing schema_version must keep legacy state readable as V1.
     schema_version: Literal[1, 2, 3] = 1
     depth: Literal["light", "standard", "deep"] = "standard"
@@ -817,7 +817,7 @@ class TaskPreflight(BaseModel):
     milestones: List[PreflightMilestone] = Field(default_factory=list, max_length=30)
     resources: List[PreflightResource] = Field(default_factory=list, max_length=20)
     parent_contract_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    # The default preserves V1/V2 compatibility; V3 requires the model to set it explicitly.
+    # The default preserves V1/V2 compatibility. V3 requires the model to set it explicitly.
     output_mode: Literal["answer", "artifact", "mixed"] = "answer"
     deliverables: List[PreflightDeliverable] = Field(default_factory=list, max_length=20)
     readiness_note: str = Field(default="", max_length=700)
@@ -1097,7 +1097,7 @@ class StateBlock(BaseModel):
 
         Pydantic's bool coercion accepts ``"yes"``, ``"on"`` and ``1``, so a typo
         in a hand-written terminal block could mark a run ready to exit while the
-        rest of the block looked valid. These two flags alone decide termination;
+        rest of the block looked valid. These two flags alone decide termination,
         an ambiguous value must invalidate the whole block and surface a diagnostic.
         """
         if value is None or isinstance(value, bool):
@@ -1298,7 +1298,7 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
     """Deduplicate a prose list, preserving order, then apply an optional cap.
 
     ``facts``, ``debt`` and ``open`` are curated working memory: the model sends
-    the list it wants to keep, so they are replaced rather than accumulated —
+    the list it wants to keep, so they are replaced rather than accumulated,
     otherwise a wrong belief could never be retracted. What this fixes is the
     growth problem, not the ownership problem: near-duplicate entries collapse to
     one, and ``facts`` (re-sent every round, so the dominant per-round cost in a
@@ -1397,13 +1397,13 @@ def _describe_validation_error(exc: Exception, prefix: str = "") -> str:
         )
     if len(errors) > REASON_MAX_FIELDS:
         parts.append(prompts.STATE_FIELD_ERRORS_MORE % (len(errors) - REASON_MAX_FIELDS))
-    return "; ".join(parts)
+    return ", ".join(parts)
 
 
 # Keys the runner keeps inside ``protocol.loop`` next to the model's own ``min``.
 # ``agent_set`` marks a ``min`` that came from the model, not from a person, and
 # ``config_min`` remembers the configured value that sizing replaced. They are
-# written only by ``_apply_protocol``; a block that names them is not believed.
+# written only by ``_apply_protocol``. A block that names them is not believed.
 AGENT_SET_KEY: str = "agent_set"
 CONFIG_MIN_KEY: str = "config_min"
 
@@ -1419,7 +1419,7 @@ def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
     Model-authored ``protocol.loop.min`` used to ratchet the runner's minimum
     cycles upward and distract the agent from the task. The key is ignored from
     agent updates, and legacy configured values are ignored by the runner. The
-    CLI keeps accepting ``--min`` only as a compatibility option; it has no effect.
+    CLI keeps accepting ``--min`` only as a compatibility option. It has no effect.
     """
     protocol = jinx.get("protocol")
     if not isinstance(protocol, dict):
@@ -1447,7 +1447,7 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
     """Validate state transitions for the durable, append-only single-agent plan.
 
     A phase is a small work contract, not free-form progress prose. Once a plan
-    exists every phase remains represented until the run ends; obsolete work is
+    exists every phase remains represented until the run ends, obsolete work is
     explicitly cancelled with a reason instead of disappearing from history.
     The acceptance contract becomes immutable when work starts.
     """
@@ -1901,7 +1901,7 @@ def _validate_quality_review_progression(
         except Exception as exc:
             raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_history_invalid"]) from exc
         if proposed.model_dump() == previous.model_dump():
-            # Re-echoing the prior review is harmless; the runtime round gate will
+            # Re-echoing the prior review is harmless. The runtime round gate will
             # still reject it when it is stale for the current round.
             return
         expected_iteration = previous.iteration + 1
@@ -2007,7 +2007,7 @@ def _attach_runtime_score_links(
 
     The model sees score history in chronological order but never needs to plan
     around its numeric execution identifiers. The current score is the final
-    item in the model's `scores` delta; durable prior history is merged from disk.
+    item in the model's `scores` delta, durable prior history is merged from disk.
     """
     normalized = dict(update)
     raw_scores = normalized.get("scores")
@@ -2064,9 +2064,9 @@ def merge_state(
     to the full ScoreEntry format before validation.
 
     Scores are merged by runtime-assigned execution identity and prose lists are
-    deduplicated, so the model only needs to return the current score delta; prior
+    deduplicated, so the model only needs to return the current score delta, prior
     history remains durable. When validation fails the previous state is kept AND the reason is appended to
-    ``diagnostics`` so the caller can tell the model why its block was dropped —
+    ``diagnostics`` so the caller can tell the model why its block was dropped,
     previously the rejection was logged and then invisible.
 
     ``outcome``, when supplied, receives ``{"applied": bool}``. Callers that act
@@ -2080,13 +2080,13 @@ def merge_state(
     if "state" in update and isinstance(update["state"], dict):
         path_prefix = "state"
         # The protocol section is merged only AFTER the state block is validated.
-        # Runtime-owned execution controls are filtered by _apply_protocol; model
+        # Runtime-owned execution controls are filtered by _apply_protocol. Model
         # state must never change the runner's safety or completion policy.
         if isinstance(update.get("protocol"), dict):
             protocol_update = update["protocol"]
         update = update["state"]
 
-    # Normalize before validation — handles verdict/detail -> all_pass/requirements.
+    # Normalize before validation: handles verdict/detail -> all_pass/requirements.
     # Numeric score/review links are attached by the runtime, not copied by the
     # model from a visible counter in its prompt.
     update = _normalize_state_update(update)

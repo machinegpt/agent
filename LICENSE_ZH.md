@@ -1,7 +1,7 @@
 # JINX END USER LICENSE AGREEMENT (EULA)
 ## 最终用户许可协议
 
-- **产品名称：** JINX — Enterprise Sovereign Agent Runtime
+- **产品名称：** JINX Enterprise Sovereign Agent Runtime
 - **许可方：** JINX Enterprise Team
 - **许可协议版本：** 1.0
 - **生效日期：** 2026 年 11 月 7 日
@@ -352,7 +352,7 @@ JINX 名称、标识、品牌标志及许可方的其他商标，其所有权不
 
 ## 20. 联系方式
 
-**软件产品：** JINX — Enterprise Sovereign Agent Runtime
+**软件产品：** JINX Enterprise Sovereign Agent Runtime
 
 **电子邮件：** hardincorporated@gmail.com（商业许可申请、本协议项下的通知以及对本协议的疑问）
 

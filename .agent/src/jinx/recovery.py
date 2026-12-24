@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Crash-resilient recovery vault for deliverables and editor file writes.
 
@@ -65,7 +65,7 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     except OSError:
         # Some filesystems do not support directory fsync. File contents are
-        # still fsync'd; the limitation is reflected by the host's durability
+        # still fsync'd. The limitation is reflected by the host's durability
         # receipt rather than turning a portable local vault into a deadlock.
         logger.debug(prompts.LOG_MESSAGES["recovery.directory_fsync_unavailable"], path, exc_info=True)
     finally:
@@ -539,7 +539,7 @@ class RecoveryStore:
                     current = read_bytes(target, MAX_RECOVERY_FILE_BYTES)
                     current_hash = _sha256(current)
                     if current_hash == expected_hash:
-                        # The destination survived exactly; no rewrite is needed.
+                        # The destination survived exactly. No rewrite is needed.
                         continue
                     if current_hash != record.get("previous_sha256"):
                         self._append("conflict", {**record, "conflict_reason": "destination changed after the confirmed write"})
@@ -582,7 +582,7 @@ class RecoveryStore:
         return update
 
     def snapshot(self, *, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Bounded receipt view passed to state validation; blobs remain on disk."""
+        """Bounded receipt view passed to state validation, blobs remain on disk."""
         return [
             {
                 key: item.get(key)

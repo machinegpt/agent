@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Best-effort helper handoff for a session that is about to finish.
 
@@ -12,7 +12,7 @@ helper: a helper card alone is not work, because no editor resumes it.
 
 A live helper card without an editor-driven process is still one session: do not
 create another helper for the same host. Re-print the stored resume command so
-the CLI editor can pick the work up; creating additional sessions for the same
+the CLI editor can pick the work up, creating additional sessions for the same
 host is the failure mode this module exists to prevent.
 """
 
@@ -73,7 +73,7 @@ def _host_priority(office: Any, sid: str, card: Dict[str, Any]) -> Tuple[int, in
         rnd = int(card.get("round") or 0)
     except Exception:
         rnd = 0
-    # Lower round means less progress; keep deterministic tie-break by sid.
+    # Lower round means less progress. Keep deterministic tie-break by sid.
     return (done, helper, rnd, sid)
 
 
@@ -110,7 +110,7 @@ def handoff(ctx: Any) -> Optional[str]:
         office = ctx.office
         sid = str(getattr(ctx, "sid", "") or "")
         # The claim must belong to the finishing worker, not the target host.
-        # Claims are re-entrant for the same session id; using the host as owner
+        # Claims are re-entrant for the same session id, using the host as owner
         # lets two different workers appear to be one claimant and both create a
         # helper concurrently.
         claimant = office.session(sid)
@@ -142,7 +142,7 @@ def handoff(ctx: Any) -> Optional[str]:
             existing = _live_helper(office, host_card)
             if existing:
                 # One live helper is enough. Re-print the stored editor command so
-                # the CLI host can drive it; do not open another session for the
+                # the CLI host can drive it. Do not open another session for the
                 # same host (that is how a swarm request balloons into many idle
                 # sessions).
                 helper_sid = existing

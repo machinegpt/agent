@@ -1,8 +1,8 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-# Read by setup.py when it builds the installer kit; include repository-facing documentation in the source archive.
+# Read by setup.py when it builds the installer kit. Include repository-facing documentation in the source archive.
 include CLAUDE.md .gitignore .agent/jinx.py LICENSE.md LICENSE_RU.md LICENSE_ZH.md
 include AGENTS.md GEMINI.md CONTRIBUTING.md README.md README_RU.md README_ZH.md
 recursive-include .claude/skills *

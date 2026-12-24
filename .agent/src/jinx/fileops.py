@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Small cross-platform file operations shared by JINX persistence layers."""
 
@@ -129,7 +129,7 @@ def _fsync_directory(path: Path) -> None:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         os.fsync(descriptor)
     except OSError:
-        # File contents are fsync'd regardless; some filesystems do not expose
+        # File contents are fsync'd regardless, some filesystems do not expose
         # directory fsync, so keep the cross-platform write path usable.
         pass
     finally:

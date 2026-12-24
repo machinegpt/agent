@@ -1,11 +1,11 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Validated, durable task plans for cooperative JINX sessions.
 
 The editor remains responsible for driving model calls. This module owns the
-shared DAG and atomic work claims; any live session in the team room may claim
+shared DAG and atomic work claims. Any live session in the team room may claim
 the next ready task, so idle workers naturally take work as they become free.
 """
 from __future__ import annotations
@@ -114,7 +114,7 @@ def _path(value: Any) -> str:
 
 
 def _path_key(path: str) -> str:
-    """Portable comparison key; actual spelling is retained for editor writes."""
+    """Portable comparison key, actual spelling is retained for editor writes."""
     return unicodedata.normalize("NFC", path).casefold()
 
 
@@ -171,7 +171,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
     """Validate and normalize a complete split plan before any task is created.
 
     Plan shape: v1 plus optional scheduling and handoff metadata. Legacy
-    ``files`` remains a read/context hint; ``writes`` is a cooperative write
+    ``files`` remains a read/context hint, ``writes`` is a cooperative write
     reservation used by the scheduler, not a host-level security boundary.
     """
     if not isinstance(raw, Mapping):
@@ -247,7 +247,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
                 or len(set(dependencies)) != len(dependencies)):
             raise SplitError(prompts.SPLIT_DEPENDENCY_LIST.format(task_id=task_id))
 
-        # File lists provide task context and coordination hints only; they do
+        # File lists provide task context and coordination hints only. They do
         # not grant or restrict editor file access.
         file_hints = item.get("files", [])
         if not isinstance(file_hints, list):
@@ -524,7 +524,7 @@ def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]
     """Prioritize the weighted critical path, with stable author-order ties.
 
     ``estimated_seconds`` is a hint, not a promise. Existing plans receive a
-    conservative one-minute default; task duration telemetry is recorded for
+    conservative one-minute default. Task duration telemetry is recorded for
     later tuning without allowing an untrusted estimate to bypass concurrency
     or acceptance checks.
     """
@@ -535,7 +535,7 @@ def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]
             if dependency in dependents:
                 dependents[dependency].append(str(task["id"]))
 
-    # Compute a topological order iteratively. A model may produce a long chain;
+    # Compute a topological order iteratively. A model may produce a long chain,
     # recursive memoization would fail at Python's recursion limit even though
     # the plan itself is valid.
     indegree = {str(task["id"]): len(task.get("depends_on") or []) for task in tasks}
@@ -570,7 +570,7 @@ def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]
 
 
 def _attempt_budget(plan: Mapping[str, Any]) -> int:
-    """Return a safe retry budget; legacy or malformed queues retain one-shot behavior."""
+    """Return a safe retry budget, legacy or malformed queues retain one-shot behavior."""
     value = plan.get("max_attempts", 1)
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_ATTEMPTS:
         return 1
@@ -584,7 +584,7 @@ def _attempt_count(item: Mapping[str, Any]) -> int:
 
 
 def _mark_failed(item: Dict[str, Any], result: str, max_attempts: int, now: float) -> str:
-    """Retry a failed attempt while budget remains; otherwise make it terminal."""
+    """Retry a failed attempt while budget remains, otherwise make it terminal."""
     message = str(result or prompts.SPLIT_WORKER_NO_RESULT)[:MAX_TEXT]
     previous_report = item.get("report")
     if _attempt_count(item) < max_attempts:
@@ -762,7 +762,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
         old_sid = str(item.get("worker") or "")
         card = office.card(old_sid) if old_sid else {}
         # A running task stays assigned to the session identity. It is reclaimed
-        # only when that session ends or its heartbeat expires; moving a live
+        # only when that session ends or its heartbeat expires, moving a live
         # session between rooms does not transfer its durable task assignment.
         abandoned = not old_sid or card.get("state") == "done" or not office.alive(old_sid, card)
         if abandoned and old_sid and card.get("state") != "done":
@@ -772,7 +772,7 @@ def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
                 for name in ("jinx_request.yaml", "jinx_response.yaml")
             )
             # A host may have consumed the request file and still be executing
-            # the shell batch. The session card records shell start/end markers;
+            # the shell batch. The session card records shell start/end markers,
             # an unclosed batch or a tool-call wait is ambiguous, not proof of
             # death. Never reassign its write set until the host explicitly
             # resumes/closes the session, even when the heartbeat lease expired.
@@ -1046,7 +1046,7 @@ def _validate_queue_state(
                 raise SplitError(prompts.SPLIT_STATE_INVALID)
 
     # Running/completed/failed tasks require completed prerequisites. A pending
-    # task must not remain runnable after a prerequisite has failed; refresh_status
+    # task must not remain runnable after a prerequisite has failed, refresh_status
     # propagates that condition to blocked before every published transition.
     for task_id, task in plan_by_id.items():
         item_status = tasks[task_id]["status"]
@@ -1091,7 +1091,7 @@ def _queue_path(office: mail.Office, parent_sid: str) -> Path:
     sid = _session_id(parent_sid)
     sessions_root = office.sessions_dir.resolve()
     session_dir = office.sessions_dir / sid
-    # A session directory is created by Mail.Office; rejecting a symlink here
+    # A session directory is created by Mail.Office. Rejecting a symlink here
     # prevents a crafted queue path from redirecting reads outside the IPC tree.
     if session_dir.is_symlink():
         raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
@@ -1124,7 +1124,7 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
                 parent_sid=parent_sid, holder=claim.holder or "another session"
             ))
         # Many workers are started together by the editor host. A fixed 20 ms
-        # retry makes every process hammer the same coordination claim in lockstep; a
+        # retry makes every process hammer the same coordination claim in lockstep. A
         # bounded backoff gives the current writer room to publish the next
         # queue generation and still lets waiters react quickly under low load.
         delay = min(SPLIT_LOCK_POLL_MAX_S, 0.02 * (2 ** min(attempt // 4, 5)))
@@ -1237,13 +1237,13 @@ def plans_equivalent(stored: Any, declared: Any) -> bool:
 
     A v1 queue predating ``max_attempts`` is equivalent only when every other
     normalized field matches. Its missing field retains the historical
-    one-attempt policy; it is never upgraded merely by being read or compared.
+    one-attempt policy. It is never upgraded merely by being read or compared.
     """
     if not isinstance(stored, Mapping):
         return False
     try:
         # Published v1 plans may contain duplicate acceptance labels from older
-        # releases. Normalize them only while comparing against a durable queue;
+        # releases. Normalize them only while comparing against a durable queue,
         # create_plan still applies strict validation before publishing new work.
         expected = validate_plan(declared, allow_legacy_duplicates=True)
     except SplitError:
@@ -1343,7 +1343,7 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
 
 
 def _plan_is_append_only(previous: Any, current: Mapping[str, Any]) -> bool:
-    """Only allow a coordinator to extend a durable DAG; never rewrite accepted work."""
+    """Only allow a coordinator to extend a durable DAG. Never rewrite accepted work."""
     if not isinstance(previous, Mapping):
         return False
     old_tasks, new_tasks = previous.get("tasks"), current.get("tasks")
@@ -1365,14 +1365,14 @@ def create_plan(
     *, parent_preflight: Any = None, parent_evidence_ledger: Any = None,
     parent_host_capabilities: Any = None,
 ) -> Dict[str, Any]:
-    """Validate the entire plan, then atomically publish it; repeated identical setup is safe."""
+    """Validate the entire plan, then atomically publish it. Repeated identical setup is safe."""
     strict_error: Optional[SplitError] = None
     try:
         plan = validate_plan(raw)
     except SplitError as exc:
         # A coordinator may replay the declaration for an already-published v1
         # plan. Permit legacy normalization solely for an exact existing-plan
-        # match; never use the fallback to create a new queue.
+        # match. Never use the fallback to create a new queue.
         strict_error = exc
         plan = validate_plan(raw, allow_legacy_duplicates=True)
     with _locked(office, parent.sid, parent) as path:
@@ -1615,7 +1615,7 @@ def _assignment(
                 str(task.get("profile") or "general"), prompts.SPLIT_PROFILE_GUIDANCE["general"],
             ),
             # Preserve the legacy profile contract and add its code-owned
-            # adversarial reasoning lens; the root protocol remains common.
+            # adversarial reasoning lens. The root protocol remains common.
             prompts.profile_directive(str(task.get("profile") or "general")),
         )),
         "workspace_mode": str(plan.get("workspace_mode") or "shared"),
@@ -1626,7 +1626,7 @@ def _assignment(
 
 
 def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return a bounded presence-card copy; full assignments are rebuilt from the queue."""
+    """Return a bounded presence-card copy, full assignments are rebuilt from the queue."""
     card = {key: value for key, value in assignment.items()
             if key not in ("files", "reads", "writes", "artifacts", "acceptance", "dependency_results", "parent_preflight_contract")}
     parent_contract = assignment.get("parent_preflight_contract")
@@ -1653,7 +1653,7 @@ def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
-    """Return a verified room roster; never treat an IPC error as free capacity."""
+    """Return a verified room roster. Never treat an IPC error as free capacity."""
     try:
         peers = office.teammates(parent_sid)
     except (OSError, ValueError, TypeError, mail.MailError) as exc:
@@ -1715,7 +1715,7 @@ def _workspace_root() -> str:
 
 
 def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Optional[Dict[str, Any]]:
-    """Atomically claim any ready task; an idle worker may take work from the shared queue."""
+    """Atomically claim any ready task. An idle worker may take work from the shared queue."""
     with _locked(office, parent_sid, worker) as path:
         state = _load(path, parent_sid)
         tasks = state.get("tasks")
@@ -1765,7 +1765,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
             _refresh_status(state)
             _save(office, path, state)
             return None
-        # Room membership is the concurrency authority; plan metadata cannot
+        # Room membership is the concurrency authority, plan metadata cannot
         # raise it. This count is only a defensive upper bound for malformed state.
         worker_capacity = len(plan.get("tasks") or [])
         plan_concurrency = plan.get("max_concurrency")
@@ -1928,7 +1928,7 @@ def requeue_fenced_task(
             supervisor_signals=normalized_signals,
         )
         item.setdefault("recovery_history", [])
-        # The history is deliberately compact and bounded; full worker transcripts stay private.
+        # The history is deliberately compact and bounded, full worker transcripts stay private.
         history = item["recovery_history"]
         if isinstance(history, list):
             history.append({"at": now, "worker": worker_sid, "generation": expected_generation,
@@ -1943,7 +1943,7 @@ def requeue_fenced_task(
 def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, task_id: str,
                   result: Any = "", *, failed: bool = False,
                   expected_generation: Optional[int] = None) -> str:
-    """Submit a worker result; only the parent coordinator may accept it.
+    """Submit a worker result. Only the parent coordinator may accept it.
 
     ``expected_generation`` fences off late completions from an older attempt.
     Success now enters ``submitted`` rather than ``completed`` so dependent
@@ -2071,7 +2071,7 @@ def review_task(
                 if isinstance(previous, dict) and all(previous.get(key) == value for key, value in review_identity.items()):
                     # The same revision may be replayed after its queue write but
                     # before its manifest acknowledgement. A newer generation may
-                    # already be pending, running, submitted, or terminal; replay
+                    # already be pending, running, submitted, or terminal, replay
                     # only acknowledges the old decision and never mutates it.
                     if current_generation == expected_generation and item.get("status") in (
                         "pending", "failed", "cancelled"
@@ -2079,7 +2079,7 @@ def review_task(
                         return str(item["status"])
                     if current_generation > expected_generation:
                         # The next attempt may already be running, submitted,
-                        # accepted, or terminal. The old revision was applied;
+                        # accepted, or terminal. The old revision was applied,
                         # replay only acknowledges it and must never mutate the
                         # newer generation or leave the manifest request wedged.
                         return str(item.get("status") or "unknown")
@@ -2107,7 +2107,7 @@ def review_task(
                             if isinstance(test, dict) and (test.get("status") == "failed" or test.get("exit_code") not in (None, 0))]
             if missing or not _report_covers_acceptance(task_spec, report):
                 raise SplitError(prompts.ERROR_MESSAGES["split.accept_missing_evidence"].format(
-                    criteria="; ".join(missing[:SPLIT_DEPENDENCY_NOTE_LIMIT] or task_spec["acceptance"][:SPLIT_DEPENDENCY_NOTE_LIMIT]),
+                    criteria=", ".join(missing[:SPLIT_DEPENDENCY_NOTE_LIMIT] or task_spec["acceptance"][:SPLIT_DEPENDENCY_NOTE_LIMIT]),
                 ))
             if report.get("unresolved"):
                 raise SplitError(prompts.ERROR_MESSAGES["split.accept_unresolved_items"])
@@ -2142,7 +2142,7 @@ def review_task(
             max_attempts = _attempt_budget(plan)
             outcome = _mark_failed(item, reason, max_attempts, transition_at)
             # Preserve the decision in the audit record even when the attempt is
-            # returned to pending; next assignment includes last_report.
+            # returned to pending, next assignment includes last_report.
             item["review"] = review
         _refresh_status(state, now=transition_at)
         _save(office, path, state)
@@ -2186,7 +2186,7 @@ def cancel_task(
 
         # A worker may have exited after its last queue write. Reconcile its
         # durable lease under this queue lock before deciding that cancellation
-        # is forbidden; a genuinely live worker remains running and protected.
+        # is forbidden. A genuinely live worker remains running and protected.
         recovered = _recover_lost_workers(office, state)
         _refresh_status(state)
 
@@ -2246,7 +2246,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False, native_capacity: Optional[int] = None,
                     native_spawn_tool: Optional[str] = None,
                     native_resume_tool: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Build a host request from durable queue state; queue state remains authoritative.
+    """Build a host request from durable queue state, queue state remains authoritative.
 
     ``native_capacity`` and the native tool names are supplied by the parent's
     explicit host capability handshake. They cap live dispatch and give the host
@@ -2296,7 +2296,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         schedulable = [task for task in _critical_first(plan, ready)
                        if not any(_active_task_conflicts(task, active) for active in occupied_specs)]
         # Bound *concurrent* child sessions by the existing team capacity.
-        # Pending tasks remain durable and are dispatched in later waves; no
+        # Pending tasks remain durable and are dispatched in later waves. No
         # work is discarded merely because the provider/editor has fewer slots.
         configured_limit = TEAM_SWARM_MEMBER_LIMIT
         if native_capacity is not None:

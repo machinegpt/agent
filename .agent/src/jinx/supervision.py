@@ -1,12 +1,12 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Out-of-band supervision and generation-fenced worker recovery.
 
 The supervisor deliberately does not depend on peer mail. It inspects the durable
 queue, session cards, gate markers and runner ledgers directly. A fence invalidates
-an assignment before a replacement may claim it; process termination is attempted
+an assignment before a replacement may claim it. Process termination is attempted
 only when the runner PID, process-start identity and session gate token agree.
 """
 from __future__ import annotations
@@ -174,7 +174,7 @@ def process_birth_token(pid: int) -> Optional[str]:
             if close < 0:
                 return None
             fields = stat_text[close + 1:].strip().split()
-            start_ticks = fields[19]  # proc stat field 22, after pid/comm (fields 1–2)
+            start_ticks = fields[19]  # proc stat field 22, after pid/comm (fields 1-2)
             boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
             return f"linux:{boot_id}:{start_ticks}"
         except (OSError, IndexError, UnicodeError):
@@ -777,7 +777,7 @@ def promote_observer_to_recovery(
         1 for item in task_states.values()
         if isinstance(item, dict) and item.get("status") in ("running", "submitted")
     )
-    # One slot starts the replacement observer; a second starts the repair
+    # One slot starts the replacement observer. A second starts the repair
     # worker while the former observer's submitted assignment awaits root review.
     next_concurrency = max(int(plan.get("max_concurrency") or 5), active_assignments + 2)
     if next_concurrency > member_limit - 1:
@@ -952,7 +952,7 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                 continue
             report = inspect_assignment(office, parent_sid, str(task_id), item, plan, now)
             signals = report.get("signals") or []
-            # Heartbeat staleness alone is weak; combine it with missing IPC response
+            # Heartbeat staleness alone is weak, combine it with missing IPC response
             # or an expired gate. Repeated loop signals are independently actionable.
             immediate_signals = {"session_fenced", "run_state_unreadable", "gate_unreadable", "gate_identity_mismatch"}
             loop_signals = {"repeated_tool_outcome", "same_state_streak", "dead_streak", "no_state_streak"}
@@ -1022,7 +1022,7 @@ def _daemon_status_path(office: mail.Office, parent_sid: str) -> Path:
 
 
 def ensure_watchdog_daemon(office: mail.Office, parent_sid: str, *, known_active: bool = False) -> Dict[str, Any]:
-    """Start one detached watchdog per active swarm; duplicate callers are harmless."""
+    """Start one detached watchdog per active swarm, duplicate callers are harmless."""
     parent_sid = _sid(parent_sid)
     if not known_active:
         try:

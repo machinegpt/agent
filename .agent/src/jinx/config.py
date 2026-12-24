@@ -1,11 +1,11 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Typed JINX engine defaults and compatibility exports.
 
 Engine defaults and host-level invariants are code-owned. The editable
-``config.yaml`` is a task-local workspace copied into each JINX session; it
+``config.yaml`` is a task-local workspace copied into each JINX session. It
 does not mutate the engine configuration or another worker session.
 
 Defaults are loaded once per process. Operator environment overrides remain

@@ -1,6 +1,6 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Reasoning signals derived from the score history.
 
@@ -47,7 +47,7 @@ This module computes all eleven from the state the model itself wrote and render
 them as a bounded block for the round prompt. It adds no state, decides nothing,
 and imports nothing from the rest of the package: ``runner`` imports the prompt
 module, so importing the runner from here would be circular.
-``check_exit`` validates readiness; ``runner._round_verdict`` owns the final exit/deadlock decision.
+``check_exit`` validates readiness, ``runner._round_verdict`` owns the final exit/deadlock decision.
 
 The note renderers are pure functions over score dictionaries, with two bounded
 filesystem/runtime probes described below.
@@ -251,7 +251,7 @@ def approaches_similar(one: Any, other: Any) -> bool:
     right = _approach_text(other)
     if not left or not right:
         return bool(left) and left == right
-    # SequenceMatcher is not symmetric; take the same conservative minimum
+    # SequenceMatcher is not symmetric, take the same conservative minimum
     # as the runner so strategy clusters never depend on score-history order.
     sequence = min(
         difflib.SequenceMatcher(None, left, right, autojunk=False).ratio(),
@@ -332,7 +332,7 @@ def render_calibration_note(scores: List[Any]) -> str:
 
     Silent below two checked rounds on purpose: a single hit is as likely to be
     luck as understanding, and announcing luck as calibration is worse than
-    saying nothing. The counts are computed here; the sentence is prompts'.
+    saying nothing. The counts are computed here. The sentence is prompts'.
     """
     stats = prediction_stats(scores)
     checked = stats["checked"]
@@ -418,7 +418,7 @@ def render_regression_note(scores: List[Any]) -> str:
     Two signals, because the loop checks neither. ``check_exit`` reads
     ``all_pass`` of the latest entry and ``_round_verdict`` counts failing
     clusters, so a requirement that went from true to false moves no number the
-    model can see; and a lower ``pass_count`` is only a regression when the round
+    model can see, and a lower ``pass_count`` is only a regression when the round
     measured the same requirement set as the round it is being compared against.
     """
     entries = [e for e in scores or [] if _requirements(e)]
@@ -483,7 +483,7 @@ def render_attribution_note(scores: List[Any]) -> str:
     and are meant to describe the same attempt. ``_round_verdict`` clusters on the
     graph alone, so when the graph claims more variety than the sentences do, the
     abort is counting attempts the model itself cannot tell apart, and three
-    rewrites of one idea will abort the run as a deadlock; when the graph claims
+    rewrites of one idea will abort the run as a deadlock, when the graph claims
     less, a genuinely different third attempt is folded into the first cluster and
     the abort never fires. Agreement is the normal case and stays silent.
     """
@@ -522,8 +522,8 @@ def _same_attempt(one: Any, other: Any) -> bool:
 
     Wider than the deadlock check's notion in one deliberate way. ``_round_verdict``
     counts *structurally different* approaches, so a model that retries one idea
-    forever is a single cluster and never trips it; this is the question that does
-    catch it. Two graphs are compared by the shared similarity rule; without graphs
+    forever is a single cluster and never trips it. This is the question that does
+    catch it. Two graphs are compared by the shared similarity rule, without graphs
     the sentences are compared, exactly or as a bag of content words, so a retry
     that only reorders or recases the same words is still the same attempt. An
     entry that never named its approach ("unspecified" is the default the schema
@@ -569,13 +569,13 @@ def render_repeat_note(scores: List[Any]) -> str:
 
     Neither brake sees this. ``_round_verdict`` aborts on three structurally
     *different* failed approaches, so one approach repeated for thirty rounds is a
-    single cluster and burns the whole round budget without a word being said; the
+    single cluster and burns the whole round budget without a word being said. The
     repeated-cause note needs the model to have labelled each failure the same way.
     What is observable without either is the history itself: the same approach, no
     more requirements passing than before, round after round.
 
     The note escalates with the length of the streak (see the prompt module).
-    It applies only while some outcome requirement remains unmet; verified completion
+    It applies only while some outcome requirement remains unmet, verified completion
     is governed by the exit gates, not by repeated-attempt guidance.
     """
     streak = repeat_streak(scores)
@@ -594,7 +594,7 @@ def render_repeat_note(scores: List[Any]) -> str:
 def render_confirm_note(scores: List[Any]) -> str:
     """Says that a pass which followed a failure is not trusted until re-verified.
 
-    The runner enforces the extra round (see ``runner._round_floors``); this tells
+    The runner enforces the extra round (see ``runner._round_floors``). This tells
     the model what that round is for, so it does not spend it re-stamping the pass.
     Derived from the score list alone: the latest entry passes and the one before it
     did not.
@@ -663,7 +663,7 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
 
     Runtime score rows retain their numeric linkage in persisted state, but all
     score/review identifiers are removed from the model-facing view. Their order
-    remains chronological; the runner attaches trusted identifiers on merge.
+    remains chronological. The runner attaches trusted identifiers on merge.
     """
     keep = max(0, keep)
     if isinstance(state_dump, dict):
@@ -1067,7 +1067,7 @@ def _name_list(names: List[str], limit: int = MAX_NAMES_IN_NOTE) -> str:
 
     A truncated list that reads as a complete one is its own small lie, and this
     note is read by a model deciding which requirement to look at. The wording is
-    the prompt module's; this stays as the name it has always had because the
+    the prompt module's. This stays as the name it has always had because the
     contradiction note reaches for it by that name.
     """
     text = _prompts()
@@ -1085,7 +1085,7 @@ def _contradictions(entry: Any) -> List[str]:
     tries to finish. Each field can be individually well typed while the combined
     claim is false.
 
-    An empty map is not valid completion evidence; the exit blocker explains that
+    An empty map is not valid completion evidence. The exit blocker explains that
     contract directly, so this note focuses on contradictions within non-empty maps.
     """
     reqs = _val(entry, "requirements")
@@ -1122,7 +1122,7 @@ def contradiction_window() -> int:
 def render_score_contradiction_note(scores: List[Any]) -> str:
     """Reports score entries that contradict themselves, over the configured window.
 
-    The window is a separate diagnostic setting; score improvement no longer
+    The window is a separate diagnostic setting, score improvement no longer
     participates in the protected exit decision.
 
     This sits high in the block because it is a data-integrity failure rather
@@ -1326,7 +1326,7 @@ def _history_status(
 ) -> Dict[str, bool]:
     """Mirror agreement on the score history that actually exists.
 
-    The tables cover the branches of the rules; they cannot cover the region a
+    The tables cover the branches of the rules. They cannot cover the region a
     real run happens to be sitting in, because a table is chosen in advance and a
     run is not. Comparing the mirrors on the history costs one exit call and a
     handful of pairs, and a disagreement found here is a real one - the advisory

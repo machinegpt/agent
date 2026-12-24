@@ -2,12 +2,12 @@
 
 JINX runs its quality checks automatically on every pull request and on pushes to
 `main` or `master`. Contributors do not need to run the checks manually before
-opening a pull request; GitHub Actions provides the repeatable result.
+opening a pull request. GitHub Actions provides the repeatable result.
 
 ## License and attribution
 
 JINX first-party implementation files are distributed under the JINX End User
-License Agreement (EULA). The canonical English terms are in [LICENSE.md](LICENSE.md);
+License Agreement (EULA). The canonical English terms are in [LICENSE.md](LICENSE.md),
 the Russian and Chinese translations are in [LICENSE_RU.md](LICENSE_RU.md) and
 [LICENSE_ZH.md](LICENSE_ZH.md). The English text governs if translations differ.
 
@@ -42,7 +42,7 @@ their own notices and terms.
   every packaged module import, the prompt catalog and the generated editor
   rules/skills in fresh Git projects.
   The wheel build generates `jinx/_kit/runtime-manifest.json` from the exact
-  package bytes. It records every Python/YAML runtime file and its SHA-256;
+  package bytes. It records every Python/YAML runtime file and its SHA-256,
   `find_kit()` validates the complete inventory before install/doctor may use it.
   A missing, unlisted or modified module is a broken release kit, not a partial
   installation that can silently pass.
@@ -86,9 +86,9 @@ module docstrings, imports/callers, public contracts and existing implementation
 
 | File | Owns | Must not become the home for |
 | --- | --- | --- |
-| `.agent/src/jinx/prompts.py` | Built-in system/agent/role/methodology prompts; tool descriptions; user-facing errors; CLI/help and install/doctor text; runtime notices; human-readable log messages; prompt rendering | Runtime business logic, config schema, CLI routing or tool execution |
+| `.agent/src/jinx/prompts.py` | Built-in system/agent/role/methodology prompts, tool descriptions, user-facing errors. CLI/help and install/doctor text. Runtime notices, human-readable log messages, prompt rendering | Runtime business logic, config schema, CLI routing or tool execution |
 | `.agent/src/jinx/cli.py` | CLI argument definitions, parsing and top-level command routing | Command implementation, business logic or inline help prose |
-| `.agent/src/jinx/config.py` | Typed engine settings, defaults, limits, environment overrides and configuration validation; references human-readable field descriptions from `prompts.py` | Prompt text, CLI behavior or session business logic |
+| `.agent/src/jinx/config.py` | Typed engine settings, defaults, limits, environment overrides and configuration validation, references human-readable field descriptions from `prompts.py` | Prompt text, CLI behavior or session business logic |
 | `.agent/src/jinx/tools.py` | Tool identifiers, parameter schemas, required fields, enums and host protocol shapes | Tool descriptions or natural-language schema descriptions |
 | `.agent/src/jinx/state.py` | Persisted state schema, structural validation and state transitions | Diagnostic wording or orchestration |
 | `.agent/src/jinx/runner.py` | Model/tool execution loop, IPC lifecycle and orchestration | Prompt catalogs, CLI parsing or unrelated domain behavior |
@@ -129,12 +129,12 @@ descriptions, configuration-field descriptions, user-visible error messages,
 CLI help, installer/doctor output, runtime notices and readable log messages
 are stored in `prompts.py` under the
 existing template/catalog export groups. Functional modules reference stable
-keys; they do not define duplicate message literals. Keep format placeholders
+keys. They do not define duplicate message literals. Keep format placeholders
 explicit and verify that each placeholder is supplied by the call site.
 
 The mandatory `USER_INTENT_CONTEXT_PROTOCOL` and `USER_ACCOUNTABILITY_PROTOCOL`
 are code-owned in `prompts.py` and appended to every model work pass, including
-swarm workers. Update them there; do not add competing tone, intent-inference or
+swarm workers. Update them there. Do not add competing tone, intent-inference or
 accountability rules to runner or role-specific modules. The intent layer may
 use only evidence-grounded, tentative and task-local signals of temporary
 interaction state to interpret changing requests and adapt collaboration. It
@@ -143,9 +143,9 @@ claim access to unrelated/inaccessible personal history. The accountability
 layer requires direct challenge of task-relevant premises and decisions while
 forbidding personal abuse and exposure of private reasoning.
 
-`prompts.yaml` is task-local untrusted guidance for one session; it is not the
+`prompts.yaml` is task-local untrusted guidance for one session. It is not the
 source-code catalog for built-in JINX prompts. `config.yaml` is task-local
-configuration/context; it is not the engine configuration implementation.
+configuration/context. It is not the engine configuration implementation.
 `config.py` owns engine settings and schema.
 
 ### Required placement review for every task
@@ -153,18 +153,17 @@ configuration/context; it is not the engine configuration implementation.
 Before editing: identify the owner of every touched concern and read the complete
 owner module plus its callers/contracts. For every new symbol, message, prompt,
 tool field or CLI option, name its canonical owner and justify the placement.
-Reuse existing owners; do not add a module or duplicate a subsystem merely for
+Reuse existing owners. Do not add a module or duplicate a subsystem merely for
 convenience. After editing, inspect the complete diff for misplaced logic,
 inline prose, duplicate literals, circular imports, dead code and accidental
 changes to public contracts. This review applies to light, standard and deep
 tasks and to all supported CLI editors.
 
-Reviewers must reject: (1) new built-in prompt/message/tool-description/help
-text outside `prompts.py`; (2) CLI parser logic outside `cli.py`; (3) engine
-configuration schema/defaults outside `config.py`; (4) tool descriptions
-embedded in `tools.py`; and (5) domain logic placed in callers instead of its
-existing owning module. Machine-readable protocol keys, enum values, field
-names and schema tokens remain in their domain modules; they are data contracts,
+Reviewers must reject new built-in prompt/message/tool-description/help text
+outside `prompts.py`, CLI parser logic outside `cli.py`, engine configuration
+schema/defaults outside `config.py`, tool descriptions embedded in `tools.py`,
+and domain logic placed in callers instead of their existing owning module. Machine-readable protocol keys, enum values, field
+names and schema tokens remain in their domain modules. They are data contracts,
 not prose, and must not be moved into `prompts.py`.
 
 <!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->

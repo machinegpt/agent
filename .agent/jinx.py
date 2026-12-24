@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """
 Direct entry point for JINX.
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 # Insert the local src/ directory into sys.path so 'import jinx' resolves correctly
-# without a separately installed runtime package; the skill uses the managed interpreter.
+# without a separately installed runtime package. The skill uses the managed interpreter.
 src_path = Path(__file__).resolve().parent / "src"
 sys.path.insert(0, str(src_path))
 
@@ -75,7 +75,7 @@ _WORD = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
 
 
 def _unquote(word):
-    """``"a b"`` or ``'a b'`` as ``a b``; anything else as it is."""
+    """``"a b"`` or ``'a b'`` as ``a b``, anything else as it is."""
     if len(word) >= 2 and word[0] in "\"'" and word[-1] == word[0] and word.count(word[0]) == 2:
         return word[1:-1]
     return word
@@ -201,8 +201,8 @@ _utf8_output()
 if platform.python_implementation() != "CPython" or sys.version_info < (3, 15):
     print(
         "JINX requires CPython 3.15 or newer. With uv 0.13.15+, run: "
-        "uv python install 3.15; then upgrade the existing JINX tool with "
-        "uv tool upgrade jinx --python 3.15, or install it without --force if absent; "
+        "uv python install 3.15, then upgrade the existing JINX tool with "
+        "uv tool upgrade jinx --python 3.15, or install it without --force if absent. "
         "run uv tool update-shell and jinx install",
         file=sys.stderr,
     )

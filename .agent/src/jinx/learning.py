@@ -1,14 +1,14 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""Durable, cross-run lesson ledger — JINX's first-class learning memory.
+"""Durable, cross-run lesson ledger, JINX's first-class learning memory.
 
 Why this exists
 ---------------
 JINX already "learns", but only inside a single run: ``prior_failure``,
 ``approach_graph``, ``facts``/``debt``/``open``. All of that is per-run working
-memory, and it is deliberately truncated to keep per-round cost flat — facts at
+memory, and it is deliberately truncated to keep per-round cost flat, facts at
 ``JINX_FACTS_CAP`` (60) and ``prior_failure`` to the last 5 rounds. The net
 effect is that the most expensive thing JINX learns is thrown away between
 runs, so every new task starts from zero.
@@ -27,7 +27,7 @@ things keep it flat:
 1. **Dedup + cap** on insert, and a character *budget* (not just a count) on
    injection, because characters are what actually cost tokens.
 2. **Outcomes.** Every round credits the lessons it was shown with the round's
-   result. A rule that keeps being applied on failing rounds sinks; one that
+   result. A rule that keeps being applied on failing rounds sinks. One that
    works rises. Rules with a negative record are not deleted, but they stop
    being injected, so the store self-prunes instead of growing.
 """
@@ -93,7 +93,7 @@ def normalize_lesson_text(value: Any) -> Optional[str]:
 
 def _coerce_kind(value: Any) -> str:
     """The kind of a lesson as one of ``VALID_KINDS``: a known name as it is, a near miss by its wording
-    ('avoid', 'never' make an antipattern; 'skill', 'how' a skill), anything else a rule."""
+    ('avoid', 'never' make an antipattern, 'skill', 'how' a skill), anything else a rule."""
     kind = str(value or "rule").strip().lower()
     if kind in VALID_KINDS:
         return kind
@@ -105,7 +105,7 @@ def _coerce_kind(value: Any) -> str:
 
 
 def counter_value(value: Any, default: int = 0) -> int:
-    """Return a non-negative ledger counter; damaged YAML values never crash a rebuild."""
+    """Return a non-negative ledger counter, damaged YAML values never crash a rebuild."""
     try:
         fallback = max(0, int(default))
     except (TypeError, ValueError, OverflowError):
@@ -253,13 +253,13 @@ def render_lessons(
     """Renders a bounded LEARNED RULES block for the round prompt.
 
     Returns a dict with ``text`` (empty when there is nothing worth saying) and
-    ``applied`` — the normalized keys of the lessons actually included, which
+    ``applied``, the normalized keys of the lessons actually included, which
     :func:`record_outcome` later needs. Both bounds are enforced: at most
     ``limit`` entries, and the block is truncated to fit ``budget`` characters.
 
     A rule that has been blamed more often than it has been confirmed scores
     below zero and is withheld entirely. Re-showing it just invites the model to
-    re-apply the advice that already failed; the ledger keeps it, so it can
+    re-apply the advice that already failed. The ledger keeps it, so it can
     recover once it is confirmed again.
     """
     candidates = [l for l in (lessons or []) if isinstance(l, dict) and l.get("text")]
@@ -273,7 +273,7 @@ def render_lessons(
     # The header is text the model reads, so it is charged against the same
     # budget as the rules. Counting only the rules and trimming the finished
     # string afterwards meant the last line could be cut off while its key stayed
-    # in `applied` — crediting the model for a rule it never saw.
+    # in `applied`: crediting the model for a rule it never saw.
     body_len = 0
     for lesson in ranked:
         if len(lines) >= limit:
@@ -294,7 +294,7 @@ def render_lessons(
         body_len += len(entry)
 
     if not lines:
-        # A budget too small for even one rule is not an error; it just means
+        # A budget too small for even one rule is not an error. It just means
         # nothing can honestly be shown.
         return {"text": "", "applied": []}
 
@@ -319,7 +319,7 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
 
     Returns False, and leaves the file untouched, when the lock could not be taken in time.
     A cycle that ran without the lock would read a ledger another session is about to
-    overwrite, and its own save would then throw that session's update away; skipping one
+    overwrite, and its own save would then throw that session's update away, skipping one
     update costs a lesson's credit, never anybody else's data.
     """
     with ledger_lock() as held:

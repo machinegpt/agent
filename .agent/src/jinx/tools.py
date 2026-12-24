@@ -1,11 +1,11 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Canonical tool contract between JINX and the editor CLI host.
 
 The editor owns execution of these tools. JINX declares only the stable names
-and input shapes, then receives the host's results; it does not implement a
+and input shapes, then receives the host's results. It does not implement a
 second filesystem editor, shell, or file-access policy. Keep protocol field
 names stable across supported editor integrations.
 """
@@ -184,7 +184,7 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 
     The runner withholds the canonical file-write action until the durable task
     preflight reaches ``ready``. Shell access remains editor-controlled and is
-    not a security sandbox; preflight instructions therefore require read-only
+    not a security sandbox, preflight instructions therefore require read-only
     shell commands until the gate opens.
     """
     tools = TOOL_SCHEMA if include_file_write else [
@@ -208,7 +208,7 @@ def host_capability_request() -> Dict[str, Any]:
             "required_fields_when_unavailable": ["available", "native", "reason"],
             "capacity_counts_children_only": True,
             "meaning": (
-                "available is true only when the current editor exposes a native child-agent spawn API; "
+                "available is true only when the current editor exposes a native child-agent spawn API, "
                 "the host must run each worker inside a native child-agent context. Shell-launched JINX "
                 "processes, extra terminals, tmux panes and ordinary IPC sessions do not qualify."
             ),

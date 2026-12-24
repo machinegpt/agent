@@ -1,29 +1,29 @@
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
-# See LICENSE.md at the repository root; installed projects receive the license files in .agent/.
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 """Installs JINX into a project and exposes ``jinx install``, ``jinx doctor`` and ``jinx knowledge``.
 
     uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
     uv tool update-shell  # add the tool directory to the persistent shell PATH
-    uv tool run --python 3.15 jinx install  # first call; does not depend on shell PATH
+    uv tool run --python 3.15 jinx install  # first call, does not depend on shell PATH
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
 every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
 for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
 keep JINX's runtime payload and local state out of git into ``.gitignore``. In other projects, the installed runtime, copied licenses and JINX-only
-skill folders and instruction files created solely by JINX are ignored; mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
-``uv tool upgrade jinx --python 3.15``; then run ``jinx install`` in a project when its copied runtime or skills need updating.
+skill folders and instruction files created solely by JINX are ignored. Mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
+``uv tool upgrade jinx --python 3.15``, then run ``jinx install`` in a project when its copied runtime or skills need updating.
 A file changed since it was installed (by a person, or by JINX improving its own source) is left alone, and the new
 release is written beside it as ``<name>.new``. Never reinstall or run ``jinx install`` before every task/resume.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
 project's own text around it is kept as it is, line endings included. Installation uses the declared runtime dependencies
-(PyYAML, Pydantic and filelock); build-time YAML parsing is declared separately in pyproject.toml.
+(PyYAML, Pydantic and filelock). Build-time YAML parsing is declared separately in pyproject.toml.
 
 ``/jinx`` is a skill: the model of the editor calls it by name and gets back what JINX printed. In Claude Code the skill
-runs the runtime itself (the shell command is in the skill, not in the rules, and not in what the model reads); the other
+runs the runtime itself (the shell command is in the skill, not in the rules, and not in what the model reads). The other
 editors have no way to run a command for a skill, so theirs tells the model which command to run.
 """
 from __future__ import annotations
@@ -66,7 +66,7 @@ _RUNTIME_TRACKED_PATHS = (
 # separate from the normal JINX block so hand-edited project/runtime rules do not disable it.
 _RUNTIME_IGNORE_LINES = (
     "# >>> JINX RUNTIME >>>",
-    "# The editor runtime is installed locally; do not ship it with the application.",
+    "# The editor runtime is installed locally. Do not ship it with the application.",
     "/.agent/jinx.py",
     "/.agent/src/jinx/",
     "/.agent/LICENSE.md",
@@ -82,13 +82,13 @@ _PYTHON_MIN = (3, 15)
 _UV_MIN = (0, 13, 15)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
-# AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md; Grok Build reads both files; Kimi Code CLI reads
+# AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md. Grok Build reads both files. Kimi Code CLI reads
 # AGENTS.md and no other of the three.
 INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
                      ("AGENTS.md", "Codex CLI, OpenCode, Grok Build and Kimi Code CLI"),
                      ("GEMINI.md", "Gemini CLI"))
 # The skill that is `/jinx`, in the folder each group of editors reads. A skill is a SKILL.md that the model of the editor
-# loads by its name when the rules (or the person) tell it to. OpenCode reads both folders and takes the second; so does
+# loads by its name when the rules (or the person) tell it to. OpenCode reads both folders and takes the second, so does
 # Grok Build (its search tries `.agents` before `.claude`, and the first skill of a name is the one it keeps). Kimi Code CLI
 # reads `.agents/skills` (and its own `.kimi-code/skills`), not `.claude/skills`.
 CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
@@ -109,7 +109,7 @@ _REQUIRED_RUNTIME_FILES = (
 
 
 class InstallError(Exception):
-    """Something the person has to fix; the message says what."""
+    """Something the person has to fix. The message says what."""
 
 
 class Kit:
@@ -175,7 +175,7 @@ def _is_jinx_project(root: Path) -> bool:
 
 
 def read_version(init: Path) -> Optional[str]:
-    """The ``__version__`` that ``init`` (the ``__init__.py`` of a jinx package) declares; None where it cannot be read."""
+    """The ``__version__`` that ``init`` (the ``__init__.py`` of a jinx package) declares. None where it cannot be read."""
     try:
         m = _VERSION.search(init.read_text(encoding="utf-8"))
     except OSError:
@@ -242,7 +242,7 @@ def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
     """Return the exact executable prefix and shell used by an installed /jinx skill.
 
     Installed skills call their pinned interpreter directly. Skills in a source checkout
-    use ``uv run --managed-python --python 3.15 python``; preserve that whole prefix so
+    use ``uv run --managed-python --python 3.15 python``. Preserve that whole prefix so
     doctor tests the same environment the editor will actually execute.
     """
     for line in text.splitlines():
@@ -470,7 +470,7 @@ def _release_runtime_inventory(kit: Kit) -> Dict[str, str]:
     if wrong_hashes:
         problems.append("runtime file hashes differ: " + ", ".join(wrong_hashes))
     if problems:
-        raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing="; ".join(problems)))
+        raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(missing=", ".join(problems)))
     return inventory
 
 
@@ -506,7 +506,7 @@ def _load_manifest(agent: Path) -> Dict[str, Dict[str, str]]:
     """Load the current YAML manifest, or import the pre-YAML JSON manifest once.
 
     ``blocks`` holds both kinds of project file: instruction files/.gitignore, where JINX owns only a marked block,
-    and complete skills written by JINX. The legacy JSON file is read-only compatibility input; the next successful
+    and complete skills written by JINX. The legacy JSON file is read-only compatibility input. The next successful
     install writes the canonical block-style ``.installed.yaml`` manifest and never creates JSON.
     """
     out: Dict[str, Dict[str, str]] = {"files": {}, "blocks": {}}
@@ -554,7 +554,7 @@ def _stays_under_agent(rel: str) -> bool:
 def _real_inside(agent: Path, rel: str) -> bool:
     """The folder that holds ``rel`` is really below ``agent``: no folder on the way to it is a link that leads out.
 
-    ``_stays_under_agent`` reads the path as written; this one asks the file system, because ``.agent/link`` can be
+    ``_stays_under_agent`` reads the path as written. This one asks the file system, because ``.agent/link`` can be
     a link to a folder elsewhere, and ``link/file`` then names a file that is not under ``.agent/`` at all.
     (``agent`` itself may be a link: both sides are resolved. A file that is a link is another matter: removing it
     removes the link, and the file it points to stays.)
@@ -617,7 +617,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
     and the digests to record.
 
     A file that differs from the release is replaced only when it is what the last install wrote (nobody changed
-    it since) or with ``force``; otherwise it stays, and the release's version is written beside it as ``.new``.
+    it since) or when ``force`` is set. Otherwise, it stays in place, and the release's version is written beside it as ``.new``.
     The digests go into ``record`` as the files are written (the dict is handed back), so that a caller whose install
     fails half way still has the ones of the files that were written.
     """
@@ -629,7 +629,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
         target, want = agent / rel, digest(data)
         leftover = target.with_name(target.name + ".new")
         # A file symlink is project-owned content, not a safe source of bytes for an
-        # installer comparison. Keep it unless --force explicitly replaces it; the
+        # installer comparison. Keep it unless --force explicitly replaces it. The
         # release copy is written beside it without following the link.
         if target.is_symlink():
             if force:
@@ -654,7 +654,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
         if have == want or force or known.get(rel) == have:
             if have != want:
                 _write(target, data)
-            # unlink removes the .new link itself; it never follows its target.
+            # unlink removes the .new link itself. It never follows its target.
             leftover.unlink(missing_ok=True)
             record[rel] = want
             done.append(("same" if have == want else "updated", rel))
@@ -804,7 +804,7 @@ def _runtime_ignore_block(root: Path) -> Optional[str]:
     The JINX source checkout is exempt: its source tree is identified by the
     project metadata and checked-in build/runtime files, not by the location of
     the Python package that happens to execute the installer. A consuming
-    project may itself run the copied installer module from ``.agent/src/jinx``;
+    project may itself run the copied installer module from ``.agent/src/jinx``,
     that must not accidentally exempt its JINX runtime from Git ignores.
     """
     if _is_jinx_project(root):
@@ -831,8 +831,8 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
     """Installs JINX into the project at ``root`` (``jinx install``), then runs ``check``. Returns the exit code: 0 when the
     project is ready for JINX.
 
-    ``force`` replaces changed files; ``shell`` selects Claude Code's command shell; ``agents_shell`` selects the shell
-    used by the AGENTS.md editor group; ``out`` prints the report. Both shells default to the platform default.
+    ``force`` replaces changed files, ``shell`` selects Claude Code's command shell, ``agents_shell`` selects the shell
+    used by the AGENTS.md editor group, ``out`` prints the report. Both shells default to the platform default.
     """
     root = root.resolve()
     if not root.is_dir():
@@ -941,7 +941,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
         if "AGENTS.md" in created and _has_own_text(root / "CLAUDE.md"):
             out(prompts.INSTALL_TEXT["editor_rules_note"])
         # Use the interpreter that ran `jinx install`, not the first `python` on PATH. The uv-managed
-        # tool environment owns both the runtime and its dependencies; the skill must launch that exact Python.
+        # tool environment owns both the runtime and its dependencies. The skill must launch that exact Python.
         python = os.path.abspath(sys.executable)
         shell = shell or _chosen_shell(root)
         agents_shell = agents_shell or default_shell()
@@ -1082,7 +1082,7 @@ def _tool_launcher(directory: Path) -> Optional[Path]:
 
 
 def _cli_path_check(cwd: Path) -> Tuple[Optional[Path], Optional[Check]]:
-    """Inspect the globally installed JINX command; source-checkout runs have no global PATH requirement."""
+    """Inspect the globally installed JINX command. Source-checkout runs have no global PATH requirement."""
     directory = _tool_bin_dir(cwd)
     if directory is None or _tool_launcher(directory) is None:
         return None, None
@@ -1163,7 +1163,7 @@ def _python_version(command: Sequence[str], cwd: Path) -> Optional[Tuple[int, in
 
 
 def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include_fallback: bool = True) -> List[PythonCommand]:
-    """Find CPython 3.15+ commands; include this CLI only before a skill is installed."""
+    """Find CPython 3.15+ commands. Include this CLI only before a skill is installed."""
     candidates = list(preferred)
     if include_fallback:
         candidates.append((os.path.abspath(sys.executable),))
@@ -1221,7 +1221,7 @@ def _dependency_check(command: Sequence[str], cwd: Path) -> Check:
 
     reason = (detail.splitlines() or ["dependency check failed"])[-1][:200]
     repair = _doctor("dependencies.repair")
-    return "FAIL", _doctor("dependencies.label", python=_command_label(command)), f"{reason}; {repair}"
+    return "FAIL", _doctor("dependencies.label", python=_command_label(command)), f"{reason}. {repair}"
 
 def _doctor(key: str, **values: object) -> str:
     """Render a doctor diagnostic from the canonical prompt catalog."""
@@ -1541,11 +1541,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args_in = list(sys.argv[1:] if argv is None else argv)
     if args_in and args_in[0].lower() == "knowledge":
         # argparse treats -h as the parent command's help even after a subcommand
-        # with REMAINDER; dispatch the knowledge parser before parsing installer args.
+        # with REMAINDER, dispatch the knowledge parser before parsing installer args.
         ensure_cli_path(Path.cwd(), out=lambda message: print(message, file=sys.stderr))
         from .knowledge import main as knowledge_main
         return knowledge_main(args_in[1:])
-    if args_in and args_in[0].lower() in ("install", "init", "doctor"):       # `jinx Install` is `jinx install`; `init` is its old name
+    if args_in and args_in[0].lower() in ("install", "init", "doctor"):       # `jinx Install` is `jinx install`, `init` is its old name
         args_in[0] = {"init": "install"}.get(args_in[0].lower(), args_in[0].lower())
     kit_version = read_version(PKG / "__init__.py") or "unknown"
     from .cli import parse_install_args
