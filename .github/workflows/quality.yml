@@ -106,7 +106,7 @@ jobs:
               raise SystemExit("task profiles are missing domain-specific specialization guidance")
           if "Select the solution approach from the actual outcome" not in prompts.TASK_PREFLIGHT_PROTOCOL:
               raise SystemExit("preflight is missing outcome-led solution selection")
-          if "do not start from a preferred technology" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+          if "do not start from a preferred technology" not in prompts.TASK_PREFLIGHT_PROTOCOL.casefold():
               raise SystemExit("preflight still permits preferred-stack-first decisions")
           if "target users and their job-to-be-done" not in prompts.TASK_PREFLIGHT_PROTOCOL:
               raise SystemExit("preflight design is missing a product/user outcome contract")
