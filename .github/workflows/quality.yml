@@ -101,6 +101,32 @@ jobs:
           if "infer personality, emotions or hidden motives" in prompts.ENGINEERING_REALITY_PROTOCOL:
               raise SystemExit("engineering protocol still blanket-forbids task-relevant transient-state context")
 
+          # Product-quality rules must live in the active, depth-aware prompt path.
+          if "DOMAIN_SPECIALIZATION=" not in prompts.SYSTEM_PROMPT:
+              raise SystemExit("task profiles are missing domain-specific specialization guidance")
+          if "Select the solution approach from the actual outcome" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+              raise SystemExit("preflight is missing outcome-led solution selection")
+          if "do not start from a preferred technology" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+              raise SystemExit("preflight still permits preferred-stack-first decisions")
+          if "target users and their job-to-be-done" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+              raise SystemExit("preflight design is missing a product/user outcome contract")
+          if "SOLUTION AND PRODUCT CONTRACT" not in prompts.ENGINEERING_REALITY_PROTOCOL_STANDARD:
+              raise SystemExit("standard work is missing the product implementation contract")
+          if "DOMAIN AND PRODUCT REALITY" not in prompts.ENGINEERING_REALITY_PROTOCOL:
+              raise SystemExit("deep work is missing software/game product verification guidance")
+          if "CONCEPT_DESIGN=" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+              raise SystemExit("preflight is missing outcome-led concept design")
+          if "Preserve the full original ambition" not in prompts.TASK_PREFLIGHT_REMINDER:
+              raise SystemExit("preflight continuation can silently narrow accepted scope")
+          if "conduct a separate red-team pass" not in prompts.ROUND_REASONING_PROTOCOL:
+              raise SystemExit("quality sweep is missing a true independent challenge path")
+          if "design-only review is not final product verification" not in prompts.AGENT_PROFILE_DIRECTIVES["verification"]:
+              raise SystemExit("verification profile can pass before the integrated product exists")
+          if "append a distinct final-verification task wave" not in prompts.TASK_PREFLIGHT_PROTOCOL:
+              raise SystemExit("preflight does not plan a final independent verification pass")
+          if "command_sha256" not in prompts.TOOL_TEXT["bash_exec.description"]:
+              raise SystemExit("bash_exec host contract is missing an exact-command execution receipt")
+
           # The same renderer is used for coordinator and worker model passes.
           # Verify the unconditional overlay survives first/subsequent passes
           # at every task depth, not just in the source catalog.
@@ -118,6 +144,10 @@ jobs:
                       raise SystemExit(
                           f"user-accountability overlay missing/duplicated: {depth}, pass {work_pass}"
                       )
+                  if depth == "standard" and "SOLUTION AND PRODUCT CONTRACT" not in rendered:
+                      raise SystemExit(f"standard solution/product contract missing: pass {work_pass}")
+                  if depth == "deep" and "DOMAIN AND PRODUCT REALITY" not in rendered:
+                      raise SystemExit(f"deep domain/product contract missing: pass {work_pass}")
                   if rendered.count("TRANSIENT_USER_CONTEXT|v1") != 1:
                       raise SystemExit(
                           f"user-intent context missing/duplicated: {depth}, pass {work_pass}"
@@ -221,7 +251,184 @@ jobs:
               pass
           else:
               raise SystemExit("mandatory root swarm accepted state.phases")
-          print("intent-change, five-worker swarm, supervisor identity, queue completion and degraded-host contracts verified")
+
+          # A required code artifact cannot pass final review on an earlier or
+          # unreferenced shell result. The current review must cite the command
+          # receipt produced in its own final, write-free cycle.
+          def quality_review_case(kind, *, reads, checks, successful_checks=None, output_mode="artifact",
+                                  requirement_evidence=None, fresh_read_ids=None):
+              successful = checks if successful_checks is None else successful_checks
+              evidence_map = requirement_evidence or {
+                  "acceptance": ["read-1", "check-1"],
+                  "integration": ["read-1", "check-1"],
+              }
+              jinx = {"preflight_required": True, "state": {
+                  "quality_review": {"verdict": "no_material_gap", "reviewed_round": 2,
+                                     "dimensions": ["correctness", "usability"], "evidence": ["fresh review"],
+                                     "requirement_evidence": evidence_map},
+                  "preflight": {"output_mode": output_mode,
+                                "deliverables": [{"required": True, "kind": kind,
+                                                 "verification_tool_call_id": "read-1"}]},
+              }}
+              scores = [{"round": 2, "requirements": {"acceptance": True, "integration": True},
+                         "all_pass": True, "pass_count": 2}]
+              ledger = {"preflight_required": True, "last_round_file_writes": 0,
+                        "quality_review_file_write_count": 1, "file_write_count": 1,
+                        "last_round_reads": reads, "last_round_checks": checks,
+                        "last_round_successful_checks": successful,
+                        "last_round_successful_check_ids": ["check-1"] if successful else [],
+                        "last_round_verified_read_ids": (
+                            list(fresh_read_ids) if fresh_read_ids is not None
+                            else (["read-1"] if reads else [])
+                        )}
+              return runner_runtime._quality_review_ready(jinx, scores, 2, ledger)
+          for code_kind in ("source", "patch", "build"):
+              if quality_review_case(code_kind, reads=1, checks=0):
+                  raise SystemExit(f"{code_kind} deliverable passed final review without an executable check")
+              if quality_review_case(code_kind, reads=0, checks=1, successful_checks=0):
+                  raise SystemExit(f"{code_kind} deliverable passed despite a failed host check")
+              if not quality_review_case(code_kind, reads=1, checks=1, successful_checks=1):
+                  raise SystemExit(f"{code_kind} deliverable rejected despite final-cycle read-back and shell evidence")
+              if quality_review_case(code_kind, reads=1, checks=1, successful_checks=1,
+                                     fresh_read_ids=["unrelated-read"]):
+                  raise SystemExit(f"{code_kind} deliverable passed without a fresh read-back of the required artifact")
+              if quality_review_case(code_kind, reads=1, checks=1, successful_checks=1,
+                                     requirement_evidence={"acceptance": ["read-1"], "wrong-key": ["check-1"]}):
+                  raise SystemExit(f"{code_kind} deliverable passed with mismatched criterion evidence keys")
+              if quality_review_case(code_kind, reads=1, checks=1, successful_checks=1,
+                                     requirement_evidence={"acceptance": ["read-1"], "integration": ["old-check"]}):
+                  raise SystemExit(f"{code_kind} deliverable passed without citing the final-cycle shell check")
+          if not quality_review_case("source", reads=1, checks=1, output_mode="mixed"):
+              raise SystemExit("mixed code deliverable did not require/accept executable evidence correctly")
+
+          # Only explicit, exact host execution receipts count. A dispatched
+          # command, missing metadata, stale hash or non-zero exit is not proof.
+          import hashlib
+          command = "npm test"
+          command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
+          def recorded_check(host_result):
+              ledger = runner_runtime._new_ledger()
+              calls = {"check-1": {"name": "bash_exec", "params": {"script": command}}}
+              result = {"tool_use_id": "check-1", "content": "check output", **host_result}
+              runner_runtime._record_tool_results(ledger, calls, [result])
+              return ledger["round_checks"], ledger["round_successful_checks"], ledger["round_successful_check_ids"]
+          valid_receipt = {"executed": True, "status": "success", "structured_content": {
+              "execution": {"executed": True, "exit_code": 0, "command_sha256": command_hash}}}
+          if recorded_check({"status": "failed"}) != (1, 0, []):
+              raise SystemExit("failed bash_exec result was counted as a successful quality check")
+          if recorded_check(valid_receipt) != (1, 1, ["check-1"]):
+              raise SystemExit("valid bash_exec receipt was not recorded as successful evidence")
+          bad_exit = {**valid_receipt, "structured_content": {"execution": {
+              "executed": True, "exit_code": 1, "command_sha256": command_hash}}}
+          if recorded_check(bad_exit) != (1, 0, []):
+              raise SystemExit("non-zero bash_exec exit was counted as success")
+          bad_hash = {**valid_receipt, "structured_content": {"execution": {
+              "executed": True, "exit_code": 0, "command_sha256": "0" * 64}}}
+          if recorded_check(bad_hash) != (1, 0, []):
+              raise SystemExit("mismatched command hash was counted as success")
+          if recorded_check({"executed": True, "status": "success"}) != (1, 0, []):
+              raise SystemExit("missing execution receipt was treated as a successful shell check")
+          if recorded_check({"status": "success", "structured_content": valid_receipt["structured_content"]}) != (1, 0, []):
+              raise SystemExit("missing explicit host execution flag was treated as successful shell evidence")
+          ledger = runner_runtime._new_ledger()
+          calls = {"check-1": {"name": "bash_exec", "params": {"script": command}}}
+          runner_runtime._record_tool_results(ledger, calls, [{"tool_use_id": "check-1", "content": "ok", **valid_receipt}])
+          runner_runtime._finish_round(ledger, [], 2)
+          if ledger["last_round_successful_check_ids"] != ["check-1"] or ledger["round_successful_check_ids"]:
+              raise SystemExit("final-review shell evidence IDs were not isolated to the correct round")
+          reloaded = runner_runtime._ledger_of({"rounds": ledger})
+          if reloaded["last_round_successful_check_ids"] != ["check-1"]:
+              raise SystemExit("final-review shell evidence IDs were not durable across runner reload")
+
+          # File reads count as final-artifact evidence only when the host
+          # returns a matching path and SHA-256 for the exact returned bytes.
+          read_content = "final report content"
+          read_hash = hashlib.sha256(read_content.encode("utf-8")).hexdigest()
+          read_call = {"read-1": {"name": "file_read", "params": {"path": "reports/final.md"}}}
+          valid_read = {"tool_use_id": "read-1", "executed": True, "status": "success",
+                        "content": read_content, "structured_content": {"file": {
+                            "path": "reports/final.md", "read_success": True,
+                            "content_sha256": read_hash}}}
+          read_ledger = runner_runtime._new_ledger()
+          runner_runtime._record_tool_results(read_ledger, read_call, [valid_read])
+          if read_ledger["round_verified_read_ids"] != ["read-1"]:
+              raise SystemExit("valid exact file-read receipt was not recorded")
+          runner_runtime._finish_round(read_ledger, [], 2)
+          if read_ledger["last_round_verified_read_ids"] != ["read-1"]:
+              raise SystemExit("verified file-read ID was not isolated to its final review round")
+          reloaded_read = runner_runtime._ledger_of({"rounds": read_ledger})
+          if reloaded_read["last_round_verified_read_ids"] != ["read-1"]:
+              raise SystemExit("verified file-read IDs were not durable across runner reload")
+          for invalid_read in (
+              {**valid_read, "executed": False},
+              {**valid_read, "structured_content": {"file": {
+                  "path": "reports/other.md", "read_success": True, "content_sha256": read_hash}}},
+              {**valid_read, "structured_content": {"file": {
+                  "path": "reports/final.md", "read_success": True, "content_sha256": "0" * 64}}},
+          ):
+              invalid_ledger = runner_runtime._new_ledger()
+              runner_runtime._record_tool_results(invalid_ledger, read_call, [invalid_read])
+              if invalid_ledger["round_verified_read_ids"]:
+                  raise SystemExit("invalid or mismatched file-read receipt was counted as verification")
+
+          # The state validator binds each scored criterion to real retained
+          # host evidence, every deliverable read-back and a matching shell hash.
+          from types import SimpleNamespace
+          verified_preflight = state_runtime.TaskPreflight.model_construct(
+              schema_version=3, output_mode="artifact",
+              deliverables=[SimpleNamespace(required=True, verification_tool_call_id="read-1", kind="source")],
+          )
+          verified_review = state_runtime.QualityReview.model_construct(
+              reviewed_round=2,
+              requirement_evidence={"acceptance": ["read-1", "check-1"],
+                                    "integration": ["read-1", "check-1"]},
+          )
+          score_rows = [{"round": 2, "requirements": {"acceptance": True, "integration": True}}]
+          host_evidence = [
+              {"tool_call_id": "read-1", "name": "file_read", "executed": True},
+              {"tool_call_id": "check-1", "name": "bash_exec", "executed": True,
+               "params": {"script": command},
+               "execution": {"executed": True, "exit_code": 0, "command_sha256": command_hash}},
+          ]
+          state_runtime._validate_quality_review_evidence(
+              verified_review, score_rows, verified_preflight, evidence_ledger=host_evidence
+          )
+          invalid_evidence_cases = (
+              [host_evidence[0]],
+              [host_evidence[0], {**host_evidence[1], "execution": {
+                  "executed": True, "exit_code": 0, "command_sha256": "0" * 64}}],
+          )
+          for invalid_evidence in invalid_evidence_cases:
+              try:
+                  state_runtime._validate_quality_review_evidence(
+                      verified_review, score_rows, verified_preflight, evidence_ledger=invalid_evidence
+                  )
+              except ValueError:
+                  pass
+              else:
+                  raise SystemExit("quality review accepted missing or mismatched executable evidence")
+          answer_preflight = state_runtime.TaskPreflight.model_construct(
+              schema_version=3, output_mode="answer", deliverables=[]
+          )
+          answer_review = state_runtime.QualityReview.model_construct(
+              reviewed_round=2,
+              requirement_evidence={"acceptance": ["final_response"], "clarity": ["final_response"]},
+          )
+          state_runtime._validate_quality_review_evidence(
+              answer_review, [{"round": 2, "requirements": {"acceptance": True, "clarity": True}}],
+              answer_preflight, evidence_ledger=[],
+          )
+          if not quality_review_case("report", reads=1, checks=0,
+                                     requirement_evidence={"acceptance": ["read-1"], "integration": ["read-1"]}):
+              raise SystemExit("non-code report lost its valid read-back review path")
+          if quality_review_case("report", reads=1, checks=0,
+                                 requirement_evidence={"acceptance": ["read-1"], "integration": ["read-1"]},
+                                 fresh_read_ids=["unrelated-read"]):
+              raise SystemExit("non-code report passed with a fresh read of an unrelated file")
+          if quality_review_case("report", reads=0, checks=0,
+                                 requirement_evidence={"acceptance": ["read-1"], "integration": ["read-1"]}):
+              raise SystemExit("non-code report passed without fresh inspection evidence")
+          print("intent-change, concept design, evidence traceability, exact shell receipts, independent verification and swarm contracts verified")
           PY
 
   package-smoke:

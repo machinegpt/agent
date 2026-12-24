@@ -657,11 +657,33 @@ def _quality_review_dimension_floor(jinx: Dict[str, Any]) -> int:
     return {"light": 1, "standard": 2, "deep": 3}.get(preflight.get("depth"), 2)
 
 
+def _quality_review_requires_execution_check(jinx: Dict[str, Any]) -> bool:
+    """Whether required code deliverables need executable final-review evidence.
+
+    Use the structured preflight deliverable contract, never task-word
+    heuristics: reading a source file cannot prove that code builds or runs.
+    """
+    state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
+    if preflight.get("output_mode") not in ("artifact", "mixed"):
+        return False
+    deliverables = preflight.get("deliverables")
+    if not isinstance(deliverables, list):
+        return False
+    executable_kinds = {"source", "patch", "build"}
+    return any(
+        isinstance(item, dict)
+        and item.get("required") is True
+        and item.get("kind") in executable_kinds
+        for item in deliverables
+    )
+
+
 def _quality_review_ready(
     jinx: Dict[str, Any], scores: List[Any], rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Require a current, evidence-backed plateau review before a new-task exit."""
+    """Require a current plateau review and executable evidence for code artifacts."""
     preflight_required = bool(
         jinx.get("preflight_required") is True
         or (ledger and ledger.get("preflight_required") is True)
@@ -686,9 +708,19 @@ def _quality_review_ready(
         return False
     dimensions = review.get("dimensions")
     evidence = review.get("evidence")
+    requirement_evidence = review.get("requirement_evidence")
     if not isinstance(dimensions, list) or len(set(dimensions)) < _quality_review_dimension_floor(jinx):
         return False
     if not isinstance(evidence, list) or not evidence or any(not str(item).strip() for item in evidence):
+        return False
+    # The state merger validates evidence IDs against host receipts. Keep a
+    # defensive runtime check too: a persisted/legacy review must not bypass
+    # the requirement-to-proof contract at the terminal gate.
+    if (not isinstance(requirement_evidence, dict)
+            or set(requirement_evidence) != set(requirements)
+            or any(not isinstance(refs, list) or not refs
+                   or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
+                   for refs in requirement_evidence.values())):
         return False
     if ledger is not None:
         # A review cannot authorize an artifact version that was subsequently
@@ -700,11 +732,41 @@ def _quality_review_ready(
             return False
         preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
         if preflight.get("output_mode") in ("artifact", "mixed"):
-            if not (
-                int(ledger.get("last_round_reads", 0) or 0) > 0
-                or int(ledger.get("last_round_checks", 0) or 0) > 0
-            ):
+            deliverables = preflight.get("deliverables")
+            required_deliverables = [
+                item for item in deliverables
+                if isinstance(item, dict) and item.get("required") is True
+            ] if isinstance(deliverables, list) else []
+            required_readback_ids = {
+                item.get("verification_tool_call_id")
+                for item in required_deliverables
+                if isinstance(item.get("verification_tool_call_id"), str)
+                and item.get("verification_tool_call_id").strip()
+            }
+            successful_ids = ledger.get("last_round_successful_check_ids")
+            verified_read_ids = ledger.get("last_round_verified_read_ids")
+            referenced_ids = {
+                reference
+                for references in requirement_evidence.values()
+                for reference in references
+            }
+            # A final review must inspect the exact read-back receipts for every
+            # required artifact in this write-free cycle. A fresh read of an
+            # unrelated file cannot stand in for the promised deliverable.
+            if (not required_deliverables
+                    or len(required_readback_ids) != len(required_deliverables)
+                    or not isinstance(verified_read_ids, list)
+                    or not required_readback_ids.issubset(set(verified_read_ids))
+                    or not required_readback_ids.issubset(referenced_ids)):
                 return False
+            if _quality_review_requires_execution_check(jinx):
+                # For source/patch/build, byte-level read-back is necessary but
+                # not sufficient: the exact final review cycle must also cite a
+                # host-confirmed successful command receipt.
+                if (int(ledger.get("last_round_successful_checks", 0) or 0) <= 0
+                        or not isinstance(successful_ids, list)
+                        or not referenced_ids.intersection(successful_ids)):
+                    return False
     return True
 
 
@@ -1426,9 +1488,12 @@ def _new_ledger() -> Dict[str, Any]:
         "terminal_min_rounds": None,
         "file_write_count": 0, "confirmed_file_write_count": 0,
         "shell_write_generation": 0,
-        "round_checks": 0, "round_reads": 0, "round_file_writes": 0,
+        "round_checks": 0, "round_successful_checks": 0, "round_successful_check_ids": [],
+        "round_reads": 0, "round_verified_read_ids": [], "round_file_writes": 0,
         "round_material_mutations": 0,
-        "last_round_calls": 0, "last_round_checks": 0, "last_round_reads": 0,
+        "last_round_calls": 0, "last_round_checks": 0, "last_round_successful_checks": 0,
+        "last_round_successful_check_ids": [], "last_round_reads": 0,
+        "last_round_verified_read_ids": [],
         "last_round_novel": 0, "last_round_file_writes": 0,
         "last_round_material_mutations": 0,
         "last_round_confirming": False,
@@ -1461,7 +1526,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         for key in (
             "dead", "dead_streak", "last_fail", "round_calls", "round_novel",
             "no_state_streak", "same_state_streak", "recoveries", "round_checks",
-            "round_file_writes", "round_reads", "round_material_mutations",
+            "round_successful_checks", "round_file_writes", "round_reads", "round_material_mutations",
             "confirmed_fail_round", "file_write_count", "confirmed_file_write_count",
             "shell_write_generation",
         ):
@@ -1471,6 +1536,15 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
             for key in ("quality_review_file_write_count", "last_material_progress_round"):
                 value = raw.get(key)
                 ledger[key] = value if is_count(value) and value >= 0 else 0
+            for key in (
+                "round_successful_check_ids", "last_round_successful_check_ids",
+                "round_verified_read_ids", "last_round_verified_read_ids",
+            ):
+                value = raw.get(key)
+                ledger[key] = list(dict.fromkeys(
+                    item for item in value[-64:]
+                    if isinstance(item, str) and item.strip() and len(item) <= 128
+                )) if isinstance(value, list) else []
         # A corrupt/future confirmation marker must never waive a later failure.
         ledger["confirmed_fail_round"] = min(
             ledger["confirmed_fail_round"], ledger["last_fail"],
@@ -1522,7 +1596,7 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
         else terminal_default
     )
     for key in (
-        "last_round_calls", "last_round_checks", "last_round_reads", "last_round_novel",
+        "last_round_calls", "last_round_checks", "last_round_successful_checks", "last_round_reads", "last_round_novel",
         "last_round_file_writes", "last_round_material_mutations",
     ):
         value = raw.get(key) if versioned_progress else None
@@ -1609,8 +1683,43 @@ def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
     return True
 
 
+def _shell_execution_receipt(
+    call: Dict[str, Any], result: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Return a trustworthy success receipt for the exact bash_exec payload.
+
+    A successful tool dispatch is not proof that the command exited cleanly.
+    The host must explicitly report execution, a literal zero exit code and the
+    SHA-256 of the exact UTF-8 script received by the editor.
+    """
+    if (call.get("name") != "bash_exec" or not _tool_result_was_executed(result)
+            or result.get("executed") is not True):
+        return None
+    if not _tool_result_succeeded(result):
+        return None
+    params = call.get("params") if isinstance(call.get("params"), dict) else {}
+    script = params.get("script")
+    if not isinstance(script, str):
+        return None
+    structured = result.get("structured_content")
+    execution = structured.get("execution") if isinstance(structured, dict) else None
+    if not isinstance(execution, dict):
+        return None
+    exit_code = execution.get("exit_code")
+    if execution.get("executed") is not True or type(exit_code) is not int or exit_code != 0:
+        return None
+    digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    if execution.get("command_sha256") != digest:
+        return None
+    return {"executed": True, "exit_code": 0, "command_sha256": digest}
+
+
 def _tool_result_succeeded(result: Dict[str, Any]) -> bool:
-    """Return whether a host result may count as a completed file mutation."""
+    """Return whether the host reports a result as successful.
+
+    Older bridges omit structured status; those results remain compatible
+    with the historical success assumption.
+    """
     if not _tool_result_was_executed(result):
         return False
     if result.get("success") is False or result.get("ok") is False:
@@ -1695,8 +1804,21 @@ def _record_tool_results(
         ledger["round_calls"] += 1
         if call.get("name") == "bash_exec":
             ledger["round_checks"] = ledger.get("round_checks", 0) + 1
+            if _shell_execution_receipt(call, result) is not None:
+                ledger["round_successful_checks"] = ledger.get("round_successful_checks", 0) + 1
+                successful_ids = ledger.setdefault("round_successful_check_ids", [])
+                if isinstance(tool_use_id, str) and tool_use_id not in successful_ids:
+                    successful_ids.append(tool_use_id)
+                    del successful_ids[:-64]
         elif call.get("name") == "file_read":
             ledger["round_reads"] = ledger.get("round_reads", 0) + 1
+            read_evidence = _host_evidence_entry(call, result)
+            verified_file = read_evidence.get("verified_file") if isinstance(read_evidence, dict) else None
+            if isinstance(verified_file, dict) and isinstance(tool_use_id, str):
+                verified_ids = ledger.setdefault("round_verified_read_ids", [])
+                if tool_use_id not in verified_ids:
+                    verified_ids.append(tool_use_id)
+                    del verified_ids[:-64]
         elif call.get("name") == "file_write":
             # A check in the same round as a write cannot prove the final file
             # version: tool batches may be reordered or executed concurrently
@@ -1791,7 +1913,10 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
 
     ledger["last_round_calls"] = ledger["round_calls"]
     ledger["last_round_checks"] = ledger.get("round_checks", 0)
+    ledger["last_round_successful_checks"] = ledger.get("round_successful_checks", 0)
+    ledger["last_round_successful_check_ids"] = list(ledger.get("round_successful_check_ids", []))[-64:]
     ledger["last_round_reads"] = ledger.get("round_reads", 0)
+    ledger["last_round_verified_read_ids"] = list(ledger.get("round_verified_read_ids", []))[-64:]
     ledger["last_round_novel"] = ledger["round_novel"]
     ledger["last_round_file_writes"] = ledger.get("round_file_writes", 0)
     ledger["last_round_material_mutations"] = ledger.get("round_material_mutations", 0)
@@ -1803,7 +1928,10 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
         ledger["dead_streak"] = 0
     ledger["round_calls"] = 0
     ledger["round_checks"] = 0
+    ledger["round_successful_checks"] = 0
+    ledger["round_successful_check_ids"] = []
     ledger["round_reads"] = 0
+    ledger["round_verified_read_ids"] = []
     ledger["round_novel"] = 0
     ledger["round_file_writes"] = 0
     ledger["round_material_mutations"] = 0
@@ -3447,7 +3575,13 @@ def _host_evidence_entry(call: Dict[str, Any], result: Dict[str, Any]) -> Option
         "tool_call_id": call_id, "name": name, "params": dict(params),
         "structured_content": _compact_structured_result(structured), "executed": True,
     }
-    if isinstance(content, str) and name == "file_read":
+    if name == "bash_exec":
+        receipt = _shell_execution_receipt(call, result)
+        if receipt is None:
+            return None
+        entry["execution"] = receipt
+        entry["content"] = content[:12000] if isinstance(content, str) else ""
+    elif isinstance(content, str) and name == "file_read":
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         requested = str(params.get("path") or "").replace("\\", "/").lstrip("./")
         returned = str(file_record.get("path") or "").replace("\\", "/").lstrip("./")
