@@ -67,7 +67,24 @@ jobs:
         shell: bash
         run: |
           uv run python - <<'PY'
+          import re
+          from pathlib import Path
+
           from jinx import prompts
+
+          # The installed instruction files must be rendered from the canonical
+          # project-rules template so jinx install and jinx doctor agree.
+          rules_pattern = re.compile(
+              r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S
+          )
+          for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
+              rendered = prompts.project_instruction_block(name)
+              if "MODEL_POLICY:" not in rendered:
+                  raise SystemExit(f"{name}: canonical project rules omit MODEL_POLICY")
+              content = Path(name).read_text(encoding="utf-8").replace("\r\n", "\n")
+              match = rules_pattern.search(content)
+              if match is None or match.group(0) != rendered:
+                  raise SystemExit(f"{name}: generated JINX rules differ from the canonical template")
 
           protocol = prompts.USER_ACCOUNTABILITY_PROTOCOL
           required = (
@@ -262,9 +279,11 @@ jobs:
                   pass
               else:
                   raise SystemExit("mandatory root swarm accepted a plan that violates its five-worker contract")
-          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
-          from types import SimpleNamespace
           import os
+          from types import SimpleNamespace
+          from unittest.mock import patch
+
+          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
           assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
           joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
           root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
@@ -302,6 +321,32 @@ jobs:
               {**completed_queue, "tasks": duplicate_workers},
           ):
               assert not runner_runtime._required_swarm_queue_completed(unfinished)
+
+          # A phases-only single-session fallback must not be held hostage by
+          # a queue that was never created. An already-created queue remains
+          # mandatory even if the runtime is later operating in fallback mode.
+          root_context = SimpleNamespace(
+              split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}),
+              sid="root", office=object(), briefing=None, parent="",
+          )
+          ready_preflight = {"schema_version": 3, "stage": "ready"}
+          phases_fallback = {"state": {
+              "preflight": ready_preflight,
+              "phases": [{"id": "phase-1", "status": "completed"}],
+          }}
+          with patch.object(runner_runtime.split, "read_plan", return_value={}):
+              assert not runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          with patch.object(runner_runtime.split, "read_plan", return_value={"status": "active"}):
+              assert runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          with patch.object(runner_runtime.split, "read_plan", return_value=completed_queue):
+              assert not runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          swarm_required_without_phases = {"state": {
+              "preflight": ready_preflight,
+              "phases": [],
+          }}
+          with patch.object(runner_runtime.split, "read_plan", return_value={}):
+              assert runner_runtime._root_swarm_queue_unresolved(swarm_required_without_phases, root_context)
+
           preflight = state_runtime.TaskPreflight.model_construct(schema_version=3, stage="design", milestones=[])
           state_runtime._validate_v3_execution_map(preflight, None, valid_plan, require_swarm=True)
           try:

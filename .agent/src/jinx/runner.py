@@ -823,7 +823,13 @@ def _required_swarm_queue_completed(queue_state: Any) -> bool:
 
 
 def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool:
-    """Prevent schema-v3 root success until the actual worker queue has completed."""
+    """Require a completed queue for swarm runs, not for a phases-only fallback.
+
+    A missing queue is expected when the host could not guarantee native swarm
+    dispatch and the task is being completed through ``state.phases``. Once a
+    durable queue exists, however, it remains an obligation even if the host's
+    capabilities later change: every queued worker task must still complete.
+    """
     if session_ctx is None or sessions.is_swarm_worker(session_ctx) or not sessions.enabled():
         return False
     state = jinx.get("state") if isinstance(jinx, dict) else None
@@ -835,6 +841,9 @@ def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool
         queue_state = split.read_plan(session_ctx.office, session_ctx.sid)
     except (OSError, ValueError, mail.MailError, split.SplitError):
         return True
+    phases = state.get("phases")
+    if isinstance(phases, list) and phases and not queue_state:
+        return False
     return not _required_swarm_queue_completed(queue_state)
 
 
