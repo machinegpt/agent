@@ -128,6 +128,9 @@ OPTIONAL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
 ]
 OPTIONAL_CAPABILITY_NAMES = tuple(item["name"] for item in OPTIONAL_TOOL_SCHEMAS)
+# Host facilities are session-level native features, not tool names. A host must
+# explicitly confirm that a feature is enabled and usable in the current session.
+HOST_FACILITY_NAMES = ("native_memory",)
 MIN_NATIVE_TEAM_WORKERS = 5
 MODEL_SELECTION_SOURCES = frozenset(("user_settings", "editor_maximum"))
 _NON_NATIVE_TEAM_TOOL_NAMES = {
@@ -249,10 +252,24 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 
 
 def host_capability_request() -> Dict[str, Any]:
-    """Describe optional tools, model-selection policy and native team handshake."""
+    """Describe optional tools, native facilities, model policy and native team handshake."""
     return {
         "protocol_version": 2,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
+        "host_facilities": {
+            "response_field": "host_facilities",
+            "supported": list(HOST_FACILITY_NAMES),
+            "meaning": {
+                "native_memory": (
+                    "The current editor session has an enabled native cross-session memory facility "
+                    "that the host can both read and write for stable reusable facts. Session transcript "
+                    "archives, resume/fork, and conversation history alone do not qualify."
+                ),
+            },
+            "response_required_on_every_llm_generate": True,
+            "report_empty_list_when_unavailable": True,
+            "advertise_only_if_enabled_and_usable": True,
+        },
         "generation_model_policy": {
             "protocol": "jinx.model-policy.v1",
             "selection_order": ["user_settings", "editor_maximum"],
