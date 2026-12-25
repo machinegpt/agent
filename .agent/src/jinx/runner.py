@@ -26,7 +26,10 @@ from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_pro
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
-from .tools import OPTIONAL_CAPABILITY_NAMES, host_capability_request, native_team_capacity, tool_schema
+from .tools import (
+    OPTIONAL_CAPABILITY_NAMES, host_capability_request, native_model_policy,
+    native_team_capacity, tool_schema,
+)
 from .pathutil import is_link_or_reparse_point, relative_posix
 from . import knowledge, mail, memory, sessions, split, recovery
 from .locking import process_lock
@@ -1410,9 +1413,6 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         facts.append(prompts.SPLIT_PROFILE_FACT.format(
             profile=profile, instructions=profile_instructions,
         ).strip())
-        model_hint = str(assignment.get("model_hint") or "").strip()
-        if model_hint:
-            facts.append(prompts.SPLIT_MODEL_HINT_FACT.format(model_hint=model_hint))
         if assignment.get("workspace_mode") == "worktree":
             facts.append(prompts.SPLIT_WORKTREE_FACT)
         dependency_results = assignment.get("dependency_results")
@@ -3516,7 +3516,22 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
         run_state["host_team"] = {
             "available": False,
             "native": False,
-            "reason": "The host did not verify a native child-agent capacity of at least five",
+            "reason": (
+                "The host did not verify native child-agent capacity of at least five "
+                "and exact coordinator-to-worker model inheritance without downgrade"
+            ),
+        }
+        run_state["host_team_confirmed"] = True
+        return
+    model_policy = native_model_policy(raw)
+    # native_team_capacity() already validates this contract. Keep the explicit
+    # guard here so future changes cannot accidentally persist an unverified
+    # worker model policy into resumable run state.
+    if model_policy is None:
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": "The host cannot guarantee that swarm workers preserve the coordinator model without downgrade",
         }
         run_state["host_team_confirmed"] = True
         return
@@ -3525,6 +3540,7 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
         "native": True,
         "spawn_tool": spawn_tool.strip(),
         "max_concurrency": capacity,
+        "model_policy": model_policy,
     }
     resume_tool = raw.get("resume_tool")
     if isinstance(resume_tool, str) and resume_tool.strip():

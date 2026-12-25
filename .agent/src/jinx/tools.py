@@ -129,6 +129,7 @@ OPTIONAL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
 ]
 OPTIONAL_CAPABILITY_NAMES = tuple(item["name"] for item in OPTIONAL_TOOL_SCHEMAS)
 MIN_NATIVE_TEAM_WORKERS = 5
+MODEL_SELECTION_SOURCES = frozenset(("user_settings", "editor_maximum"))
 _NON_NATIVE_TEAM_TOOL_NAMES = {
     # Shell/process launchers are execution tools, not child-agent contexts.
     "bash", "bash_exec", "shell", "terminal", "run_in_terminal", "exec", "execute",
@@ -147,12 +148,62 @@ _NON_NATIVE_TEAM_TOOL_TOKENS = {
 }
 
 
+def native_model_policy(value: Any) -> Dict[str, Any] | None:
+    """Return a verified, editor-neutral model-inheritance contract.
+
+    JINX deliberately does not rank model names or assume that every editor
+    exposes the same model catalogue, tier labels, CLI flags, or reasoning
+    controls. The host owns that mapping. It must confirm that the user's
+    configured model is preserved, or (when the user has not selected one)
+    that the editor's own maximum-capability model is active. Every child must
+    then use the coordinator's exact effective model and generation settings.
+
+    The model identifier is optional and opaque: some editors can prove model
+    inheritance without exposing a stable identifier. The behavioral
+    guarantees, not a guessed model name, authorize native swarm dispatch.
+    """
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("model_policy")
+    if not isinstance(policy, dict):
+        return None
+    selection_source = policy.get("selection_source")
+    if (policy.get("verified") is not True
+            or not isinstance(selection_source, str)
+            or selection_source not in MODEL_SELECTION_SOURCES
+            or policy.get("user_selection_preserved") is not True
+            or policy.get("effective_model_verified") is not True
+            or policy.get("workers_match_coordinator") is not True
+            or policy.get("generation_settings_preserved") is not True
+            or policy.get("allow_downgrade") is not False):
+        return None
+
+    normalized: Dict[str, Any] = {
+        "verified": True,
+        "selection_source": selection_source,
+        "user_selection_preserved": True,
+        "effective_model_verified": True,
+        "workers_match_coordinator": True,
+        "generation_settings_preserved": True,
+        "allow_downgrade": False,
+    }
+    # Keep an optional host-native model key as opaque diagnostic evidence.
+    # Never parse it, compare its spelling, or use it to infer model quality.
+    model_id = policy.get("effective_model_id")
+    if (isinstance(model_id, str) and model_id.strip()
+            and len(model_id.strip()) <= 512
+            and not any(ord(char) < 32 for char in model_id)):
+        normalized["effective_model_id"] = model_id.strip()
+    return normalized
+
+
 def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
-    """Return the verified native child-agent capacity, or zero when unavailable.
+    """Return verified native capacity with a no-downgrade model guarantee.
 
     A JINX IPC session, shell process, terminal tab or helper session is not a
-    native editor subagent. A host must explicitly confirm that it exposes a
-    native spawn tool and report its supported concurrent child count.
+    native editor subagent. A host must explicitly confirm a native spawn tool,
+    its supported concurrent child count, and that spawned workers preserve the
+    coordinator's effective model and generation settings without downgrading.
     """
     # A capability is trusted only after an explicit boolean confirmation.
     # Truthy strings/integers must not authorize native team dispatch.
@@ -176,6 +227,8 @@ def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
     if (not isinstance(capacity, int) or isinstance(capacity, bool)
             or capacity < MIN_NATIVE_TEAM_WORKERS):
         return 0
+    if native_model_policy(value) is None:
+        return 0
     return capacity
 
 
@@ -196,20 +249,48 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 
 
 def host_capability_request() -> Dict[str, Any]:
-    """Describe optional tools and the separate native child-agent handshake."""
+    """Describe optional tools, model-selection policy and native team handshake."""
     return {
-        "protocol_version": 1,
+        "protocol_version": 2,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
+        "generation_model_policy": {
+            "protocol": "jinx.model-policy.v1",
+            "selection_order": ["user_settings", "editor_maximum"],
+            "user_selection_has_priority": True,
+            "when_no_user_selection": "use_the_highest_capability_model_available_to_this_editor_account",
+            "selection_scope": "coordinator_and_every_llm_generation",
+            "apply_and_verify_before_generation": True,
+            "keep_selection_for_entire_jinx_run": True,
+            "swarm_workers": "same_effective_model_as_coordinator",
+            "preserve_generation_settings": True,
+            "allow_downgrade": False,
+            "if_selection_unavailable_or_unverifiable": "stop_before_generation_and_report_blocker",
+            "model_ids_and_tier_names": "opaque_editor_owned_values; do_not_guess_or_rank_in_jinx",
+            "task_model_hints": "ignore_legacy_model_hint; never_override_user_or_editor_selection",
+            "required_host_team_confirmation": {
+                "response_path": "host_team.model_policy",
+                "fields": [
+                    "verified", "selection_source", "user_selection_preserved",
+                    "effective_model_verified", "workers_match_coordinator",
+                    "generation_settings_preserved", "allow_downgrade",
+                ],
+                "selection_source_values": sorted(MODEL_SELECTION_SOURCES),
+            },
+            "if_worker_model_cannot_be_kept_identical": "do_not_dispatch_native_swarm; use_single_session_fallback",
+        },
         "team_orchestration": {
             "response_field": "host_team",
             "native_only": True,
             "minimum_concurrency": MIN_NATIVE_TEAM_WORKERS,
-            "required_fields_when_available": ["available", "native", "spawn_tool", "max_concurrency"],
+            "required_fields_when_available": [
+                "available", "native", "spawn_tool", "max_concurrency", "model_policy",
+            ],
             "required_fields_when_unavailable": ["available", "native", "reason"],
             "capacity_counts_children_only": True,
             "meaning": (
                 "available is true only when the current editor exposes a native child-agent spawn API, "
-                "the host must run each worker inside a native child-agent context. Shell-launched JINX "
+                "the host must run each worker inside a native child-agent context and preserve the "
+                "coordinator's effective model and generation settings exactly. Shell-launched JINX "
                 "processes, extra terminals, tmux panes and ordinary IPC sessions do not qualify."
             ),
             "report_unavailable_when_missing": True,

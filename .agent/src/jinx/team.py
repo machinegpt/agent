@@ -791,7 +791,7 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             **({"observer_kind": str(own_assignment.get("observer_kind"))}
                if own_assignment.get("observer_kind") else {}),
             "profile_instructions": mail._short(own_assignment.get("profile_instructions"), config.TEAM_SWARM_ASSIGNMENT_PROFILE_CHARS),
-            "model_hint": mail._short(own_assignment.get("model_hint"), config.TEAM_SWARM_MODEL_HINT_CHARS),
+            "model_hint": "",  # Legacy task hints must never influence host model routing.
             "generation": int(own_assignment.get("generation") or card.get("split_generation") or 0),
             "workspace_mode": str(own_assignment.get("workspace_mode") or card.get("workspace_mode") or "shared"),
             "dependency_results": list(own_assignment.get("dependency_results") or [])[:config.TEAM_SWARM_DEPENDENCY_HANDOFFS],
