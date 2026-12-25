@@ -27,8 +27,8 @@ from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
 from .tools import (
-    OPTIONAL_CAPABILITY_NAMES, host_capability_request, native_model_policy,
-    native_team_capacity, tool_schema,
+    HOST_FACILITY_NAMES, OPTIONAL_CAPABILITY_NAMES, host_capability_request,
+    native_model_policy, native_team_capacity, tool_schema,
 )
 from .pathutil import is_link_or_reparse_point, relative_posix
 from . import knowledge, mail, memory, sessions, split, recovery
@@ -2251,19 +2251,12 @@ def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
 
 
 def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """Render legacy JINX memories only when native editor memory is disabled.
+    """Render shared JINX knowledge and use local lessons only as a memory fallback.
 
-    In the default mode, the host CLI owns the durable session archive and its
-    native memory layer. Avoid reading or rewriting JINX lesson/knowledge files
-    on every round. The current task state remains in JINX.yaml for IPC recovery.
+    Host-native memory can replace generic cross-session lessons, but it is
+    editor-scoped and unstructured. The JINX knowledge store remains available
+    for verified facts and decisions that must be shared across editors/machines.
     """
-    if NATIVE_MEMORY_ENABLED:
-        run_state["applied_lessons"] = []
-        run_state["applied_knowledge"] = []
-        run_state["memory_omitted"] = 0
-        run_state["knowledge_omitted"] = 0
-        return "", []
-
     task = ""
     try:
         jinx = read_jinx()
@@ -2272,6 +2265,11 @@ def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
         task = str(run_state.get("task") or "")
 
     knowledge_text = _inject_knowledge(run_state, task)
+    if _native_memory_active(run_state):
+        run_state["applied_lessons"] = []
+        run_state["memory_omitted"] = 0
+        return knowledge_text, []
+
     try:
         rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
@@ -3205,6 +3203,8 @@ def write_llm_request(
         "preflight_schema_required": int(jinx_for_gate.get("preflight_schema_required") or carried.get("preflight_schema_required") or 0),
         "host_capabilities": list(carried.get("host_capabilities") or []),
         "host_capabilities_confirmed": carried.get("host_capabilities_confirmed") is True,
+        "host_facilities": list(carried.get("host_facilities") or []),
+        "host_facilities_confirmed": carried.get("host_facilities_confirmed") is True,
         "host_team": dict(carried.get("host_team") or {}) if isinstance(carried.get("host_team"), dict) else {},
         "host_team_confirmed": carried.get("host_team_confirmed") is True,
         "host_evidence": list(carried.get("host_evidence") or []),
@@ -3273,6 +3273,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             "rnd": 1, "tool_depth": 0, "history": [],
             "waiting_for": "llm_generate", "min_rounds": min_rounds,
             "preflight_required": True, "preflight_schema_required": 3,
+            "host_facilities": [], "host_facilities_confirmed": False,
             "host_team": {}, "host_team_confirmed": False,
         }
         recovery_sid = SESSION.sid if SESSION is not None else "shared"
@@ -3300,6 +3301,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
             swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
             preflight_required=jinx.get("preflight_required") is True,
+            native_memory_active=_native_memory_active(run_state),
         )
         if recovery_notice:
             user_msg += "\n\n" + recovery_notice
@@ -3479,6 +3481,42 @@ def _record_swarm_usage(response_data: Any) -> None:
         return
 
 
+def _native_memory_active(run_state: Any) -> bool:
+    """Return true only when preference and session-scoped host confirmation agree."""
+    if not NATIVE_MEMORY_ENABLED or not isinstance(run_state, dict):
+        return False
+    facilities = run_state.get("host_facilities")
+    return (
+        run_state.get("host_facilities_confirmed") is True
+        and isinstance(facilities, list)
+        and "native_memory" in facilities
+    )
+
+
+def _update_host_facilities(
+    run_state: Dict[str, Any], response_data: Any, *, required: bool = False
+) -> None:
+    """Accept explicit host facilities; required handshakes fail closed on absence."""
+    if not isinstance(response_data, dict) or "host_facilities" not in response_data:
+        if required:
+            run_state["host_facilities"] = []
+            run_state["host_facilities_confirmed"] = False
+        return
+    raw = response_data.get("host_facilities")
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        run_state["host_facilities"] = []
+        run_state["host_facilities_confirmed"] = False
+        return
+    values = [item.strip() for item in raw]
+    if (len(values) != len(set(values)) or any(not item for item in values)
+            or not set(values).issubset(set(HOST_FACILITY_NAMES))):
+        run_state["host_facilities"] = []
+        run_state["host_facilities_confirmed"] = False
+        return
+    run_state["host_facilities"] = values
+    run_state["host_facilities_confirmed"] = True
+
+
 def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> None:
     """Accept only explicit host capability metadata, absence means handshake pending."""
     if not isinstance(response_data, dict) or "host_capabilities" not in response_data:
@@ -3646,8 +3684,13 @@ def _handle_llm_response(
     run_state: Dict[str, Any]
 ) -> None:
     """Handles the response from an LLM generation request."""
+    # The response was generated using the capability state in the preceding
+    # request. A newly reported facility applies to the next round, not retroactively
+    # to lessons emitted under the prompt the model just saw.
+    native_memory_for_round = _native_memory_active(run_state)
     _record_swarm_usage(response_data)
     _update_host_capabilities(run_state, response_data)
+    _update_host_facilities(run_state, response_data, required=True)
     _update_host_team_capability(run_state, response_data)
     try:
         run_state["updated_at"] = time.time()
@@ -3719,7 +3762,7 @@ def _handle_llm_response(
 
     # No tool calls: parse state block
     update = parse_state_block(full_text)
-    if NATIVE_MEMORY_ENABLED and isinstance(update, dict):
+    if native_memory_for_round and isinstance(update, dict):
         # In native-memory mode, durable lessons belong in the host editor's
         # own session/memory facilities, not in JINX's YAML state or legacy
         # ledger. Strip them before merge_state can expose them as an outcome.
@@ -3758,7 +3801,7 @@ def _handle_llm_response(
             # the credit for the lessons this round was actually shown. Both are
             # best-effort: the learning store must never fail a round.
             incoming = outcome.get("lessons") or []
-            if incoming and not NATIVE_MEMORY_ENABLED:
+            if incoming and not native_memory_for_round:
                 try:
                     memory.add_lessons_for_run(incoming)
                 except Exception as e:
@@ -3834,6 +3877,7 @@ def _handle_llm_response(
         confirmation_failed_round=int(round_ledger.get("last_fail", 0) or 0),
         confirmation_pass_round=int(round_ledger.get("confirmation_pending_round", 0) or 0),
         preflight_required=jinx.get("preflight_required") is True,
+        native_memory_active=_native_memory_active(run_state),
     )
     round_ledger["shown"] = min_rounds
     if diagnostics:
@@ -3871,6 +3915,7 @@ def _handle_team_response(
     # change). Persist that explicit negative result so the next round does not
     # keep requesting a team handoff that the host cannot carry out.
     _update_host_team_capability(run_state, response_data)
+    _update_host_facilities(run_state, response_data)
     try:
         run_state["updated_at"] = time.time()
         Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
@@ -3892,6 +3937,7 @@ def _handle_tool_response(
     # Written by hand, like the reply: a list of results with no mapping around it, or a single result, is
     # understood, whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
     _update_host_capabilities(run_state, response_data)
+    _update_host_facilities(run_state, response_data)
     _update_host_team_capability(run_state, response_data)
     raw_results = response_data.get("results") if isinstance(response_data, dict) else response_data
     if isinstance(raw_results, dict):
