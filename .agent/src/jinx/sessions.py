@@ -1496,6 +1496,7 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
             ctx.office, ctx.sid, command, force=force, native_capacity=native_capacity,
             native_spawn_tool=host_team.get("spawn_tool"),
             native_resume_tool=host_team.get("resume_tool"),
+            native_model_policy=host_team.get("model_policy"),
         )
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
         note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e

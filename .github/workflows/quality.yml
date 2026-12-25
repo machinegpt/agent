@@ -67,7 +67,24 @@ jobs:
         shell: bash
         run: |
           uv run python - <<'PY'
+          import re
+          from pathlib import Path
+
           from jinx import prompts
+
+          # The installed instruction files must be rendered from the canonical
+          # project-rules template so jinx install and jinx doctor agree.
+          rules_pattern = re.compile(
+              r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S
+          )
+          for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
+              rendered = prompts.project_instruction_block(name)
+              if "MODEL_POLICY:" not in rendered:
+                  raise SystemExit(f"{name}: canonical project rules omit MODEL_POLICY")
+              content = Path(name).read_text(encoding="utf-8").replace("\r\n", "\n")
+              match = rules_pattern.search(content)
+              if match is None or match.group(0) != rendered:
+                  raise SystemExit(f"{name}: generated JINX rules differ from the canonical template")
 
           protocol = prompts.USER_ACCOUNTABILITY_PROTOCOL
           required = (
@@ -161,6 +178,10 @@ jobs:
                       raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
                   if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
                       raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
+                  if ("MODEL=" not in rendered
+                          or "user-selected editor model takes precedence" not in rendered.casefold()
+                          or "never downgrade or use an implicit weaker worker default" not in rendered.casefold()):
+                      raise SystemExit(f"coordinator model inheritance policy missing: {depth}, pass {work_pass}")
                   if rendered.count("JINX_SUPERVISION|v1") != 1:
                       raise SystemExit(f"supervision contract missing/duplicated: {depth}, pass {work_pass}")
                   worker_rendered = prompts.construct_round_prompt(
@@ -170,10 +191,57 @@ jobs:
                           or "JINX_SWARM_REQUIRED|v2" in worker_rendered
                           or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
                       raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
+                  if ("MODEL=" not in worker_rendered
+                          or "exact model and generation settings inherited from the coordinator" not in worker_rendered.casefold()
+                          or "lower-tier default or downgrade" not in worker_rendered.casefold()):
+                      raise SystemExit(f"worker model inheritance policy missing: {depth}, pass {work_pass}")
           unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
           if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v2" not in unavailable:
               raise SystemExit("single-session capability limitation is not disclosed")
           from jinx import split as split_runtime, state as state_runtime
+          from jinx import tools as tools_runtime
+          model_request = tools_runtime.host_capability_request()
+          model_policy_request = model_request.get("generation_model_policy", {})
+          if model_policy_request.get("selection_order") != ["user_settings", "editor_maximum"]:
+              raise SystemExit("host model policy does not prioritize the user's explicit editor selection")
+          if model_policy_request.get("allow_downgrade") is not False:
+              raise SystemExit("host model policy permits a model downgrade")
+          if model_policy_request.get("selection_scope") != "coordinator_and_every_llm_generation":
+              raise SystemExit("model policy does not cover coordinator generations")
+          if model_policy_request.get("apply_and_verify_before_generation") is not True:
+              raise SystemExit("model policy does not require verification before generation")
+          if model_policy_request.get("if_selection_unavailable_or_unverifiable") != "stop_before_generation_and_report_blocker":
+              raise SystemExit("model policy permits an unverified model fallback")
+          if model_policy_request.get("swarm_workers") != "same_effective_model_as_coordinator":
+              raise SystemExit("host model policy does not require exact coordinator/worker model matching")
+          valid_host_team = {
+              "available": True, "native": True, "spawn_tool": "agent_spawn", "max_concurrency": 5,
+              "model_policy": {
+                  "verified": True, "selection_source": "user_settings",
+                  "user_selection_preserved": True, "effective_model_verified": True,
+                  "workers_match_coordinator": True, "generation_settings_preserved": True,
+                  "allow_downgrade": False, "effective_model_id": "provider/model:opaque-id",
+              },
+          }
+          if tools_runtime.native_team_capacity(valid_host_team) != 5:
+              raise SystemExit("valid no-downgrade host model policy did not authorize native capacity")
+          editor_maximum_policy = {
+              **valid_host_team,
+              "model_policy": {**valid_host_team["model_policy"], "selection_source": "editor_maximum"},
+          }
+          if tools_runtime.native_team_capacity(editor_maximum_policy) != 5:
+              raise SystemExit("editor-maximum model selection did not satisfy the host model policy")
+          invalid_model_policies = (
+              {},
+              {**valid_host_team, "model_policy": {**valid_host_team["model_policy"], "selection_source": "guessed_tier"}},
+              {**valid_host_team, "model_policy": {**valid_host_team["model_policy"], "workers_match_coordinator": False}},
+              {**valid_host_team, "model_policy": {**valid_host_team["model_policy"], "generation_settings_preserved": False}},
+              {**valid_host_team, "model_policy": {**valid_host_team["model_policy"], "allow_downgrade": True}},
+              {**valid_host_team, "model_policy": {**valid_host_team["model_policy"], "verified": False}},
+          )
+          for invalid_host_team in invalid_model_policies:
+              if tools_runtime.native_team_capacity(invalid_host_team) != 0:
+                  raise SystemExit("native team dispatch accepted an absent or unsafe model policy")
           valid_plan = {"version": 1, "max_concurrency": 5, "workspace_mode": "worktree", "tasks": [
               {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": ["reports/primary.md"]},
               {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
@@ -182,6 +250,13 @@ jobs:
               {"id": "observe_mail", "description": "Monitor IPC delivery and mailbox consistency", "profile": "observer", "observer_kind": "communication", "acceptance": ["Communication anomalies are reported"], "depends_on": [], "reads": [".agent/mail/"], "writes": []},
           ]}
           split_runtime.validate_required_swarm_plan(valid_plan)
+          legacy_hint_plan = {
+              **valid_plan,
+              "tasks": [{**task, "model_hint": "provider-specific-lower-tier"} for task in valid_plan["tasks"]],
+          }
+          normalized_hint_plan = split_runtime.validate_plan(legacy_hint_plan)
+          if any(task["model_hint"] for task in normalized_hint_plan["tasks"]):
+              raise SystemExit("legacy task model_hint was forwarded instead of being ignored")
           invalid_plans = (
               {**valid_plan, "max_concurrency": 4},
               {**valid_plan, "max_concurrency": None},
@@ -204,9 +279,11 @@ jobs:
                   pass
               else:
                   raise SystemExit("mandatory root swarm accepted a plan that violates its five-worker contract")
-          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
-          from types import SimpleNamespace
           import os
+          from types import SimpleNamespace
+          from unittest.mock import patch
+
+          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
           assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
           joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
           root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
@@ -244,6 +321,32 @@ jobs:
               {**completed_queue, "tasks": duplicate_workers},
           ):
               assert not runner_runtime._required_swarm_queue_completed(unfinished)
+
+          # A phases-only single-session fallback must not be held hostage by
+          # a queue that was never created. An already-created queue remains
+          # mandatory even if the runtime is later operating in fallback mode.
+          root_context = SimpleNamespace(
+              split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}),
+              sid="root", office=object(), briefing=None, parent="",
+          )
+          ready_preflight = {"schema_version": 3, "stage": "ready"}
+          phases_fallback = {"state": {
+              "preflight": ready_preflight,
+              "phases": [{"id": "phase-1", "status": "completed"}],
+          }}
+          with patch.object(runner_runtime.split, "read_plan", return_value={}):
+              assert not runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          with patch.object(runner_runtime.split, "read_plan", return_value={"status": "active"}):
+              assert runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          with patch.object(runner_runtime.split, "read_plan", return_value=completed_queue):
+              assert not runner_runtime._root_swarm_queue_unresolved(phases_fallback, root_context)
+          swarm_required_without_phases = {"state": {
+              "preflight": ready_preflight,
+              "phases": [],
+          }}
+          with patch.object(runner_runtime.split, "read_plan", return_value={}):
+              assert runner_runtime._root_swarm_queue_unresolved(swarm_required_without_phases, root_context)
+
           preflight = state_runtime.TaskPreflight.model_construct(schema_version=3, stage="design", milestones=[])
           state_runtime._validate_v3_execution_map(preflight, None, valid_plan, require_swarm=True)
           try:

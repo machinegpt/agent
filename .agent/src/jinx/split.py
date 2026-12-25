@@ -282,6 +282,10 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]*", model_hint)
                 ))):
             raise SplitError(prompts.ERROR_MESSAGES["split.model_hint_invalid"].format(task_id=task_id))
+        # Keep accepting the legacy v1 field so existing task plans remain
+        # readable, but never forward a task-authored model choice to the host.
+        # The user's editor setting (or the editor's maximum when no user
+        # selection exists) is authoritative for the entire swarm.
         estimate = item.get("estimated_seconds", SPLIT_DEFAULT_ESTIMATED_SECONDS)
         if isinstance(estimate, bool) or not isinstance(estimate, (int, float)):
             raise SplitError(prompts.ERROR_MESSAGES["split.estimate_invalid"].format(task_id=task_id))
@@ -316,7 +320,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
             "writes": writes,
             "artifacts": artifacts,
             "profile": profile,
-            "model_hint": model_hint.strip(),
+            "model_hint": "",
             "estimated_seconds": estimate,
             "context": context.strip(),
             "milestone_ids": list(milestone_ids),
@@ -2245,12 +2249,15 @@ def cancel_task(
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False, native_capacity: Optional[int] = None,
                     native_spawn_tool: Optional[str] = None,
-                    native_resume_tool: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                    native_resume_tool: Optional[str] = None,
+                    native_model_policy: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Build a host request from durable queue state, queue state remains authoritative.
 
     ``native_capacity`` and the native tool names are supplied by the parent's
     explicit host capability handshake. They cap live dispatch and give the host
     the exact native API to use without relying on conversational context.
+    ``native_model_policy`` confirms that workers inherit the coordinator's
+    effective model and generation settings without any downgrade.
     """
     import contextlib
     parent_sid = _session_id(parent_sid)
@@ -2307,7 +2314,15 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                 )
             if not isinstance(native_spawn_tool, str) or not native_spawn_tool.strip():
                 raise SplitError("native team handoff is missing the verified native spawn tool name")
+            from .tools import native_model_policy as validate_native_model_policy
+            normalized_model_policy = validate_native_model_policy({"model_policy": native_model_policy})
+            if normalized_model_policy is None:
+                raise SplitError(
+                    "native team handoff is missing a verified no-downgrade model inheritance policy"
+                )
             configured_limit = min(configured_limit, native_capacity + 1)
+        else:
+            normalized_model_policy = None
         parent_contract = state.get("parent_preflight_contract")
         contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
         required_root_swarm = bool(
@@ -2410,6 +2425,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                 "native": True,
                 "spawn_tool": native_spawn_tool.strip(),
                 "max_concurrency": native_capacity,
+                "model_policy": normalized_model_policy,
                 **({"resume_tool": native_resume_tool.strip()}
                    if isinstance(native_resume_tool, str) and native_resume_tool.strip() else {}),
             } if native_capacity is not None else None),
