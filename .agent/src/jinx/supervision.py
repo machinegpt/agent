@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import logging
 import os
 import signal
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -253,14 +254,21 @@ def _write_control(office: mail.Office, sid: str, data: Dict[str, Any]) -> None:
     _write_yaml(path, data)
 
 
-def _append_event(office: mail.Office, parent_sid: str, event: Dict[str, Any]) -> None:
+def _append_event(
+    office: mail.Office, parent_sid: str, event: Dict[str, Any],
+    *, dedupe_latest_fields: Optional[Sequence[str]] = None,
+) -> bool:
+    """Append one supervisor event, optionally suppressing an identical latest event."""
     directory = _supervision_dir(office, parent_sid)
     path = directory / "latest.yaml"
     lock_path = directory / ".events.lock"
     with process_lock(lock_path, timeout=1.0) as held:
         if not held:
-            return
+            return False
         current = _read_yaml(path, _MAX_CONTROL_BYTES)
+        latest = current.get("latest") if isinstance(current.get("latest"), dict) else {}
+        if dedupe_latest_fields and all(latest.get(key) == event.get(key) for key in dedupe_latest_fields):
+            return False
         events = current.get("events") if isinstance(current.get("events"), list) else []
         events.append(event)
         current = {
@@ -271,6 +279,7 @@ def _append_event(office: mail.Office, parent_sid: str, event: Dict[str, Any]) -
             "latest": event,
         }
         _write_yaml(path, current)
+        return True
 
 
 def _snapshot_paths(office: mail.Office, parent_sid: str) -> Tuple[Path, Path]:
@@ -514,23 +523,54 @@ def inspect_room(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
         {"worker": parent_sid, "generation": 0, "status": "coordinator"},
         plan, now,
     )
+    supervision_log = _read_yaml(
+        _supervision_dir(office, parent_sid) / "latest.yaml", _MAX_CONTROL_BYTES,
+    )
+    events = supervision_log.get("events") if isinstance(supervision_log.get("events"), list) else []
+    coordinator_actions = [
+        event for event in events
+        if isinstance(event, dict) and event.get("kind") == "coordinator_action_required"
+    ][-8:]
     return {
         "version": 1, "parent": parent_sid, "queue_status": state.get("status"),
         "workspace_mode": plan.get("workspace_mode"), "task_count": len(plan_tasks),
         "running_count": len(task_rows), "worker_count": len({row["worker"] for row in task_rows}),
         "coordinator": coordinator_report, "workers": task_rows,
+        "coordinator_actions": coordinator_actions,
     }
 
 
 def _authorized_actor(office: mail.Office, parent_sid: str, actor_sid: Optional[str]) -> bool:
-    if actor_sid == parent_sid:
-        return True
-    if not actor_sid:
+    """Authorize supervision only from the real root-coordinator process context.
+
+    ``--session`` is caller-supplied CLI input, not proof of process identity. In
+    particular, a leaf worker must not be able to pass the root session ID and
+    impersonate the coordinator. The trusted host adapter injects a process-local
+    role; the ambient session, when present, must also agree with the requested root.
+    """
+    if not actor_sid or actor_sid != parent_sid:
         return False
-    card = office.card(actor_sid)
-    return (card.get("split_team") == parent_sid
-            and card.get("state") not in ("done", "fenced", "revoked")
-            and office.alive(actor_sid, card))
+    raw = os.environ.get("JINX_HOST_METADATA_JSON")
+    if not raw or len(raw.encode("utf-8")) > 32_768:
+        return False
+    try:
+        metadata = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    host_team = metadata.get("host_team") if isinstance(metadata, dict) else None
+    if not isinstance(host_team, dict) or host_team.get("context_role") != "root_coordinator":
+        return False
+    ambient_sid = (os.environ.get("JINX_SESSION") or "").strip()
+    if ambient_sid and ambient_sid != parent_sid:
+        return False
+    card = office.card(parent_sid)
+    if not isinstance(card, dict) or card.get("state") in ("done", "fenced", "revoked"):
+        return False
+    room = str(card.get("room") or parent_sid)
+    return (not card.get("parent")
+            and not card.get("split_task")
+            and not card.get("split_team")
+            and room == parent_sid)
 
 
 def _verified_runner(office: mail.Office, worker_sid: str, card: Dict[str, Any]) -> Tuple[Optional[int], Optional[str], str]:
@@ -718,179 +758,17 @@ def promote_observer_to_recovery(
     office: mail.Office, parent_sid: str, actor_sid: str, observer_kind: str, reason: str,
     *, allow_missing_coverage: bool = False,
 ) -> Dict[str, Any]:
-    """Rotate one observer and append an isolated JINX repair/verification wave.
+    """Retired compatibility entry point; the supervisor may never grow the DAG.
 
-    The replacement observer is appended first in the same atomic plan extension.
-    The former observer may leave its read-only assignment only after the new
-    observer is actually running (enforced by split.complete_task).
+    Root-coordinator task planning must remain an explicit, evidence-backed model
+    decision. Automatically composing a replacement observer/recovery/verification
+    trio here would make the supervisor a second staffing authority.
     """
-    parent_sid = _sid(parent_sid)
-    actor_sid = _sid(actor_sid)
-    if not _authorized_actor(office, parent_sid, actor_sid):
-        return {"status": "denied"}
-    if observer_kind not in split._OBSERVER_KINDS:
-        return {"status": "invalid_observer_kind"}
-    if not isinstance(reason, str) or not reason.strip():
-        return {"status": "repair_reason_required"}
-    reason = reason.strip()[:2400]
-    try:
-        state = split.read_plan(office, parent_sid)
-    except (OSError, ValueError, mail.MailError, split.SplitError):
-        restored = restore_last_good_queue(office, parent_sid)
-        if restored.get("status") != "restored":
-            return {"status": "queue_unrecoverable", "snapshot": restored.get("status")}
-        state = split.read_plan(office, parent_sid)
-    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
-    task_states = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-    contract = state.get("parent_preflight_contract") if isinstance(state.get("parent_preflight_contract"), dict) else {}
-    preflight = contract.get("preflight") if isinstance(contract.get("preflight"), dict) else {}
-    if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
-        return {"status": "root_contract_not_ready"}
-
-    # Avoid duplicating a recovery wave when the CLI repeats the same command.
-    reason_digest = hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
-    marker = f"SUPERVISOR_REPAIR:{reason_digest}"
-    for spec in plan.get("tasks", []):
-        if (isinstance(spec, dict) and spec.get("profile") == "recovery"
-                and marker in str(spec.get("context") or "")):
-            return {"status": "already_requested", "repair_task": spec.get("id")}
-
-    current_observers = [
-        (spec, task_states.get(spec.get("id"), {}))
-        for spec in plan.get("tasks", []) if isinstance(spec, dict)
-        and spec.get("profile") == "observer" and spec.get("observer_kind") == observer_kind
-    ]
-    if not current_observers and not allow_missing_coverage:
-        return {"status": "observer_kind_not_found"}
-    covered = any(
-        isinstance(item, dict) and item.get("status") == "running"
-        and isinstance(item.get("worker"), str) and item.get("worker")
-        and office.alive(item.get("worker"), office.card(item.get("worker")))
-        for _, item in current_observers
-    )
-    if not covered and not allow_missing_coverage:
-        return {"status": "observer_coverage_missing", "observer_kind": observer_kind}
-
-    member_limit = max(6, int(split.TEAM_SWARM_MEMBER_LIMIT))
-    active_assignments = sum(
-        1 for item in task_states.values()
-        if isinstance(item, dict) and item.get("status") in ("running", "submitted")
-    )
-    # One slot starts the replacement observer. A second starts the repair
-    # worker while the former observer's submitted assignment awaits root review.
-    next_concurrency = max(int(plan.get("max_concurrency") or 5), active_assignments + 2)
-    if next_concurrency > member_limit - 1:
-        return {
-            "status": "capacity_exhausted", "active_assignments": active_assignments,
-            "member_limit": member_limit, "required_worker_slots": active_assignments + 1,
-        }
-
-    stamp = time.time_ns()
-    observer_id = f"obs_{observer_kind}_{stamp}"
-    repair_id = f"jrepair_{stamp}"
-    verify_id = f"jverify_{stamp}"
-    task_text = prompts.SUPERVISOR_RECOVERY_TASKS
-    common_context = task_text["evidence_context"].format(marker=marker, reason=reason)
-    additions = [
-        {
-            "id": observer_id,
-            "description": task_text["observer_description"].format(observer_kind=observer_kind),
-            "acceptance": [
-                task_text["observer_acceptance"][key].format(observer_kind=observer_kind)
-                for key in sorted(task_text["observer_acceptance"])
-            ],
-            "depends_on": [], "reads": [], "writes": [], "artifacts": [],
-            "profile": "observer", "observer_kind": observer_kind,
-            "context": task_text["observer_context"].format(context=common_context),
-        },
-        {
-            "id": repair_id,
-            "description": task_text["repair_description"],
-            "acceptance": [task_text["repair_acceptance"][key] for key in sorted(task_text["repair_acceptance"])],
-            "depends_on": [], "reads": [".agent/src/jinx/"], "writes": [".agent/src/jinx/"],
-            "artifacts": [".agent/src/jinx/"], "profile": "recovery",
-            "context": task_text["repair_context"].format(context=common_context),
-        },
-        {
-            "id": verify_id,
-            "description": task_text["verification_description"],
-            "acceptance": [task_text["verification_acceptance"][key] for key in sorted(task_text["verification_acceptance"])],
-            "depends_on": [repair_id], "reads": [".agent/src/jinx/"], "writes": [],
-            "artifacts": [], "profile": "verification",
-            "context": task_text["verification_context"].format(repair_task=repair_id),
-        },
-    ]
-    raw_plan = dict(plan)
-    raw_plan["max_concurrency"] = next_concurrency
-    raw_plan["tasks"] = []
-    for spec in plan.get("tasks", []):
-        clean = dict(spec)
-        clean.pop("_write_scope_declared", None)
-        raw_plan["tasks"].append(clean)
-    raw_plan["tasks"].extend(additions)
-    try:
-        coordinator = office.session(parent_sid)
-        extended = split.create_plan(
-            office, coordinator, raw_plan,
-            parent_preflight=contract.get("preflight"),
-            parent_evidence_ledger=contract.get("evidence"),
-            parent_host_capabilities=contract.get("host_capabilities"),
-        )
-    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
-        return {"status": "plan_extension_failed", "error": str(exc)[:800]}
-    ensure_watchdog_daemon(office, parent_sid, known_active=True)
-    result = {
-        "status": "recovery_wave_appended", "observer_task": observer_id,
-        "repair_task": repair_id, "verification_task": verify_id,
-        "max_concurrency": extended.get("plan", {}).get("max_concurrency"),
-        "reason_digest": reason_digest,
+    del office, parent_sid, actor_sid, observer_kind, reason, allow_missing_coverage
+    return {
+        "status": "denied",
+        "reason": "The supervisor cannot append tasks or change staffing; the root coordinator must author a new DAG assignment",
     }
-    _append_event(office, parent_sid, {"at": time.time(), "kind": "observer_promoted_to_recovery", "actor": actor_sid, **result})
-    return result
-
-
-def _automatic_repair_wave(
-    office: mail.Office, parent_sid: str, task_id: str, recovery_count: int, signals: List[str],
-) -> Optional[Dict[str, Any]]:
-    """Escalate recurring failures into a diagnostic JINX repair wave after independent retries."""
-    from .config import TEAM_SUPERVISOR_REPAIR_AFTER
-    if recovery_count < TEAM_SUPERVISOR_REPAIR_AFTER or not signals:
-        return None
-    try:
-        state = split.read_plan(office, parent_sid)
-    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
-        return None
-    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
-    task_states = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-    current = task_states.get(task_id)
-    if not isinstance(current, dict) or current.get("status") != "pending":
-        return None
-    # Map signal families to the observer best positioned to diagnose the repeated fault.
-    preferred = (
-        "communication" if any(code in signals for code in ("mailbox_rejections", "stale_request_without_response"))
-        else "loop" if any(code in signals for code in ("repeated_tool_outcome", "same_state_streak", "dead_streak", "no_state_streak"))
-        else "liveness"
-    )
-    observer_specs = [
-        spec for spec in (plan.get("tasks") or [])
-        if isinstance(spec, dict) and spec.get("profile") == "observer"
-    ]
-    existing_kinds = {spec.get("observer_kind") for spec in observer_specs}
-    if preferred not in existing_kinds:
-        preferred = next(iter(sorted(existing_kinds)), "liveness")
-    reason = prompts.SUPERVISOR_AUTO_REPAIR_REASON.format(
-        task_id=task_id, signals=", ".join(sorted(set(signals))),
-    )
-    result = promote_observer_to_recovery(
-        office, parent_sid, parent_sid, preferred, reason, allow_missing_coverage=True,
-    )
-    _append_event(office, parent_sid, {
-        "at": time.time(), "kind": "automatic_runtime_repair_escalation",
-        "task_id": task_id, "recovery_count": recovery_count,
-        "signals": sorted(set(signals)), "observer_kind": preferred,
-        "result": result,
-    })
-    return result
 
 
 def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[Dict[str, Any]]:
@@ -975,13 +853,13 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                 if result.get("status") == "requeued":
                     queue_after = split.read_plan(office, parent_sid)
                     recovered_item = (queue_after.get("tasks") or {}).get(str(task_id), {})
-                    escalation = _automatic_repair_wave(
+                    escalation = _record_root_repair_recommendation(
                         office, parent_sid, str(task_id),
                         int(recovered_item.get("recovery_count") or 0),
                         list(recovered_item.get("supervisor_signals") or []),
                     )
                     if escalation:
-                        actions.append({"status": "runtime_repair_escalation", "task_id": str(task_id), "result": escalation})
+                        actions.append({"status": "root_review_recommended", "task_id": str(task_id), "result": escalation})
                 continue
             if not severe:
                 if control.get("action") == "nudge" and control.get("generation") == item.get("generation"):
@@ -998,13 +876,13 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                 if result.get("status") == "requeued":
                     queue_after = split.read_plan(office, parent_sid)
                     recovered_item = (queue_after.get("tasks") or {}).get(str(task_id), {})
-                    escalation = _automatic_repair_wave(
+                    escalation = _record_root_repair_recommendation(
                         office, parent_sid, str(task_id),
                         int(recovered_item.get("recovery_count") or 0),
                         list(recovered_item.get("supervisor_signals") or []),
                     )
                     if escalation:
-                        actions.append({"status": "runtime_repair_escalation", "task_id": str(task_id), "result": escalation})
+                        actions.append({"status": "root_review_recommended", "task_id": str(task_id), "result": escalation})
             elif not same_nudge:
                 _write_control(office, worker_sid, {
                     "version": 1, "action": "nudge", "parent": parent_sid,
@@ -1093,6 +971,9 @@ def ensure_watchdog_daemon(office: mail.Office, parent_sid: str, *, known_active
 def run_watchdog_daemon(office: mail.Office, parent_sid: str) -> int:
     """Run autonomous out-of-band supervision independently of every model worker."""
     parent_sid = _sid(parent_sid)
+    if not _authorized_actor(office, parent_sid, parent_sid):
+        logger.error(prompts.SUPERVISOR_COMMAND_DENIED)
+        return 2
     directory = _supervision_dir(office, parent_sid)
     owner_lock = directory / ".daemon-owner.lock"
     status_path = _daemon_status_path(office, parent_sid)
@@ -1219,10 +1100,12 @@ def _print_command_result(result: Any) -> None:
 
 
 def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str], action: str,
-                 actor_sid: Optional[str] = None, observer_kind: Optional[str] = None,
-                 reason: str = "") -> int:
+                 actor_sid: Optional[str] = None, reason: str = "") -> int:
     parent_sid = _sid(parent_sid)
-    if not _authorized_actor(office, parent_sid, actor_sid or parent_sid):
+    # The detached watchdog handles automated recovery. Interactive supervisor
+    # commands are coordinator controls; workers cannot inspect/manage the team
+    # or submit a forged parent identity through an omitted --session argument.
+    if not actor_sid or actor_sid != parent_sid or not _authorized_actor(office, parent_sid, actor_sid):
         _print_command_result({"status": "denied", "reason": prompts.SUPERVISOR_COMMAND_DENIED})
         return 2
     try:
@@ -1230,10 +1113,6 @@ def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str]
             result = inspect_room(office, parent_sid)
         elif action == "recover" and worker_sid:
             result = recover_assignment(office, parent_sid, worker_sid, prompts.SUPERVISOR_MANUAL_RECOVERY_REASON, force=True)
-        elif action == "promote-observer" and observer_kind:
-            result = promote_observer_to_recovery(
-                office, parent_sid, actor_sid or parent_sid, observer_kind, reason,
-            )
         else:
             _print_command_result({"status": "invalid_request"})
             return 2

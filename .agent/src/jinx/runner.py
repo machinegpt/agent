@@ -6,6 +6,7 @@
 
 import difflib
 import hashlib
+import json
 import logging
 import math
 import os
@@ -28,7 +29,8 @@ from .state import (
 )
 from .tools import (
     HOST_FACILITY_NAMES, OPTIONAL_CAPABILITY_NAMES, host_capability_request,
-    native_model_policy, native_team_capacity, tool_schema,
+    native_coordinator_shell_policy, native_model_policy, native_team_capacity,
+    native_worker_spawn_policy, tool_schema,
 )
 from .pathutil import is_link_or_reparse_point, relative_posix
 from . import knowledge, mail, memory, sessions, split, recovery
@@ -783,7 +785,7 @@ def _quality_review_pending(
     return not _quality_review_ready(jinx, scores, rnd, ledger)
 
 def _required_swarm_queue_completed(queue_state: Any) -> bool:
-    """Require the primary, verifier and all three observer roles to have run separately."""
+    """Require every task in the coordinator-authored DAG to be completed."""
     if not isinstance(queue_state, dict) or queue_state.get("status") != "completed":
         return False
     contract = queue_state.get("parent_preflight_contract")
@@ -804,22 +806,10 @@ def _required_swarm_queue_completed(queue_state: Any) -> bool:
         for task in plan_tasks
     ):
         return False
-    primaries = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") in
-                 ("general", "research", "implementation", "architecture", "recovery")]
-    verifiers = [task for task in plan_tasks if not task.get("depends_on") and task.get("profile") == "verification"]
-    observers = {task.get("observer_kind"): task for task in plan_tasks
-                 if not task.get("depends_on") and task.get("profile") == "observer"}
-    if not primaries or not verifiers or set(observers) != {"liveness", "loop", "communication"}:
-        return False
-    required = [primaries[0], verifiers[0], observers["liveness"], observers["loop"], observers["communication"]]
-    workers = []
-    for task in required:
-        state = task_states.get(task.get("id"), {})
-        worker = state.get("worker") if isinstance(state, dict) else None
-        if not isinstance(worker, str) or not worker:
-            return False
-        workers.append(worker)
-    return len(set(workers)) == 5
+    # Worker count and role composition are runtime scheduling decisions.
+    # Completion is established by the durable task ledger above, not by a
+    # fixed five-role roster or a prescribed number of distinct worker IDs.
+    return True
 
 
 def _root_swarm_queue_unresolved(jinx: Dict[str, Any], session_ctx: Any) -> bool:
@@ -2120,7 +2110,7 @@ def _close_round(
             require_swarm=bool(
                 SESSION is not None and sessions.enabled()
                 and not sessions.is_swarm_worker(SESSION)
-                and _native_team_capacity(current_run_state) >= 5
+                and _native_team_capacity(current_run_state) >= 1
             ),
         )
     base = _declared_base(jinx, min_override, ledger, rnd)
@@ -3134,7 +3124,7 @@ def write_llm_request(
     request_payload = None
     waiting_state = "llm_generate"
     if (SESSION is not None and preflight_ready and not sessions.is_swarm_worker(SESSION)
-            and _native_team_capacity(carried) >= 5):
+            and _native_team_capacity(carried) >= 1):
         request_payload = sessions.split_handoff(SESSION, force=force_team)
         if request_payload is not None:
             waiting_state = "team"
@@ -3298,7 +3288,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         user_msg = construct_round_prompt(
             rnd=1, min_rounds=min_rounds, state_dump=state_dump,
             lessons_text=lessons_text,
-            split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
+            split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 1)),
             swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
             preflight_required=jinx.get("preflight_required") is True,
             native_memory_active=_native_memory_active(run_state),
@@ -3493,16 +3483,34 @@ def _native_memory_active(run_state: Any) -> bool:
     )
 
 
+def _host_metadata_from_environment() -> Dict[str, Any]:
+    """Read metadata injected by the CLI host adapter, never by model-authored YAML.
+
+    JINX's response file is written by the model through editor tools, so fields
+    inside that file cannot attest host permissions or native capabilities.
+    A trusted host adapter must inject this JSON into the JINX process environment.
+    """
+    raw = os.environ.get("JINX_HOST_METADATA_JSON")
+    if not raw or len(raw.encode("utf-8")) > 32_768:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _update_host_facilities(
     run_state: Dict[str, Any], response_data: Any, *, required: bool = False
 ) -> None:
-    """Accept explicit host facilities; required handshakes fail closed on absence."""
-    if not isinstance(response_data, dict) or "host_facilities" not in response_data:
+    """Accept host facilities only from the trusted adapter environment."""
+    host_metadata = _host_metadata_from_environment()
+    if "host_facilities" not in host_metadata:
         if required:
             run_state["host_facilities"] = []
             run_state["host_facilities_confirmed"] = False
         return
-    raw = response_data.get("host_facilities")
+    raw = host_metadata.get("host_facilities")
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         run_state["host_facilities"] = []
         run_state["host_facilities_confirmed"] = False
@@ -3518,10 +3526,13 @@ def _update_host_facilities(
 
 
 def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> None:
-    """Accept only explicit host capability metadata, absence means handshake pending."""
-    if not isinstance(response_data, dict) or "host_capabilities" not in response_data:
+    """Accept optional tool capabilities only from the trusted host adapter."""
+    host_metadata = _host_metadata_from_environment()
+    if "host_capabilities" not in host_metadata:
+        run_state["host_capabilities"] = []
+        run_state["host_capabilities_confirmed"] = False
         return
-    raw = response_data.get("host_capabilities")
+    raw = host_metadata.get("host_capabilities")
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         run_state["host_capabilities"] = []
         run_state["host_capabilities_confirmed"] = False
@@ -3537,17 +3548,20 @@ def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> 
 
 
 def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) -> None:
-    """Accept native subagent support only from an explicit host capability handshake.
+    """Accept native team capability only from trusted, host-injected metadata.
 
-    This is separate from optional tool capabilities: file IPC support does not
-    imply that the editor can create or resume native child agents.
+    The model-authored response YAML is not an attestation channel. Without a
+    host adapter setting JINX_HOST_METADATA_JSON, JINX fails closed to one session.
     """
-    if not isinstance(response_data, dict) or "host_team" not in response_data:
-        return
-    raw = response_data.get("host_team")
+    host_metadata = _host_metadata_from_environment()
+    raw = host_metadata.get("host_team")
     if not isinstance(raw, dict) or type(raw.get("available")) is not bool:
-        run_state["host_team"] = {}
-        run_state["host_team_confirmed"] = False
+        run_state["host_team"] = {
+            "available": False,
+            "native": False,
+            "reason": "No trusted CLI host-team attestation was injected into the JINX process",
+        }
+        run_state["host_team_confirmed"] = True
         return
     if raw.get("available") is False:
         run_state["host_team"] = {
@@ -3559,35 +3573,40 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
         return
     capacity = native_team_capacity(raw)
     spawn_tool = raw.get("spawn_tool")
-    if capacity < 5:
+    if capacity < 1:
         run_state["host_team"] = {
             "available": False,
             "native": False,
             "reason": (
-                "The host did not verify native child-agent capacity of at least five "
+                "The host did not verify root-coordinator process identity, native child-agent capacity, "
                 "and exact coordinator-to-worker model inheritance without downgrade"
             ),
         }
         run_state["host_team_confirmed"] = True
         return
     model_policy = native_model_policy(raw)
+    worker_spawn_policy = native_worker_spawn_policy(raw)
+    coordinator_shell_policy = native_coordinator_shell_policy(raw)
     # native_team_capacity() already validates this contract. Keep the explicit
     # guard here so future changes cannot accidentally persist an unverified
     # worker model policy into resumable run state.
-    if model_policy is None:
+    if (model_policy is None or worker_spawn_policy is None or coordinator_shell_policy is None):
         run_state["host_team"] = {
             "available": False,
             "native": False,
-            "reason": "The host cannot guarantee that swarm workers preserve the coordinator model without downgrade",
+            "reason": "The host cannot verify exact model inheritance, leaf-worker no-spawn enforcement, root-control-plane write denial, and root-shell session-launch denial",
         }
         run_state["host_team_confirmed"] = True
         return
     normalized = {
         "available": True,
         "native": True,
+        "context_role": "root_coordinator",
         "spawn_tool": spawn_tool.strip(),
         "max_concurrency": capacity,
         "model_policy": model_policy,
+        "worker_spawn_policy": worker_spawn_policy,
+        "coordinator_shell_policy": coordinator_shell_policy,
     }
     resume_tool = raw.get("resume_tool")
     if isinstance(resume_tool, str) and resume_tool.strip():
@@ -3870,7 +3889,7 @@ def _handle_llm_response(
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,
-        split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 5)),
+        split_capable=(SESSION is not None and sessions.enabled() and (sessions.is_swarm_worker(SESSION) or _native_team_capacity(run_state) >= 1)),
         swarm_worker=bool(SESSION is not None and sessions.is_swarm_worker(SESSION)),
         last_round_had_command=bool(round_ledger.get("last_round_checks", 0)),
         confirmation_pending=bool(round_ledger.get("confirmation_pending_round")),

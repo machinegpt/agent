@@ -114,8 +114,7 @@ def build_runtime_parser() -> argparse.ArgumentParser:
                         help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
     parser.add_argument("--supervise", action="store_true", help=prompts.CLI_TEXT["cli.supervise_team_state"])
     parser.add_argument("--supervise-worker", default=None, metavar="SESSION", help=prompts.CLI_TEXT["cli.supervise_worker_session"])
-    parser.add_argument("--supervise-action", choices=("inspect", "recover", "promote-observer", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
-    parser.add_argument("--observer-kind", choices=("liveness", "loop", "communication"), default=None, help=prompts.CLI_TEXT["cli.supervise_observer_kind"])
+    parser.add_argument("--supervise-action", choices=("inspect", "recover", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
     parser.add_argument("--supervise-reason", default="", help=prompts.CLI_TEXT["cli.supervise_reason"])
     add_peek_arguments(parser)
     add_close_arguments(parser)
@@ -279,8 +278,7 @@ def main() -> None:
             sys.exit(supervision.run_watchdog_daemon(office, args.parent))
         sys.exit(supervision.command_main(
             office, args.parent, args.supervise_worker, args.supervise_action,
-            actor_sid=args.session or args.parent, observer_kind=args.observer_kind,
-            reason=args.supervise_reason,
+            actor_sid=args.session, reason=args.supervise_reason,
         ))
 
     task_str: str = " ".join(args.task).strip()
@@ -294,6 +292,9 @@ def main() -> None:
         sys.exit(1)
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
+    # Completed swarm cleanup must run only after this ExitStack releases the root
+    # step lock; otherwise it could never safely remove the root session directory.
+    cleanup_ctx = None
     with contextlib.ExitStack() as stack:
         if sessions.enabled():
             # Every session has a directory of its own for the request, the response, the run state
@@ -318,6 +319,7 @@ def main() -> None:
                 logger.error(prompts.LOG_MESSAGES['cli.s'], e)
                 sys.exit(1)
             runner.bind_session(ctx)
+            cleanup_ctx = ctx
             print(sessions.describe(ctx), flush=True)
         else:
             # With sessions disabled every CLI invocation advances the same three YAML IPC files. Serialize the
@@ -339,7 +341,7 @@ def main() -> None:
         is_resuming = runner.RUN_STATE_PATH.exists()
 
         if not task_str and not is_resuming and sessions.enabled():
-            # Idle agent with no task: session.open_session may have auto-joined an active peer.
+            # Idle session with no claimed root-DAG assignment; no implicit peer join is performed.
             try:
                 task_str = str(runner.SESSION.session.card().get("task") or "").strip() if runner.SESSION else ""
             except Exception:
@@ -357,6 +359,33 @@ def main() -> None:
         except Exception as e:
             logger.critical(prompts.LOG_MESSAGES['cli.unexpected_runtime_exception_encountered'], e, exc_info=True)
             sys.exit(1)
+
+    # A completed root swarm is now outside its session step lock. Remove only
+    # this root's fully accepted JINX sessions, scratch namespace and integrated
+    # clean worktrees. Interrupted, failed, unresolved, or worker sessions remain
+    # available for recovery. Permanent repository tests and deliverables are not
+    # part of the scratch namespace and are never deleted here.
+    if cleanup_ctx is not None:
+        try:
+            from . import swarm_cleanup
+            cleanup_result = swarm_cleanup.cleanup_completed_root_swarm(cleanup_ctx)
+            if cleanup_result.get("root_session_removed"):
+                logger.info(
+                    "Removed completed JINX swarm %s: workers=%s scratch=%s worktrees=%s",
+                    cleanup_ctx.sid,
+                    cleanup_result.get("worker_sessions_removed", 0),
+                    cleanup_result.get("scratch_namespaces_removed", 0),
+                    cleanup_result.get("worktrees_removed", 0),
+                )
+                if cleanup_result.get("native_cleanup_reason"):
+                    logger.warning(
+                        "JINX IPC cleanup completed for %s, but native editor session deletion was not confirmed: %s",
+                        cleanup_ctx.sid, cleanup_result["native_cleanup_reason"],
+                    )
+        except Exception:
+            # Cleanup is best-effort after accepted results are safely integrated;
+            # a cleanup failure must not turn a successful project task into a failure.
+            logger.warning("Could not clean completed JINX swarm %s", cleanup_ctx.sid, exc_info=True)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""Validated, durable task plans for cooperative JINX sessions.
+"""Validated, durable task plans for root-owned JINX worker sessions.
 
 The editor remains responsible for driving model calls. This module owns the
-shared DAG and atomic work claims. Any live session in the team room may claim
-the next ready task, so idle workers naturally take work as they become free.
+shared DAG and atomic work claims. Only direct worker sessions admitted by the
+root coordinator may claim assignments; joined room peers and the root itself
+are not workers.
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ from .config import (
     SPLIT_DEPENDENCY_EVIDENCE_LIMIT,
     SPLIT_WORKSPACE_ROOT_CHARS, SPLIT_UNKNOWN_FIELDS_LIMIT, SPLIT_ACCEPTANCE_ITEM_CHARS,
     SPLIT_TASK_ID_DISPLAY_CHARS,
-    TEAM_SWARM_MEMBER_LIMIT, AGENT_DIR,
+    AGENT_DIR,
     SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
 )
 
@@ -185,17 +186,18 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
     if type(version) is not int or version != PROTOCOL_VERSION:
         raise SplitError(prompts.SPLIT_PLAN_VERSION.format(version=version))
     tasks_raw = raw.get("tasks")
-    if not isinstance(tasks_raw, list) or len(tasks_raw) < 2:
+    if not isinstance(tasks_raw, list) or len(tasks_raw) < 1:
         raise SplitError(prompts.SPLIT_TASK_COUNT)
-    # ``max_workers`` remains a tolerated legacy field. New plans may cap their
-    # concurrency, but can never exceed room/provider capacity.
+    # ``max_workers`` and ``max_concurrency`` remain tolerated for old plan files,
+    # but do not control staffing or runtime dispatch. The root coordinator owns
+    # workforce sizing; only verified native host capacity bounds each live wave.
     max_concurrency = raw.get("max_concurrency")
     if max_concurrency is not None and (
         isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int)
-        or not 1 <= max_concurrency <= max(1, TEAM_SWARM_MEMBER_LIMIT - 1)
+        or max_concurrency < 1
     ):
         raise SplitError(prompts.ERROR_MESSAGES["split.max_concurrency_invalid"].format(
-            maximum=max(1, TEAM_SWARM_MEMBER_LIMIT - 1),
+            maximum="any positive integer (legacy field; ignored by scheduler)",
         ))
     workspace_mode = raw.get("workspace_mode", "shared")
     if workspace_mode not in ("shared", "worktree"):
@@ -373,38 +375,18 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
 
 
 def validate_required_swarm_plan(raw: Any) -> Dict[str, Any]:
-    """Validate a root swarm with primary, independent verifier and three observers."""
+    """Validate a root swarm without imposing fixed worker counts or roles.
+
+    The durable task graph describes useful work. The runtime scheduler alone
+    determines how many native workers to dispatch from ready, non-conflicting
+    tasks and verified host capacity.
+    """
     plan = validate_plan(raw)
-    tasks = list(plan.get("tasks") or [])
-    concurrency = plan.get("max_concurrency")
-    if (not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency < 5):
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_parallel_capacity"])
     if plan.get("workspace_mode") != "worktree":
         raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_worktree_isolation"])
-
-    initially_ready = [task for task in tasks if not task.get("depends_on")]
-    if len(initially_ready) < 5:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_five_initial_workers"])
-    observer_kinds = {
-        task.get("observer_kind") for task in initially_ready if task.get("profile") == "observer"
-    }
-    if observer_kinds != _OBSERVER_KINDS:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_three_observers"])
-    primary = [task for task in initially_ready if task.get("profile") in (
-        "general", "research", "implementation", "architecture", "recovery"
-    )]
-    verifiers = [task for task in initially_ready if task.get("profile") == "verification"]
-    observers = [task for task in initially_ready if task.get("profile") == "observer"]
-    if not primary or not verifiers or len(observers) != 3:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_primary_verifier_and_observers"])
-    primary_task, verifier = primary[0], verifiers[0]
-    if (not primary_task.get("description") or not verifier.get("description")
-            or primary_task.get("description", "").casefold() == verifier.get("description", "").casefold()
-            or primary_task.get("acceptance") == verifier.get("acceptance")
-            or _active_task_conflicts(primary_task, verifier)):
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_independent_scopes"])
-    if any(task.get("writes") or task.get("artifacts") for task in observers):
-        raise SplitError(prompts.ERROR_MESSAGES["split.observers_must_be_read_only"])
+    initially_ready = [task for task in plan.get("tasks", []) if not task.get("depends_on")]
+    if not initially_ready:
+        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_initial_ready_task"])
     return plan
 
 
@@ -1188,7 +1170,7 @@ def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
             raise SplitError(prompts.SPLIT_STATE_TOO_LARGE.format(
                 actual=len(payload), maximum=MAX_QUEUE_BYTES
             ))
-        data = load_yaml_document(payload.decode("utf-8"))
+        data = load_yaml_document(payload.decode("utf-8"), max_bytes=MAX_QUEUE_BYTES)
     except FileNotFoundError:
         return {}
     except SplitError:
@@ -1357,11 +1339,29 @@ def _plan_is_append_only(previous: Any, current: Mapping[str, Any]) -> bool:
         return False
     if previous.get("workspace_mode", "shared") != current.get("workspace_mode", "shared"):
         return False
-    old_concurrency = previous.get("max_concurrency", 1)
-    new_concurrency = current.get("max_concurrency", old_concurrency)
-    if not isinstance(old_concurrency, int) or not isinstance(new_concurrency, int) or new_concurrency < old_concurrency:
-        return False
     return all(old == new for old, new in zip(old_tasks, new_tasks[:len(old_tasks)]))
+
+
+def _require_root_coordinator(session: mail.Session, parent_sid: str) -> None:
+    """Fail closed unless the mutating caller is the room's actual root session.
+
+    Session ownership checks alone are insufficient: a worker could otherwise
+    create a private DAG under its own session ID and become a second coordinator.
+    This guard is repeated at the mutation boundary as defense in depth, even
+    though the normal runner also refuses to process split declarations from workers.
+    """
+    if not isinstance(session, mail.Session) or session.sid != parent_sid:
+        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+    try:
+        card = session.card()
+    except (OSError, ValueError, mail.MailError, TypeError):
+        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"]) from None
+    if (not isinstance(card, Mapping)
+            or card.get("parent")
+            or card.get("split_task")
+            or card.get("split_team")
+            or str(card.get("room") or session.sid) != session.sid):
+        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
 
 
 def create_plan(
@@ -1369,7 +1369,8 @@ def create_plan(
     *, parent_preflight: Any = None, parent_evidence_ledger: Any = None,
     parent_host_capabilities: Any = None,
 ) -> Dict[str, Any]:
-    """Validate the entire plan, then atomically publish it. Repeated identical setup is safe."""
+    """Validate the entire root-owned plan, then atomically publish it."""
+    _require_root_coordinator(parent, parent.sid)
     strict_error: Optional[SplitError] = None
     try:
         plan = validate_plan(raw)
@@ -1673,6 +1674,36 @@ def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
     return peers
 
 
+def _require_root_split_worker(office: mail.Office, parent_sid: str, worker: mail.Session) -> None:
+    """Allow queue claims only from a direct worker admitted by the root.
+
+    A manually joined room member (and the root coordinator itself) is not a
+    worker merely because it appears in the room roster. Native worker launch
+    commands always carry an explicit ``--parent <root> --split-worker`` pair,
+    recorded as ``via: flag`` by the admission path.
+    """
+    parent_sid = _session_id(parent_sid)
+    try:
+        coordinator = office.session(parent_sid)
+        _require_root_coordinator(coordinator, parent_sid)
+    except (OSError, ValueError, mail.MailError, SplitError) as exc:
+        if isinstance(exc, SplitError):
+            raise
+        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"]) from None
+    if not isinstance(worker, mail.Session) or worker.sid == parent_sid:
+        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"])
+    try:
+        card = worker.card()
+    except (OSError, ValueError, TypeError, mail.MailError):
+        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"]) from None
+    if (not isinstance(card, Mapping)
+            or card.get("parent") != parent_sid
+            or str(card.get("room") or "") != parent_sid
+            or card.get("via") != "flag"
+            or card.get("state") == "done"):
+        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"])
+
+
 def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
     """Return session IDs that still own durable running assignments."""
     tasks = state.get("tasks")
@@ -1686,6 +1717,25 @@ def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
         and isinstance(item.get("worker"), str)
         and mail._SID_RE.fullmatch(item["worker"])
     }
+
+
+def _dispatchable_worker_count(ready_count: int, native_capacity: int,
+                               occupied_workers: int) -> int:
+    """Count root-assigned jobs that fit verified free native child slots.
+
+    This calculation deliberately does not consult JINX presentation settings,
+    task-count compatibility metadata, or model-authored concurrency hints.
+    The host's verified native capacity and the root-owned ready DAG are the
+    only headcount inputs.
+    """
+    for label, value in (("ready task count", ready_count),
+                         ("native host capacity", native_capacity),
+                         ("occupied native worker count", occupied_workers)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise SplitError(f"{label} must be a non-negative integer")
+    if native_capacity < 1:
+        return 0
+    return min(ready_count, max(0, native_capacity - occupied_workers))
 
 
 def _active_task_conflicts(candidate: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
@@ -1719,7 +1769,9 @@ def _workspace_root() -> str:
 
 
 def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Optional[Dict[str, Any]]:
-    """Atomically claim any ready task. An idle worker may take work from the shared queue."""
+    """Atomically claim a ready task for a root-admitted native worker only."""
+    parent_sid = _session_id(parent_sid)
+    _require_root_split_worker(office, parent_sid, worker)
     with _locked(office, parent_sid, worker) as path:
         state = _load(path, parent_sid)
         tasks = state.get("tasks")
@@ -1763,20 +1815,12 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         # to consume a team slot until it closes or its heartbeat lease expires.
         _recover_lost_workers(office, state)
         running = [item for item in tasks.values() if item.get("status") == "running"]
-        member_limit = max(1, TEAM_SWARM_MEMBER_LIMIT)
-        active_members = peer_ids | _running_worker_ids(state)
-        if len(active_members) > member_limit - 1:
-            _refresh_status(state)
-            _save(office, path, state)
-            return None
-        # Room membership is the concurrency authority, plan metadata cannot
-        # raise it. This count is only a defensive upper bound for malformed state.
+        # The host handoff already caps native worker starts at verified host
+        # capacity. This bounds claims by the number of actual assignment nodes
+        # in the durable plan; it is not a configured headcount limit.
         worker_capacity = len(plan.get("tasks") or [])
-        plan_concurrency = plan.get("max_concurrency")
         active_count = sum(1 for item in tasks.values() if item.get("status") in ("running", "submitted"))
-        if active_count >= worker_capacity or (
-            isinstance(plan_concurrency, int) and active_count >= plan_concurrency
-        ):
+        if active_count >= worker_capacity:
             _refresh_status(state)
             _save(office, path, state)
             return None
@@ -1894,8 +1938,7 @@ def requeue_fenced_task(
 ) -> str:
     """Requeue a fenced task only after the old writer is stopped or isolated in its own worktree."""
     parent_sid = _session_id(parent_sid)
-    if coordinator.sid != parent_sid:
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+    _require_root_coordinator(coordinator, parent_sid)
     reason = _text(reason, "recovery reason", MAX_TEXT)
     with _locked(office, parent_sid, coordinator) as path:
         state = _load(path, parent_sid)
@@ -2042,8 +2085,7 @@ def review_task(
     not a claim that a worker's self-reported status is independently true.
     """
     parent_sid = _session_id(parent_sid)
-    if not isinstance(coordinator, mail.Session) or coordinator.sid != parent_sid:
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+    _require_root_coordinator(coordinator, parent_sid)
     if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
         raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=str(task_id)[:SPLIT_TASK_ID_DISPLAY_CHARS]))
     if decision not in ("accept", "revise"):
@@ -2175,8 +2217,7 @@ def cancel_task(
     Completed work is immutable.
     """
     parent_sid = _session_id(parent_sid)
-    if not isinstance(coordinator, mail.Session) or coordinator.sid != parent_sid:
-        raise SplitError(prompts.SPLIT_CANCEL_COORDINATOR_REQUIRED)
+    _require_root_coordinator(coordinator, parent_sid)
     if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
         raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=str(task_id)[:SPLIT_TASK_ID_DISPLAY_CHARS]))
     reason = _text(reason, "cancellation reason", MAX_TEXT)
@@ -2250,7 +2291,9 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False, native_capacity: Optional[int] = None,
                     native_spawn_tool: Optional[str] = None,
                     native_resume_tool: Optional[str] = None,
-                    native_model_policy: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+                    native_model_policy: Optional[Mapping[str, Any]] = None,
+                    native_worker_spawn_policy: Optional[Mapping[str, Any]] = None,
+                    native_coordinator_shell_policy: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Build a host request from durable queue state, queue state remains authoritative.
 
     ``native_capacity`` and the native tool names are supplied by the parent's
@@ -2258,9 +2301,18 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
     the exact native API to use without relying on conversational context.
     ``native_model_policy`` confirms that workers inherit the coordinator's
     effective model and generation settings without any downgrade.
+    ``native_worker_spawn_policy`` confirms a host-enforced no-nesting boundary
+    for every worker; ``native_coordinator_shell_policy`` ensures the root cannot
+    bypass the native spawn API by launching a new JINX task/session from shell.
+    Prompt-only instructions are not an enforcement mechanism.
     """
     import contextlib
     parent_sid = _session_id(parent_sid)
+    # No host capacity means no native dispatch. Keep the durable queue untouched
+    # so the coordinator can continue with the single-session fallback or resume
+    # later after a capable host adapter is available.
+    if native_capacity is None:
+        return None
     # Use the same queue lock as claim_next so closed worker recovery and handoff counts
     # are published from one atomic view of the durable state.
     with contextlib.ExitStack() as stack:
@@ -2268,6 +2320,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             parent = office.session(parent_sid)
         except mail.MailError as exc:
             raise SplitError(prompts.SPLIT_PARENT_OPEN_FAILED.format(error=exc)) from None
+        _require_root_coordinator(parent, parent_sid)
         owner = parent
         lock_name = _lock_name(office, parent_sid)
         claim = owner.claim(lock_name)
@@ -2302,80 +2355,49 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                           if item.get("status") in ("running", "submitted") and task_id in active_plan]
         schedulable = [task for task in _critical_first(plan, ready)
                        if not any(_active_task_conflicts(task, active) for active in occupied_specs)]
-        # Bound *concurrent* child sessions by the existing team capacity.
-        # Pending tasks remain durable and are dispatched in later waves. No
-        # work is discarded merely because the provider/editor has fewer slots.
-        configured_limit = TEAM_SWARM_MEMBER_LIMIT
+        # Bound *concurrent* child sessions only by verified native host capacity
+        # and JINX workers that currently own running DAG assignments. Manually
+        # joined sessions and unrelated room peers are not native child slots.
+        # JINX has no independent worker-count ceiling; pending tasks remain
+        # durable and are dispatched in later waves.
         if native_capacity is not None:
             if (not isinstance(native_capacity, int) or isinstance(native_capacity, bool)
-                    or native_capacity < 5):
+                    or native_capacity < 1):
                 raise SplitError(
-                    "native team capacity must be a verified integer of at least five workers"
+                    "native team capacity must be a verified integer of at least one worker"
                 )
             if not isinstance(native_spawn_tool, str) or not native_spawn_tool.strip():
                 raise SplitError("native team handoff is missing the verified native spawn tool name")
             from .tools import native_model_policy as validate_native_model_policy
             normalized_model_policy = validate_native_model_policy({"model_policy": native_model_policy})
-            if normalized_model_policy is None:
+            from .tools import native_worker_spawn_policy as validate_worker_spawn_policy
+            normalized_worker_spawn_policy = validate_worker_spawn_policy({"worker_spawn_policy": native_worker_spawn_policy})
+            from .tools import native_coordinator_shell_policy as validate_coordinator_shell_policy
+            normalized_coordinator_shell_policy = validate_coordinator_shell_policy({
+                "coordinator_shell_policy": native_coordinator_shell_policy,
+            })
+            if (normalized_model_policy is None or normalized_worker_spawn_policy is None
+                    or normalized_coordinator_shell_policy is None):
                 raise SplitError(
-                    "native team handoff is missing a verified no-downgrade model inheritance policy"
+                    "native team handoff is missing a verified no-downgrade model policy, "
+                    "worker spawn/re-entry/control-plane-write denial, or root-shell task-launch denial"
                 )
-            configured_limit = min(configured_limit, native_capacity + 1)
         else:
             normalized_model_policy = None
-        parent_contract = state.get("parent_preflight_contract")
-        contract_preflight = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
-        required_root_swarm = bool(
-            isinstance(contract_preflight, dict)
-            and contract_preflight.get("schema_version") == 3
-            and contract_preflight.get("stage") == "ready"
+            normalized_worker_spawn_policy = None
+            normalized_coordinator_shell_policy = None
+        # The initial plan's concurrency is legacy metadata, not a lifetime
+        # throttle. Dispatch every independent ready assignment that fits the
+        # verified free native slots. No JINX member-count setting is consulted.
+        occupied_workers = _running_worker_ids(state)
+        workers = _dispatchable_worker_count(
+            len(schedulable), native_capacity, len(occupied_workers),
         )
-        # The initial plan's concurrency is a floor, not a lifetime throttle.
-        # For a V3 root swarm, grow the durable dispatch window to the number of
-        # independent ready assignments, bounded only by the configured live
-        # team capacity. Subsequent waves keep this expanded window.
-        plan_limit = plan.get("max_concurrency")
-        active_count = len(active_assignments)
-        if native_capacity is not None and isinstance(plan_limit, int) and not isinstance(plan_limit, bool):
-            bounded_plan_limit = min(plan_limit, configured_limit - 1)
-            if bounded_plan_limit != plan_limit:
-                plan["max_concurrency"] = bounded_plan_limit
-                state["plan"] = plan
-                _save(office, path, state)
-                plan_limit = bounded_plan_limit
-        if required_root_swarm and isinstance(plan_limit, int) and not isinstance(plan_limit, bool):
-            desired_plan_limit = min(
-                max(1, configured_limit - 1),
-                max(5, active_count + len(schedulable)),
-            )
-            if desired_plan_limit > plan_limit:
-                plan["max_concurrency"] = desired_plan_limit
-                state["plan"] = plan
-                _save(office, path, state)
-                plan_limit = desired_plan_limit
-        live_teammates = _team_peers(office, parent_sid)
-        # Count both current room members and live sessions that still own a
-        # running assignment from this room. A running assignment continues to occupy a worker slot even if its
-        # session moves out of the visible room roster.
-        occupied_members = {peer["id"] for peer in live_teammates} | _running_worker_ids(state)
-        available_members = max(0, configured_limit - 1 - len(occupied_members))
-        plan_limit = plan.get("max_concurrency")
-        plan_slots = (
-            max(0, int(plan_limit) - len(active_assignments))
-            if isinstance(plan_limit, int) and not isinstance(plan_limit, bool)
-            else len(ready)
+        effective_concurrency = min(
+            max(0, native_capacity or 0),
+            len(schedulable) + len(active_assignments),
+            max(0, native_capacity),
         )
-        workers = min(len(schedulable), available_members, plan_slots)
-        initial_worker_dispatch = not any(
-            isinstance(item.get("worker"), str) and item.get("worker")
-            for item in tasks.values()
-        )
-        if required_root_swarm and initial_worker_dispatch and len(ready) >= 5 and workers < 5:
-            raise SplitError(
-                prompts.ERROR_MESSAGES["split.root_swarm_runtime_capacity"].format(
-                    available=available_members, required=5, configured=configured_limit,
-                )
-            )
         # A review-only queue needs a normal coordinator LLM turn, not an empty
         # `team` dispatch with zero workers. digest_message() carries the durable
         # submitted review packets through team.swarm_context(). The legacy
@@ -2413,7 +2435,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             "plan": plan,
             "plan_diagnostics": plan_diagnostics(plan),
             "status": task_status(state),
-            "max_concurrency": plan.get("max_concurrency"),
+            "max_concurrency": effective_concurrency,
             "workspace_mode": str(plan.get("workspace_mode") or "shared"),
             "worker_workspaces": worker_workspaces,
             "task_workspaces": task_workspaces,
@@ -2423,9 +2445,12 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             "host_team": ({
                 "available": True,
                 "native": True,
+                "context_role": "root_coordinator",
                 "spawn_tool": native_spawn_tool.strip(),
                 "max_concurrency": native_capacity,
                 "model_policy": normalized_model_policy,
+                "worker_spawn_policy": normalized_worker_spawn_policy,
+                "coordinator_shell_policy": normalized_coordinator_shell_policy,
                 **({"resume_tool": native_resume_tool.strip()}
                    if isinstance(native_resume_tool, str) and native_resume_tool.strip() else {}),
             } if native_capacity is not None else None),
