@@ -40,7 +40,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from . import prompts
+from . import errors, prompts
 from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
 from .fileops import replace_file
 from .locking import process_lock
@@ -102,7 +102,7 @@ _EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")     
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
 _REQUIRED_RUNTIME_FILES = (
-    "__init__.py", "prompts.py", "cli.py", "config.py", "install.py",
+    "__init__.py", "prompts.py", "errors.py", "cli.py", "config.py", "install.py",
     "runner.py", "tools.py", "state.py", "split.py", "sessions.py",
     "recovery.py", "package_data.py", "supervision.py", "config.yaml", "prompts.yaml",
 )
@@ -497,7 +497,7 @@ def _reject_duplicate_json_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(prompts.ERROR_MESSAGES['install.duplicate_manifest_key'].format(key=key))
+            raise ValueError(errors.ERROR_MESSAGES['install.duplicate_manifest_key'].format(key=key))
         result[key] = value
     return result
 
@@ -627,7 +627,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
     record = {} if record is None else record
     for rel, data in sorted(files.items()):
         if not _stays_under_agent(rel) or not _real_inside(agent, rel):
-            raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
         target, want = agent / rel, digest(data)
         leftover = target.with_name(target.name + ".new")
         # A file symlink is project-owned content, not a safe source of bytes for an
@@ -641,7 +641,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
                 done.append(("updated", rel))
             else:
                 if not _real_inside(agent, str(Path(rel).with_name(Path(rel).name + ".new"))):
-                    raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
+                    raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
                 _write(leftover, data)
                 if rel in known:
                     record[rel] = known[rel]
@@ -669,7 +669,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
         if rel in files:
             continue
         if not _stays_under_agent(rel) or not _real_inside(agent, rel):
-            raise InstallError(prompts.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
         if not (agent / rel).is_file():
             continue
         if (agent / rel).is_symlink():
@@ -838,16 +838,16 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
     """
     root = root.resolve()
     if not root.is_dir():
-        out(prompts.ERROR_MESSAGES["install.root_not_folder"].format(root=root))
+        out(errors.ERROR_MESSAGES["install.root_not_folder"].format(root=root))
         return 1
     if not force and root in (Path.home().resolve(), Path(root.anchor)):
-        out(prompts.ERROR_MESSAGES["install.root_unsafe"].format(root=root))
+        out(errors.ERROR_MESSAGES["install.root_unsafe"].format(root=root))
         return 1
     try:
         kit = find_kit()
         ignore = _block(kit.ignore, _IGNORE, ".gitignore lines")
     except InstallError as e:
-        out(prompts.ERROR_MESSAGES["install.error_prefix"].format(error=e))
+        out(errors.ERROR_MESSAGES["install.error_prefix"].format(error=e))
         return 1
     agent = root / AGENT_DIR
     out(prompts.INSTALL_TEXT["header"].format(version=kit.version, root=root))
@@ -868,7 +868,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
         else:
             busy = _active_runs(agent)
             if busy and (agent / "jinx.py").exists() and not force:
-                out(prompts.ERROR_MESSAGES["install.active_run"].format(sessions=", ".join(busy[:4])))
+                out(errors.ERROR_MESSAGES["install.active_run"].format(sessions=", ".join(busy[:4])))
                 return 1
             written = True
             try:
@@ -978,7 +978,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 _save_manifest(agent, kit.version, files, blocks)
             except OSError:
                 pass
-        out(prompts.ERROR_MESSAGES["install.error_prefix"].format(error=e))
+        out(errors.ERROR_MESSAGES["install.error_prefix"].format(error=e))
         return 1
     return 0 if report(check(root, kit), out) else 1
 
@@ -999,7 +999,7 @@ def install(root: Path, force: bool = False, shell: Optional[str] = None, out=pr
     lock_path = root / AGENT_DIR / ".install.lock"
     with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
         if not acquired:
-            out(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+            out(errors.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
             return 1
         return _install_unlocked(root, force, shell, out, agents_shell)
 
@@ -1223,8 +1223,8 @@ def _dependency_check(command: Sequence[str], cwd: Path) -> Check:
     return "FAIL", _doctor("dependencies.label", python=_command_label(command)), f"{reason}. {repair}"
 
 def _doctor(key: str, **values: object) -> str:
-    """Render a doctor diagnostic from the canonical prompt catalog."""
-    return prompts.DOCTOR_TEXT[key].format(**values)
+    """Render a doctor diagnostic from the canonical error catalog."""
+    return errors.DOCTOR_TEXT[key].format(**values)
 
 
 def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
@@ -1523,9 +1523,9 @@ def report(checks: Sequence[Check], out=print) -> bool:
             level=level, what=what, hint=f": {hint}" if hint else ""))
     failed = [c for c in checks if c[0] == "FAIL"]
     if failed:
-        out(prompts.ERROR_MESSAGES["install.problems"].format(count=len(failed)))
+        out(errors.ERROR_MESSAGES["install.problems"].format(count=len(failed)))
         return False
-    out(prompts.DOCTOR_TEXT["report.ready"])
+    out(errors.DOCTOR_TEXT["report.ready"])
     return True
 
 
@@ -1555,31 +1555,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .recovery import RecoveryError, RecoveryStore
         root = Path(args.project).resolve()
         if not root.is_dir():
-            print(prompts.INSTALL_TEXT["recover.project_missing"].format(root=root), file=sys.stderr)
+            print(errors.ERROR_MESSAGES["recovery.project_missing"].format(root=root), file=sys.stderr)
             return 2
         store = RecoveryStore(project_root=root)
         try:
             if args.list_records:
                 records = store.records()
                 if not records:
-                    print(prompts.INSTALL_TEXT["recover.empty"])
+                    print(errors.ERROR_MESSAGES["recovery.empty"])
                     return 0
                 for item in records:
-                    print("{artifact_id}  {status:14}  {target_path}  sha256={content_sha256}".format(
+                    print("{artifact_id}  {status:14}  {target_path}".format(
                         artifact_id=item.get("artifact_id", "?"),
                         status=item.get("status", "unknown"),
                         target_path=item.get("target_path", "?"),
-                        content_sha256=item.get("content_sha256", "?"),
                     ))
                 return 0
             restored = store.restore(args.restore)
-            print(prompts.INSTALL_TEXT["recover.restored"].format(
+            print(errors.ERROR_MESSAGES["recovery.restored"].format(
                 artifact_id=restored.get("artifact_id"), target_path=restored.get("target_path"),
-                content_sha256=restored.get("content_sha256"),
             ))
             return 0
         except (OSError, ValueError, RecoveryError) as exc:
-            print(prompts.INSTALL_TEXT["recover.failed"].format(error=exc), file=sys.stderr)
+            print(errors.ERROR_MESSAGES["recovery.failed"].format(error=exc), file=sys.stderr)
             return 1
     if args.cmd in ("install", "doctor"):
         # report() prints this status once, together with the other checks.
@@ -1609,7 +1607,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock_path = agent / ".install.lock"
         with process_lock(lock_path, timeout=INSTALL_LOCK_TIMEOUT_S) as acquired:
             if not acquired:
-                print(prompts.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
+                print(errors.ERROR_MESSAGES["install.lock_busy"].format(lock=lock_path))
                 return 1
             return 0 if report(check(root, kit, kit_error)) else 1
     return 2

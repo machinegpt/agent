@@ -28,7 +28,7 @@ import yaml
 from .yamlutil import load_yaml_document
 from .pathutil import is_link_or_reparse_point
 
-from . import mail, prompts
+from . import errors, mail, prompts
 from .config import (
     SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
     SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS,
@@ -128,7 +128,7 @@ def _paths_overlap(left: str, right: str) -> bool:
 
 def _path_list(value: Any, *, task_id: str, field: str) -> List[str]:
     if not isinstance(value, list):
-        raise SplitError(prompts.ERROR_MESSAGES["split.path_list_required"].format(
+        raise SplitError(errors.ERROR_MESSAGES["split.path_list_required"].format(
             task_id=task_id, field=field,
         ))
     if len(value) > MAX_FILES_PER_TASK:
@@ -136,7 +136,7 @@ def _path_list(value: Any, *, task_id: str, field: str) -> List[str]:
     paths = [_path(item) for item in value]
     keys = [_path_key(path) for path in paths]
     if len(set(keys)) != len(keys):
-        raise SplitError(prompts.ERROR_MESSAGES["split.path_list_duplicate"].format(
+        raise SplitError(errors.ERROR_MESSAGES["split.path_list_duplicate"].format(
             task_id=task_id, field=field,
         ))
     return paths
@@ -198,12 +198,12 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int)
         or max_concurrency < 1
     ):
-        raise SplitError(prompts.ERROR_MESSAGES["split.max_concurrency_invalid"].format(
+        raise SplitError(errors.ERROR_MESSAGES["split.max_concurrency_invalid"].format(
             maximum="any positive integer (legacy field; ignored by scheduler)",
         ))
     workspace_mode = raw.get("workspace_mode", "shared")
     if workspace_mode not in ("shared", "worktree"):
-        raise SplitError(prompts.ERROR_MESSAGES["split.workspace_mode_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.workspace_mode_invalid"])
     max_attempts = raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
         raise SplitError(prompts.SPLIT_MAX_ATTEMPTS_INTEGER)
@@ -240,7 +240,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         criteria = [_text(x, f"{task_id}.acceptance item", SPLIT_ACCEPTANCE_ITEM_CHARS) for x in acceptance]
         if len(set(criteria)) != len(criteria):
             if not allow_legacy_duplicates:
-                raise SplitError(prompts.ERROR_MESSAGES["split.acceptance_duplicate"].format(task_id=task_id))
+                raise SplitError(errors.ERROR_MESSAGES["split.acceptance_duplicate"].format(task_id=task_id))
             # Earlier v1 queues allowed duplicates. Normalize them in first-seen
             # order so existing work remains readable and reviewable.
             criteria = list(dict.fromkeys(criteria))
@@ -270,35 +270,35 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         artifacts = _path_list(item.get("artifacts", []), task_id=task_id, field="artifacts")
         profile = item.get("profile", "general")
         if not isinstance(profile, str) or profile not in _PROFILES:
-            raise SplitError(prompts.ERROR_MESSAGES["split.profile_invalid"].format(
+            raise SplitError(errors.ERROR_MESSAGES["split.profile_invalid"].format(
                 task_id=task_id, profiles=", ".join(sorted(_PROFILES)),
             ))
         observer_kind = item.get("observer_kind")
         if profile == "observer":
             if observer_kind not in _OBSERVER_KINDS or writes or artifacts:
-                raise SplitError(prompts.ERROR_MESSAGES["split.observer_contract_invalid"].format(task_id=task_id))
+                raise SplitError(errors.ERROR_MESSAGES["split.observer_contract_invalid"].format(task_id=task_id))
         elif observer_kind is not None:
-            raise SplitError(prompts.ERROR_MESSAGES["split.observer_kind_for_non_observer"].format(task_id=task_id))
+            raise SplitError(errors.ERROR_MESSAGES["split.observer_kind_for_non_observer"].format(task_id=task_id))
         model_hint = item.get("model_hint", "")
         if (not isinstance(model_hint, str)
                 or (model_hint and (
                     len(model_hint) > SPLIT_MAX_MODEL_HINT_CHARS
                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]*", model_hint)
                 ))):
-            raise SplitError(prompts.ERROR_MESSAGES["split.model_hint_invalid"].format(task_id=task_id))
+            raise SplitError(errors.ERROR_MESSAGES["split.model_hint_invalid"].format(task_id=task_id))
         # Keep accepting the legacy v1 field so existing task plans remain
         # readable, but never forward a task-authored model choice to the host.
         # The user's editor setting (or the editor's maximum when no user
         # selection exists) is authoritative for the entire swarm.
         estimate = item.get("estimated_seconds", SPLIT_DEFAULT_ESTIMATED_SECONDS)
         if isinstance(estimate, bool) or not isinstance(estimate, (int, float)):
-            raise SplitError(prompts.ERROR_MESSAGES["split.estimate_invalid"].format(task_id=task_id))
+            raise SplitError(errors.ERROR_MESSAGES["split.estimate_invalid"].format(task_id=task_id))
         try:
             estimate = float(estimate)
         except (TypeError, ValueError, OverflowError):
-            raise SplitError(prompts.ERROR_MESSAGES["split.estimate_invalid"].format(task_id=task_id)) from None
+            raise SplitError(errors.ERROR_MESSAGES["split.estimate_invalid"].format(task_id=task_id)) from None
         if not math.isfinite(estimate) or not 1.0 <= estimate <= SPLIT_MAX_ESTIMATED_SECONDS:
-            raise SplitError(prompts.ERROR_MESSAGES["split.estimate_range"].format(
+            raise SplitError(errors.ERROR_MESSAGES["split.estimate_range"].format(
                 task_id=task_id, maximum=int(SPLIT_MAX_ESTIMATED_SECONDS),
             ))
 
@@ -385,10 +385,10 @@ def validate_required_swarm_plan(raw: Any) -> Dict[str, Any]:
     """
     plan = validate_plan(raw)
     if plan.get("workspace_mode") != "worktree":
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_worktree_isolation"])
+        raise SplitError(errors.ERROR_MESSAGES["split.root_swarm_requires_worktree_isolation"])
     initially_ready = [task for task in plan.get("tasks", []) if not task.get("depends_on")]
     if not initially_ready:
-        raise SplitError(prompts.ERROR_MESSAGES["split.root_swarm_requires_initial_ready_task"])
+        raise SplitError(errors.ERROR_MESSAGES["split.root_swarm_requires_initial_ready_task"])
     return plan
 
 
@@ -604,19 +604,19 @@ def _report_covers_acceptance(task: Mapping[str, Any], report: Mapping[str, Any]
 def _normalize_review_evidence(task: Mapping[str, Any], raw: Any) -> List[Dict[str, str]]:
     """Bind every independent reviewer check to one exact acceptance criterion."""
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not 1 <= len(raw) <= MAX_CRITERIA:
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_count"].format(maximum=MAX_CRITERIA))
+        raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_count"].format(maximum=MAX_CRITERIA))
     allowed = set(task.get("acceptance") or [])
     seen: set[str] = set()
     normalized: List[Dict[str, str]] = []
     for index, entry in enumerate(raw):
         if not isinstance(entry, Mapping) or set(entry) != {"criterion", "evidence"}:
-            raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_shape"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_shape"].format(index=index))
         criterion = _text(entry.get("criterion"), f"review evidence[{index}].criterion", SPLIT_ACCEPTANCE_ITEM_CHARS)
         evidence = _text(entry.get("evidence"), f"review evidence[{index}].evidence", SPLIT_REPORT_ITEM_CHARS)
         if criterion not in allowed:
-            raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_unknown_criterion"])
+            raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_unknown_criterion"])
         if criterion in seen:
-            raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_duplicate_criterion"])
+            raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_duplicate_criterion"])
         seen.add(criterion)
         normalized.append({"criterion": criterion, "evidence": evidence})
     return normalized
@@ -637,14 +637,14 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
     if isinstance(raw, str):
         raw = {"summary": raw}
     if not isinstance(raw, Mapping):
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_result_shape"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_result_shape"])
     allowed = {
         "summary", "files_changed", "observed_files", "scope_violations",
         "acceptance", "tests", "decisions", "unresolved", "artifacts", "git_branch", "git_commit",
     }
     unknown = set(raw) - allowed
     if unknown:
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_result_unknown_fields"].format(
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_result_unknown_fields"].format(
             fields=", ".join(sorted(str(x) for x in unknown)[:SPLIT_UNKNOWN_FIELDS_LIMIT]),
         ))
     summary = _text(raw.get("summary", fallback), "result.summary", SPLIT_REPORT_SUMMARY_CHARS)
@@ -652,7 +652,7 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
     def strings(field: str, *, paths: bool = False, limit: int = MAX_CRITERIA) -> List[str]:
         values = raw.get(field, [])
         if not isinstance(values, list) or len(values) > limit:
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_result_list_invalid"].format(
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_result_list_invalid"].format(
                 field=field, limit=limit,
             ))
         output = [
@@ -661,25 +661,25 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
         ]
         keys = [_path_key(value) for value in output] if paths else output
         if len(set(keys)) != len(keys):
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_result_duplicates"].format(field=field))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_result_duplicates"].format(field=field))
         return output
 
     acceptance_raw = raw.get("acceptance", [])
     if not isinstance(acceptance_raw, list) or len(acceptance_raw) > MAX_CRITERIA:
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_limit"].format(maximum=MAX_CRITERIA))
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_acceptance_limit"].format(maximum=MAX_CRITERIA))
     acceptance = []
     for index, entry in enumerate(acceptance_raw):
         if not isinstance(entry, Mapping) or set(entry) - {"criterion", "status", "evidence"}:
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_entry"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_acceptance_entry"].format(index=index))
         status = entry.get("status")
         if status not in ("pass", "fail", "not_run", "unknown"):
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_status"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_acceptance_status"].format(index=index))
         evidence = entry.get("evidence", [])
         if not isinstance(evidence, list) or len(evidence) > SPLIT_REPORT_EVIDENCE_PER_CRITERION:
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_evidence"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_acceptance_evidence"].format(index=index))
         criterion = _text(entry.get("criterion"), f"result.acceptance[{index}].criterion", SPLIT_ACCEPTANCE_ITEM_CHARS)
         if any(existing["criterion"] == criterion for existing in acceptance):
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_acceptance_duplicate"])
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_acceptance_duplicate"])
         acceptance.append({
             "criterion": criterion,
             "status": status,
@@ -688,17 +688,17 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
 
     tests_raw = raw.get("tests", [])
     if not isinstance(tests_raw, list) or len(tests_raw) > MAX_CRITERIA:
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_tests_limit"].format(maximum=MAX_CRITERIA))
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_tests_limit"].format(maximum=MAX_CRITERIA))
     tests = []
     for index, entry in enumerate(tests_raw):
         if not isinstance(entry, Mapping) or set(entry) - {"command", "status", "exit_code", "summary"}:
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_test_entry"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_test_entry"].format(index=index))
         test_status = entry.get("status", "unknown")
         exit_code = entry.get("exit_code")
         if test_status not in ("passed", "failed", "not_run", "unknown"):
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_test_status"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_test_status"].format(index=index))
         if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
-            raise SplitError(prompts.ERROR_MESSAGES["split.worker_test_exit_code"].format(index=index))
+            raise SplitError(errors.ERROR_MESSAGES["split.worker_test_exit_code"].format(index=index))
         tests.append({
             "command": _text(entry.get("command"), f"result.tests[{index}].command", SPLIT_REPORT_ITEM_CHARS),
             "status": test_status,
@@ -710,9 +710,9 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
     git_commit = raw.get("git_commit", "")
     if (not isinstance(git_branch, str) or len(git_branch) > SPLIT_REPORT_BRANCH_CHARS
             or any(ord(ch) < 32 for ch in git_branch)):
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_branch_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_branch_invalid"])
     if not isinstance(git_commit, str) or (git_commit and not re.fullmatch(r"[0-9a-fA-F]{7,64}", git_commit)):
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_commit_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_commit_invalid"])
     return {
         "summary": summary,
         "git_branch": git_branch,
@@ -1222,7 +1222,7 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
     except Exception as exc:
         import logging
         logging.getLogger("jinx.split").warning(
-            prompts.LOG_MESSAGES["split.queue_snapshot_write_failed"], parent_sid, exc
+            errors.LOG_MESSAGES["split.queue_snapshot_write_failed"], parent_sid, exc
         )
 
 
@@ -1287,10 +1287,10 @@ def _preflight_contract(
     }
     missing = sorted(referenced - set(evidence_by_id))
     if missing:
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_host_evidence_is_missing_for_value'].format(value=', '.join(missing[:8])))
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_host_evidence_is_missing_for_value'].format(value=', '.join(missing[:8])))
     evidence = [evidence_by_id[key] for key in sorted(referenced)]
     if any(item.get("executed") is not True for item in evidence):
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_contract_contains_non_executed_evidence'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_contract_contains_non_executed_evidence'])
     capabilities = list(host_capabilities) if isinstance(host_capabilities, list) else []
     canonical = {"preflight": dict(preflight), "evidence": evidence, "host_capabilities": capabilities}
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1302,18 +1302,18 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
         return {}
     if (not isinstance(value, Mapping) or not isinstance(value.get("preflight"), Mapping)
             or not isinstance(value.get("evidence"), list) or not isinstance(value.get("host_capabilities"), list)):
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_include_preflight_evidence_and_host_capabilities'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_include_preflight_evidence_and_host_capabilities'])
     preflight = dict(value["preflight"])
     evidence = [dict(item) for item in value["evidence"] if isinstance(item, Mapping)]
     if len(evidence) != len(value["evidence"]):
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_evidence_records_must_be_mappings'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_evidence_records_must_be_mappings'])
     if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_be_an_accepted_schema_v3_ready_report'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_be_an_accepted_schema_v3_ready_report'])
     canonical = {"preflight": preflight, "evidence": evidence, "host_capabilities": list(value["host_capabilities"])}
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
     if value.get("digest") != digest:
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_digest_mismatch'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_digest_mismatch'])
     expected_ids = set()
     for finding in preflight.get("repository_findings") or []:
         if isinstance(finding, Mapping): expected_ids.add(finding.get("tool_call_id"))
@@ -1330,9 +1330,9 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
     expected_ids.discard(None)
     actual_ids = {item.get("tool_call_id") for item in evidence}
     if not expected_ids.issubset(actual_ids):
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_is_missing_evidence_referenced_by_its_report'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_is_missing_evidence_referenced_by_its_report'])
     if any(item.get("executed") is not True for item in evidence):
-        raise SplitError(prompts.ERROR_MESSAGES['split.validation.parent_preflight_contract_contains_an_unexecuted_evidence_record'])
+        raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_contains_an_unexecuted_evidence_record'])
     return canonical | {"digest": digest}
 
 
@@ -1359,17 +1359,17 @@ def _require_root_coordinator(session: mail.Session, parent_sid: str) -> None:
     though the normal runner also refuses to process split declarations from workers.
     """
     if not isinstance(session, mail.Session) or session.sid != parent_sid:
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+        raise SplitError(errors.ERROR_MESSAGES["split.review_root_required"])
     try:
         card = session.card()
     except (OSError, ValueError, mail.MailError, TypeError):
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"]) from None
+        raise SplitError(errors.ERROR_MESSAGES["split.review_root_required"]) from None
     if (not isinstance(card, Mapping)
             or card.get("parent")
             or card.get("split_task")
             or card.get("split_team")
             or str(card.get("room") or session.sid) != session.sid):
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"])
+        raise SplitError(errors.ERROR_MESSAGES["split.review_root_required"])
 
 
 def create_plan(
@@ -1405,7 +1405,7 @@ def create_plan(
                 old_ids = {task["id"] for task in (previous.get("tasks") or [])}
                 added = [task for task in plan["tasks"] if task["id"] not in old_ids]
                 if not added or any(not task.get("_write_scope_declared", False) for task in added):
-                    raise SplitError(prompts.ERROR_MESSAGES["split.plan_extension_requires_declared_write_scopes"])
+                    raise SplitError(errors.ERROR_MESSAGES["split.plan_extension_requires_declared_write_scopes"])
                 for task in added:
                     existing.setdefault("tasks", {})[task["id"]] = {
                         "status": "pending", "worker": "", "attempts": 0,
@@ -1422,7 +1422,7 @@ def create_plan(
         if strict_error is not None:
             raise strict_error
         if any(not task.get("_write_scope_declared", False) for task in plan["tasks"]):
-            raise SplitError(prompts.ERROR_MESSAGES["split.write_scope_required"])
+            raise SplitError(errors.ERROR_MESSAGES["split.write_scope_required"])
         now = time.time()
         state = {
             "version": PROTOCOL_VERSION,
@@ -1697,19 +1697,19 @@ def _require_root_split_worker(office: mail.Office, parent_sid: str, worker: mai
     except (OSError, ValueError, mail.MailError, SplitError) as exc:
         if isinstance(exc, SplitError):
             raise
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_root_required"]) from None
+        raise SplitError(errors.ERROR_MESSAGES["split.review_root_required"]) from None
     if not isinstance(worker, mail.Session) or worker.sid == parent_sid:
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_admission_required"])
     try:
         card = worker.card()
     except (OSError, ValueError, TypeError, mail.MailError):
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"]) from None
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_admission_required"]) from None
     if (not isinstance(card, Mapping)
             or card.get("parent") != parent_sid
             or str(card.get("room") or "") != parent_sid
             or card.get("via") != "flag"
             or card.get("state") == "done"):
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_admission_required"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_admission_required"])
 
 
 def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
@@ -1770,9 +1770,9 @@ def _workspace_root() -> str:
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as exc:
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_root_unavailable"].format(error=exc)) from None
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_unavailable"].format(error=exc)) from None
     if not resolved.is_dir():
-        raise SplitError(prompts.ERROR_MESSAGES["split.worker_root_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_invalid"])
     return str(resolved)
 
 
@@ -1798,9 +1798,9 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 previous_root = item.get("workspace_root")
                 if assignment["workspace_mode"] == "worktree":
                     if not isinstance(previous_root, str) or not previous_root:
-                        raise SplitError(prompts.ERROR_MESSAGES["split.worktree_root_missing"])
+                        raise SplitError(errors.ERROR_MESSAGES["split.worktree_root_missing"])
                     if os.path.normcase(os.path.realpath(previous_root)) != os.path.normcase(workspace_root):
-                        raise SplitError(prompts.ERROR_MESSAGES["split.worktree_resume_mismatch"].format(workspace=previous_root))
+                        raise SplitError(errors.ERROR_MESSAGES["split.worktree_resume_mismatch"].format(workspace=previous_root))
                     assignment["workspace_root"] = workspace_root
                 worker.beat(task=assignment["description"], doing=assignment["description"],
                             split_team=parent_sid, split_task=task_id,
@@ -1885,13 +1885,13 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                 try:
                     Path(workspace_root).relative_to(worktree_base.resolve(strict=False))
                 except (ValueError, OSError, RuntimeError):
-                    raise SplitError(prompts.ERROR_MESSAGES["split.worktree_outside_root"]) from None
+                    raise SplitError(errors.ERROR_MESSAGES["split.worktree_outside_root"]) from None
                 previous_root = item.get("last_workspace_root")
                 if candidate_workspace == root_workspace or (
                     isinstance(previous_root, str) and previous_root
                     and candidate_workspace == os.path.normcase(os.path.realpath(previous_root))
                 ):
-                    raise SplitError(prompts.ERROR_MESSAGES["split.worktree_generation_reuse"])
+                    raise SplitError(errors.ERROR_MESSAGES["split.worktree_generation_reuse"])
                 occupied_roots = {
                     os.path.normcase(os.path.realpath(str(other.get("workspace_root"))))
                     for other in tasks.values()
@@ -1900,7 +1900,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
                     and isinstance(other.get("workspace_root"), str) and other.get("workspace_root")
                 }
                 if candidate_workspace in occupied_roots:
-                    raise SplitError(prompts.ERROR_MESSAGES["split.worktree_already_assigned"])
+                    raise SplitError(errors.ERROR_MESSAGES["split.worktree_already_assigned"])
                 item["workspace_root"] = workspace_root
                 assignment["workspace_root"] = workspace_root
             _refresh_status(state, now=transition_at)
@@ -2029,10 +2029,10 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
                 for spec in (state.get("plan", {}).get("tasks") or []) if isinstance(spec, dict)
             )
             if unfinished_regular and not replacement:
-                raise SplitError(prompts.ERROR_MESSAGES["split.observer_cannot_exit_without_replacement"])
+                raise SplitError(errors.ERROR_MESSAGES["split.observer_cannot_exit_without_replacement"])
         generation = item.get("generation", 0)
         if expected_generation is not None and expected_generation != generation:
-            raise SplitError(prompts.ERROR_MESSAGES["split.assignment_generation_stale"].format(task_id=task_id, expected=expected_generation, current=generation))
+            raise SplitError(errors.ERROR_MESSAGES["split.assignment_generation_stale"].format(task_id=task_id, expected=expected_generation, current=generation))
         if item.get("status") in ("failed", "submitted", "completed") and item.get("worker") == worker.sid:
             return str(item["status"])
         if item.get("status") != "running" or item.get("worker") != worker.sid:
@@ -2097,12 +2097,12 @@ def review_task(
     if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
         raise SplitError(prompts.SPLIT_UNKNOWN_TASK.format(task_id=str(task_id)[:SPLIT_TASK_ID_DISPLAY_CHARS]))
     if decision not in ("accept", "revise"):
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_decision_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.review_decision_invalid"])
     reason = _text(reason, "review reason", MAX_TEXT)
     if isinstance(expected_generation, bool) or not isinstance(expected_generation, int) or expected_generation < 1:
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_generation_invalid"])
+        raise SplitError(errors.ERROR_MESSAGES["split.review_generation_invalid"])
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
-        raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_required"])
+        raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_required"])
 
     with _locked(office, parent_sid, coordinator) as path:
         state = _load(path, parent_sid)
@@ -2144,11 +2144,11 @@ def review_task(
                    for previous in previous_reviews):
                 return "completed"
         if current_generation != expected_generation:
-            raise SplitError(prompts.ERROR_MESSAGES["split.review_generation_stale"].format(
+            raise SplitError(errors.ERROR_MESSAGES["split.review_generation_stale"].format(
                 task_id=task_id, expected=expected_generation, current=current_generation,
             ))
         if item.get("status") != "submitted":
-            raise SplitError(prompts.ERROR_MESSAGES["split.review_not_pending"].format(task_id=task_id))
+            raise SplitError(errors.ERROR_MESSAGES["split.review_not_pending"].format(task_id=task_id))
         if decision == "accept":
             report = item.get("report") if isinstance(item.get("report"), dict) else {}
             reported = report.get("acceptance") if isinstance(report.get("acceptance"), list) else []
@@ -2160,19 +2160,19 @@ def review_task(
             failed_tests = [test for test in report.get("tests", [])
                             if isinstance(test, dict) and (test.get("status") == "failed" or test.get("exit_code") not in (None, 0))]
             if missing or not _report_covers_acceptance(task_spec, report):
-                raise SplitError(prompts.ERROR_MESSAGES["split.accept_missing_evidence"].format(
+                raise SplitError(errors.ERROR_MESSAGES["split.accept_missing_evidence"].format(
                     criteria=", ".join(missing[:SPLIT_DEPENDENCY_NOTE_LIMIT] or task_spec["acceptance"][:SPLIT_DEPENDENCY_NOTE_LIMIT]),
                 ))
             if report.get("unresolved"):
-                raise SplitError(prompts.ERROR_MESSAGES["split.accept_unresolved_items"])
+                raise SplitError(errors.ERROR_MESSAGES["split.accept_unresolved_items"])
             if report.get("scope_violations"):
-                raise SplitError(prompts.ERROR_MESSAGES["split.accept_scope_violations"])
+                raise SplitError(errors.ERROR_MESSAGES["split.accept_scope_violations"])
             if plan.get("workspace_mode") == "worktree" and (not report.get("git_branch") or not report.get("git_commit")):
-                raise SplitError(prompts.ERROR_MESSAGES["split.accept_worktree_commit_required"])
+                raise SplitError(errors.ERROR_MESSAGES["split.accept_worktree_commit_required"])
             if failed_tests:
-                raise SplitError(prompts.ERROR_MESSAGES["split.accept_failed_tests"])
+                raise SplitError(errors.ERROR_MESSAGES["split.accept_failed_tests"])
             if not _review_covers_acceptance(task_spec, checked_evidence):
-                raise SplitError(prompts.ERROR_MESSAGES["split.review_evidence_incomplete"])
+                raise SplitError(errors.ERROR_MESSAGES["split.review_evidence_incomplete"])
         transition_at = _queue_time(state)
         worker = str(item.get("worker") or "")
         review = {

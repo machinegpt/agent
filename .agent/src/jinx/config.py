@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from .package_data import PackageDataError
-from . import prompts
+from . import errors, prompts
 
 AGENT_DIR = Path(__file__).resolve().parent.parent.parent
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -1857,26 +1857,26 @@ def _validate_structured_default(path: str, kind: str, value: Any) -> None:
     """
     if path in _MAPPING_NUMBER_SETTINGS:
         if kind != "mapping" or not isinstance(value, dict):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_must_be_a_mapping'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_must_be_a_mapping'] % path)
         for key, weight in value.items():
             if not isinstance(key, str) or not key.strip():
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_mapping_keys_must_be_non_empty_strings'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_mapping_keys_must_be_non_empty_strings'] % path)
             if not _is_finite_number(weight):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_mapping_values_must_be_finite_numbers'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_mapping_values_must_be_finite_numbers'] % path)
     elif path in _TUPLE_WEIGHT_SETTINGS:
         if kind != "tuple" or not isinstance(value, (list, tuple)):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_must_be_a_sequence_of_field_weights'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_must_be_a_sequence_of_field_weights'] % path)
         seen: set[str] = set()
         for index, item in enumerate(value):
             if not isinstance(item, (list, tuple)) or len(item) != 2:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_item_d_must_be_a_field_weight_pair'] % (path, index))
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_item_d_must_be_a_field_weight_pair'] % (path, index))
             field_name, weight = item
             if not isinstance(field_name, str) or not field_name.strip():
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_field_names_must_be_non_empty_strings'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_field_names_must_be_non_empty_strings'] % path)
             if field_name in seen:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_duplicate_field_name_s'] % (path, field_name))
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_duplicate_field_name_s'] % (path, field_name))
             if not _is_finite_number(weight):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_weights_must_be_finite_numbers'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_weights_must_be_finite_numbers'] % path)
             seen.add(field_name)
 
 
@@ -1888,85 +1888,85 @@ def _flatten_specs(document: Mapping[str, Any]) -> dict[str, tuple[str, dict]]:
         if group in _ROOT_FIELDS:
             continue
         if not isinstance(group, str) or not group.isidentifier() or group.lower() != group:
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.config_group_names_must_be_lowercase_identifiers'])
+            raise PackageDataError(errors.ERROR_MESSAGES['config.config_group_names_must_be_lowercase_identifiers'])
         if not isinstance(values, dict):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.config_group_s_must_be_a_mapping'] % group)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.config_group_s_must_be_a_mapping'] % group)
         for key, spec in values.items():
             if not isinstance(key, str) or not key.isidentifier() or key.lower() != key:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_names_must_be_lowercase_identifiers'])
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_names_must_be_lowercase_identifiers'])
             path = "%s.%s" % (group, key)
             if not isinstance(spec, dict):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_must_be_a_mapping'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_must_be_a_mapping'] % path)
             export = spec.get("export")
             if not isinstance(export, str) or not export.isidentifier() or not export.isupper():
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_export_name'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_export_name'] % path)
             if export in exports:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.duplicate_config_export_s'] % export)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.duplicate_config_export_s'] % export)
             exports.add(export)
             unknown = set(spec) - _ENTRY_FIELDS
             if unknown:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_unknown_fields_s'] % (path, ", ".join(sorted(unknown))))
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_unknown_fields_s'] % (path, ", ".join(sorted(unknown))))
             kind = spec.get("type")
             if not isinstance(kind, str) or kind not in _TYPES:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_type'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_type'] % path)
             env_name = spec.get("env")
             if "env" in spec:
                 if not isinstance(env_name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", env_name):
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_environment_variable_name'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_environment_variable_name'] % path)
                 if env_name in environment_names:
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.duplicate_config_environment_variable_s'] % env_name)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.duplicate_config_environment_variable_s'] % env_name)
                 environment_names.add(env_name)
             env_cast = spec.get("env_cast")
             if "env_cast" in spec:
                 if env_cast not in ("boolean", "float_to_integer"):
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_environment_cast'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_environment_cast'] % path)
                 if "env" not in spec:
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_environment_cast_without_an_enviro'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_environment_cast_without_an_enviro'] % path)
                 if env_cast == "boolean" and kind != "boolean":
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_boolean_environment_cast_requires_boolean'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_boolean_environment_cast_requires_boolean'] % path)
                 if env_cast == "float_to_integer" and kind != "integer":
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_float_to_integer_cast_requires_integer_ty'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_float_to_integer_cast_requires_integer_ty'] % path)
             if "strip" in spec and (kind != "string" or type(spec["strip"]) is not bool):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_strip_must_be_a_boolean_on_a_string_setti'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_strip_must_be_a_boolean_on_a_string_setti'] % path)
             if "base" in spec and (kind != "path" or spec["base"] not in ("agent", "package")):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_path_base'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_path_base'] % path)
             if kind == "path" and "default" in spec and "base" not in spec:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_path_setting_s_needs_a_base'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_path_setting_s_needs_a_base'] % path)
             if "derive" in spec and ("derive_from" not in spec or kind != "path" or spec["derive"] != "sibling_archive"):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_path_derivation'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_unsupported_path_derivation'] % path)
             if "suffix" in spec:
                 suffix = spec["suffix"]
                 if ("derive" not in spec or not isinstance(suffix, str) or not suffix
                     or "/" in suffix or "\\" in suffix or "\x00" in suffix):
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_derived_path_suffix'] % path)
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_derived_path_suffix'] % path)
             for reference_field in ("default_from", "derive_from", "minimum_from", "maximum_from"):
                 if reference_field in spec:
                     reference = spec[reference_field]
                     if not isinstance(reference, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", reference):
-                        raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_s_reference'] % (path, reference_field))
+                        raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_s_reference'] % (path, reference_field))
             if kind in ("integer", "optional_integer"):
                 for field in ("minimum", "maximum"):
                     if field in spec and spec[field] is not None and type(spec[field]) is not int:
-                        raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_s_must_be_an_integer'] % (path, field))
+                        raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_s_must_be_an_integer'] % (path, field))
             elif kind != "number" and any(field in spec for field in ("minimum", "maximum")):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_uses_numeric_bounds_on_a_non_numeric_type'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_uses_numeric_bounds_on_a_non_numeric_type'] % path)
             if kind in ("mapping", "tuple") and "env" in spec:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_cannot_use_environment_overrides_for_this'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_cannot_use_environment_overrides_for_this'] % path)
             if not isinstance(spec.get("description"), str) or not spec["description"].strip():
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_needs_a_short_description'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_needs_a_short_description'] % path)
             for field in ("minimum", "maximum"):
                 bound = spec.get(field)
                 if bound is not None and not _is_finite_number(bound):
-                    raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_s_bound'] % (path, field))
+                    raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_an_invalid_s_bound'] % (path, field))
             low, high = spec.get("minimum"), spec.get("maximum")
             if low is not None and high is not None and low > high:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_inverted_runtime_bounds'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_inverted_runtime_bounds'] % path)
             if "default" in spec and kind in ("mapping", "tuple"):
                 _validate_structured_default(path, kind, spec["default"])
             if not any(field in spec for field in ("default", "default_from", "derive_from")):
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_no_default'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_no_default'] % path)
             if sum(field in spec for field in ("default", "default_from", "derive_from")) != 1:
-                raise PackageDataError(prompts.ERROR_MESSAGES['config.config_setting_s_has_conflicting_default_sources'] % path)
+                raise PackageDataError(errors.ERROR_MESSAGES['config.config_setting_s_has_conflicting_default_sources'] % path)
             specs[path] = (export, spec)
     return specs
 
@@ -1982,40 +1982,40 @@ def _to_tuple(value: Any) -> Any:
 def _expect_type(value: Any, kind: str, path: str) -> Any:
     if kind == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_an_integer'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_an_integer'] % path)
         return value
     if kind == "number":
         if not _is_finite_number(value):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_finite_number'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_finite_number'] % path)
         return float(value)
     if kind == "boolean":
         if not isinstance(value, bool):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_boolean'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_boolean'] % path)
         return value
     if kind == "string":
         if not isinstance(value, str):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_string'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_string'] % path)
         return value
     if kind == "path":
         if not isinstance(value, (str, Path)):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_path_string'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_path_string'] % path)
         result = Path(value)
         if "\x00" in str(result):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_cannot_contain_a_nul_character'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_cannot_contain_a_nul_character'] % path)
         return result
     if kind == "optional_integer":
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_an_integer_or_null'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_an_integer_or_null'] % path)
         return value
     if kind == "mapping":
         if not isinstance(value, dict):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_mapping'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_mapping'] % path)
         return copy.deepcopy(value)
     if kind == "tuple":
         if not isinstance(value, (list, tuple)):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_yaml_sequence'] % path)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_yaml_sequence'] % path)
         return _to_tuple(copy.deepcopy(value))
-    raise PackageDataError(prompts.ERROR_MESSAGES['config.unsupported_type_s_for_s'] % (kind, path))
+    raise PackageDataError(errors.ERROR_MESSAGES['config.unsupported_type_s_for_s'] % (kind, path))
 
 
 def _parse_boolean(raw: str) -> Optional[bool]:
@@ -2029,7 +2029,7 @@ def _parse_boolean(raw: str) -> Optional[bool]:
 
 def _parse_env(raw: str, spec: Mapping[str, Any], export: str) -> Any:
     if not isinstance(raw, str):
-        raise ValueError((prompts.ERROR_MESSAGES['config.environment_override_for_s_must_be_text'] % export))
+        raise ValueError((errors.ERROR_MESSAGES['config.environment_override_for_s_must_be_text'] % export))
     kind = spec["type"]
     cast = spec.get("env_cast")
     if kind == "boolean" or cast == "boolean":
@@ -2041,7 +2041,7 @@ def _parse_env(raw: str, spec: Mapping[str, Any], export: str) -> Any:
     if kind == "number":
         value = float(raw)
         if not math.isfinite(value):
-            raise ValueError(prompts.ERROR_MESSAGES['config.non_finite_number'])
+            raise ValueError(errors.ERROR_MESSAGES['config.non_finite_number'])
         return value
     if kind == "optional_integer":
         return None if raw.strip().lower() in ("", "none", "null") else int(raw)
@@ -2049,7 +2049,7 @@ def _parse_env(raw: str, spec: Mapping[str, Any], export: str) -> Any:
         return raw.strip() if spec.get("strip") else raw
     if kind == "path":
         return Path(raw)
-    raise ValueError((prompts.ERROR_MESSAGES['config.environment_override_is_not_supported_for_s'] % export))
+    raise ValueError((errors.ERROR_MESSAGES['config.environment_override_is_not_supported_for_s'] % export))
 
 
 def _check_bounds(value: Any, spec: Mapping[str, Any], export: str, values: Mapping[str, Any]) -> Any:
@@ -2059,9 +2059,9 @@ def _check_bounds(value: Any, spec: Mapping[str, Any], export: str, values: Mapp
             return None
         bound = values.get(reference)
         if isinstance(bound, bool) or not isinstance(bound, (int, float)):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_references_a_non_numeric_s_value'] % (export, field))
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_references_a_non_numeric_s_value'] % (export, field))
         if not _is_finite_number(bound):
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.s_references_a_non_finite_s_value'] % (export, field))
+            raise PackageDataError(errors.ERROR_MESSAGES['config.s_references_a_non_finite_s_value'] % (export, field))
         return bound
 
     minimum = spec.get("minimum")
@@ -2073,11 +2073,11 @@ def _check_bounds(value: Any, spec: Mapping[str, Any], export: str, values: Mapp
     if dynamic_max is not None:
         maximum = dynamic_max if maximum is None else min(maximum, dynamic_max)
     if minimum is not None and maximum is not None and minimum > maximum:
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.s_has_inverted_resolved_bounds'] % export)
+        raise PackageDataError(errors.ERROR_MESSAGES['config.s_has_inverted_resolved_bounds'] % export)
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return value
     if isinstance(value, float) and not math.isfinite(value):
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.s_must_be_a_finite_number_before_bounds_are_applied'] % export)
+        raise PackageDataError(errors.ERROR_MESSAGES['config.s_must_be_a_finite_number_before_bounds_are_applied'] % export)
     if minimum is not None:
         value = max(minimum, value)
     if maximum is not None:
@@ -2091,7 +2091,7 @@ def _resolve_path(value: Any, spec: Mapping[str, Any], export: str) -> Path:
     base = spec.get("base")
     root = AGENT_DIR if base == "agent" else PACKAGE_DIR if base == "package" else None
     if root is None:
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.path_setting_s_needs_base_agent_or_base_package'] % export)
+        raise PackageDataError(errors.ERROR_MESSAGES['config.path_setting_s_needs_base_agent_or_base_package'] % export)
     return path if path.is_absolute() else root / path
 
 
@@ -2102,18 +2102,18 @@ def _default_value(spec: Mapping[str, Any], export: str, values: Mapping[str, An
         source = values[spec["derive_from"]]
         if spec.get("derive") == "sibling_archive":
             return source.with_name(source.stem + spec.get("suffix", ".archive.yaml"))
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.unsupported_derived_default_for_s'] % export)
+        raise PackageDataError(errors.ERROR_MESSAGES['config.unsupported_derived_default_for_s'] % export)
     value = _expect_type(spec["default"], spec["type"], export)
     return _resolve_path(value, spec, export) if spec["type"] == "path" else value
 
 
 def _load_document(document: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
     if document.get("format") != "jinx-config" or type(document.get("schema_version")) is not int or document.get("schema_version") != 1:
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.unsupported_jinx_config_format_or_schema'])
+        raise PackageDataError(errors.ERROR_MESSAGES['config.unsupported_jinx_config_format_or_schema'])
     if set(document) - (_ROOT_FIELDS | {key for key, value in document.items() if isinstance(value, dict)}):
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.jinx_config_contains_an_unknown_root_field'])
+        raise PackageDataError(errors.ERROR_MESSAGES['config.jinx_config_contains_an_unknown_root_field'])
     if not isinstance(document.get("description"), str) or not document["description"].strip():
-        raise PackageDataError(prompts.ERROR_MESSAGES['config.jinx_config_needs_a_description'])
+        raise PackageDataError(errors.ERROR_MESSAGES['config.jinx_config_needs_a_description'])
     specs = _flatten_specs(document)
     # Defaults with references are ordered after the settings they depend on.
     values: dict[str, Any] = {}
@@ -2144,7 +2144,7 @@ def _load_document(document: Mapping[str, Any], environ: Mapping[str, str]) -> d
             progressed = True
         if not progressed:
             unresolved = ", ".join(pending)
-            raise PackageDataError(prompts.ERROR_MESSAGES['config.config_defaults_contain_an_unknown_reference_or_cycle_s'] % unresolved)
+            raise PackageDataError(errors.ERROR_MESSAGES['config.config_defaults_contain_an_unknown_reference_or_cycle_s'] % unresolved)
     values["AGENT_DIR"] = AGENT_DIR
     return values
 

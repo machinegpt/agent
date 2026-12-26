@@ -33,6 +33,7 @@ from pathlib import Path
 import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import errors
 from . import config, mail, prompts, split
 from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point, relative_posix
@@ -322,7 +323,7 @@ def _emit(lines: List[str], text_lines: List[str], budget: List[Optional[int]], 
         cap = min(cap, left)
     lines.extend(text_lines[:cap])
     if cap < len(text_lines):
-        lines.append(prompts.RUNTIME_NOTICES["team.more_lines"].format(count=len(text_lines) - cap))
+        lines.append(errors.RUNTIME_NOTICES["team.more_lines"].format(count=len(text_lines) - cap))
         cut[0] = True
     if left is not None:
         budget[0] = left - cap
@@ -369,7 +370,7 @@ def status(office: mail.Office, root: Path, sid: str, *, diff: bool = False, ful
     d = session_dir(office, sid)
     if d is None:
         known = ", ".join(office.session_ids()) or "none"
-        raise KeyError(prompts.TEAM_STATUS_NO_SUCH_SESSION.format(session=sid, known=known))
+        raise KeyError(errors.ERROR_MESSAGES["sessions.no_session"].format(session=sid, known=known))
     now = time.time() if now is None else now
     card, st = read_card(d), read_state(d)
     cmd = cmd or office.cmd
@@ -570,7 +571,7 @@ def _bound_swarm_context(
                     assignment.setdefault(path_field + "_source", files_source)
                 assignment.setdefault(
                     path_field + "_note",
-                    prompts.RUNTIME_NOTICES["team.assignment_path_sample_note"],
+                    errors.RUNTIME_NOTICES["team.assignment_path_sample_note"],
                 )
         dependencies = assignment.get("depends_on")
         if isinstance(dependencies, list) and len(dependencies) > config.TEAM_SWARM_DEPENDENCY_DISPLAY:
@@ -1147,7 +1148,7 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
         rel_agent = relative_posix(agent_dir, root)
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
-        print(prompts.TEAM_CANNOT_READ_IPC.format(ipc=ipc, error=e))
+        print(errors.ERROR_MESSAGES["ipc.cannot_read"].format(ipc=ipc, error=e))
         return 1
     try:
         if args.stalled:

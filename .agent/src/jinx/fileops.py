@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Optional, Union
 
-from . import prompts
+from . import errors, prompts
 
 PathLike = Union[str, os.PathLike[str]]
 
@@ -28,7 +28,7 @@ def read_bytes(path: PathLike, limit: Optional[int] = None) -> bytes:
     """
     if limit is not None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError(prompts.ERROR_MESSAGES['fileops.limit_must_be_a_non_negative_integer_or_none'])
+            raise ValueError(errors.ERROR_MESSAGES['fileops.limit_must_be_a_non_negative_integer_or_none'])
     target = Path(path)
     for attempt in range(25):
         descriptor: Optional[int] = None
@@ -39,12 +39,12 @@ def read_bytes(path: PathLike, limit: Optional[int] = None) -> bytes:
             flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             descriptor = os.open(target, flags)
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ValueError(prompts.ERROR_MESSAGES['fileops.path_is_not_a_regular_file'].format(path=target))
+                raise ValueError(errors.ERROR_MESSAGES['fileops.path_is_not_a_regular_file'].format(path=target))
             with os.fdopen(descriptor, "rb") as stream:
                 descriptor = None
                 data = stream.read() if limit is None else stream.read(limit + 1)
             if limit is not None and len(data) > limit:
-                raise ValueError(prompts.ERROR_MESSAGES['fileops.path_exceeds_the_limit_byte_read_limit'].format(path=target, limit=limit))
+                raise ValueError(errors.ERROR_MESSAGES['fileops.path_exceeds_the_limit_byte_read_limit'].format(path=target, limit=limit))
             return data
         except PermissionError:
             if os.name != "nt" or attempt >= 24:
@@ -53,7 +53,7 @@ def read_bytes(path: PathLike, limit: Optional[int] = None) -> bytes:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-    raise AssertionError(prompts.ERROR_MESSAGES['fileops.unreachable'])
+    raise AssertionError(errors.ERROR_MESSAGES['fileops.unreachable'])
 
 
 def staging_path(path: PathLike) -> Path:
@@ -81,10 +81,10 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
     """
     target = Path(path)
     if not isinstance(data, bytes):
-        raise TypeError(prompts.ERROR_MESSAGES['fileops.validation.durable_atomic_write_bytes_requires_bytes'])
+        raise TypeError(errors.ERROR_MESSAGES['fileops.validation.durable_atomic_write_bytes_requires_bytes'])
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
-        raise ValueError(prompts.ERROR_MESSAGES['fileops.validation.refusing_to_atomically_replace_a_symbolic_link_value'].format(target=target))
+        raise ValueError(errors.ERROR_MESSAGES['fileops.validation.refusing_to_atomically_replace_a_symbolic_link_value'].format(target=target))
 
     # Atomic replacement swaps the inode. Preserve an existing regular file's
     # permission bits (especially executable bits) on the staging inode.
@@ -110,7 +110,7 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
 
         if keep_backup and target.exists():
             if target.is_symlink() or not target.is_file():
-                raise ValueError(prompts.ERROR_MESSAGES['fileops.validation.refusing_to_back_up_a_non_regular_state_file_value'].format(target=target))
+                raise ValueError(errors.ERROR_MESSAGES['fileops.validation.refusing_to_back_up_a_non_regular_state_file_value'].format(target=target))
             with open(target, "rb") as source, open(backup_temp, "xb") as destination:
                 while True:
                     chunk = source.read(1024 * 1024)

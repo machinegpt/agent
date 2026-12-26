@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Type
 
-from . import prompts
+from . import errors, prompts
 from .config import (
     MAX_YAML_COLLECTIONS,
     MAX_YAML_DEPTH,
@@ -39,7 +39,7 @@ def reject_duplicate_mapping_keys(loader: yaml.Loader, node: yaml.MappingNode) -
             continue  # The parent loader will raise its usual unhashable-key error.
         if duplicate:
             raise yaml.constructor.ConstructorError(
-                None, None, prompts.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key),
+                None, None, errors.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key),
                 key_node.start_mark,
             )
         seen.add(key)
@@ -61,7 +61,7 @@ def _reject_nonempty_flow_collections(raw: str, *, reject_flow: bool = True) -> 
     while token is not None:
         count += 1
         if count > MAX_YAML_TOKENS:
-            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
+            raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
         if reject_flow and isinstance(token, (yaml.tokens.FlowMappingStartToken,
                                               yaml.tokens.FlowSequenceStartToken)):
             end_type = (yaml.tokens.FlowMappingEndToken
@@ -71,9 +71,9 @@ def _reject_nonempty_flow_collections(raw: str, *, reject_flow: bool = True) -> 
             if following is not None:
                 count += 1
                 if count > MAX_YAML_TOKENS:
-                    raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
+                    raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.token_limit'].format(limit=MAX_YAML_TOKENS))
             if not isinstance(following, end_type):
-                raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.block_style_required'])
+                raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.block_style_required'])
             token = next(tokens, None)
             continue
         token = next(tokens, None)
@@ -108,18 +108,18 @@ def _reject_recursive_aliases(value: Any) -> None:
             height = 1 + max(child_heights) if child_heights else 0
             if height > MAX_YAML_DEPTH:
                 raise yaml.YAMLError(
-                    prompts.ERROR_MESSAGES['yaml.nesting_limit'].format(limit=MAX_YAML_DEPTH)
+                    errors.ERROR_MESSAGES['yaml.nesting_limit'].format(limit=MAX_YAML_DEPTH)
                 )
             heights[identity] = height
             continue
         if identity in active:
-            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.recursive_alias'])
+            raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.recursive_alias'])
         if identity in heights:
             continue
         visited += 1
         if visited > MAX_YAML_COLLECTIONS:
             raise yaml.YAMLError(
-                prompts.ERROR_MESSAGES['yaml.collection_limit'].format(limit=MAX_YAML_COLLECTIONS)
+                errors.ERROR_MESSAGES['yaml.collection_limit'].format(limit=MAX_YAML_COLLECTIONS)
             )
         active.add(identity)
         stack.append((current, True))
@@ -132,7 +132,7 @@ def _reject_recursive_aliases(value: Any) -> None:
                 continue
             child_id = id(child)
             if child_id in active:
-                raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.recursive_alias'])
+                raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.recursive_alias'])
             if child_id not in heights:
                 stack.append((child, False))
 
@@ -144,23 +144,23 @@ def load_yaml_document(
     """Load YAML, new protocol documents require block collections unless explicitly reading legacy data."""
     if max_bytes is not None:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
-            raise ValueError(prompts.ERROR_MESSAGES['yaml.max_bytes_invalid'])
+            raise ValueError(errors.ERROR_MESSAGES['yaml.max_bytes_invalid'])
         if max_bytes < 0:
-            raise ValueError(prompts.ERROR_MESSAGES['yaml.max_bytes_invalid'])
+            raise ValueError(errors.ERROR_MESSAGES['yaml.max_bytes_invalid'])
     raw = source.read(max_bytes + 1) if hasattr(source, "read") and max_bytes is not None else (
         source.read() if hasattr(source, "read") else source
     )
     if isinstance(raw, bytes):
         if max_bytes is not None and len(raw) > max_bytes:
-            raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
+            raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
         raw = raw.decode("utf-8-sig")
     elif isinstance(raw, str):
         raw = raw.lstrip("\ufeff")
     else:
-        raise TypeError(prompts.ERROR_MESSAGES['yaml.input_type_required'])
+        raise TypeError(errors.ERROR_MESSAGES['yaml.input_type_required'])
 
     if max_bytes is not None and len(raw.encode("utf-8")) > max_bytes:
-        raise yaml.YAMLError(prompts.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
+        raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.byte_limit'].format(limit=max_bytes))
 
     _reject_nonempty_flow_collections(raw, reject_flow=not allow_flow)
     value = yaml.load(raw, Loader=Loader or StrictSafeLoader)

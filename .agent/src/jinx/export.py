@@ -24,7 +24,7 @@ longer matches the checksum its .yaml holds, one that could not be recorded, and
 from __future__ import annotations
 
 
-from . import prompts
+from . import errors, prompts
 import logging
 import os
 import re
@@ -119,11 +119,11 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
             if "mbox" not in kinds:
                 # Nothing to export, but the work is not to vanish unnoticed from the series.
                 if "patch" in kinds:
-                    why = prompts.RUNTIME_NOTICES["export.legacy_patch"]
+                    why = errors.RUNTIME_NOTICES["export.legacy_patch"]
                 elif record.get("failed"):
-                    why = prompts.RUNTIME_NOTICES["export.unrecorded"].format(error=record["failed"])
+                    why = errors.RUNTIME_NOTICES["export.unrecorded"].format(error=record["failed"])
                 else:
-                    why = prompts.RUNTIME_NOTICES["export.missing_mbox"]
+                    why = errors.RUNTIME_NOTICES["export.missing_mbox"]
                 skipped.append({"session": sid, "round": n, "why": why})
                 continue
             try:
@@ -132,15 +132,15 @@ def find_rounds(office: mail.Office, sids: Sequence[str]) -> Tuple[List[Found], 
                 data = read_bytes(p, MAIL_ROUND_MBOX_MAX_BYTES)
                 closed = float(record.get("closed") or p.stat().st_mtime)
                 if not (closed >= 0 and closed < float("inf")):
-                    raise ValueError(prompts.ERROR_MESSAGES['export.round_timestamp_must_be_finite_and_non_negative'])
+                    raise ValueError(errors.ERROR_MESSAGES['export.round_timestamp_must_be_finite_and_non_negative'])
             except (OSError, TypeError, ValueError) as e:
                 skipped.append({"session": sid, "round": n,
-                                "why": prompts.RUNTIME_NOTICES["export.read_failed"].format(error=e)})
+                                "why": errors.RUNTIME_NOTICES["export.read_failed"].format(error=e)})
                 continue
             want = record.get("sha256")
             if want and want != mail.checksum(data):
                 skipped.append({"session": sid, "round": n,
-                                "why": prompts.RUNTIME_NOTICES["export.checksum_mismatch"]})
+                                "why": errors.RUNTIME_NOTICES["export.checksum_mismatch"]})
                 continue
             found.append(Found(sid, n, closed, data, record, bool(want)))
     found.sort(key=lambda f: (f.closed, f.sid, f.n))
@@ -157,11 +157,11 @@ def _git_run(repo: Path, *args: str, env: Optional[Dict[str, str]] = None) -> su
             timeout=GIT_COMMAND_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as exc:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_probe_timed_out'].format(
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_probe_timed_out'].format(
             timeout=GIT_COMMAND_TIMEOUT_S, command=" ".join(args),
         )) from exc
     except OSError as exc:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_probe_could_not_run'].format(
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_probe_could_not_run'].format(
             command=" ".join(args), error=exc,
         )) from exc
 
@@ -170,7 +170,7 @@ def _head_exists(repo: Path) -> bool:
     """Return False only for a valid unborn symbolic branch, probe failures are errors."""
     probe = _git_run(repo, "rev-parse", "--show-toplevel")
     if probe.returncode != 0:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_repository_probe_failed'].format(
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_repository_probe_failed'].format(
             error=probe.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
         ))
     head = _git_run(repo, "rev-parse", "--verify", "-q", "HEAD")
@@ -178,22 +178,22 @@ def _head_exists(repo: Path) -> bool:
         return True
     symbolic = _git_run(repo, "symbolic-ref", "-q", "HEAD")
     if symbolic.returncode != 0:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_head_state_unknown'].format(
             error=head.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
         ))
     ref = symbolic.stdout.decode(errors="replace").strip()
     if not ref.startswith("refs/") or "\x00" in ref:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
-            error=prompts.ERROR_MESSAGES['export.git_head_ref_invalid'],
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+            error=errors.ERROR_MESSAGES['export.git_head_ref_invalid'],
         ))
     target = _git_run(repo, "show-ref", "--verify", "--quiet", ref)
     if target.returncode == 1:
         return False                              # a valid symbolic branch with no commit yet
     if target.returncode == 0:
-        raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+        raise mail.MailError(errors.ERROR_MESSAGES['export.git_head_state_unknown'].format(
             error=head.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
         ))
-    raise mail.MailError(prompts.ERROR_MESSAGES['export.git_head_state_unknown'].format(
+    raise mail.MailError(errors.ERROR_MESSAGES['export.git_head_state_unknown'].format(
         error=target.stderr.decode(errors="replace").strip()[:MAX_DETAIL],
     ))
 
@@ -216,18 +216,18 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
             r = subprocess.run(["git", "-C", str(repo), "read-tree", "HEAD" if has_head else "--empty"],
                                capture_output=True, env=env, timeout=GIT_COMMAND_TIMEOUT_S)
         except subprocess.TimeoutExpired as exc:
-            raise mail.MailError(prompts.ERROR_MESSAGES['export.git_read_tree_timed_out_after_timeout_s'].format(timeout=GIT_COMMAND_TIMEOUT_S)) from exc
+            raise mail.MailError(errors.ERROR_MESSAGES['export.git_read_tree_timed_out_after_timeout_s'].format(timeout=GIT_COMMAND_TIMEOUT_S)) from exc
         except OSError as exc:
-            raise mail.MailError(prompts.ERROR_MESSAGES['export.could_not_run_git_read_tree_error'].format(error=exc)) from exc
+            raise mail.MailError(errors.ERROR_MESSAGES['export.could_not_run_git_read_tree_error'].format(error=exc)) from exc
         if r.returncode != 0:
-            raise mail.MailError(prompts.ERROR_MESSAGES['export.git_read_tree_failed'].format(error=r.stderr.decode(errors='replace').strip()[:MAX_DETAIL]))
+            raise mail.MailError(errors.ERROR_MESSAGES['export.git_read_tree_failed'].format(error=r.stderr.decode(errors='replace').strip()[:MAX_DETAIL]))
 
         def tree() -> str:
             """Return a real tree object id or fail the observation as unknown."""
             w = _git_run(repo, "write-tree", env=env)
             value = w.stdout.decode(errors="replace").strip()
             if w.returncode != 0 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
-                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_write_tree_failed'].format(
+                raise mail.MailError(errors.ERROR_MESSAGES['export.git_write_tree_failed'].format(
                     error=w.stderr.decode(errors="replace").strip()[:MAX_DETAIL] or value[:MAX_DETAIL],
                 ))
             return value
@@ -243,11 +243,11 @@ def _apply_chain(repo: Path, diffs: List[bytes], reverse: bool,
                 r = subprocess.run(cmd, input=diff, capture_output=True, env=env,
                                    timeout=GIT_COMMAND_TIMEOUT_S)
             except subprocess.TimeoutExpired as exc:
-                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_apply_timed_out'].format(
+                raise mail.MailError(errors.ERROR_MESSAGES['export.git_apply_timed_out'].format(
                     timeout=GIT_COMMAND_TIMEOUT_S,
                 )) from exc
             except OSError as exc:
-                raise mail.MailError(prompts.ERROR_MESSAGES['export.git_apply_could_not_run'].format(
+                raise mail.MailError(errors.ERROR_MESSAGES['export.git_apply_could_not_run'].format(
                     error=exc,
                 )) from exc
             if r.returncode != 0:
@@ -470,7 +470,7 @@ def export_main(argv: Sequence[str], agent_dir: Path) -> int:
         rel_agent = relative_posix(agent_dir, root)
         office = mail.Office(ipc, label=label, cmd=mail.jinx_command(rel_agent))
     except (OSError, ValueError, mail.MailError) as e:
-        print(prompts.EXPORT_CANNOT_READ.format(ipc=ipc, error=e))
+        print(errors.ERROR_MESSAGES["ipc.cannot_read"].format(ipc=ipc, error=e))
         return 1
     named = [s for s in (args.export or []) if s not in ("all", "*")]
     missing = [s for s in named if team.session_dir(office, s) is None]

@@ -13,7 +13,7 @@ from typing import Iterator, Optional, Union
 from filelock import FileLock, Timeout
 
 from .config import DEFAULT_FILE_LOCK_TIMEOUT_S, LOCK_POLL_INTERVAL_S as POLL_INTERVAL
-from . import prompts
+from . import errors, prompts
 
 PathLike = Union[str, Path]
 
@@ -23,13 +23,13 @@ def _timeout(value: Optional[float]) -> float:
     if value is None:
         return -1.0
     if isinstance(value, bool):
-        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
+        raise ValueError(errors.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none']) from exc
+        raise ValueError(errors.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none']) from exc
     if not math.isfinite(result):
-        raise ValueError(prompts.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
+        raise ValueError(errors.ERROR_MESSAGES['locking.lock_timeout_must_be_a_finite_number_or_none'])
     return max(0.0, result)
 
 

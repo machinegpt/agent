@@ -1,3 +1,4 @@
+from . import errors
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
@@ -16,7 +17,7 @@ from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point
 
 from jinx.state import atomic_write_yaml
-from jinx import learning, prompts
+from jinx import errors, learning, prompts
 from jinx.locking import process_lock
 from .config import (
     MAX_YAML_DOCUMENT_BYTES,
@@ -77,9 +78,9 @@ def _lock(path: Path) -> Any:
 def _read(path: Path) -> List[Dict[str, Any]]:
     try:
         if is_link_or_reparse_point(path):
-            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_a_symlink_or_reparse_point'])
+            raise ValueError(errors.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_a_symlink_or_reparse_point'])
         if path.exists() and not path.is_file():
-            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_not_a_regular_file'])
+            raise ValueError(errors.ERROR_MESSAGES['scoped_learning.scoped_lesson_path_is_not_a_regular_file'])
         # Existing lesson files may contain flow collections from older versions,
         # reads remain compatible while retaining strict duplicate-key and size checks.
         raw_bytes = read_bytes(path, MAX_YAML_DOCUMENT_BYTES)
@@ -97,9 +98,9 @@ def _read(path: Path) -> List[Dict[str, Any]]:
 def _read_index(path: Path) -> Dict[str, Any]:
     try:
         if is_link_or_reparse_point(path):
-            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_a_symlink_or_reparse_point'])
+            raise ValueError(errors.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_a_symlink_or_reparse_point'])
         if path.exists() and not path.is_file():
-            raise ValueError(prompts.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_not_a_regular_file'])
+            raise ValueError(errors.ERROR_MESSAGES['scoped_learning.scoped_lesson_index_is_not_a_regular_file'])
         raw = read_bytes(path, MAX_YAML_DOCUMENT_BYTES)
         data = load_yaml_document(raw, allow_flow=True, max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
@@ -219,12 +220,12 @@ def render(legacy_lessons: Optional[List[Dict[str, Any]]], sid: Optional[str], t
         try:
             sources += ((_read(path), scope),)
         except ScopedLearningError as exc:
-            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_scoped_learning'], exc)
+            logger.error(errors.LOG_MESSAGES['scoped_learning.omitting_unavailable_scoped_learning'], exc)
     if sid:
         try:
             sources += ((_read(_session_path(sid)), "session"),)
         except ScopedLearningError as exc:
-            logger.error(prompts.LOG_MESSAGES['scoped_learning.omitting_unavailable_session_lessons'], exc)
+            logger.error(errors.LOG_MESSAGES['scoped_learning.omitting_unavailable_session_lessons'], exc)
     for source, scope in sources:
         for raw in source:
             entry = _entry(raw, scope)
@@ -329,7 +330,7 @@ def add_lessons(incoming: Optional[List[Any]], sid: Optional[str]) -> bool:
                 _write_index(path, entries_doc)
         return True
     except (ScopedLearningError, OSError) as exc:
-        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_update_skipped'], exc)
+        logger.error(errors.LOG_MESSAGES['scoped_learning.scoped_learning_update_skipped'], exc)
         return False
 
 
@@ -356,7 +357,7 @@ def record_outcome(applied: Optional[List[str]], passed: bool, sid: Optional[str
                 if changed:
                     _write(path, rows)
     except (ScopedLearningError, OSError) as exc:
-        logger.error(prompts.LOG_MESSAGES['scoped_learning.scoped_learning_outcome_update'], exc)
+        logger.error(errors.LOG_MESSAGES['scoped_learning.scoped_learning_outcome_update'], exc)
         return False
     learning.update_ledger(lambda lessons: learning.record_outcome(lessons, list(keys), bool(passed)))
     return True

@@ -17,7 +17,7 @@ fails closed instead of silently discarding older recovery history.
 
 from __future__ import annotations
 
-from . import prompts
+from . import errors, prompts
 
 import hashlib
 import json
@@ -33,6 +33,7 @@ from .config import AGENT_DIR
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
+from .tools import host_result_succeeded as _host_result_reports_success
 
 logger = logging.getLogger("jinx.recovery")
 
@@ -55,23 +56,6 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _host_result_reports_success(result: Mapping[str, Any]) -> bool:
-    """Reject contradictory error/refusal metadata on a host execution receipt."""
-    if (result.get("executed") is not True or result.get("blocked") is True
-            or result.get("synthetic") is True or result.get("success") is False
-            or result.get("ok") is False or result.get("isError") is True
-            or result.get("is_error") is True):
-        return False
-    status = result.get("status")
-    if isinstance(status, str) and status.strip().casefold() in {
-        "blocked", "refused", "denied", "not_executed", "not-executed",
-        "error", "failed", "failure", "timeout", "cancelled", "canceled",
-    }:
-        return False
-    error = result.get("error")
-    return error in (None, False, "", {})
-
-
 def _fsync_directory(path: Path) -> None:
     """Persist directory-entry changes where the platform exposes directory fsync."""
     if os.name == "nt":
@@ -84,7 +68,7 @@ def _fsync_directory(path: Path) -> None:
         # Some filesystems do not support directory fsync. File contents are
         # still fsync'd. The limitation is reflected by the host's durability
         # receipt rather than turning a portable local vault into a deadlock.
-        logger.debug(prompts.LOG_MESSAGES["recovery.directory_fsync_unavailable"], path, exc_info=True)
+        logger.debug(errors.LOG_MESSAGES["recovery.directory_fsync_unavailable"], path, exc_info=True)
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -98,7 +82,7 @@ def _mkdir_safe(path: Path) -> None:
         current = current / part
         if current.exists():
             if is_link_or_reparse_point(current) or not current.is_dir():
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_storage_path_is_not_a_real_directory_value'].format(current=current))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_storage_path_is_not_a_real_directory_value'].format(current=current))
         else:
             try:
                 current.mkdir()
@@ -107,14 +91,14 @@ def _mkdir_safe(path: Path) -> None:
                 # still pass the no-link check before any file is opened.
                 pass
             if is_link_or_reparse_point(current) or not current.is_dir():
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_storage_path_was_replaced_by_a_link_or_non_directory_value'].format(current=current))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_storage_path_was_replaced_by_a_link_or_non_directory_value'].format(current=current))
 
 
 def _atomic_bytes(path: Path, data: bytes) -> None:
     """Write an immutable vault object using a same-directory fsync'd replace."""
     _mkdir_safe(path.parent)
     if is_link_or_reparse_point(path):
-        raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.refusing_to_write_through_a_link_reparse_point_value'].format(path=path))
+        raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.refusing_to_write_through_a_link_reparse_point_value'].format(path=path))
     temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     descriptor: Optional[int] = None
     try:
@@ -133,7 +117,7 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
         try:
             temp.unlink(missing_ok=True)
         except OSError:
-            logger.warning(prompts.LOG_MESSAGES["recovery.staging_cleanup_failed"], temp, exc_info=True)
+            logger.warning(errors.LOG_MESSAGES["recovery.staging_cleanup_failed"], temp, exc_info=True)
         raise
 
 
@@ -145,7 +129,7 @@ def _normalize_path(raw: str, root: Path) -> Tuple[str, Optional[Path]]:
     destination as an ordinary external path.
     """
     if not isinstance(raw, str) or not raw.strip():
-        raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.file_write_file_read_path_must_be_a_nonblank_string'])
+        raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.file_write_file_read_path_must_be_a_nonblank_string'])
     candidate = Path(raw).expanduser()
     lexical = candidate if candidate.is_absolute() else root / candidate
     try:
@@ -155,22 +139,22 @@ def _normalize_path(raw: str, root: Path) -> Tuple[str, Optional[Path]]:
         try:
             return str(candidate.resolve(strict=False)), None
         except (OSError, RuntimeError) as exc:
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_resolve_artifact_path_value_value'].format(raw=raw, exc=exc)) from exc
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_resolve_artifact_path_value_value'].format(raw=raw, exc=exc)) from exc
 
     current = root
     for part in lexical_relative.parts:
         current = current / part
         if current.exists() and is_link_or_reparse_point(current):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.artifact_path_traverses_a_link_reparse_point_value'].format(current=current))
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.artifact_path_traverses_a_link_reparse_point_value'].format(current=current))
 
     try:
         resolved = lexical_absolute.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
-        raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_resolve_artifact_path_value_value'].format(raw=raw, exc=exc)) from exc
+        raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_resolve_artifact_path_value_value'].format(raw=raw, exc=exc)) from exc
     try:
         relative = resolved.relative_to(root)
     except ValueError as exc:
-        raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.an_in_project_artifact_path_resolves_outside_the_project_root']) from exc
+        raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.an_in_project_artifact_path_resolves_outside_the_project_root']) from exc
     return relative.as_posix(), resolved
 
 
@@ -191,24 +175,24 @@ class RecoveryStore:
 
     def _object_path(self, digest: str) -> Path:
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.invalid_recovery_object_digest'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.invalid_recovery_object_digest'])
         return self.objects / digest[:2] / f"{digest}.blob"
 
     def _store_object(self, data: bytes) -> str:
         if len(data) > MAX_RECOVERY_FILE_BYTES:
             raise RecoveryError(
-                prompts.ERROR_MESSAGES['recovery.validation.artifact_exceeds_the_value_byte_recovery_limit_refusing_an_uncheckpointed_write'].format(MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
+                errors.ERROR_MESSAGES['recovery.validation.artifact_exceeds_the_value_byte_recovery_limit_refusing_an_uncheckpointed_write'].format(MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
             )
         digest = _sha256(data)
         path = self._object_path(digest)
         if is_link_or_reparse_point(path):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_object_path_is_a_link_reparse_point_value'].format(path=path))
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_object_path_is_a_link_reparse_point_value'].format(path=path))
         if path.exists():
             if not path.is_file():
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_object_path_is_not_a_regular_file_value'].format(path=path))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_object_path_is_not_a_regular_file_value'].format(path=path))
             existing = read_bytes(path, MAX_RECOVERY_FILE_BYTES)
             if _sha256(existing) != digest:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_object_hash_mismatch_value'].format(path=path))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_object_hash_mismatch_value'].format(path=path))
             return digest
         _atomic_bytes(path, data)
         return digest
@@ -217,10 +201,10 @@ class RecoveryStore:
         if not self.journal.exists():
             return [], "0" * 64
         if is_link_or_reparse_point(self.journal):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_is_a_link_reparse_point'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_is_a_link_reparse_point'])
         raw = read_bytes(self.journal, MAX_JOURNAL_BYTES)
         if not raw.endswith(b"\n"):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_has_an_incomplete_final_record_preserve_it_and_inspect_before_continuing'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_has_an_incomplete_final_record_preserve_it_and_inspect_before_continuing'])
         events: List[Dict[str, Any]] = []
         previous = "0" * 64
         for line_number, line in enumerate(raw.splitlines(), 1):
@@ -229,9 +213,9 @@ class RecoveryStore:
             try:
                 entry = json.loads(line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_unreadable_value'].format(line_number=line_number, exc=exc)) from exc
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_unreadable_value'].format(line_number=line_number, exc=exc)) from exc
             if not isinstance(entry, dict):
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_not_an_object'].format(line_number=line_number))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_not_an_object'].format(line_number=line_number))
             claimed = entry.get("event_hash")
             unsigned = dict(entry)
             unsigned.pop("event_hash", None)
@@ -239,20 +223,20 @@ class RecoveryStore:
             if (entry.get("seq") != len(events) + 1 or entry.get("previous_hash") != previous
                     or claimed != actual or not isinstance(entry.get("action"), str)
                     or not isinstance(entry.get("record"), dict)):
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_integrity_check_failed_at_record_value'].format(line_number=line_number))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_integrity_check_failed_at_record_value'].format(line_number=line_number))
             events.append(entry)
             previous = actual
             if len(events) > MAX_JOURNAL_EVENTS:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_event_limit_exceeded'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_event_limit_exceeded'])
         return events, previous
 
     def _append(self, action: str, record: Mapping[str, Any]) -> Dict[str, Any]:
         _mkdir_safe(self.directory)
         if is_link_or_reparse_point(self.lock):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_lock_is_a_link_reparse_point'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_lock_is_a_link_reparse_point'])
         with process_lock(self.lock, timeout=None) as acquired:
             if not acquired:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
             events, previous = self._read_events_locked()
             unsigned: Dict[str, Any] = {
                 "seq": len(events) + 1,
@@ -274,7 +258,7 @@ class RecoveryStore:
     def events(self) -> List[Dict[str, Any]]:
         with process_lock(self.lock, timeout=None) as acquired:
             if not acquired:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
             return self._read_events_locked()[0]
 
     def records(self, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -317,31 +301,37 @@ class RecoveryStore:
         _mkdir_safe(self.directory)
         prepare_lock = self.directory / "prepare.lock"
         if is_link_or_reparse_point(prepare_lock):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_journal_lock_is_a_link_reparse_point'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_lock_is_a_link_reparse_point'])
         with process_lock(prepare_lock, timeout=None) as acquired:
             if not acquired:
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
             return self._prepare_file_writes_locked(tool_calls, session_id=session_id)
 
     def _prepare_file_writes_locked(
         self, tool_calls: Sequence[Mapping[str, Any]], *, session_id: str,
     ) -> List[Dict[str, Any]]:
         prepared: List[Dict[str, Any]] = []
+        records_by_call: Dict[str, List[Dict[str, Any]]] = {}
+        for item in self.records(session_id):
+            existing_id = item.get("tool_call_id")
+            if isinstance(existing_id, str):
+                records_by_call.setdefault(existing_id, []).append(item)
+
         for call in tool_calls:
             if call.get("name") != "file_write":
                 continue
             call_id = call.get("id")
             params = call.get("params") if isinstance(call.get("params"), Mapping) else {}
             if not isinstance(call_id, str) or not call_id.strip():
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.file_write_call_has_no_stable_tool_use_id'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.file_write_call_has_no_stable_tool_use_id'])
             raw_path = params.get("path")
             content = params.get("content")
             if not isinstance(content, str):
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.file_write_value_has_no_complete_text_content'].format(call_id=call_id))
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.file_write_value_has_no_complete_text_content'].format(call_id=call_id))
             content_bytes = content.encode("utf-8")
             if len(content_bytes) > MAX_RECOVERY_FILE_BYTES:
                 raise RecoveryError(
-                    prompts.ERROR_MESSAGES['recovery.validation.file_write_value_is_value_bytes_recovery_limit_is_value'].format(call_id=call_id, size=len(content_bytes), MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
+                    errors.ERROR_MESSAGES['recovery.validation.file_write_value_is_value_bytes_recovery_limit_is_value'].format(call_id=call_id, size=len(content_bytes), MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
                 )
             path_label, safe_target = _normalize_path(str(raw_path or ""), self.root)
             content_digest = _sha256(content_bytes)
@@ -351,17 +341,14 @@ class RecoveryStore:
             # attribute and must match on replay. This also detects a reused ID
             # that targets a different path, which the old composite artifact
             # ID could never find.
-            existing_calls = [
-                item for item in self.records(session_id)
-                if item.get("tool_call_id") == call_id
-            ]
+            existing_calls = records_by_call.get(call_id, [])
             if existing_calls:
                 if any(
                     item.get("target_path") != path_label
                     or item.get("content_sha256") != content_digest
                     for item in existing_calls
                 ):
-                    raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.tool_use_id_value_was_reused_for_a_different_artifact_payload'].format(call_id=call_id))
+                    raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.tool_use_id_value_was_reused_for_a_different_artifact_payload'].format(call_id=call_id))
                 prepared.append(existing_calls[-1])
                 continue
 
@@ -369,7 +356,7 @@ class RecoveryStore:
             previous_blob: Optional[str] = None
             if safe_target is not None and safe_target.exists():
                 if is_link_or_reparse_point(safe_target) or not safe_target.is_file():
-                    raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.refusing_to_overwrite_non_regular_artifact_target_value'].format(safe_target=safe_target))
+                    raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.refusing_to_overwrite_non_regular_artifact_target_value'].format(safe_target=safe_target))
                 previous_bytes = read_bytes(safe_target, MAX_RECOVERY_FILE_BYTES)
                 previous_digest = _sha256(previous_bytes)
                 previous_blob = self._store_object(previous_bytes)
@@ -390,7 +377,9 @@ class RecoveryStore:
                 "previous_snapshot_sha256": previous_blob,
             }
             self._append("prepare", record)
-            prepared.append({**record, "status": "prepared"})
+            prepared_record = {**record, "status": "prepared"}
+            prepared.append(prepared_record)
+            records_by_call.setdefault(call_id, []).append(prepared_record)
         return prepared
 
     def record_tool_results(
@@ -454,7 +443,6 @@ class RecoveryStore:
                     executed and target.get("in_project") is True and safe_target is not None
                     and file_record.get("write_success") is True
                     and returned_label == target.get("target_path")
-                    and file_record.get("content_sha256") == target.get("content_sha256")
                     and type(file_record.get("byte_length")) is int
                     and file_record.get("byte_length") == target.get("byte_length")
                     and file_record.get("atomic_replace") is True
@@ -483,10 +471,10 @@ class RecoveryStore:
                     requested_label, _ = _normalize_path(requested_path, self.root)
                 except RecoveryError:
                     continue
-                digest = _sha256(content.encode("utf-8"))
-                if (returned_label != requested_label or file_record.get("content_sha256") != digest
-                        or len(content.encode("utf-8")) > MAX_RECOVERY_FILE_BYTES):
+                content_bytes = content.encode("utf-8")
+                if returned_label != requested_label or len(content_bytes) > MAX_RECOVERY_FILE_BYTES:
                     continue
+                digest = _sha256(content_bytes)
                 pending = [item for item in self.records(session_id)
                            if item.get("target_path") == returned_label
                            and item.get("content_sha256") == digest
@@ -532,7 +520,7 @@ class RecoveryStore:
         """Verify a file_read receipt against bytes read independently by JINX.
 
         Only in-project regular files are eligible as verified read evidence. A
-        host-provided path/hash pair is not enough: the returned text must equal
+        host-provided path receipt is not enough: the returned text must equal
         the exact requested line range from the current on-disk file.
         """
         if call.get("name") != "file_read" or not _host_result_reports_success(result):
@@ -554,10 +542,6 @@ class RecoveryStore:
             actual_bytes = read_bytes(target, MAX_RECOVERY_FILE_BYTES)
             actual_text = actual_bytes.decode("utf-8")
         except (OSError, UnicodeError, ValueError, RecoveryError):
-            return False
-
-        digest = _sha256(content.encode("utf-8"))
-        if file_record.get("content_sha256") != digest:
             return False
 
         start_value = params.get("start_line")
@@ -604,7 +588,7 @@ class RecoveryStore:
                             recovered.append(verified)
                             continue
                 except (OSError, ValueError, RecoveryError) as exc:
-                    logger.error(prompts.LOG_MESSAGES["recovery.prepared_artifact_reconcile_failed"], record.get("artifact_id"), exc)
+                    logger.error(errors.LOG_MESSAGES["recovery.prepared_artifact_reconcile_failed"], record.get("artifact_id"), exc)
                 continue
             if record.get("status") not in ("host_written", "verified", "restored") or not record.get("host_receipt"):
                 continue
@@ -629,35 +613,35 @@ class RecoveryStore:
                 blob_hash = str(record.get("snapshot_sha256") or expected_hash)
                 blob = read_bytes(self._object_path(blob_hash), MAX_RECOVERY_FILE_BYTES)
                 if _sha256(blob) != expected_hash:
-                    raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.recovery_snapshot_digest_does_not_match_the_intended_artifact'])
+                    raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_snapshot_digest_does_not_match_the_intended_artifact'])
                 _atomic_bytes(target, blob)
                 update = {**record, "restored_at": time.time(), "restored_sha256": expected_hash}
                 self._append("restored", update)
                 recovered.append(update)
             except (OSError, ValueError, RecoveryError) as exc:
-                logger.error(prompts.LOG_MESSAGES["recovery.confirmed_artifact_recovery_failed"], record.get("artifact_id"), exc)
+                logger.error(errors.LOG_MESSAGES["recovery.confirmed_artifact_recovery_failed"], record.get("artifact_id"), exc)
         return recovered
 
     def restore(self, artifact_id: str) -> Dict[str, Any]:
         """Restore one known checkpoint only when the current destination is safe."""
         record = self._find_record(artifact_id)
         if record is None:
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.unknown_recovery_artifact_id_value'].format(artifact_id=artifact_id))
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.unknown_recovery_artifact_id_value'].format(artifact_id=artifact_id))
         if not record.get("in_project"):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.automatic_restore_is_limited_to_artifacts_inside_this_project_snapshot_remains_available'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.automatic_restore_is_limited_to_artifacts_inside_this_project_snapshot_remains_available'])
         _label, target = _normalize_path(str(record.get("target_path") or ""), self.root)
         if target is None:
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.artifact_path_is_outside_the_project'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.artifact_path_is_outside_the_project'])
         if target.exists():
             if is_link_or_reparse_point(target) or not target.is_file():
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.refusing_to_replace_a_link_or_non_regular_file'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.refusing_to_replace_a_link_or_non_regular_file'])
             current_hash = _sha256(read_bytes(target, MAX_RECOVERY_FILE_BYTES))
             if current_hash not in (record.get("content_sha256"), record.get("previous_sha256")):
-                raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.destination_contains_different_data_refusing_to_overwrite_it'])
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.destination_contains_different_data_refusing_to_overwrite_it'])
         digest = str(record.get("snapshot_sha256") or record.get("content_sha256") or "")
         content = read_bytes(self._object_path(digest), MAX_RECOVERY_FILE_BYTES)
         if _sha256(content) != record.get("content_sha256"):
-            raise RecoveryError(prompts.ERROR_MESSAGES['recovery.validation.stored_recovery_snapshot_failed_sha256_verification'])
+            raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.stored_recovery_snapshot_failed_sha256_verification'])
         _atomic_bytes(target, content)
         update = {**record, "restored_at": time.time(), "restored_sha256": digest}
         self._append("restored", update)
@@ -689,8 +673,8 @@ class RecoveryStore:
         if not pending:
             return ""
         lines = [
-            prompts.RUNTIME_NOTICES["recovery.startup_head"],
-            prompts.RUNTIME_NOTICES["recovery.startup_verify"],
+            errors.RUNTIME_NOTICES["recovery.startup_head"],
+            errors.RUNTIME_NOTICES["recovery.startup_verify"],
         ]
         for item in pending[-12:]:
             lines.append(
@@ -699,7 +683,7 @@ class RecoveryStore:
                     path=item.get("target_path", "?"), digest=item.get("content_sha256", "?"),
                 )
             )
-        lines.append(prompts.RUNTIME_NOTICES["recovery.startup_actions"])
+        lines.append(errors.RUNTIME_NOTICES["recovery.startup_actions"])
         return "\n".join(lines)
 
 

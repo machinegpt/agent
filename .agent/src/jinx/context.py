@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import errors
 from . import prompts
 from .config import CONTEXT_BUDGET_CHARS, CONTEXT_MAX_BUDGET_CHARS
 
@@ -492,7 +493,7 @@ def compact_request_messages(
 
     if output_size > limit:
         logger.debug(
-            prompts.LOG_MESSAGES['context.context_budget_soft_limit'],
+            errors.LOG_MESSAGES['context.context_budget_soft_limit'],
             output_size, limit,
         )
     return CompactionResult(kept, dropped, initial_size, output_size, shortened)

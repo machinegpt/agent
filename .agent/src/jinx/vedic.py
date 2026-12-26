@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from hashlib import blake2b
 from typing import Any, Iterable, Iterator, Sequence, overload
 
-from . import prompts
+from . import errors, prompts
 
 
 BASE_DIGIT = 9
@@ -70,15 +70,15 @@ def vedic_sub(a: int, b: int) -> int:
 
 def _check_digit(value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= BASE_DIGIT:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.vedic_digits_must_be_integers_from_1_through_9'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.vedic_digits_must_be_integers_from_1_through_9'])
 
 
 def symbol_to_digits(symbol_id: int) -> tuple[int, int, int]:
     """Encode an integer coordinate injectively as three digits in 1..9."""
     if isinstance(symbol_id, bool) or not isinstance(symbol_id, int):
-        raise TypeError(prompts.ERROR_MESSAGES['vedic.symbol_id_must_be_an_integer'])
+        raise TypeError(errors.ERROR_MESSAGES['vedic.symbol_id_must_be_an_integer'])
     if not 0 <= symbol_id < BASE_DIGIT ** SYMBOL_DIGIT_COUNT:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.symbol_id_is_outside_the_three_digit_base_9_space'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.symbol_id_is_outside_the_three_digit_base_9_space'])
     value = symbol_id
     digits = []
     for _ in range(SYMBOL_DIGIT_COUNT):
@@ -90,7 +90,7 @@ def symbol_to_digits(symbol_id: int) -> tuple[int, int, int]:
 def digits_to_symbol(digits: Sequence[int]) -> int:
     """Decode a three-digit coordinate produced by :func:`symbol_to_digits`."""
     if len(digits) != SYMBOL_DIGIT_COUNT:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.a_symbol_coordinate_must_contain_exactly_three_digits'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.a_symbol_coordinate_must_contain_exactly_three_digits'])
     value = 0
     for digit in reversed(digits):
         _check_digit(digit)
@@ -215,7 +215,7 @@ def mind_field(matrix: Sequence[Sequence[int]]) -> tuple[list[int], list[int], l
     its result.
     """
     if not matrix or not matrix[0] or any(len(row) != len(matrix[0]) for row in matrix):
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.mind_field_expects_a_non_empty_rectangular_matrix'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.mind_field_expects_a_non_empty_rectangular_matrix'])
     weights: list[int] = []
     contrast: list[int] = []
     combine: list[int] = []
@@ -296,7 +296,7 @@ def _steps_digest(steps: Sequence[_SweepStep]) -> bytes:
 
 def _validate_embedding(embedding: Sequence[Sequence[int]]) -> None:
     if len(embedding) != MIND_FIELD_ROWS or any(len(row) != MIND_TENSOR_COLS for row in embedding):
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.embedding_must_have_shape_rows_cols'].format(rows=MIND_FIELD_ROWS, cols=MIND_TENSOR_COLS))
+        raise ValueError(errors.ERROR_MESSAGES['vedic.embedding_must_have_shape_rows_cols'].format(rows=MIND_FIELD_ROWS, cols=MIND_TENSOR_COLS))
     for row in embedding:
         for digit in row:
             _check_digit(digit)
@@ -372,32 +372,32 @@ def sweep_erase_pass(
     """
     _validate_embedding(learned_embedding)
     if not isinstance(trace, _SweepTrace):
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.trace_must_be_the_immutable_trace_returned_by_sweep_learn'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.trace_must_be_the_immutable_trace_returned_by_sweep_learn'])
     if len(trace) != THINK_SWEEP_ROWS:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.trace_must_contain_exactly_steps_sweep_steps'].format(steps=THINK_SWEEP_ROWS))
+        raise ValueError(errors.ERROR_MESSAGES['vedic.trace_must_contain_exactly_steps_sweep_steps'].format(steps=THINK_SWEEP_ROWS))
     if _steps_digest(trace.steps) != trace.steps_digest:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_integrity_check_failed'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_integrity_check_failed'])
     if _embedding_digest(learned_embedding) != trace.learned_digest:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_does_not_match_the_supplied_learned_embedding'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_does_not_match_the_supplied_learned_embedding'])
 
     work = _roll_columns(learned_embedding, -ZONE_STEP)
     seen_steps: set[int] = set()
     for step in trace.steps:
         if len(step) != 4:
-            raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_entry_must_contain_four_fields'])
+            raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_entry_must_contain_four_fields'])
         i, peer_operands, addressed_peers, trail_columns = step
         if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < THINK_SWEEP_ROWS:
-            raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_contains_an_invalid_step_index'])
+            raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_contains_an_invalid_step_index'])
         if i in seen_steps:
-            raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_contains_a_duplicate_step_index'])
+            raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_contains_a_duplicate_step_index'])
         seen_steps.add(i)
         if not (
             len(peer_operands) == len(addressed_peers) == len(trail_columns) == MIND_FIELD_ROWS
         ):
-            raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_row_count_does_not_match_the_embedding'])
+            raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_row_count_does_not_match_the_embedding'])
 
     if len(seen_steps) != THINK_SWEEP_ROWS:
-        raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_does_not_cover_every_sweep_step'])
+        raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_does_not_cover_every_sweep_step'])
 
     for i, peer_operands, addressed_peers, trail_columns in reversed(trace.steps):
         current_column = AXIS_HERE + i
@@ -408,7 +408,7 @@ def sweep_erase_pass(
                 or not isinstance(trail_column, int)
                 or not TRAIL_AXIS + 1 <= trail_column <= TRAIL_AXIS + BASE_DIGIT
             ):
-                raise ValueError(prompts.ERROR_MESSAGES['vedic.sweep_trace_contains_an_invalid_trail_address'])
+                raise ValueError(errors.ERROR_MESSAGES['vedic.sweep_trace_contains_an_invalid_trail_address'])
             peer_operand = peer_operands[row_index]
             addressed_peer = addressed_peers[row_index]
             _check_digit(peer_operand)

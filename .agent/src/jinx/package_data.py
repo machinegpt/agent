@@ -6,9 +6,8 @@
 
 Engine defaults and built-in prompt text are code-owned. This module parses
 editable per-session YAML without importing the runtime modules that consume it.
-The catalog is resolved lazily for runtime diagnostics. During prompts.py
-self-validation, a minimal bootstrap catalog in prompts.py supplies the small
-set of messages needed before the full catalog is published.
+Diagnostic wording is resolved lazily from errors.py, which has no dependency
+on the prompt catalog and is available during prompt self-validation.
 """
 
 from __future__ import annotations
@@ -23,22 +22,10 @@ class PackageDataError(ValueError):
 
 
 def _message(message_key: str, **values: Any) -> str:
-    """Resolve a package-data diagnostic from the canonical prompt catalog.
+    """Resolve a canonical package-data error without importing prompt code."""
+    from .errors import message
 
-    ``prompts.py`` publishes its bootstrap map before importing this module, so
-    the few failures possible while that catalog validates itself still resolve
-    from the same text-owning module without retaining duplicate fallbacks here.
-    """
-    from . import prompts
-
-    catalog = getattr(prompts, "ERROR_MESSAGES", None)
-    template = catalog.get(message_key) if isinstance(catalog, dict) else None
-    if not isinstance(template, str):
-        bootstrap = getattr(prompts, "_BOOTSTRAP_ERROR_MESSAGES", {})
-        template = bootstrap.get(message_key) if isinstance(bootstrap, dict) else None
-    if not isinstance(template, str):
-        raise KeyError(message_key)
-    return template.format(**values)
+    return message(message_key, **values)
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):

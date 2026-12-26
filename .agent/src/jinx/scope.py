@@ -59,7 +59,7 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from . import mail, prompts
+from . import errors, mail, prompts
 from .config import (
     LEASE_S,
     SESSIONS_ENABLED,
@@ -456,7 +456,7 @@ def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     if not is_session_lock:
         with process_lock(path, timeout) as held:
             if not held:
-                logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+                logger.warning(errors.LOG_MESSAGES['scope.s_session_step_lock'], path)
             yield held
         return
 
@@ -487,7 +487,7 @@ def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
     # uses this exact same path, serialising transitions without locking the folder
     # that it needs to move.
     if not layout_is_safe():
-        logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+        logger.warning(errors.LOG_MESSAGES['scope.s_session_step_lock'], path)
         yield False
         return
 
@@ -495,7 +495,7 @@ def step_lock(path: Path, timeout: Optional[float] = 0.0) -> Iterator[bool]:
         if held and not layout_is_safe():
             held = False
         if not held:
-            logger.warning(prompts.LOG_MESSAGES['scope.s_session_step_lock'], path)
+            logger.warning(errors.LOG_MESSAGES['scope.s_session_step_lock'], path)
         yield held
 
 
@@ -510,7 +510,7 @@ def admission(office: mail.Office) -> Iterator[None]:
     """
     with step_lock(office.sessions_dir / ADMIT_LOCK, None) as held:
         if not held:
-            raise Refused(prompts.ERROR_MESSAGES['scope.admission_lock'])
+            raise Refused(errors.ERROR_MESSAGES['scope.admission_lock'])
         yield
 
 
@@ -519,7 +519,7 @@ def _remove(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError as e:
-        logger.warning(prompts.LOG_MESSAGES['scope.not_remove_s_s'], path, e)
+        logger.warning(errors.LOG_MESSAGES['scope.not_remove_s_s'], path, e)
 
 
 def discard_files(office: mail.Office, sid: str) -> None:
@@ -540,7 +540,7 @@ def _close_locked(office: mail.Office, sid: str, ended: str, by: str) -> bool:
     try:
         office.session(sid).close(ended=ended, closed_by=by, closed_at=mail.utc_iso())
     except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['scope.not_close_session_s'], sid, e)
+        logger.warning(errors.LOG_MESSAGES['scope.not_close_session_s'], sid, e)
         return False
     return True
 
@@ -804,7 +804,7 @@ def close_main(argv: Sequence[str], agent_dir: Path) -> int:
     try:
         office = mail.Office(ipc, label=relative_posix(ipc, root), cmd=cmd)
     except (OSError, ValueError, mail.MailError) as e:
-        print(prompts.SCOPE_CANNOT_READ_IPC.format(ipc=ipc, error=e))
+        print(errors.ERROR_MESSAGES["ipc.cannot_read"].format(ipc=ipc, error=e))
         return 1
     code = 0
     for sid in ids:

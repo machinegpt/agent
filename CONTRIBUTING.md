@@ -86,11 +86,12 @@ module docstrings, imports/callers, public contracts and existing implementation
 
 | File | Owns | Must not become the home for |
 | --- | --- | --- |
-| `.agent/src/jinx/prompts.py` | Built-in system/agent/role/methodology prompts, tool descriptions, user-facing errors. CLI/help and install/doctor text. Runtime notices, human-readable log messages, prompt rendering | Runtime business logic, config schema, CLI routing or tool execution |
+| `.agent/src/jinx/prompts.py` | Built-in system/agent/role/methodology prompts, model-facing tool descriptions, CLI/help and installation copy, prompt rendering | Runtime business logic, config schema, CLI routing, tool execution or diagnostics/log text |
+| `.agent/src/jinx/errors.py` | Canonical user-facing/runtime errors, doctor and validation diagnostics, log messages, runtime notices and stable message formatting | Prompt methodology, CLI/help copy or business logic |
 | `.agent/src/jinx/cli.py` | CLI argument definitions, parsing and top-level command routing | Command implementation, business logic or inline help prose |
 | `.agent/src/jinx/config.py` | Typed engine settings, defaults, limits, environment overrides and configuration validation, references human-readable field descriptions from `prompts.py` | Prompt text, CLI behavior or session business logic |
 | `.agent/src/jinx/tools.py` | Tool identifiers, parameter schemas, required fields, enums and host protocol shapes | Tool descriptions or natural-language schema descriptions |
-| `.agent/src/jinx/state.py` | Persisted state schema, structural validation and state transitions | Diagnostic wording or orchestration |
+| `.agent/src/jinx/state.py` | Persisted state schema, structural validation and state transitions | Prompt wording or orchestration; diagnostics belong in `errors.py` |
 | `.agent/src/jinx/runner.py` | Model/tool execution loop, IPC lifecycle and orchestration | Prompt catalogs, CLI parsing or unrelated domain behavior |
 | `.agent/src/jinx/split.py` | Durable task DAG, validation, assignment and dependency handoff | Prompt prose, session lifecycle or generic persistence |
 | `.agent/src/jinx/sessions.py` | Session lifecycle, coordination, resume and close behavior | CLI parsing or durable DAG implementation |
@@ -125,12 +126,13 @@ module docstrings, imports/callers, public contracts and existing implementation
 ### Text ownership is strict
 
 All built-in prompt paragraphs and role directives, model-facing tool
-descriptions, configuration-field descriptions, user-visible error messages,
-CLI help, installer/doctor output, runtime notices and readable log messages
-are stored in `prompts.py` under the
-existing template/catalog export groups. Functional modules reference stable
-keys. They do not define duplicate message literals. Keep format placeholders
-explicit and verify that each placeholder is supplied by the call site.
+descriptions, configuration-field descriptions, CLI help, installation copy
+and prompt-rendering templates are stored in `prompts.py`. All error
+wording, doctor and validation diagnostics, operational log messages and runtime
+notices are stored separately in `errors.py`. Functional modules reference stable keys
+in the owning catalog; they do not define duplicate message literals. Keep
+format placeholders explicit and verify that each placeholder is supplied by
+the call site.
 
 The mandatory `USER_INTENT_CONTEXT_PROTOCOL` and `USER_ACCOUNTABILITY_PROTOCOL`
 are code-owned in `prompts.py` and appended to every model work pass, including
@@ -160,7 +162,7 @@ changes to public contracts. This review applies to light, standard and deep
 tasks and to all supported CLI editors.
 
 Reviewers must reject new built-in prompt/message/tool-description/help text
-outside `prompts.py`, CLI parser logic outside `cli.py`, engine configuration
+outside `prompts.py` / `errors.py`, CLI parser logic outside `cli.py`, engine configuration
 schema/defaults outside `config.py`, tool descriptions embedded in `tools.py`,
 and domain logic placed in callers instead of their existing owning module. Machine-readable protocol keys, enum values, field
 names and schema tokens remain in their domain modules. They are data contracts,

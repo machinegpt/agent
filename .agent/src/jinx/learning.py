@@ -41,7 +41,7 @@ import yaml
 from .yamlutil import load_yaml_document
 from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point
-from . import prompts
+from . import errors, prompts
 
 from .state import atomic_write_yaml
 from .config import (
@@ -142,7 +142,7 @@ def add_lessons(
     credit, so an unproven rule never outranks a proven one.
     """
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
-        raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_cap_must_be_a_non_negative_integer'])
+        raise ValueError(errors.ERROR_MESSAGES['learning.lesson_cap_must_be_a_non_negative_integer'])
     out: List[Dict[str, Any]] = []
     index: Dict[str, Dict[str, Any]] = {}
     for raw in existing or []:
@@ -213,7 +213,7 @@ def add_lessons(
         # equally-rated entries keep the order the ledger recorded them in.
         ranked = sorted(range(len(out)), key=lambda i: (-lesson_score(out[i]), i))
         keep = set(ranked[:cap])
-        logger.debug(prompts.LOG_MESSAGES['learning.lesson_cap_d_dropped'], cap, len(out) - cap)
+        logger.debug(errors.LOG_MESSAGES['learning.lesson_cap_d_dropped'], cap, len(out) - cap)
         out = [entry for i, entry in enumerate(out) if i in keep]
     return out
 
@@ -324,7 +324,7 @@ def update_ledger(change: Callable[[Any], List[Dict[str, Any]]]) -> bool:
     """
     with ledger_lock() as held:
         if not held:
-            logger.warning(prompts.LOG_MESSAGES['learning.lesson_ledger_locked_another'])
+            logger.warning(errors.LOG_MESSAGES['learning.lesson_ledger_locked_another'])
             return False
         ledger = load_ledger(strict_archive=True)
         ledger["lessons"] = change(ledger.get("lessons"))
@@ -335,9 +335,9 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
     """Load a YAML list of lesson dicts, distinguishing absence from unreadable data."""
     try:
         if is_link_or_reparse_point(path):
-            raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_ledger_must_not_be_a_symlink_or_reparse_point'])
+            raise ValueError(errors.ERROR_MESSAGES['learning.lesson_ledger_must_not_be_a_symlink_or_reparse_point'])
         if path.exists() and not path.is_file():
-            raise ValueError(prompts.ERROR_MESSAGES['learning.lesson_ledger_must_be_a_regular_file'])
+            raise ValueError(errors.ERROR_MESSAGES['learning.lesson_ledger_must_be_a_regular_file'])
         data = load_yaml_document(read_bytes(path, MAX_YAML_DOCUMENT_BYTES),
                                   max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
@@ -345,7 +345,7 @@ def _load_yaml_list(path: Path, *, missing_ok: bool = True, raise_on_error: bool
             return []
         raise
     except (yaml.YAMLError, OSError, ValueError) as e:
-        logger.error(prompts.LOG_MESSAGES['learning.read_lessons_yaml_at'], path, e)
+        logger.error(errors.LOG_MESSAGES['learning.read_lessons_yaml_at'], path, e)
         if raise_on_error:
             raise
         return []
@@ -392,7 +392,7 @@ def load_ledger(*, strict_archive: bool = False) -> Dict[str, Any]:
                     if k in data:
                         meta[k] = data[k]
     except (OSError, ValueError, yaml.YAMLError):
-        logger.warning(prompts.LOG_MESSAGES['learning.ledger_metadata_read_failed'], LESSONS_PATH)
+        logger.warning(errors.LOG_MESSAGES['learning.ledger_metadata_read_failed'], LESSONS_PATH)
     return meta
 
 
@@ -469,8 +469,8 @@ def save_ledger(data: Dict[str, Any]) -> bool:
             try:
                 LESSONS_ARCHIVE_PATH.unlink()
             except OSError:
-                logger.warning(prompts.LOG_MESSAGES['learning.remove_obsolete_archive_failed'], LESSONS_ARCHIVE_PATH)
+                logger.warning(errors.LOG_MESSAGES['learning.remove_obsolete_archive_failed'], LESSONS_ARCHIVE_PATH)
         return True
     except (OSError, ValueError, TypeError, yaml.YAMLError) as e:
-        logger.error(prompts.LOG_MESSAGES['learning.persist_lessons_ledger_s'], e)
+        logger.error(errors.LOG_MESSAGES['learning.persist_lessons_ledger_s'], e)
         return False
