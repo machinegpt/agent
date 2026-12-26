@@ -319,9 +319,16 @@ retry: false
 results:
   - tool_use_id: call_123
     content: "59 passed in 0.14s"
+    executed: true
+    success: true
+    structured_content:
+      execution:
+        executed: true
+        exit_code: 0
+        command_sha256: 89ad73511885f2291fc411e4a2b9b8c3d4f170c69fb2b579ab882748bcb519c7
 ```
 
-工具结果还可以携带执行元数据：`executed: false`、`blocked: true`、`synthetic: true`，或 `status: blocked|refused|denied` 表示宿主没有实际分派该命令。这些字段必须与 `content` 分开：拒绝文本仍会传给模型，但不会被计为已执行的命令或验证。不要根据输出文本前缀判断拒绝，因为真实命令也可能打印相同文本。为保持向后兼容，缺少这些字段时仍默认视为已执行，因此宿主在未运行工具而自行生成拒绝结果时，应明确设置 `executed: false`。实际运行后返回错误的命令仍算已执行。
+每个宿主工具结果都必须包含明确的布尔字段 `executed`：只有该调用确实运行时才设为 `true`；工具未运行、被阻止或结果为合成结果时设为 `false`。缺失或无效的值未经验证，绝不能作为执行证据。对于 `bash_exec`，`structured_content.execution` 必须包含 `executed: true`、实际整数 `exit_code`，以及对收到的精确 UTF-8 `script` 计算的 SHA-256。非零退出码仍表示命令确实运行，必须填写实际退出码。不要根据输出文本前缀判断拒绝。
 
 <a id="运行状态契约--jinx_run_stateyaml"></a>
 #### 运行状态契约，`jinx_run_state.yaml`

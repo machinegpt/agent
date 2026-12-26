@@ -322,7 +322,16 @@ retry: false
 results:
   - tool_use_id: call_123
     content: "59 passed in 0.14s"
+    executed: true
+    success: true
+    structured_content:
+      execution:
+        executed: true
+        exit_code: 0
+        command_sha256: 89ad73511885f2291fc411e4a2b9b8c3d4f170c69fb2b579ab882748bcb519c7
 ```
+
+Every host tool result must include an explicit boolean `executed` field. Set it to `true` only when the exact call ran; missing or invalid metadata is unverified and never counts as execution evidence. For `bash_exec`, include `structured_content.execution` with `executed: true`, the actual integer `exit_code`, and the SHA-256 of the exact UTF-8 `script`. A command that ran and returned a nonzero exit code is still executed; refusals and synthetic results must use `executed: false`.
 
 <a id="run-state-contract--jinx_run_stateyaml"></a>
 #### Run State Contract: `jinx_run_state.yaml`
