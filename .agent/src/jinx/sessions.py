@@ -211,8 +211,118 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
     raise SessionError(prompts.SEVERAL_SESSIONS % (_unfinished(office), office.cmd))
 
 
-def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optional[str], who: List[str]) -> Context:
-    """A user-operated room peer: read/communicate only, never a root-DAG worker."""
+def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Optional[str]:
+    """Choose one live root coordinator that can use an already-started idle editor session.
+
+    This reuses a process the host has already started; it does not launch another
+    process, create a DAG task, or choose the root swarm's staffing level.
+    """
+    from . import barrier
+
+    candidates = []
+    for sid in _active(office):
+        if sid == exclude:
+            continue
+        card = office.card(sid)
+        if (not _is_root_coordinator_card(sid, card) or card.get("state") == "done"
+                or not office.alive(sid, card) or barrier._has_live_helper(office, card)):
+            continue
+        try:
+            round_no = max(0, int(card.get("round") or 0))
+        except (TypeError, ValueError, OverflowError):
+            round_no = 0
+        candidates.append((round_no, sid))
+    return min(candidates)[1] if candidates else None
+
+
+def _discard_unclaimed_helper(ctx: Context) -> None:
+    """Close a just-created idle peer when another helper won the host claim."""
+    try:
+        ctx.session.close(ended=scope.CANCELLED, closed_by="self", closed_at=mail.utc_iso())
+    except (OSError, mail.MailError) as exc:
+        logger.warning("Could not close an unclaimed idle helper %s: %s", ctx.sid, exc)
+    try:
+        scope.discard_files(ctx.office, ctx.sid)
+    except (OSError, ValueError, TypeError, mail.MailError) as exc:
+        logger.warning("Could not discard IPC for unclaimed idle helper %s: %s", ctx.sid, exc)
+
+
+def _auto_join_idle(office: mail.Office, who: List[str]) -> Optional[Context]:
+    """Attach an already-started idle CLI process to one active root that needs help.
+
+    The unique session claim prevents two idle processes from registering for the
+    same root. Existing helpers are reused by the root-side barrier; idle attach
+    never creates another host process or changes the root DAG/concurrency.
+    """
+    from . import barrier
+
+    target = _idle_help_target(office)
+    if not target:
+        return None
+    try:
+        helper = _join(office, target, None, None, who, notify_host=False)
+    except (OSError, ValueError, TypeError, mail.MailError, SessionError, scope.Refused) as exc:
+        logger.info("An idle session could not join root %s: %s", target, exc)
+        return None
+    try:
+        lock = office.path("sessions", target, "auto-helper")
+    except Exception:
+        # Match the root-side barrier claim path when a host exposes no path helper.
+        lock = f"sessions/{target}/auto-helper"
+    claim = None
+    owner = None
+    registered = False
+    discard = False
+    try:
+        claim = helper.session.claim(lock)
+        if not claim.ok:
+            discard = True
+            return None
+        host_card = office.card(target)
+        if (not _is_root_coordinator_card(target, host_card) or host_card.get("state") == "done"
+                or not office.alive(target, host_card) or barrier._has_live_helper(office, host_card)):
+            discard = True
+            return None
+        command = f"{office.cmd} --session {helper.sid}"
+        owner = office.session(target)
+        owner.beat(auto_helper=helper.sid, auto_helper_cmd=command)
+        registered = True
+        helper.session.send(
+            target, "tell", prompts.TEAM_JOINED_SUMMARY.format(
+                session=helper.sid, task=mail._short(host_card.get("task") or "", 100),
+            ),
+        )
+        return helper
+    except (OSError, ValueError, TypeError, mail.MailError) as exc:
+        logger.warning("Could not attach an idle session to root %s: %s", target, exc)
+        if registered and owner is not None:
+            try:
+                owner.beat(auto_helper="", auto_helper_cmd="")
+            except (OSError, ValueError, TypeError, mail.MailError):
+                logger.warning("Could not clear failed idle-helper registration for %s", target, exc_info=True)
+        discard = True
+        return None
+    finally:
+        if claim is not None and claim.ok:
+            try:
+                helper.session.release(lock, record={"helper": helper.sid} if not discard else None)
+            except (OSError, ValueError, TypeError, mail.MailError) as exc:
+                logger.warning("Could not release idle-helper claim for %s: %s", target, exc)
+        if discard:
+            _discard_unclaimed_helper(helper)
+
+
+def _join(
+    office: mail.Office, host: str, task: Optional[str], session_id: Optional[str], who: List[str],
+    *, automatic_helper_by: Optional[str] = None, notify_host: bool = True,
+) -> Context:
+    """Join an existing root room as a non-dispatching peer.
+
+    A manual join remains user initiated. A completed root may invoke the
+    bounded automatic bridge, and an already-started idle host process may
+    attach when it has no task. Neither path creates a native worker, receives
+    parent/DAG authority, or changes root-selected swarm size.
+    """
     hcard = office.card(host) if mail._SID_RE.match(host) else {}
     if not hcard:
         raise SessionError(prompts.SESSION_JOIN_MISSING.format(session=host, unfinished=_unfinished(office) or "none"))
@@ -221,35 +331,59 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     if session_id and (office.sessions_dir / session_id).exists():
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
-    # --join is a deliberate human-operated collaboration command, not a worker
-    # delegation primitive. Refuse it from an active JINX context or a detected
-    # tool batch; root-owned worker dispatch must go through protocol.split.
-    ambient_sid = (os.environ.get("JINX_SESSION") or "").strip()
-    if ambient_sid and mail._SID_RE.fullmatch(ambient_sid):
-        ambient_card = office.card(ambient_sid)
-        if ambient_card and ambient_card.get("state") != "done":
+    # Automatic helper attachment is a separate, bounded room-assistance path,
+    # not DAG-worker creation. It is authorized only by the root coordinator
+    # that is currently ending; worker/helper contexts cannot call it.
+    automatic = False
+    if automatic_helper_by is not None:
+        caller_sid = str(automatic_helper_by).strip()
+        caller_card = office.card(caller_sid) if mail._SID_RE.fullmatch(caller_sid) else {}
+        automatic = bool(
+            caller_sid != host
+            and _is_root_coordinator_card(caller_sid, caller_card)
+            and caller_card.get("state") != "done"
+            and office.alive(caller_sid, caller_card)
+            and _is_root_coordinator_card(host, hcard)
+        )
+        if not automatic:
             raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
-    cards = scope.cards_of(office)
-    env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
-    if env_parent and not mail._SID_RE.fullmatch(env_parent):
-        env_parent = None
-    caller = scope.resolve_parent(office, cards, flag=None, env=env_parent, task=text)
-    if caller is not None:
-        raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
+    else:
+        # --join is a deliberate human-operated collaboration command, not a
+        # worker delegation primitive. Refuse it from active JINX contexts or
+        # detected tool batches; workers use the root-owned split DAG.
+        ambient_sid = (os.environ.get("JINX_SESSION") or "").strip()
+        if ambient_sid and mail._SID_RE.fullmatch(ambient_sid):
+            ambient_card = office.card(ambient_sid)
+            if ambient_card and ambient_card.get("state") != "done":
+                raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
+        cards = scope.cards_of(office)
+        env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
+        if env_parent and not mail._SID_RE.fullmatch(env_parent):
+            env_parent = None
+        caller = scope.resolve_parent(office, cards, flag=None, env=env_parent, task=text)
+        if caller is not None:
+            raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
     with scope.admission(office):
         scope.admit({}, text, None)  # a joined helper has no lineage. Session ceilings are disabled
+        extra = ({
+            "automatic_helper": True,
+            "automatic_helper_for": host,
+            "automatic_helper_authorized_by": automatic_helper_by,
+        } if automatic else None)
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
-                                  lease_s=_lease(), room=hcard.get("room") or host, who=who)
+                                  lease_s=_lease(), room=hcard.get("room") or host, who=who,
+                                  extra=extra)
     ctx = Context(office, sess)
     _seed(ctx, office)
     try:
         ctx.briefing = team.briefing(office, host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
-    try:
-        sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
-    except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
+    if notify_host:
+        try:
+            sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
+        except (OSError, mail.MailError) as e:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
     return ctx
 
 
@@ -427,9 +561,14 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     # in another room: pending responses would be lost and awaited asks would target a dead id.
                     raise
             else:
-                # Never auto-create an unplanned helper session. Native workers
-                # are launched only from the root coordinator's durable split DAG;
-                # an explicit user-provided --join remains a separate opt-in path.
+                # A host-created idle CLI process may join one active root so
+                # already-available capacity is not left unused. This does not
+                # spawn a process or alter staffing: root-owned protocol.split
+                # remains the only path that creates/assigns native DAG workers.
+                ctx = _auto_join_idle(office, who)
+                if ctx is not None:
+                    _hold(ctx, hold)
+                    return _finish(ctx, who, True)
                 sess = _resolve_bare(office, who)
                 ctx = Context(office, sess)
                 _hold(ctx, hold)
@@ -1734,8 +1873,9 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     attached to this run. A no-progress stop passes False so it cannot orphan
     active child runs. Root-DAG workers are leaf sessions and never spawn helpers.
     """
-    # Team work is dispatched only from the root's durable split DAG. Session
-    # completion must never create an implicit helper or out-of-plan worker.
+    # Native worker assignments are dispatched only from the root's durable
+    # split DAG. The separate room-helper bridge below reuses an already-running
+    # root process and grants no DAG, spawn, or staffing authority.
     if ctx.split_team and ctx.split_task:
         try:
             failed = not completed or status != "exit"
@@ -1771,6 +1911,18 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     exported = ""
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
+    # Root coordinators retain the automatic helper bridge: when another
+    # independent root is still active, attach to an existing live helper or
+    # create exactly one room peer and publish the exact resume command. A DAG
+    # worker or already-joined helper can never trigger this path.
+    if completed and not ctx.split_team and not ctx.split_task:
+        try:
+            current_card = ctx.session.card()
+            if _is_root_coordinator_card(ctx.sid, current_card):
+                from . import barrier as _barrier
+                _barrier.handoff(ctx)
+        except (OSError, ValueError, TypeError, mail.MailError) as exc:
+            logger.warning("Automatic helper handoff was not completed for %s: %s", ctx.sid, exc)
     # No scope outlives the one it was started in: runs that are still open inside this one are closed with it.
     # A no-progress stop (close_children=False) does NOT orphan still-unfinished
     # children, in particular any child held for exit. They are left for their own

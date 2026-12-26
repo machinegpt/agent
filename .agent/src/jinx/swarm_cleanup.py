@@ -222,15 +222,26 @@ def _has_remaining_recorded_worktrees(root: Path, queue: Mapping[str, Any]) -> b
 
 
 def _remove_integrated_worktrees(root: Path, queue: Mapping[str, Any]) -> int:
-    """Remove only clean accepted worktrees whose commit is already in root HEAD."""
+    """Remove only clean accepted worktrees whose actual and reported HEADs are integrated."""
     tasks = queue.get("tasks")
     plan = queue.get("plan")
     plan_tasks = plan.get("tasks") if isinstance(plan, Mapping) else None
     if not isinstance(tasks, Mapping) or not isinstance(plan_tasks, list):
         return 0
+    try:
+        root_path = root.resolve(strict=True)
+        root_head_result = subprocess.run(
+            ["git", "-C", str(root_path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if root_head_result.returncode != 0:
+            return 0
+        root_head = root_head_result.stdout.strip()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return 0
     task_ids = {item.get("id") for item in plan_tasks if isinstance(item, Mapping)}
-    registered = _registered_worktrees(root)
-    base = root / ".agent" / "worktrees"
+    registered = _registered_worktrees(root_path)
+    base = root_path / ".agent" / "worktrees"
     removed = 0
     for task_id in task_ids:
         item = tasks.get(task_id) if isinstance(task_id, str) else None
@@ -238,7 +249,7 @@ def _remove_integrated_worktrees(root: Path, queue: Mapping[str, Any]) -> int:
             continue
         raw_path = item.get("workspace_root")
         report = item.get("report") if isinstance(item.get("report"), Mapping) else {}
-        commit = report.get("git_commit")
+        reported_commit = report.get("git_commit")
         if not isinstance(raw_path, str) or not raw_path:
             continue
         path = Path(raw_path).expanduser()
@@ -256,28 +267,30 @@ def _remove_integrated_worktrees(root: Path, queue: Mapping[str, Any]) -> int:
                 ["git", "-C", str(resolved), "status", "--porcelain", "--untracked-files=all"],
                 capture_output=True, text=True, timeout=15, check=False,
             )
-            # A read-only accepted task may have no reported commit. Its actual
-            # HEAD is still safe to discard only when it is already an ancestor
-            # of the integrated root HEAD and the worktree is completely clean.
-            candidate_commit = commit if isinstance(commit, str) and commit else ""
-            if not candidate_commit:
-                head = subprocess.run(
-                    ["git", "-C", str(resolved), "rev-parse", "HEAD"],
-                    capture_output=True, text=True, timeout=15, check=False,
-                )
-                if head.returncode != 0:
-                    continue
-                candidate_commit = head.stdout.strip()
-            ancestor = subprocess.run(
-                ["git", "-C", str(root), "merge-base", "--is-ancestor", candidate_commit, "HEAD"],
+            actual_head = subprocess.run(
+                ["git", "-C", str(resolved), "rev-parse", "HEAD"],
                 capture_output=True, text=True, timeout=15, check=False,
             )
-            if status.returncode != 0 or status.stdout.strip() or ancestor.returncode != 0:
+            if status.returncode != 0 or status.stdout.strip() or actual_head.returncode != 0:
+                continue
+            # The report is model-produced data; it cannot stand in for the
+            # actual commit currently checked out in the worktree. Both must
+            # be ancestors of the root's captured HEAD before removal.
+            candidates = [actual_head.stdout.strip()]
+            if isinstance(reported_commit, str) and reported_commit.strip():
+                candidates.append(reported_commit.strip())
+            if not all(
+                bool(commit) and subprocess.run(
+                    ["git", "-C", str(root_path), "merge-base", "--is-ancestor", commit, root_head],
+                    capture_output=True, text=True, timeout=15, check=False,
+                ).returncode == 0
+                for commit in candidates
+            ):
                 continue
             # No --force: Git itself refuses removal if an uncommitted change
             # appeared after the checks above.
             result = subprocess.run(
-                ["git", "-C", str(root), "worktree", "remove", str(resolved)],
+                ["git", "-C", str(root_path), "worktree", "remove", str(resolved)],
                 capture_output=True, text=True, timeout=30, check=False,
             )
             if result.returncode == 0:
@@ -287,7 +300,7 @@ def _remove_integrated_worktrees(root: Path, queue: Mapping[str, Any]) -> int:
     if removed:
         try:
             subprocess.run(
-                ["git", "-C", str(root), "worktree", "prune"],
+                ["git", "-C", str(root_path), "worktree", "prune"],
                 capture_output=True, text=True, timeout=15, check=False,
             )
         except (OSError, subprocess.SubprocessError):
@@ -522,8 +535,16 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
     result["eligible"] = True
 
     try:
-        root_path = root.resolve(strict=True)
-        if is_link_or_reparse_point(root_path) or not root_path.is_dir():
+        recorded_root = queue.get("root_workspace")
+        if not isinstance(recorded_root, str) or not recorded_root or not Path(recorded_root).is_absolute():
+            return result
+        root_path = Path(recorded_root).expanduser().resolve(strict=True)
+        context_root = root.resolve(strict=True)
+        if (is_link_or_reparse_point(root_path) or not root_path.is_dir()
+                or root_path != context_root):
+            # Never clean the caller's current directory by accident. The
+            # durable queue records the original root workspace; it must still
+            # resolve to the workspace from which this cleanup was invoked.
             return result
     except (OSError, RuntimeError, ValueError):
         logger.warning("Could not resolve completed swarm workspace for cleanup", exc_info=True)
@@ -589,11 +610,10 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
 def cleanup_stale_completed_root_swarms(
     office: mail.Office, root: Path, *, exclude_sid: Optional[str] = None, limit: int = 32,
 ) -> Dict[str, int]:
-    """Retry crash-interrupted cleanup for fully accepted, already-closed roots.
+    """Retry cleanup only for eligible completed root swarms.
 
-    This is a bounded opportunistic sweep. It never cleans active, failed,
-    blocked, unaccepted or worker sessions; the same final acceptance, child
-    liveness, lock, path and integrated-worktree checks run again per root.
+    Non-swarm and unfinished sessions do not consume the bounded sweep budget.
+    A selected worker/helper protects its parent root from opportunistic cleanup.
     """
     summary = {"examined": 0, "removed": 0, "retained": 0}
     if (not isinstance(office, mail.Office) or not isinstance(root, Path)
@@ -603,6 +623,10 @@ def cleanup_stale_completed_root_swarms(
         session_ids = office.session_ids()
     except (OSError, mail.MailError, ValueError, TypeError):
         return summary
+    try:
+        current_root = root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return summary
     from types import SimpleNamespace
     for sid in session_ids:
         if sid == exclude_sid:
@@ -611,14 +635,38 @@ def cleanup_stale_completed_root_swarms(
             break
         try:
             card = office.card(sid)
-        except (OSError, mail.MailError, ValueError, TypeError):
-            continue
-        if (not isinstance(card, Mapping) or card.get("state") != "done"
-                or card.get("parent") or card.get("split_team") or card.get("split_task")
-                or str(card.get("room") or sid) != sid):
+            if (not isinstance(card, Mapping) or card.get("state") != "done"
+                    or card.get("parent") or card.get("split_team") or card.get("split_task")
+                    or str(card.get("room") or sid) != sid):
+                continue
+            queue = split.read_plan(office, sid)
+            if not _queue_fully_accepted(queue, sid):
+                continue
+            recorded_root = queue.get("root_workspace") if isinstance(queue, Mapping) else None
+            if not isinstance(recorded_root, str) or not recorded_root:
+                continue
+            queue_root = Path(recorded_root).expanduser().resolve(strict=True)
+            if queue_root != current_root:
+                continue
+            tasks = queue.get("tasks") if isinstance(queue, Mapping) else {}
+            workers = {
+                str(item.get("worker")) for item in (tasks or {}).values()
+                if isinstance(item, Mapping) and isinstance(item.get("worker"), str)
+            }
+            # If this invocation is a selected worker/peer of the root, leave
+            # its parent alone. Cleanup must not delete the session being used.
+            if exclude_sid and exclude_sid in workers:
+                continue
+            excluded_card = office.card(exclude_sid) if exclude_sid else {}
+            if isinstance(excluded_card, Mapping) and (
+                excluded_card.get("parent") == sid or excluded_card.get("split_team") == sid
+                or str(excluded_card.get("room") or "") == sid
+            ):
+                continue
+        except (OSError, ValueError, TypeError, mail.MailError, split.SplitError, RuntimeError):
             continue
         summary["examined"] += 1
-        ctx = SimpleNamespace(sid=sid, office=office, root=root, split_team="", split_task="")
+        ctx = SimpleNamespace(sid=sid, office=office, root=queue_root, split_team="", split_task="")
         try:
             result = cleanup_completed_root_swarm(ctx)
         except Exception:

@@ -1270,6 +1270,22 @@ def run_watchdog_daemon(office: mail.Office, parent_sid: str) -> int:
         terminal_since: Optional[float] = None
         try:
             while True:
+                # Final swarm cleanup intentionally removes the durable queue
+                # and root IPC session directory. Do not restore a last-good
+                # snapshot after that point: the daemon belongs to that root.
+                parent_directory = office._session_dir(parent_sid)
+                parent_card = office.card(parent_sid)
+                queue_path = split._queue_path(office, parent_sid)
+                if (parent_directory is None
+                        or (isinstance(parent_card, dict)
+                            and parent_card.get("state") == "done"
+                            and not queue_path.exists())):
+                    mail.atomic_write(status_path, mail.dump_yaml({
+                        "version": 1, "parent": parent_sid, "state": "stopped",
+                        "pid": pid, "process_birth": birth, "stopped_at": time.time(),
+                        "reason": "root_queue_removed",
+                    }), fsync=True)
+                    return 0
                 try:
                     state = split.read_plan(office, parent_sid)
                 except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):

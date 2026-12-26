@@ -274,15 +274,19 @@ def native_worker_spawn_policy(value: Any) -> Dict[str, Any] | None:
         return None
     enforcement = policy.get("enforcement")
     reentry_enforcement = policy.get("shell_reentry_enforcement")
+    control_plane_enforcement = policy.get("control_plane_write_enforcement")
     if (policy.get("verified") is not True
             or policy.get("worker_spawn_denied") is not True
             or policy.get("shell_cli_reentry_denied") is not True
             or policy.get("root_control_plane_write_denied") is not True
             or policy.get("control_plane_write_scope") != "all_write_surfaces"
             or policy.get("scope") != "every_worker_context"
+            or not isinstance(enforcement, str)
             or enforcement not in WORKER_SPAWN_ENFORCEMENTS
+            or not isinstance(reentry_enforcement, str)
             or reentry_enforcement not in WORKER_REENTRY_ENFORCEMENTS
-            or policy.get("control_plane_write_enforcement") not in WORKER_CONTROL_PLANE_ENFORCEMENTS):
+            or not isinstance(control_plane_enforcement, str)
+            or control_plane_enforcement not in WORKER_CONTROL_PLANE_ENFORCEMENTS):
         return None
     return {
         "verified": True,
@@ -290,7 +294,7 @@ def native_worker_spawn_policy(value: Any) -> Dict[str, Any] | None:
         "shell_cli_reentry_denied": True,
         "root_control_plane_write_denied": True,
         "control_plane_write_scope": "all_write_surfaces",
-        "control_plane_write_enforcement": policy["control_plane_write_enforcement"],
+        "control_plane_write_enforcement": control_plane_enforcement,
         "scope": "every_worker_context",
         "enforcement": enforcement,
         "shell_reentry_enforcement": reentry_enforcement,
@@ -309,18 +313,20 @@ def native_coordinator_shell_policy(value: Any) -> Dict[str, Any] | None:
     policy = value.get("coordinator_shell_policy")
     if not isinstance(policy, dict):
         return None
+    enforcement = policy.get("enforcement")
     if (policy.get("verified") is not True
             or policy.get("task_cli_reentry_denied") is not True
             or policy.get("supervisor_cli_allowlist_only") is not True
             or policy.get("scope") != "root_coordinator_context"
-            or policy.get("enforcement") not in COORDINATOR_SHELL_ENFORCEMENTS):
+            or not isinstance(enforcement, str)
+            or enforcement not in COORDINATOR_SHELL_ENFORCEMENTS):
         return None
     return {
         "verified": True,
         "task_cli_reentry_denied": True,
         "supervisor_cli_allowlist_only": True,
         "scope": "root_coordinator_context",
-        "enforcement": policy["enforcement"],
+        "enforcement": enforcement,
     }
 
 

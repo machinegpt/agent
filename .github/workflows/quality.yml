@@ -176,7 +176,7 @@ jobs:
                   missing_change = [marker for marker in change_markers if marker.casefold() not in rendered_folded]
                   if missing_change:
                       raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
-                  if rendered.count("JINX_SWARM_REQUIRED|v2") != 1:
+                  if rendered.count("JINX_SWARM_REQUIRED|v5") != 1:
                       raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
                   if ("MODEL=" not in rendered
                           or "user-selected editor model takes precedence" not in rendered.casefold()
@@ -188,7 +188,7 @@ jobs:
                       work_pass, 0, state, split_capable=True, swarm_worker=True
                   )
                   if (worker_rendered.count("JINX_SWARM_WORKER|v2") != 1
-                          or "JINX_SWARM_REQUIRED|v2" in worker_rendered
+                          or "JINX_SWARM_REQUIRED|v5" in worker_rendered
                           or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
                       raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
                   if ("MODEL=" not in worker_rendered
@@ -196,7 +196,7 @@ jobs:
                           or "lower-tier default or downgrade" not in worker_rendered.casefold()):
                       raise SystemExit(f"worker model inheritance policy missing: {depth}, pass {work_pass}")
           unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
-          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v2" not in unavailable:
+          if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v3" not in unavailable:
               raise SystemExit("single-session capability limitation is not disclosed")
           from jinx import split as split_runtime, state as state_runtime
           from jinx import tools as tools_runtime
@@ -215,12 +215,25 @@ jobs:
           if model_policy_request.get("swarm_workers") != "same_effective_model_as_coordinator":
               raise SystemExit("host model policy does not require exact coordinator/worker model matching")
           valid_host_team = {
-              "available": True, "native": True, "spawn_tool": "agent_spawn", "max_concurrency": 5,
+              "available": True, "native": True, "context_role": "root_coordinator",
+              "spawn_tool": "agent_spawn", "max_concurrency": 5,
               "model_policy": {
                   "verified": True, "selection_source": "user_settings",
                   "user_selection_preserved": True, "effective_model_verified": True,
                   "workers_match_coordinator": True, "generation_settings_preserved": True,
                   "allow_downgrade": False, "effective_model_id": "provider/model:opaque-id",
+              },
+              "worker_spawn_policy": {
+                  "verified": True, "worker_spawn_denied": True, "shell_cli_reentry_denied": True,
+                  "root_control_plane_write_denied": True, "control_plane_write_scope": "all_write_surfaces",
+                  "scope": "every_worker_context", "enforcement": "native_tool_exclusion",
+                  "shell_reentry_enforcement": "native_command_permission_deny",
+                  "control_plane_write_enforcement": "native_permission_policy",
+              },
+              "coordinator_shell_policy": {
+                  "verified": True, "task_cli_reentry_denied": True,
+                  "supervisor_cli_allowlist_only": True, "scope": "root_coordinator_context",
+                  "enforcement": "native_command_permission_deny",
               },
           }
           if tools_runtime.native_team_capacity(valid_host_team) != 5:
@@ -242,14 +255,28 @@ jobs:
           for invalid_host_team in invalid_model_policies:
               if tools_runtime.native_team_capacity(invalid_host_team) != 0:
                   raise SystemExit("native team dispatch accepted an absent or unsafe model policy")
-          valid_plan = {"version": 1, "max_concurrency": 5, "workspace_mode": "worktree", "tasks": [
+          valid_plan = {"version": 1, "max_concurrency": None, "workspace_mode": "worktree", "tasks": [
               {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": ["reports/primary.md"]},
               {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
-              {"id": "observe_live", "description": "Monitor worker and runner liveness", "profile": "observer", "observer_kind": "liveness", "acceptance": ["Liveness anomalies are reported"], "depends_on": [], "reads": [".agent/state/"], "writes": []},
-              {"id": "observe_loop", "description": "Monitor repeated actions and state progress", "profile": "observer", "observer_kind": "loop", "acceptance": ["Loop anomalies are reported"], "depends_on": [], "reads": [".agent/ledger/"], "writes": []},
-              {"id": "observe_mail", "description": "Monitor IPC delivery and mailbox consistency", "profile": "observer", "observer_kind": "communication", "acceptance": ["Communication anomalies are reported"], "depends_on": [], "reads": [".agent/mail/"], "writes": []},
+              {"id": "integrate", "description": "Integrate accepted findings", "profile": "implementation", "acceptance": ["Integrated outcome is ready"], "depends_on": ["primary", "review"], "reads": ["reports/primary.md"], "writes": ["reports/final.md"]},
           ]}
           split_runtime.validate_required_swarm_plan(valid_plan)
+          # Staffing and concurrency are dynamic: one-task projects, four-way
+          # parallelism and an unspecified legacy hint are valid. The runtime
+          # dispatches only up to current trusted host capacity.
+          one_task_plan = {
+              **valid_plan, "tasks": [valid_plan["tasks"][0]], "max_concurrency": 1,
+          }
+          split_runtime.validate_required_swarm_plan(one_task_plan)
+          four_task_plan = {
+              **valid_plan, "max_concurrency": 4,
+              "tasks": [*valid_plan["tasks"], {
+                  "id": "security_review", "description": "Review security assumptions",
+                  "profile": "verification", "acceptance": ["Security risks are checked"],
+                  "depends_on": [], "reads": ["docs/security.md"], "writes": [],
+              }],
+          }
+          split_runtime.validate_required_swarm_plan(four_task_plan)
           legacy_hint_plan = {
               **valid_plan,
               "tasks": [{**task, "model_hint": "provider-specific-lower-tier"} for task in valid_plan["tasks"]],
@@ -257,50 +284,177 @@ jobs:
           normalized_hint_plan = split_runtime.validate_plan(legacy_hint_plan)
           if any(task["model_hint"] for task in normalized_hint_plan["tasks"]):
               raise SystemExit("legacy task model_hint was forwarded instead of being ignored")
-          invalid_plans = (
-              {**valid_plan, "max_concurrency": 4},
-              {**valid_plan, "max_concurrency": None},
-              {**valid_plan, "workspace_mode": "shared"},
-              {**valid_plan, "tasks": valid_plan["tasks"][:-1]},
-              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
-                  {**valid_plan["tasks"][2], "observer_kind": "loop"},
-                  valid_plan["tasks"][3], valid_plan["tasks"][4]]},
-              {**valid_plan, "tasks": [valid_plan["tasks"][0],
-                  {**valid_plan["tasks"][1], "reads": ["reports/primary.md"]},
-                  *valid_plan["tasks"][2:]]},
-              {**valid_plan, "tasks": [valid_plan["tasks"][0], valid_plan["tasks"][1],
-                  {**valid_plan["tasks"][2], "writes": ["reports/observer.md"]},
-                  *valid_plan["tasks"][3:]]},
-          )
+          invalid_plans = ({**valid_plan, "workspace_mode": "shared"},)
           for invalid_plan in invalid_plans:
               try:
                   split_runtime.validate_required_swarm_plan(invalid_plan)
               except split_runtime.SplitError:
                   pass
               else:
-                  raise SystemExit("mandatory root swarm accepted a plan that violates its five-worker contract")
+                  raise SystemExit("root swarm accepted a plan without worktree isolation")
+          overlapping_plan = {
+              **valid_plan,
+              "tasks": [valid_plan["tasks"][0],
+                  {**valid_plan["tasks"][1], "reads": ["reports/primary.md"]},
+                  valid_plan["tasks"][2]],
+          }
+          if not any("overlap" in item.casefold() for item in split_runtime.plan_diagnostics(overlapping_plan)):
+              raise SystemExit("root DAG diagnostics missed a concurrent read/write overlap")
           import os
           from types import SimpleNamespace
           from unittest.mock import patch
 
-          from jinx import runner as runner_runtime, sessions as sessions_runtime, supervision as supervision_runtime
+          from jinx import barrier as barrier_runtime, runner as runner_runtime, scope as scope_runtime
+          from jinx import sessions as sessions_runtime, supervision as supervision_runtime
           assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
           joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
           root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
           assert sessions_runtime.is_swarm_worker(assigned_worker)
           assert sessions_runtime.is_swarm_worker(joined_helper)
           assert not sessions_runtime.is_swarm_worker(root_coordinator)
+
+          # Single-session work must work without optional host tools, while a
+          # failed dispatch revokes native capacity for the rest of this run.
+          with patch.object(runner_runtime, "_host_metadata_from_environment", return_value={}):
+              capability_state = {}
+              runner_runtime._update_host_capabilities(capability_state, {})
+              assert capability_state == {"host_capabilities": [], "host_capabilities_confirmed": True}
+              runner_runtime._update_host_team_capability(
+                  capability_state, {"host_team": {"available": False, "reason": "adapter refused"}},
+              )
+              assert capability_state["host_team"]["available"] is False
+              assert capability_state["native_dispatch_blocked"] is True
+              with patch.object(runner_runtime, "_host_metadata_from_environment", return_value={"host_team": valid_host_team}):
+                  runner_runtime._update_host_team_capability(capability_state, {})
+              assert capability_state["host_team"]["available"] is False
+
+          # A root-authorized internal handoff does not depend on an ambient
+          # JINX_SESSION variable, which is not guaranteed by every editor CLI.
+          class _FakeSession:
+              def __init__(self, sid, directory, office=None):
+                  self.sid = sid
+                  self.dir = directory
+                  self.office = office
+                  self.sent = []
+                  self.released = []
+              def send(self, *args, **kwargs):
+                  self.sent.append((args, kwargs))
+              def claim(self, path): return SimpleNamespace(ok=True)
+              def release(self, path, record=None):
+                  self.released.append((path, record))
+                  return True
+              def beat(self, **fields):
+                  if self.office is not None:
+                      self.office.cards[self.sid].update(fields)
+          class _FakeOffice:
+              cmd = "jinx"
+              def __init__(self, root_dir):
+                  self.sessions_dir = root_dir
+                  self.cards = {
+                      "a1b2c": {"room": "a1b2c", "state": "running"},
+                      "b2c3d": {"room": "b2c3d", "state": "running"},
+                      "e5f6a": {"room": "a1b2c", "parent": "a1b2c", "split_task": "t1", "split_team": "a1b2c", "state": "running"},
+                  }
+                  self.created = []
+                  self.root_session = _FakeSession("a1b2c", root_dir / "a1b2c", self)
+              def card(self, sid): return dict(self.cards.get(sid, {}))
+              def alive(self, sid, card=None): return sid in self.cards or sid in ("c3d4e", "d4e5f", "g1h2i")
+              def new_session(self, task, **kwargs):
+                  session = _FakeSession("d4e5f", self.sessions_dir / "d4e5f", self)
+                  self.created.append((task, kwargs, session))
+                  return session
+              def session(self, sid): return self.root_session
+              def path(self, *parts): return "/".join(parts)
+          from tempfile import TemporaryDirectory
+          from pathlib import Path
+          from contextlib import nullcontext
+          with TemporaryDirectory() as temp_dir:
+              fake_office = _FakeOffice(Path(temp_dir))
+              root_caller = {"room": "c3d4e", "state": "running"}
+              fake_office.cards["c3d4e"] = root_caller
+              with patch.object(scope_runtime, "admission", return_value=nullcontext()), \
+                   patch.object(scope_runtime, "admit"), \
+                   patch.object(sessions_runtime, "_seed"), \
+                   patch("jinx.team.briefing", return_value={}), \
+                   patch.dict(os.environ, {}, clear=True):
+                  authorized_helper = sessions_runtime._join(
+                      fake_office, "a1b2c", None, None, [], automatic_helper_by="c3d4e",
+                  )
+                  assert authorized_helper.sid == "d4e5f"
+                  assert fake_office.created[-1][1]["extra"]["automatic_helper_authorized_by"] == "c3d4e"
+                  fake_office.cards["e5f6a"] = {"room": "a1b2c", "parent": "a1b2c", "split_task": "t1", "split_team": "a1b2c", "state": "running"}
+                  try:
+                      sessions_runtime._join(fake_office, "a1b2c", None, None, [], automatic_helper_by="e5f6a")
+                  except scope_runtime.Refused:
+                      pass
+                  else:
+                      raise SystemExit("worker session was allowed to create/join an automatic helper")
+
+                  # An already-started idle CLI process may attach to one root;
+                  # it must claim the slot and publish a reusable resume command.
+                  idle_session = _FakeSession("g1h2i", Path(temp_dir) / "g1h2i", fake_office)
+                  idle_context = SimpleNamespace(office=fake_office, sid="g1h2i", session=idle_session)
+                  with patch.object(sessions_runtime, "_idle_help_target", return_value="a1b2c"), \
+                       patch.object(sessions_runtime, "_join", return_value=idle_context), \
+                       patch.object(barrier_runtime, "_has_live_helper", return_value=False):
+                      attached = sessions_runtime._auto_join_idle(fake_office, [])
+                  assert attached is idle_context
+                  assert fake_office.cards["a1b2c"]["auto_helper"] == "g1h2i"
+                  assert fake_office.cards["a1b2c"]["auto_helper_cmd"] == "jinx --session g1h2i"
+                  assert idle_session.sent and idle_session.released
+
+              # When a root finishes, its bounded room bridge creates one peer;
+              # subsequent handoffs reuse that live helper instead of duplicating it.
+              class _BridgeSession(_FakeSession):
+                  def beat(self, **fields):
+                      self.office.cards[self.sid].update(fields)
+              class _BridgeOffice(_FakeOffice):
+                  def __init__(self, root_dir):
+                      super().__init__(root_dir)
+                      self.cards = {
+                          "a1b2c": {"id": "a1b2c", "room": "a1b2c", "state": "running", "round": 2},
+                          "c3d4e": {"id": "c3d4e", "room": "c3d4e", "state": "running", "round": 1},
+                      }
+                  def peers(self, exclude=None):
+                      return [{"id": sid} for sid in self.cards if sid != exclude]
+                  def session(self, sid):
+                      return _BridgeSession(sid, self.sessions_dir / sid, self)
+              bridge_office = _BridgeOffice(Path(temp_dir))
+              bridge_helper = SimpleNamespace(sid="f6g7h")
+              bridge_office.cards["f6g7h"] = {"id": "f6g7h", "room": "a1b2c", "state": "running"}
+              bridge_ctx = SimpleNamespace(office=bridge_office, sid="c3d4e", split_team="", split_task="")
+              joins = []
+              def _create_bridge_helper(*args, **kwargs):
+                  joins.append((args, kwargs))
+                  return bridge_helper
+              with patch.object(sessions_runtime, "_active", return_value=["a1b2c", "c3d4e"]), \
+                   patch.object(sessions_runtime, "_join", side_effect=_create_bridge_helper):
+                  assert barrier_runtime.handoff(bridge_ctx) == "f6g7h"
+                  assert bridge_office.cards["a1b2c"]["auto_helper"] == "f6g7h"
+                  assert barrier_runtime.handoff(bridge_ctx) == "f6g7h"
+                  assert len(joins) == 1, "a live helper was duplicated rather than reused"
+                  worker_ctx = SimpleNamespace(office=bridge_office, sid="e5f6a", split_team="a1b2c", split_task="task-1")
+                  bridge_office.cards["e5f6a"] = {"id": "e5f6a", "room": "a1b2c", "parent": "a1b2c", "split_team": "a1b2c", "split_task": "task-1", "state": "running"}
+                  assert barrier_runtime.handoff(worker_ctx) is None
+                  assert len(joins) == 1, "a worker was allowed to start a room-helper handoff"
+
+          # Command lineage recognizes actual launches but ignores prose/arguments.
+          assert scope_runtime._command_starts_jinx(["uv", "run", "jinx", "--help"])
+          assert scope_runtime._command_starts_jinx(["python", "-m", "jinx"])
+          assert scope_runtime._command_starts_jinx(["python", ".agent/jinx.py", "--task", "demo"])
+          assert scope_runtime._command_starts_jinx(["&", r"C:\Python\python.exe", r".agent\jinx.py"])
+          assert not scope_runtime._command_starts_jinx(["echo", "jinx"])
+          assert not scope_runtime._command_starts_jinx(["python", "example.py", "--arg", "jinx"])
+          assert not scope_runtime._command_starts_jinx(["echo", "python -m jinx"])
+
           process_token = supervision_runtime.process_birth_token(os.getpid())
           if not process_token or supervision_runtime._process_state(os.getpid(), process_token) != "same":
               raise SystemExit(f"platform process identity is unavailable or inconsistent: {process_token!r}")
           required_tasks = [
               {"id": "primary", "profile": "research", "depends_on": []},
               {"id": "review", "profile": "verification", "depends_on": []},
-              {"id": "observe_live", "profile": "observer", "observer_kind": "liveness", "depends_on": []},
-              {"id": "observe_loop", "profile": "observer", "observer_kind": "loop", "depends_on": []},
-              {"id": "observe_mail", "profile": "observer", "observer_kind": "communication", "depends_on": []},
           ]
-          worker_ids = ("worker_a", "worker_b", "worker_c", "worker_d", "worker_e")
+          worker_ids = ("worker_a", "worker_b")
           completed_queue = {
               "status": "completed",
               "parent_preflight_contract": {"preflight": {"schema_version": 3, "stage": "ready"}},
@@ -312,15 +466,17 @@ jobs:
           }
           assert runner_runtime._required_swarm_queue_completed(completed_queue)
           unfinished_tasks = dict(completed_queue["tasks"])
-          unfinished_tasks["observe_mail"] = {"status": "submitted", "worker": "worker_e"}
-          duplicate_workers = dict(completed_queue["tasks"])
-          duplicate_workers["observe_mail"] = {"status": "completed", "worker": "worker_a"}
+          unfinished_tasks["review"] = {"status": "submitted", "worker": "worker_b"}
           for unfinished in (
               {**completed_queue, "status": "active"},
               {**completed_queue, "tasks": unfinished_tasks},
-              {**completed_queue, "tasks": duplicate_workers},
           ):
               assert not runner_runtime._required_swarm_queue_completed(unfinished)
+          # Sequential reuse of a worker identity is allowed; queue completion
+          # is about accepted DAG tasks, never a fixed number of distinct workers.
+          reused_worker = dict(completed_queue["tasks"])
+          reused_worker["review"] = {"status": "completed", "worker": "worker_a"}
+          assert runner_runtime._required_swarm_queue_completed({**completed_queue, "tasks": reused_worker})
 
           # A phases-only single-session fallback must not be held hostage by
           # a queue that was never created. An already-created queue remains

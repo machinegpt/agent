@@ -48,6 +48,8 @@ import logging
 import math
 import os
 import re
+import shlex
+import ntpath
 import stat
 import time
 from pathlib import Path
@@ -230,10 +232,79 @@ class Link(NamedTuple):
 
 
 _NOT_ALNUM = re.compile(r"[\W_]+")
-# Common JINX shell entry points: the project script, installed console
-# commands (including Windows executables), and the Python module. This is a
-# conservative lineage detector, not a substitute for host-side process policy.
-_LAUNCH = re.compile(r"\b(?:jinx|jinx-cli)(?:\.exe)?\b|\bjinx\.py\b|\bjinx\.cli\b", re.I)
+_JINX_EXECUTABLES = frozenset(("jinx", "jinx.exe", "jinx-cli", "jinx-cli.exe"))
+_PYTHON_EXECUTABLE = re.compile(r"^(?:python(?:[0-9]+(?:\.[0-9]+)*)?|py)(?:\.exe)?$", re.I)
+_SHELL_WRAPPERS = frozenset(("bash", "sh", "zsh", "cmd", "cmd.exe", "powershell", "pwsh"))
+_COMMAND_PREFIXES = frozenset(("&", "command", "exec", "nohup", "time", "sudo", "nice"))
+
+
+def _basename(token: str) -> str:
+    """Portable executable basename for POSIX and Windows command strings."""
+    return ntpath.basename(token.replace("/", "\\")).casefold()
+
+
+def _shell_commands(script: str) -> List[List[str]]:
+    """Tokenize top-level shell commands without treating argument text as an executable."""
+    try:
+        lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        commands: List[List[str]] = []
+        current: List[str] = []
+        for token in lexer:
+            if token and all(char in ";&|" for char in token):
+                if current:
+                    commands.append(current)
+                    current = []
+            else:
+                current.append(token)
+        if current:
+            commands.append(current)
+        return commands
+    except (ValueError, TypeError):
+        return []
+
+
+def _command_starts_jinx(argv: Sequence[str], *, depth: int = 0) -> bool:
+    """Recognize a real JINX executable/module invocation, not a mention in arguments."""
+    if not argv or depth > 3:
+        return False
+    args = list(argv)
+    while args:
+        name = _basename(args[0])
+        if name in _COMMAND_PREFIXES:
+            args.pop(0)
+            continue
+        if name == "env":
+            args.pop(0)
+            while args and (args[0].startswith("-") or ("=" in args[0] and not args[0].startswith("="))):
+                args.pop(0)
+            continue
+        if name in ("uv", "poetry", "pipenv", "pdm", "rye", "pipx"):
+            args.pop(0)
+            if args and args[0].casefold() in ("run", "exec"):
+                args.pop(0)
+            continue
+        if name in _SHELL_WRAPPERS:
+            for index, token in enumerate(args[1:], 1):
+                if token in ("-c", "-lc", "/c", "-command", "-Command") and index + 1 < len(args):
+                    nested = args[index + 1]
+                    return any(_command_starts_jinx(command, depth=depth + 1)
+                               for command in _shell_commands(nested))
+            return False
+        if name in _JINX_EXECUTABLES or name == "jinx.py":
+            return True
+        if _PYTHON_EXECUTABLE.fullmatch(name):
+            for index, token in enumerate(args[1:], 1):
+                if token == "-m" and index + 1 < len(args):
+                    return args[index + 1].casefold() in ("jinx", "jinx.cli")
+                if _basename(token) == "jinx.py":
+                    return True
+            return False
+        # A Python launcher can be invoked through the Windows `py -3.x` form;
+        # other executables mentioning jinx in flags or filenames are not launches.
+        return False
+    return False
 
 
 def task_key(text: Any) -> str:
@@ -258,12 +329,13 @@ def _load_capped(path: Path) -> Any:
 
 
 def _launch_scripts(calls: Iterable[Tuple[Any, Any]]) -> List[str]:
-    """The shell scripts among ``(tool name, parameters)`` pairs that start JINX."""
+    """Return only shell scripts containing an actual JINX command invocation."""
     out: List[str] = []
     for name, params in calls:
         script = params.get("script") if isinstance(params, dict) else None
-        if name == "bash_exec" and isinstance(script, str) and _LAUNCH.search(script):
-            out.append(script)
+        if name == "bash_exec" and isinstance(script, str):
+            if any(_command_starts_jinx(command) for command in _shell_commands(script)):
+                out.append(script)
     return out
 
 

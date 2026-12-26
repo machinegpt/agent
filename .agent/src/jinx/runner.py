@@ -3550,8 +3550,10 @@ def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> 
     """Accept optional tool capabilities only from the trusted host adapter."""
     host_metadata = _host_metadata_from_environment()
     if "host_capabilities" not in host_metadata:
+        # No optional adapter tools is a known, safe empty capability set.
+        # Schema-v3 single-session work must not require a native swarm adapter.
         run_state["host_capabilities"] = []
-        run_state["host_capabilities_confirmed"] = False
+        run_state["host_capabilities_confirmed"] = True
         return
     raw = host_metadata.get("host_capabilities")
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
@@ -3574,6 +3576,30 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
     The model-authored response YAML is not an attestation channel. Without a
     host adapter setting JINX_HOST_METADATA_JSON, JINX fails closed to one session.
     """
+    # A failed native dispatch is a run-local revocation. Do not re-enable it
+    # from the unchanged positive startup attestation on the next model cycle.
+    # The host may advertise a new capability in a fresh root JINX process.
+    if run_state.get("native_dispatch_blocked") is True:
+        return
+    if isinstance(response_data, dict):
+        host_result = response_data.get("host_team")
+        if isinstance(host_result, dict) and host_result.get("available") is False:
+            reason = host_result.get("reason")
+            run_state["native_dispatch_blocked"] = True
+            run_state["host_team"] = {
+                "available": False, "native": False,
+                "reason": str(reason or "The native team adapter rejected this dispatch")[:500],
+            }
+            run_state["host_team_confirmed"] = True
+            return
+        if response_data.get("host_team_available") is False:
+            run_state["native_dispatch_blocked"] = True
+            run_state["host_team"] = {
+                "available": False, "native": False,
+                "reason": str(response_data.get("host_team_reason") or "The native team adapter rejected this dispatch")[:500],
+            }
+            run_state["host_team_confirmed"] = True
+            return
     host_metadata = _host_metadata_from_environment()
     raw = host_metadata.get("host_team")
     if not isinstance(raw, dict) or type(raw.get("available")) is not bool:
