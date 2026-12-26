@@ -2293,7 +2293,8 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     native_resume_tool: Optional[str] = None,
                     native_model_policy: Optional[Mapping[str, Any]] = None,
                     native_worker_spawn_policy: Optional[Mapping[str, Any]] = None,
-                    native_coordinator_shell_policy: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+                    native_coordinator_shell_policy: Optional[Mapping[str, Any]] = None,
+                    native_session_lifecycle: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Build a host request from durable queue state, queue state remains authoritative.
 
     ``native_capacity`` and the native tool names are supplied by the parent's
@@ -2440,6 +2441,15 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             "worker_workspaces": worker_workspaces,
             "task_workspaces": task_workspaces,
             "abandoned_workspaces": abandoned_workspaces,
+            "session_cleanup": {
+                "scope": "direct_native_children_spawned_by_this_root",
+                "trigger": "after_all_dag_tasks_accepted_commits_integrated_and_final_independent_verification_passes",
+                "order": ["close_child", "delete_child_through_verified_host_api"],
+                "preserve": ["active_root_user_session", "unrelated_sessions", "unaccepted_or_running_children"],
+                "capability_field": "host_team.session_lifecycle",
+                "if_unsupported": "retain_under_editor_host_retention_and_report_limitation",
+                "never_delete_editor_private_storage_directly": True,
+            },
             "root_workspace": str(state.get("root_workspace") or ""),
             "shared_ipc_dir": str(office.root.resolve()),
             "host_team": ({
@@ -2451,6 +2461,8 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                 "model_policy": normalized_model_policy,
                 "worker_spawn_policy": normalized_worker_spawn_policy,
                 "coordinator_shell_policy": normalized_coordinator_shell_policy,
+                **({"session_lifecycle": dict(native_session_lifecycle)}
+                   if isinstance(native_session_lifecycle, Mapping) else {}),
                 **({"resume_tool": native_resume_tool.strip()}
                    if isinstance(native_resume_tool, str) and native_resume_tool.strip() else {}),
             } if native_capacity is not None else None),

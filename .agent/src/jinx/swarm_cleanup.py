@@ -26,6 +26,39 @@ from .pathutil import is_link_or_reparse_point
 logger = logging.getLogger("jinx.swarm_cleanup")
 
 
+def ensure_task_scratch_root(root: Path, root_sid: str, task_id: str) -> Path:
+    """Create a private disposable-artifact directory owned by one root/task.
+
+    All throwaway tests, generated fixtures, benchmark output and temporary logs
+    live below the project-local JINX namespace. The function refuses symlinks,
+    reparse points and paths that escape the project root.
+    """
+    if (not isinstance(root, Path) or not mail._SID_RE.fullmatch(str(root_sid))
+            or not isinstance(task_id, str) or not split._ID.fullmatch(task_id)):
+        raise ValueError("invalid JINX scratch namespace identity")
+    root_path = root.resolve(strict=True)
+    if is_link_or_reparse_point(root_path) or not root_path.is_dir():
+        raise ValueError("project root is not a real directory")
+
+    target = root_path / ".agent" / "tmp" / "jinx-swarm" / root_sid / task_id
+    current = root_path
+    for part in (".agent", "tmp", "jinx-swarm", root_sid, task_id):
+        current = current / part
+        if is_link_or_reparse_point(current):
+            raise ValueError(f"unsafe JINX scratch path component: {current}")
+        try:
+            current.mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            raise
+        if is_link_or_reparse_point(current) or not current.is_dir():
+            raise ValueError(f"JINX scratch path is not a real directory: {current}")
+        try:
+            current.resolve(strict=True).relative_to(root_path)
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError("JINX scratch path escapes the project root") from None
+    return target.resolve(strict=True)
+
+
 def _queue_fully_accepted(state: Any, root_sid: str) -> bool:
     """Require a completed queue whose every planned task was accepted by this root."""
     if not isinstance(state, Mapping) or state.get("status") != "completed":
@@ -127,6 +160,15 @@ def _remove_scratch_namespaces(root: Path, root_sid: str, queue: Mapping[str, An
     return removed
 
 
+def _has_remaining_scratch_namespaces(root: Path, root_sid: str, queue: Mapping[str, Any]) -> bool:
+    """Keep the IPC recovery pointer while any per-root scratch path remains."""
+    for workspace in _workspace_roots(root, queue):
+        target = workspace / ".agent" / "tmp" / "jinx-swarm" / root_sid
+        if is_link_or_reparse_point(target) or target.exists():
+            return True
+    return False
+
+
 def _registered_worktrees(root: Path) -> Set[Path]:
     """Return Git worktree paths registered by the root checkout."""
     try:
@@ -167,7 +209,9 @@ def _has_remaining_recorded_worktrees(root: Path, queue: Mapping[str, Any]) -> b
         if not isinstance(raw_path, str) or not raw_path.strip():
             continue
         path = Path(raw_path).expanduser()
-        if is_link_or_reparse_point(path) or not path.exists():
+        if is_link_or_reparse_point(path):
+            return True
+        if not path.exists():
             continue
         try:
             path.resolve(strict=True).relative_to(base.resolve(strict=True))
@@ -362,8 +406,9 @@ def cleanup_accepted_task(office: mail.Office, root: Path, root_sid: str, task_i
         "native_sessions_deleted": 0,
         "native_sessions_retained": None,
         "native_cleanup_reason": (
-            "No verified host-native session-delete adapter is exposed to the JINX runtime; "
-            "the editor-owned transcript is outside the JINX IPC directory."
+            "JINX owns only its IPC session directories, not editor-native transcripts. "
+            "The host must close/delete mapped child sessions through its verified native API; "
+            "otherwise the transcript remains under the editor's retention policy."
         ),
     }
     if (not isinstance(office, mail.Office) or not isinstance(root, Path)
@@ -451,8 +496,9 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
         "native_sessions_deleted": 0,
         "native_sessions_retained": None,
         "native_cleanup_reason": (
-            "No verified host-native session-delete adapter is exposed to the JINX runtime; "
-            "the editor-owned transcript is outside the JINX IPC directory."
+            "JINX owns only its IPC session directories, not editor-native transcripts. "
+            "The host must close/delete mapped child sessions through its verified native API; "
+            "otherwise the transcript remains under the editor's retention policy."
         ),
     }
     if ctx is None or not getattr(ctx, "sid", None) or getattr(ctx, "split_team", "") or getattr(ctx, "split_task", ""):
@@ -517,6 +563,14 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
     # Only after every worker session was actually removed (therefore its step
     # lock is released) may root remove disposable artifacts and worktrees.
     result["scratch_namespaces_removed"] = _remove_scratch_namespaces(root_path, root_sid, queue)
+    if _has_remaining_scratch_namespaces(root_path, root_sid, queue):
+        result["scratch_cleanup_pending"] = True
+        logger.warning(
+            "Keeping completed root JINX session %s: disposable scratch data remains or could not be safely removed",
+            root_sid,
+        )
+        return result
+    result["scratch_cleanup_pending"] = False
     result["worktrees_removed"] = _remove_integrated_worktrees(root_path, queue)
     if _has_remaining_recorded_worktrees(root_path, queue):
         logger.warning(
@@ -530,3 +584,49 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
     if _remove_session_dir(office, root_sid, expected_parent=None):
         result["root_session_removed"] = True
     return result
+
+
+def cleanup_stale_completed_root_swarms(
+    office: mail.Office, root: Path, *, exclude_sid: Optional[str] = None, limit: int = 32,
+) -> Dict[str, int]:
+    """Retry crash-interrupted cleanup for fully accepted, already-closed roots.
+
+    This is a bounded opportunistic sweep. It never cleans active, failed,
+    blocked, unaccepted or worker sessions; the same final acceptance, child
+    liveness, lock, path and integrated-worktree checks run again per root.
+    """
+    summary = {"examined": 0, "removed": 0, "retained": 0}
+    if (not isinstance(office, mail.Office) or not isinstance(root, Path)
+            or isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        return summary
+    try:
+        session_ids = office.session_ids()
+    except (OSError, mail.MailError, ValueError, TypeError):
+        return summary
+    from types import SimpleNamespace
+    for sid in session_ids:
+        if sid == exclude_sid:
+            continue
+        if summary["examined"] >= min(limit, 128):
+            break
+        try:
+            card = office.card(sid)
+        except (OSError, mail.MailError, ValueError, TypeError):
+            continue
+        if (not isinstance(card, Mapping) or card.get("state") != "done"
+                or card.get("parent") or card.get("split_team") or card.get("split_task")
+                or str(card.get("room") or sid) != sid):
+            continue
+        summary["examined"] += 1
+        ctx = SimpleNamespace(sid=sid, office=office, root=root, split_team="", split_task="")
+        try:
+            result = cleanup_completed_root_swarm(ctx)
+        except Exception:
+            logger.warning("Could not retry stale completed swarm cleanup for %s", sid, exc_info=True)
+            summary["retained"] += 1
+            continue
+        if result.get("root_session_removed"):
+            summary["removed"] += 1
+        elif result.get("eligible"):
+            summary["retained"] += 1
+    return summary

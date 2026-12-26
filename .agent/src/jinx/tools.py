@@ -145,6 +145,54 @@ WORKER_CONTROL_PLANE_ENFORCEMENTS = frozenset((
 COORDINATOR_SHELL_ENFORCEMENTS = frozenset((
     "fail_closed_hook", "native_command_permission_deny", "host_sandbox_blocklist",
 ))
+NATIVE_SESSION_DELETE_METHODS = frozenset((
+    "acp_session_delete", "codex_cli_delete", "gemini_cli_delete", "host_native_tool",
+))
+NATIVE_SESSION_DELETE_SEMANTICS = frozenset(("hard", "history_only", "unknown"))
+
+
+def native_session_lifecycle(value: Any) -> Dict[str, Any] | None:
+    """Validate an optional host-native child-session close/delete capability.
+
+    This is deliberately not part of the swarm-dispatch gate. Editors that do
+    not expose a safe delete API may still run a swarm; their native transcripts
+    remain under host retention policy instead of being removed from disk by JINX.
+    """
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("session_lifecycle")
+    if not isinstance(policy, dict):
+        return None
+    method = policy.get("delete_method")
+    semantics = policy.get("delete_semantics")
+    if (policy.get("verified") is not True
+            or policy.get("scope") != "root_spawned_children"
+            or policy.get("handles_mapped") is not True
+            or policy.get("close_supported") is not True
+            or policy.get("delete_supported") is not True
+            or not isinstance(method, str)
+            or method not in NATIVE_SESSION_DELETE_METHODS
+            or not isinstance(semantics, str)
+            or semantics not in NATIVE_SESSION_DELETE_SEMANTICS):
+        return None
+    normalized: Dict[str, Any] = {
+        "verified": True,
+        "scope": "root_spawned_children",
+        "handles_mapped": True,
+        "close_supported": True,
+        "delete_supported": True,
+        "delete_method": method,
+        "delete_semantics": semantics,
+    }
+    tool_name = policy.get("delete_tool_name")
+    if method == "host_native_tool":
+        if (not isinstance(tool_name, str) or not tool_name.strip()
+                or len(tool_name.strip()) > 160
+                or any(ord(char) < 32 for char in tool_name)):
+            return None
+        normalized["delete_tool_name"] = tool_name.strip()
+    return normalized
+
 _NON_NATIVE_TEAM_TOOL_NAMES = {
     # Shell/process launchers are execution tools, not child-agent contexts.
     "bash", "bash_exec", "shell", "terminal", "run_in_terminal", "exec", "execute",
@@ -338,7 +386,7 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 def host_capability_request() -> Dict[str, Any]:
     """Describe optional tools, native facilities, model policy and native team handshake."""
     return {
-        "protocol_version": 6,
+        "protocol_version": 7,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
         "trusted_metadata_transport": {
             "environment_variable": "JINX_HOST_METADATA_JSON",
@@ -397,6 +445,30 @@ def host_capability_request() -> Dict[str, Any]:
                 "available", "native", "context_role", "spawn_tool", "max_concurrency", "model_policy",
                 "worker_spawn_policy", "coordinator_shell_policy",
             ],
+            "optional_fields": ["session_lifecycle"],
+            "session_lifecycle": {
+                "response_path": "JINX_HOST_METADATA_JSON.host_team.session_lifecycle",
+                "scope_value": "root_spawned_children",
+                "required_fields": [
+                    "verified", "scope", "handles_mapped", "close_supported",
+                    "delete_supported", "delete_method", "delete_semantics",
+                ],
+                "delete_method_values": sorted(NATIVE_SESSION_DELETE_METHODS),
+                "delete_tool_name_required_when_method": "host_native_tool",
+                "delete_semantics_values": sorted(NATIVE_SESSION_DELETE_SEMANTICS),
+                "meaning": (
+                    "Optional capability only. It must identify a real host-native close-then-delete "
+                    "API for direct child sessions spawned by this root and preserve an exact JINX-worker "
+                    "to native-handle mapping. It never authorizes deleting the current root/user session "
+                    "or unrelated sessions. A delete success may mean hard removal or history-only removal; "
+                    "report the verified semantics and never claim physical erasure when semantics are unknown."
+                ),
+                "completion_receipt_fields": [
+                    "requested_count", "deleted_count", "retained_count",
+                    "delete_method", "delete_semantics", "blockers",
+                ],
+                "if_unavailable": "leave_native_editor_transcripts_under_host_retention; never_unlink_private_storage",
+            },
             "required_fields_when_unavailable": ["available", "native", "reason"],
             "capacity_counts_children_only": True,
             "meaning": (

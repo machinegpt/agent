@@ -29,7 +29,7 @@ from .state import (
 )
 from .tools import (
     HOST_FACILITY_NAMES, OPTIONAL_CAPABILITY_NAMES, host_capability_request,
-    native_coordinator_shell_policy, native_model_policy, native_team_capacity,
+    native_coordinator_shell_policy, native_model_policy, native_session_lifecycle, native_team_capacity,
     native_worker_spawn_policy, tool_schema,
 )
 from .pathutil import is_link_or_reparse_point, relative_posix
@@ -1284,6 +1284,27 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
         except (OSError, ValueError):
             assignment = {}
     facts: List[str] = []
+    if SESSION is not None:
+        # Workers always receive a task-private scratch namespace. The root
+        # coordinator receives one only when the trusted host has verified a
+        # native team, so single-session tasks do not leave orphaned scratch.
+        try:
+            should_provision_scratch = bool(SESSION.split_task)
+            if not should_provision_scratch:
+                host_team = _host_metadata_from_environment().get("host_team")
+                should_provision_scratch = native_team_capacity(host_team) > 0
+            if should_provision_scratch:
+                from . import swarm_cleanup
+                scratch_root = swarm_cleanup.ensure_task_scratch_root(
+                    SESSION.root,
+                    SESSION.split_team or SESSION.sid,
+                    SESSION.split_task or "coordinator",
+                )
+                facts.append(prompts.SPLIT_SCRATCH_ROOT_FACT.format(path=scratch_root))
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            # Never fall back to a guessed path. The agent is told not to create
+            # disposable artefacts elsewhere when safe isolation is unavailable.
+            facts.append(prompts.SPLIT_SCRATCH_UNAVAILABLE_FACT.format(reason=str(exc)[:300]))
     if assignment:
         task = prompts.SPLIT_TASK_LABEL.format(
             task_id=assignment.get("id"), description=assignment.get("description")
@@ -3611,6 +3632,9 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
     resume_tool = raw.get("resume_tool")
     if isinstance(resume_tool, str) and resume_tool.strip():
         normalized["resume_tool"] = resume_tool.strip()
+    lifecycle = native_session_lifecycle(raw)
+    if lifecycle is not None:
+        normalized["session_lifecycle"] = lifecycle
     run_state["host_team"] = normalized
     run_state["host_team_confirmed"] = True
 

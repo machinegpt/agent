@@ -283,6 +283,24 @@ def main() -> None:
 
     task_str: str = " ".join(args.task).strip()
 
+    # Retry cleanup left behind by a process crash after a swarm was fully
+    # accepted. Never sweep the session explicitly requested by this invocation.
+    if sessions.enabled():
+        try:
+            from . import swarm_cleanup
+            office = sessions._office()
+            excluded_sid = (args.session or os.environ.get("JINX_SESSION") or "").strip() or None
+            swept = swarm_cleanup.cleanup_stale_completed_root_swarms(
+                office, sessions.project_root(), exclude_sid=excluded_sid,
+            )
+            if swept.get("removed"):
+                logger.info(
+                    "Retried cleanup for %s stale completed JINX swarm(s)", swept["removed"],
+                )
+        except Exception:
+            # Cleanup is maintenance and must never prevent a new user task.
+            logger.warning("Could not run stale completed-swarm cleanup", exc_info=True)
+
     for option, value in (("--join", args.join), ("--parent", args.parent)):
         if value and not sessions.enabled():
             logger.error(prompts.CLI_OPTION_NEEDS_SESSIONS, option)
