@@ -291,7 +291,7 @@ content:
     id: call_123
     name: bash_exec
     input:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 ```
 
 Поле `content` допускается передать и как обычную строку. JINX нормализует её в один блок `text`. Любой блок `tool_use`, в котором отсутствуют `id`/`name` либо `input` не является объектом, отклоняется и возвращается модели как ошибка в `tool_result`, вместо аварийного завершения раунда.
@@ -305,7 +305,7 @@ calls:
   - id: call_123
     name: bash_exec
     params:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 processed_tool_use_ids:  # предыдущие выполненные вызовы сохраняются в ledger
   - call_00
   - call_01
@@ -321,14 +321,14 @@ retry: false
 ```yaml
 results:
   - tool_use_id: call_123
-    content: "59 passed in 0.14s"
+    content: "hello"
     executed: true
     success: true
     structured_content:
       execution:
         executed: true
         exit_code: 0
-        command_sha256: 89ad73511885f2291fc411e4a2b9b8c3d4f170c69fb2b579ab882748bcb519c7
+        command_sha256: 3ccfce50fa56bee2a9f453113f257a85e3ee116fe22e039a990342c906501ccb
 ```
 
 Каждый результат хостового инструмента обязан содержать явное булево поле `executed`: `true` — только если именно этот вызов действительно запускался; `false` — если инструмент не запускался, был заблокирован или результат синтетический. Отсутствующее или некорректное значение не подтверждает выполнение и никогда не считается доказательством. Для `bash_exec` поле `structured_content.execution` должно содержать `executed: true`, фактический целочисленный `exit_code` и SHA-256 точной UTF-8 строки `script`. Ненулевой код завершения не отменяет факт запуска команды; указывайте фактический код. Не определяйте отказ по префиксу текста.

@@ -291,7 +291,7 @@ content:
     id: call_123
     name: bash_exec
     input:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 ```
 
 `content` may also be supplied as a plain string. JINX normalizes it into a single `text` block. Any `tool_use` block that is missing `id`/`name`, or whose `input` is not an object, is rejected and fed back to the model as a `tool_result` error instead of aborting the round.
@@ -305,7 +305,7 @@ calls:
   - id: call_123
     name: bash_exec
     params:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 processed_tool_use_ids:  # earlier executed calls remain in the run ledger
   - call_00
   - call_01
@@ -321,14 +321,14 @@ retry: false
 ```yaml
 results:
   - tool_use_id: call_123
-    content: "59 passed in 0.14s"
+    content: "hello"
     executed: true
     success: true
     structured_content:
       execution:
         executed: true
         exit_code: 0
-        command_sha256: 89ad73511885f2291fc411e4a2b9b8c3d4f170c69fb2b579ab882748bcb519c7
+        command_sha256: 3ccfce50fa56bee2a9f453113f257a85e3ee116fe22e039a990342c906501ccb
 ```
 
 Every host tool result must include an explicit boolean `executed` field. Set it to `true` only when the exact call ran; missing or invalid metadata is unverified and never counts as execution evidence. For `bash_exec`, include `structured_content.execution` with `executed: true`, the actual integer `exit_code`, and the SHA-256 of the exact UTF-8 `script`. A command that ran and returned a nonzero exit code is still executed; refusals and synthetic results must use `executed: false`.

@@ -288,7 +288,7 @@ content:
     id: call_123
     name: bash_exec
     input:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 ```
 
 `content` 字段也允许直接以普通字符串给出，JINX 会将其归一化为单个 `text` 块。任何缺少 `id`／`name`，或 `input` 不是对象的 `tool_use` 块都会被拒绝，并以 `tool_result` 错误的形式回传给模型，而不会导致本轮异常中止。
@@ -302,7 +302,7 @@ calls:
   - id: call_123
     name: bash_exec
     params:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 processed_tool_use_ids:  # ledger 中保留较早已执行的调用
   - call_00
   - call_01
@@ -318,14 +318,14 @@ retry: false
 ```yaml
 results:
   - tool_use_id: call_123
-    content: "59 passed in 0.14s"
+    content: "hello"
     executed: true
     success: true
     structured_content:
       execution:
         executed: true
         exit_code: 0
-        command_sha256: 89ad73511885f2291fc411e4a2b9b8c3d4f170c69fb2b579ab882748bcb519c7
+        command_sha256: 3ccfce50fa56bee2a9f453113f257a85e3ee116fe22e039a990342c906501ccb
 ```
 
 每个宿主工具结果都必须包含明确的布尔字段 `executed`：只有该调用确实运行时才设为 `true`；工具未运行、被阻止或结果为合成结果时设为 `false`。缺失或无效的值未经验证，绝不能作为执行证据。对于 `bash_exec`，`structured_content.execution` 必须包含 `executed: true`、实际整数 `exit_code`，以及对收到的精确 UTF-8 `script` 计算的 SHA-256。非零退出码仍表示命令确实运行，必须填写实际退出码。不要根据输出文本前缀判断拒绝。
