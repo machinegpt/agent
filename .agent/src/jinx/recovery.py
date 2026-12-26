@@ -74,9 +74,32 @@ def _fsync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
+def _canonical_storage_path(path: Path) -> Path:
+    """Normalize macOS's system ``/var`` alias without allowing arbitrary links.
+
+    macOS exposes ``/var`` as a symlink to ``/private/var``. Temporary and
+    installed package paths can therefore be lexically under ``/var`` even
+    though their physical location is under ``/private/var``. Check the exact
+    system target before rewriting it; every component of the canonical path
+    is still checked by :func:`_mkdir_safe` for links and reparse points.
+    """
+    absolute = Path(os.path.abspath(str(path)))
+    if absolute.anchor == "/" and len(absolute.parts) > 1 and absolute.parts[1] == "var":
+        system_alias = Path("/var")
+        expected_target = Path("/private/var")
+        if is_link_or_reparse_point(system_alias):
+            try:
+                alias_target = system_alias.resolve(strict=True)
+            except (OSError, RuntimeError):
+                alias_target = None
+            if alias_target == expected_target:
+                return expected_target.joinpath(*absolute.parts[2:])
+    return absolute
+
+
 def _mkdir_safe(path: Path) -> None:
     """Create directory components without traversing symlinks or reparse points."""
-    absolute = Path(os.path.abspath(str(path)))
+    absolute = _canonical_storage_path(path)
     current = Path(absolute.anchor)
     for part in absolute.parts[1:]:
         current = current / part
