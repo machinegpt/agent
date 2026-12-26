@@ -762,18 +762,175 @@ def promote_observer_to_recovery(
     office: mail.Office, parent_sid: str, actor_sid: str, observer_kind: str, reason: str,
     *, allow_missing_coverage: bool = False,
 ) -> Dict[str, Any]:
-    """Retired compatibility entry point; the supervisor may never grow the DAG.
+    """Promote an observer through a root-authorized, bounded recovery wave.
 
-    Root-coordinator task planning must remain an explicit, evidence-backed model
-    decision. Automatically composing a replacement observer/recovery/verification
-    trio here would make the supervisor a second staffing authority.
+    The replacement observer is appended first so coverage is never dropped. The
+    former observer may leave its read-only assignment only after replacement
+    coverage is actually running (enforced by split.complete_task). The wave adds
+    task records but never increases root-selected concurrency or host capacity.
     """
-    del office, parent_sid, actor_sid, observer_kind, reason, allow_missing_coverage
-    return {
-        "status": "denied",
-        "reason": "The supervisor cannot append tasks or change staffing; the root coordinator must author a new DAG assignment",
-    }
+    parent_sid = _sid(parent_sid)
+    actor_sid = _sid(actor_sid)
+    if not _authorized_actor(office, parent_sid, actor_sid):
+        return {"status": "denied"}
+    if observer_kind not in split._OBSERVER_KINDS:
+        return {"status": "invalid_observer_kind"}
+    if not isinstance(reason, str) or not reason.strip():
+        return {"status": "repair_reason_required"}
+    reason = reason.strip()[:2400]
+    try:
+        state = split.read_plan(office, parent_sid)
+    except (OSError, ValueError, mail.MailError, split.SplitError):
+        restored = restore_last_good_queue(office, parent_sid)
+        if restored.get("status") != "restored":
+            return {"status": "queue_unrecoverable", "snapshot": restored.get("status")}
+        state = split.read_plan(office, parent_sid)
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    task_states = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    contract = state.get("parent_preflight_contract") if isinstance(state.get("parent_preflight_contract"), dict) else {}
+    preflight = contract.get("preflight") if isinstance(contract.get("preflight"), dict) else {}
+    if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
+        return {"status": "root_contract_not_ready"}
 
+    # Avoid duplicating a recovery wave when the CLI repeats the same command.
+    reason_digest = hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
+    marker = f"SUPERVISOR_REPAIR:{reason_digest}"
+    for spec in plan.get("tasks", []):
+        if (isinstance(spec, dict) and spec.get("profile") == "recovery"
+                and marker in str(spec.get("context") or "")):
+            return {"status": "already_requested", "repair_task": spec.get("id")}
+
+    current_observers = [
+        (spec, task_states.get(spec.get("id"), {}))
+        for spec in plan.get("tasks", []) if isinstance(spec, dict)
+        and spec.get("profile") == "observer" and spec.get("observer_kind") == observer_kind
+    ]
+    if not current_observers and not allow_missing_coverage:
+        return {"status": "observer_kind_not_found"}
+    covered = any(
+        isinstance(item, dict) and item.get("status") == "running"
+        and isinstance(item.get("worker"), str) and item.get("worker")
+        and office.alive(item.get("worker"), office.card(item.get("worker")))
+        for _, item in current_observers
+    )
+    if not covered and not allow_missing_coverage:
+        return {"status": "observer_coverage_missing", "observer_kind": observer_kind}
+
+    active_assignments = sum(
+        1 for item in task_states.values()
+        if isinstance(item, dict) and item.get("status") in ("running", "submitted")
+    )
+    # Recovery work is appended to the root-owned DAG, but this subsystem never
+    # enlarges the coordinator's chosen workforce or the host's native capacity.
+    # The normal dispatcher starts the replacement observer and then the repair
+    # task as slots become available; the verifier follows the repair dependency.
+
+    stamp = time.time_ns()
+    observer_id = f"obs_{observer_kind}_{stamp}"
+    repair_id = f"jrepair_{stamp}"
+    verify_id = f"jverify_{stamp}"
+    task_text = prompts.SUPERVISOR_RECOVERY_TASKS
+    common_context = task_text["evidence_context"].format(marker=marker, reason=reason)
+    additions = [
+        {
+            "id": observer_id,
+            "description": task_text["observer_description"].format(observer_kind=observer_kind),
+            "acceptance": [
+                task_text["observer_acceptance"][key].format(observer_kind=observer_kind)
+                for key in sorted(task_text["observer_acceptance"])
+            ],
+            "depends_on": [], "reads": [], "writes": [], "artifacts": [],
+            "profile": "observer", "observer_kind": observer_kind,
+            "context": task_text["observer_context"].format(context=common_context),
+        },
+        {
+            "id": repair_id,
+            "description": task_text["repair_description"],
+            "acceptance": [task_text["repair_acceptance"][key] for key in sorted(task_text["repair_acceptance"])],
+            "depends_on": [], "reads": [".agent/src/jinx/"], "writes": [".agent/src/jinx/"],
+            "artifacts": [".agent/src/jinx/"], "profile": "recovery",
+            "context": task_text["repair_context"].format(context=common_context),
+        },
+        {
+            "id": verify_id,
+            "description": task_text["verification_description"],
+            "acceptance": [task_text["verification_acceptance"][key] for key in sorted(task_text["verification_acceptance"])],
+            "depends_on": [repair_id], "reads": [".agent/src/jinx/"], "writes": [],
+            "artifacts": [], "profile": "verification",
+            "context": task_text["verification_context"].format(repair_task=repair_id),
+        },
+    ]
+    raw_plan = dict(plan)
+    raw_plan["tasks"] = []
+    for spec in plan.get("tasks", []):
+        clean = dict(spec)
+        clean.pop("_write_scope_declared", None)
+        raw_plan["tasks"].append(clean)
+    raw_plan["tasks"].extend(additions)
+    try:
+        coordinator = office.session(parent_sid)
+        extended = split.create_plan(
+            office, coordinator, raw_plan,
+            parent_preflight=contract.get("preflight"),
+            parent_evidence_ledger=contract.get("evidence"),
+            parent_host_capabilities=contract.get("host_capabilities"),
+        )
+    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
+        return {"status": "plan_extension_failed", "error": str(exc)[:800]}
+    ensure_watchdog_daemon(office, parent_sid, known_active=True)
+    result = {
+        "status": "recovery_wave_appended", "observer_task": observer_id,
+        "repair_task": repair_id, "verification_task": verify_id,
+        "max_concurrency": extended.get("plan", {}).get("max_concurrency"),
+        "active_assignments_at_promotion": active_assignments,
+        "workforce_expanded": False,
+        "reason_digest": reason_digest,
+    }
+    _append_event(office, parent_sid, {"at": time.time(), "kind": "observer_promoted_to_recovery", "actor": actor_sid, **result})
+    return result
+
+def _automatic_repair_wave(
+    office: mail.Office, parent_sid: str, task_id: str, recovery_count: int, signals: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Escalate recurring failures into a diagnostic JINX repair wave after independent retries."""
+    from .config import TEAM_SUPERVISOR_REPAIR_AFTER
+    if recovery_count < TEAM_SUPERVISOR_REPAIR_AFTER or not signals:
+        return None
+    try:
+        state = split.read_plan(office, parent_sid)
+    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
+        return None
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    task_states = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    current = task_states.get(task_id)
+    if not isinstance(current, dict) or current.get("status") != "pending":
+        return None
+    # Map signal families to the observer best positioned to diagnose the repeated fault.
+    preferred = (
+        "communication" if any(code in signals for code in ("mailbox_rejections", "stale_request_without_response"))
+        else "loop" if any(code in signals for code in ("repeated_tool_outcome", "same_state_streak", "dead_streak", "no_state_streak"))
+        else "liveness"
+    )
+    observer_specs = [
+        spec for spec in (plan.get("tasks") or [])
+        if isinstance(spec, dict) and spec.get("profile") == "observer"
+    ]
+    existing_kinds = {spec.get("observer_kind") for spec in observer_specs}
+    if preferred not in existing_kinds:
+        preferred = next(iter(sorted(existing_kinds)), "liveness")
+    reason = prompts.SUPERVISOR_AUTO_REPAIR_REASON.format(
+        task_id=task_id, signals=", ".join(sorted(set(signals))),
+    )
+    result = promote_observer_to_recovery(
+        office, parent_sid, parent_sid, preferred, reason, allow_missing_coverage=True,
+    )
+    _append_event(office, parent_sid, {
+        "at": time.time(), "kind": "automatic_runtime_repair_escalation",
+        "task_id": task_id, "recovery_count": recovery_count,
+        "signals": sorted(set(signals)), "observer_kind": preferred,
+        "result": result,
+    })
+    return result
 
 def _record_root_repair_recommendation(
     office: mail.Office, parent_sid: str, task_id: str, recovery_count: int, signals: List[str],
@@ -947,18 +1104,25 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                 if result.get("status") == "requeued":
                     queue_after = split.read_plan(office, parent_sid)
                     recovered_item = (queue_after.get("tasks") or {}).get(str(task_id), {})
-                    escalation = _record_root_repair_recommendation(
-                        office, parent_sid, str(task_id),
-                        int(recovered_item.get("recovery_count") or 0),
-                        list(recovered_item.get("supervisor_signals") or []),
+                    recovery_count = int(recovered_item.get("recovery_count") or 0)
+                    recovery_signals = list(recovered_item.get("supervisor_signals") or [])
+                    wave = _automatic_repair_wave(
+                        office, parent_sid, str(task_id), recovery_count, recovery_signals,
                     )
-                    if escalation:
-                        action_status = (
-                            "root_review_recommended"
-                            if escalation.get("status") in ("recorded", "already_recorded")
-                            else "root_review_record_failed"
-                        )
-                        actions.append({"status": action_status, "task_id": str(task_id), "result": escalation})
+                    if wave:
+                        actions.append({
+                            "status": "automatic_recovery_wave",
+                            "task_id": str(task_id), "result": wave,
+                        })
+                        if wave.get("status") not in ("recovery_wave_appended", "already_requested"):
+                            escalation = _record_root_repair_recommendation(
+                                office, parent_sid, str(task_id), recovery_count, recovery_signals,
+                            )
+                            if escalation:
+                                actions.append({
+                                    "status": "root_review_recommended",
+                                    "task_id": str(task_id), "result": escalation,
+                                })
                 continue
             if not severe:
                 if control.get("action") == "nudge" and control.get("generation") == item.get("generation"):
@@ -975,18 +1139,25 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                 if result.get("status") == "requeued":
                     queue_after = split.read_plan(office, parent_sid)
                     recovered_item = (queue_after.get("tasks") or {}).get(str(task_id), {})
-                    escalation = _record_root_repair_recommendation(
-                        office, parent_sid, str(task_id),
-                        int(recovered_item.get("recovery_count") or 0),
-                        list(recovered_item.get("supervisor_signals") or []),
+                    recovery_count = int(recovered_item.get("recovery_count") or 0)
+                    recovery_signals = list(recovered_item.get("supervisor_signals") or [])
+                    wave = _automatic_repair_wave(
+                        office, parent_sid, str(task_id), recovery_count, recovery_signals,
                     )
-                    if escalation:
-                        action_status = (
-                            "root_review_recommended"
-                            if escalation.get("status") in ("recorded", "already_recorded")
-                            else "root_review_record_failed"
-                        )
-                        actions.append({"status": action_status, "task_id": str(task_id), "result": escalation})
+                    if wave:
+                        actions.append({
+                            "status": "automatic_recovery_wave",
+                            "task_id": str(task_id), "result": wave,
+                        })
+                        if wave.get("status") not in ("recovery_wave_appended", "already_requested"):
+                            escalation = _record_root_repair_recommendation(
+                                office, parent_sid, str(task_id), recovery_count, recovery_signals,
+                            )
+                            if escalation:
+                                actions.append({
+                                    "status": "root_review_recommended",
+                                    "task_id": str(task_id), "result": escalation,
+                                })
             elif not same_nudge:
                 _write_control(office, worker_sid, {
                     "version": 1, "action": "nudge", "parent": parent_sid,
@@ -1204,7 +1375,8 @@ def _print_command_result(result: Any) -> None:
 
 
 def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str], action: str,
-                 actor_sid: Optional[str] = None, reason: str = "") -> int:
+                 actor_sid: Optional[str] = None, reason: str = "",
+                 observer_kind: Optional[str] = None) -> int:
     parent_sid = _sid(parent_sid)
     # The detached watchdog handles automated recovery. Interactive supervisor
     # commands are coordinator controls; workers cannot inspect/manage the team
@@ -1217,6 +1389,10 @@ def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str]
             result = inspect_room(office, parent_sid)
         elif action == "recover" and worker_sid:
             result = recover_assignment(office, parent_sid, worker_sid, prompts.SUPERVISOR_MANUAL_RECOVERY_REASON, force=True)
+        elif action == "promote-observer" and observer_kind:
+            result = promote_observer_to_recovery(
+                office, parent_sid, actor_sid, observer_kind, reason,
+            )
         else:
             _print_command_result({"status": "invalid_request"})
             return 2

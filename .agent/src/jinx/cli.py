@@ -114,7 +114,8 @@ def build_runtime_parser() -> argparse.ArgumentParser:
                         help=prompts.CLI_TEXT["cli.claim_next_ready_task"])
     parser.add_argument("--supervise", action="store_true", help=prompts.CLI_TEXT["cli.supervise_team_state"])
     parser.add_argument("--supervise-worker", default=None, metavar="SESSION", help=prompts.CLI_TEXT["cli.supervise_worker_session"])
-    parser.add_argument("--supervise-action", choices=("inspect", "recover", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
+    parser.add_argument("--supervise-action", choices=("inspect", "recover", "promote-observer", "watch"), default="inspect", help=prompts.CLI_TEXT["cli.supervise_action"])
+    parser.add_argument("--observer-kind", choices=("liveness", "loop", "communication"), default=None, help=prompts.CLI_TEXT["cli.supervise_observer_kind"])
     parser.add_argument("--supervise-reason", default="", help=prompts.CLI_TEXT["cli.supervise_reason"])
     add_peek_arguments(parser)
     add_close_arguments(parser)
@@ -278,7 +279,7 @@ def main() -> None:
             sys.exit(supervision.run_watchdog_daemon(office, args.parent))
         sys.exit(supervision.command_main(
             office, args.parent, args.supervise_worker, args.supervise_action,
-            actor_sid=args.session, reason=args.supervise_reason,
+            actor_sid=args.session, reason=args.supervise_reason, observer_kind=args.observer_kind,
         ))
 
     task_str: str = " ".join(args.task).strip()
