@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.7--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.8--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -123,7 +123,7 @@ JINX 是一个智能体运行时，被设计为在宿主环境（如 IDE、命�
 
 运行时仅使用**单一的基于文件的 YAML IPC 传输**。每次进入认知循环以启动或恢复运行的 `/jinx` 调用只推进一次状态机，并在 `.agent/` 中交换块样式 YAML 请求、响应和运行状态文件。§1.4 中的管理命令会单独分发，不会推进会话状态。
 
-**一个代理群，独立会话。** 每个嵌套启动都会继承父会话的协作房间。每个代理仍有自己的 transcript、运行状态、收件箱和 IPC 文件，房间看板与 `to: room` 邮件由团队共享。Split 任务可以声明 `reads` 和 `writes`：调度器会推迟互相冲突的并发读写，并在任务执行和等待审核期间保留路径预留。这是协作式调度而非安全边界，宿主编辑器仍控制真实文件权限，JINX 无法拦截未声明路径上的宿主写入。只有在宿主确认原生子代理容量至少为五个后，新的 session-backed 根任务才启动五角色 swarm，并为每个 worker 使用宿主管理的独立 Git worktree。若原生能力缺失或未验证，则使用单会话 `state.phases` 回退，不会伪造子代理。
+**一个代理群，独立会话。** 每个嵌套启动都会继承父会话的协作房间。每个代理仍有自己的 transcript、运行状态、收件箱和 IPC 文件，房间看板与 `to: room` 邮件由团队共享。Split 任务可以声明 `reads` 和 `writes`：调度器会推迟互相冲突的并发读写，并在任务执行和等待审核期间保留路径预留。这是协作式调度而非安全边界，宿主编辑器仍控制真实文件权限，JINX 无法拦截未声明路径上的宿主写入。宿主确认任意正数的原生子代理并发容量后，新的 session-backed 根任务即可进行原生派发。root 协调者围绕有意义且相互独立的工作流设计任务图；runtime 按已验证容量派发就绪且无冲突的 assignment，并在需要时安排后续波次。计划使用宿主管理的 Git worktree，不存在固定的五角色名单或最低 worker 数量。若原生能力缺失或未验证，则使用单会话 `state.phases` 回退，不会伪造子代理。
 
 ### 1.1 基于文件的 IPC（默认）
 
@@ -155,7 +155,7 @@ flowchart LR
         RUNNER["runner.py / run_file_ipc()"]:::runtime
         WAIT["run_state.waiting_for<br/>llm_generate | tool_calls | team"]:::runtime
         SPLIT["已验证的 split DAG<br/>队列、assignment、review"]:::runtime
-        GATE{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 5？"}:::runtime
+        GATE{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 1？"}:::runtime
         RUNNER <--> WAIT
         RUNNER <--> SPLIT
         RUNNER --> GATE
@@ -325,10 +325,9 @@ results:
       execution:
         executed: true
         exit_code: 0
-        command_sha256: 3ccfce50fa56bee2a9f453113f257a85e3ee116fe22e039a990342c906501ccb
 ```
 
-每个宿主工具结果都必须包含明确的布尔字段 `executed`：只有该调用确实运行时才设为 `true`；工具未运行、被阻止或结果为合成结果时设为 `false`。缺失或无效的值未经验证，绝不能作为执行证据。对于 `bash_exec`，`structured_content.execution` 必须包含 `executed: true`、实际整数 `exit_code`，以及对收到的精确 UTF-8 `script` 计算的 SHA-256。非零退出码仍表示命令确实运行，必须填写实际退出码。不要根据输出文本前缀判断拒绝。
+每个宿主工具结果都必须包含明确的布尔字段 `executed`：只有该调用确实运行时才设为 `true`；工具未运行、被阻止或结果为合成结果时设为 `false`。缺失或无效的值未经验证，绝不能作为执行证据。对于 `bash_exec`，`structured_content.execution` 必须包含 `executed: true` 和实际整数 `exit_code`。非零退出码仍表示命令确实运行，必须填写实际退出码。不要根据输出文本前缀判断拒绝。
 
 <a id="运行状态契约--jinx_run_stateyaml"></a>
 #### 运行状态契约，`jinx_run_state.yaml`
@@ -456,7 +455,7 @@ refs:                    # 可选附件（最多 20 个），每个恰好包含 
 
 发件人、id 和时间由运行器填写，因此草稿无法冒用他人身份发送。运行器校验草稿并原子地投递：消息先以隐藏名称写入，再链接到收件方的 `inbox/new/`，读取者因此绝不会看到写了一半的文件，读取者通过重命名来取走它，因此两个读取者不可能都拿到。草稿会移入 `sent/`，或连同原因移入 `rejected/`，原因只向作者显示一次（发给已结束会话的草稿同样会被拒绝，并指向 `--peek <sid>`：没有人会读到它）。未读邮件一到就会显示在**摘要**中（见*看板*）。`needs: ack` 只会在消息已提交到接收编辑器的请求后自动生成传输回执，对于 `to: room` 或 `to: "*"`，发送方会等待每个目标会话的回执。`needs: reply` 是独立的工作答复义务：任一指定收件人通过 `re:` 给出实质性答复后才会关闭，单纯读取不会关闭它。`--wait --ack` 使用同一协议，并立即通过 outbox 发送回执。单独运行且没有邮件的会话，提示词中不会增加任何内容，因此单编辑器使用不会产生额外 token 开销。邮件是来自另一个智能体的信息，绝不是用户的指令，摘要在每条消息中都会这样说明。
 
-**文件访问。** 原生编辑器 `file_read`、`file_write` 和 `bash_exec` 操作会直接派发，不执行文件所有权检查、过期读取检查、路径租约或受保护路径拒绝。任务文件列表仅供参考。在 git 项目中，JINX 可以在编辑器写入批次前后快照工作树，以生成轮次补丁，这只是被动归属记录，绝不会阻止写入或要求重试。并发操作导致归属不明确时，轮次可能标记为 `shell_unattributed`，这只影响补丁归属。
+**文件访问。** `file_read`、`file_write` 和 `bash_exec` 仍由原生编辑器宿主执行；JINX 不会另行实现一套 shell 或文件编辑器。JINX 的规范 `file_write` 路径会拒绝项目目录之外的目标，以及 `.agent` 控制面、会话 IPC 和恢复存储中的受保护路径。JINX 会独立核对项目内读取的内容和写入后的磁盘字节，再将其计为执行证据。这并不是沙箱：通过规范 JINX 路径之外调用的 `bash_exec` 或其他原生写入/补丁工具，仍拥有编辑器授予的权限，不受 `file_write` 策略约束。JINX 不会为任意编辑器操作添加通用路径锁或过期读取门禁。任务文件列表仅供参考。对于 git 项目，编辑器批次前后的快照只用于将变更归属到轮次；并发或无关变更可能标记为 `shell_unattributed`。
 
 **轮次文件。** 一个改动了文件的轮次关闭时，运行器会并排写下两个文件：`rounds/NNNN.mbox` 和 `rounds/NNNN.yaml`。`.mbox` 是以 `git format-patch` 样式写成的一封邮件，内容就是这次改动（`From <tree> Mon Sep 17 00:00:00 2001`、`From: JINX <sid@jinx.invalid>`、`Date`、`Subject: [PATCH] <模型所说它做了什么>`（该文本为空，或以 `git am` 会去掉的内容开头，如 `[`、`:`、`Re:` 时，改用 `JINX session <sid>, round <n>`）、`Jinx-Session` 与 `Jinx-Round` 两个尾注、diffstat 以及 `git diff --binary`），因此 `git am` 能把它变成一次提交。`.yaml` 是它的记录：
 
@@ -495,7 +494,7 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 
 `head` 是第一个轮次开始时所在的提交：在它的检出点上（另一个克隆，或 `git worktree`）应用该序列，或在这些文件未发生变化的任何提交上应用。它不适用于会话运行所在的那棵工作树：那里已经有这些改动，只是尚未提交，而 `git am` 不会覆盖未提交的改动（此时 `--export` 会打印 `note:`，把该工作树原样提交，或到别处应用该序列）。`mbox=` 和 `yaml=` 是相对于项目的路径，而 `apply` 命令用绝对路径指明 `.mbox`，因为它所针对的检出点没有 `.agent/export/`（`.agent/` 不在 git 中）：该命令可以原样在本机任意目录下运行，在另一台机器上，请先复制 `.mbox`，再把副本的路径交给 `git am`。导出不会触碰项目中的任何内容：序列能否应用到当前 `HEAD`，是在索引的私有副本上、按 `git am --3way` 的方式检查的，当答案不是单纯的“可以”时，该行会带上 `check=`：`already`（`HEAD` 已包含这些改动）、`together`（这些轮次建立在其他会话先改动的文件之上，因此只能与它们的轮次一起应用，该行还会追加 `all="/jinx --export"`）、`no`（第一个无法应用的轮次会在 `.yaml` 中指明，`HEAD` 已包含的轮次也会如此指明，因为 `git am` 会在不产生任何改动的补丁处停下，`git am --skip` 才能继续）或 `unknown`（检查无法运行）。diff 取自文件的字节，所以文件里有 CR 行尾的地方 diff 里也有，检查会用两种方式读取它，命令只在 `HEAD` 需要时才带 `--keep-cr`（按原样提交的 CRLF 文件）：在检出时会转换行尾的 LF 仓库（`core.autocrlf=true`）里，普通的 `git am` 才是正确的命令。无法传递的轮次会被排除，在 `.yaml` 中指明，并计入 `skipped=N`：它的 `.mbox` 与 `.yaml` 中的校验和不再一致、未能被记录，或是旧版 JINX 以 `.patch` 写下的。因此 `check=yes skipped=1` 表示序列可以应用，但并不完整。文件以会话命名（`jinx-s7f3a`），最多三个会话时以 `-` 连接，超过则为 `jinx-all`，当有轮次被排除或序列无法应用（`check=no` 或 `unknown`）时，该命令以退出码 `1` 结束，其余情况为 `0`。
 
-**Shell 命令。** `bash_exec` 与 `file_write` 会直接发送给宿主编辑器。JINX 只在已完成的编辑器写入批次前后比较 git 工作树，以便将变化归入某个轮次。若并发活动使归属无法确定，轮次会记录 `shell_unattributed`，文件操作本身不会被拒绝，也不会要求代理重试。
+**Shell 命令。** `bash_exec` 在编辑器的原生 shell 中运行，JINX 不会将其变成沙箱。规范 `file_write` 工具则单独执行策略检查：拒绝项目目录之外和受保护控制面路径，将预期内容保存到恢复存储，并且只有在宿主回执与磁盘精确回读一致后才将写入计为已验证。通过该路径之外调用的原生补丁/写入工具不受此策略约束。编辑器批次前后的 git 快照只用于轮次归属；并发活动可能产生 `shell_unattributed` 标记，但不会因此重试原本获准的宿主操作。
 
 **已知限制。**
 * JINX 不会为项目文件操作加锁。两个并发操作同时改写同一个文件时可能发生竞争，结果由宿主编辑器和文件系统决定。被动归属记录可能将无法明确归属的变更标记为 `shell_unattributed`，但不会阻止编辑，也不会检测或恢复丢失的文本。
@@ -587,7 +586,7 @@ flowchart TD
     Q --> T
     T --> U{"不活动窗口是否已耗尽？"}:::decision
     U -->|"是"| V["标记为未完成，清理，退出码 2"]:::danger
-    U -->|"否"| W{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 5？"}:::decision
+    U -->|"否"| W{"Preflight 已就绪、当前为 root session、有待处理 split handoff，<br/>且 native 容量 ≥ 1？"}:::decision
     W -->|"是"| X["写入 type: team 请求"]:::process
     W -->|"否"| Y["写入 llm_generate 请求<br/>native 团队不可用时使用 state.phases"]:::process
     X --> B
@@ -762,7 +761,7 @@ sequenceDiagram
                 alt 已验证退出且子会话已释放
                     Runner-->>Host: [JINX_COMPLETE]，清理，退出码 0
                 else 继续
-                    alt Preflight 已就绪、当前为 root session、有待处理 split handoff 且 native 容量 ≥ 5
+                    alt Preflight 已就绪、当前为 root session、有待处理 split handoff 且 native 容量 ≥ 1
                         Runner->>IPC: 写入 type: team，waiting_for = team
                     else native 团队不可用或尚无 handoff
                         Runner->>IPC: 写入 llm_generate，必要时使用单会话 state.phases
@@ -950,7 +949,9 @@ JINX 运行时由以下位于 `.agent/` 目录下的 Python 组件构成（核�
 * **`package_data.py`**（软件包 YAML 数据加载器）：
   使用安全构造器加载包内 YAML，拒绝重复映射键和递归别名，并限制输入大小与结构深度。
 * **`prompts.py`**（内置提示词目录与渲染器）：
-  管理由代码维护的宿主指令和内部消息目录，并生成编辑器指令块与 `/jinx` 技能。可编辑的 `prompts.yaml` 是独立的任务级配置，不会取代内置宿主协议。
+  保存代码管理的宿主指令、模型提示词、工具说明、CLI/help 与安装文案及提示词渲染模板。错误、doctor 诊断、日志和运行时通知文案统一放在 `errors.py`。可编辑的 `prompts.yaml` 是独立的任务级配置，不会取代内置宿主协议。
+* **`errors.py`**（规范错误消息目录）：
+  集中保存运行时与验证错误、doctor 诊断、日志消息和运行时通知。功能模块通过稳定键引用这些文案，不再把诊断信息混入提示词。
 * **`fileops.py`、`pathutil.py`、`timeutil.py`**（共享运行时基础组件）：
   `fileops.replace_file` 是统一的底层原子替换操作，包含有界的 Windows 文件共享锁重试，供状态、邮件和安装器共用。`pathutil.relative_posix` 负责仅用于展示的项目相对路径格式化（安全检查仍由负责解析和验证路径的模块执行）。`timeutil` 统一 UTC 时间格式化（`format_utc_iso`、`utc_now_iso`、`utc_timestamp_iso`），调用方可选择秒、自动或微秒精度。
 * **`knowledge.py`**（共享项目知识库）：
@@ -1169,7 +1170,6 @@ JINX 改为使用**当前编辑器 CLI 自带的会话档案**。多数受支持
 
 ```python
 import re
-import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -1271,7 +1271,6 @@ def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
                 "structured_content": {"execution": {
                     "executed": True,
                     "exit_code": completed.returncode,
-                    "command_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
                 }},
             }
         if name == "file_read":
@@ -1289,7 +1288,6 @@ def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
                 "structured_content": {"file": {
                     "path": str(target),
                     "read_success": True,
-                    "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 }},
             }
         if name == "file_write":
@@ -1304,7 +1302,6 @@ def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
                 "structured_content": {"file": {
                     "path": str(target),
                     "write_success": True,
-                    "content_sha256": hashlib.sha256(payload).hexdigest(),
                     "byte_length": len(payload),
                     "atomic_replace": True,
                     "fsync": True,
@@ -1405,13 +1402,13 @@ if __name__ == "__main__":
 
 JINX 的标准 `file_write` 路径会拒绝项目目录之外的目标，并保护 `.agent` 控制面、每个会话的 IPC 控制文件和 recovery vault。此限制仅适用于通过 JINX `file_write` 执行的写入；它不会阻止编辑器在 IPC 之外使用原生 shell、patch 或其他工具修改这些路径。
 
-两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射，控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。缓存结果只能作为上下文重放，并标记为 `executed: false`、`synthetic: true`；它不是新的执行证据。宿主不得将缓存文本升级为 `executed: true`，也不得伪造结构化收据。 响应 YAML 本身没有签名：JINX 可以校验工具 ID 并独立回读项目内文件内容，但仅凭 `executed`、`exit_code` 或 `command_sha256` 无法认证 shell 执行声明，也不能阻止编辑器在 JINX 之外调用原生工具。
+两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射，控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。缓存结果只能作为上下文重放，并标记为 `executed: false`、`synthetic: true`；它不是新的执行证据。宿主不得将缓存文本升级为 `executed: true`，也不得伪造结构化收据。 响应 YAML 本身没有签名：JINX 可以校验工具 ID 并独立回读项目内文件内容，但仅凭 `executed` 或 `exit_code` 无法通过密码学方式认证 shell 执行声明，也不能阻止编辑器在 JINX 之外调用原生工具。
 
-`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`，宿主必须在响应顶层返回 `host_team`。只有当前 CLI 上下文确实暴露可调用的原生子代理 spawn 工具时，`available: true` 才有效，宿主必须报告准确的工具名称和经过验证的 `max_concurrency`（仅计算同时运行的原生子代理，不含协调者）。JINX 的根 swarm 至少需要五个子代理。如果工具或容量无法验证，宿主应返回带具体原因的 `available: false`，JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
+`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`，宿主必须在响应顶层返回 `host_team`。只有当前 CLI 上下文确实暴露可调用的原生子代理 spawn 工具时，`available: true` 才有效，宿主必须报告准确的工具名称和经过验证的 `max_concurrency`（仅计算同时运行的原生子代理，不含协调者）。任何正数的已验证 `max_concurrency` 都足够；它表示同时运行的子代理上限，并不要求五个并发槽位。五个初始 assignment 会按可用容量分轮派发。如果工具或容量无法验证，宿主应返回带具体原因的 `available: false`，JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
 
 `type: team` handoff 会再次携带已验证的 `host_team` 元数据，包括准确的 `spawn_tool` 和容量，因此分发不依赖对话历史。宿主必须调用该编辑器原生工具，并在每个新建的子代理上下文中执行 `worker_command`。对于 `resume_sessions`，必须恢复对应的既有原生子代理上下文，不得重新创建重复会话。宿主应保存编辑器原生 handle 与 JINX worker session ID 的映射，并持续驱动每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到退出。只有在所有请求的子代理都确实启动或恢复后，团队响应才能重复返回 `host_team`，任何分发失败都必须返回带具体原因的 `available: false`，以免 JINX 无限重试不可用的 handoff。不得在协调者上下文中运行 worker 命令，也不得用 shell、额外终端、tmux 或另一个顶层编辑器进程模拟子代理。持久化 split 队列是唯一权威状态：宿主文字不得自行把任务标记为 completed、failed 或 blocked。下一次父会话运行会读取队列并调度后续依赖波次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具分发器。
 
-对于已确认原生团队能力的每个新 session-backed 根任务，JINX 的 prompt 契约要求使用 `worktree` 模式，并首先创建五个独立 assignment：primary、一个独立 verification，以及三个只读且长期运行的 observer（`liveness`、`loop`、`communication`）。observer 在所有非 observer 工作变为终态或其监控职责被明确替换前不得退出。一个独立的、在模型 worker 和普通邮件通道之外运行的 watchdog/supervisor 会监控持久化状态，observer 不应被误认为唯一 watchdog。worker 不能在此运行时中创建嵌套 swarm，新增的委派需求应报告给 root，由其修订父 DAG。
+对于每个已确认原生团队能力的新 session-backed 根任务，prompt 契约要求使用 `worktree` 模式，并根据目标设计任务图：每个有意义且独立的工作流都应有边界明确、责任唯一的 assignment；只有在风险或复杂度需要时才加入独立 verification。不存在固定的五任务或五角色名单。独立 runtime supervisor 在模型 worker 会话之外监控 liveness、重复循环和通信，不占用原生 worker 槽位；只有确有只读监控需求或有限恢复波次需要替换监控覆盖时，才使用 observer assignment。worker 不能创建嵌套 swarm；新增委派需求必须报告给 root，由 root 单独修改父 DAG。
 
 当某个会话结束、但另一个仍活动的会话需要帮助时，还可能出现单独的 `[JINX_TEAM] helper=<sid> host=<sid> command="..."` 标记。这种尽力而为的辅助交接并非拆分计划的 `type: team` 请求，宿主必须执行打印出的命令来驱动辅助会话。仅创建辅助会话而不执行其恢复命令，并不会产生任何实际工作。
 
@@ -1511,7 +1508,7 @@ v3 研究报告会记录编辑器实际执行的 `web_search`、`asset_search` �
 
 ### 持久化交付物与崩溃恢复
 
-JINX 在向宿主分发规范的 `file_write` 之前，会先把准确的 UTF-8 字节保存到项目级内容寻址 vault（`.agent/recovery/objects/`），并追加带 SHA-256 哈希链的日志记录。快照和日志会在 IPC 请求发布前执行 fsync。关键 YAML 状态和 IPC 文件使用同目录原子替换、文件 fsync，并在适用时保留上一份有效 `.bak`。宿主确认写入成功后，必须返回包含准确路径、字节长度、SHA-256、原子替换和 fsync 标志的结构化回执，随后 JINX 会重新读取文件并校验实际返回文本的哈希。必需交付物在没有回读回执和匹配 vault 记录之前，不能标记完成或通过 `exit_ready`。
+JINX 在向宿主分发规范的 `file_write` 之前，会先把准确的 UTF-8 字节保存到项目级内容寻址 vault（`.agent/recovery/objects/`），并追加带 SHA-256 哈希链的日志记录。快照和日志会在 IPC 请求发布前执行 fsync。关键 YAML 状态和 IPC 文件使用同目录原子替换、文件 fsync，并在适用时保留上一份有效 `.bak`。宿主确认写入成功后，必须返回包含准确路径、字节长度、原子替换和 fsync 标志的结构化回执，随后 JINX 会重新读取文件并将精确字节与本地检查点比较；编辑器无需计算哈希。必需交付物在没有回读回执和匹配 vault 记录之前，不能标记完成或通过 `exit_ready`。
 
 如果 CLI 或编辑器在操作中断开，下一次运行会验证哈希链、核对已确认写入，并且只在项目内目标文件缺失或仍与先前捕获版本一致时安全恢复。它不会覆盖之后发生的无关编辑。使用 `jinx recover --list` 查看检查点，使用 `jinx recover --restore ARTIFACT_ID` 显式恢复。日志损坏时会停止写入并保留日志以供检查。该 vault 可应对进程中断和 IPC 响应丢失，但无法防止磁盘物理故障、仓库被删除或整台机器丢失，这些情况仍需要 Git 提交、远程仓库和独立备份。
 

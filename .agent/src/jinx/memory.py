@@ -17,7 +17,7 @@ import copyimport logging
 import math
 import osimport timefrom datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from . import learning, prompts
+from . import errors, learning, prompts
 from .config import (
     SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
     CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,
@@ -123,7 +123,7 @@ def _compact_full(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     stamp = time.time() if now is None else now
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(float(stamp)):
-        raise ValueError(prompts.ERROR_MESSAGES['memory.memory_rebuild_time_must_be_a_finite_timestamp'])
+        raise ValueError(errors.ERROR_MESSAGES['memory.memory_rebuild_time_must_be_a_finite_timestamp'])
     stamp = float(stamp)
     entries = [_with_lifecycle(x, stamp) for x in (lessons or []) if isinstance(x, dict) and x.get("text")]
     index: Dict[str, Dict[str, Any]] = {}
@@ -145,14 +145,14 @@ def _compact_full(
         label = str(entry.get("topic") or entry["text"])[:48]
         if state == "signal" and (_timestamp(entry.get("expires_at")) or 0) <= stamp:
             entry["state"] = "archived"
-            delta.append(prompts.RUNTIME_NOTICES["memory.expired"].format(label=label))
+            delta.append(errors.RUNTIME_NOTICES["memory.expired"].format(label=label))
             continue
         if state == "candidate" and (
             len(set(_as_list(entry.get("sources")))) >= PROMOTION_SOURCES
             or len(set(_as_list(entry.get("confirmed_by")))) >= PROMOTION_SOURCES
         ):
             entry["state"] = "core"
-            delta.append(prompts.RUNTIME_NOTICES["memory.promoted"].format(label=label))
+            delta.append(errors.RUNTIME_NOTICES["memory.promoted"].format(label=label))
             continue
         if state == "candidate" and not _as_list(entry.get("sources")) and not _as_list(entry.get("confirmed_by")):
             try:
@@ -161,13 +161,13 @@ def _compact_full(
                 uses = 0
             if uses >= 5 and learning.lesson_score(entry) >= 3:
                 entry["state"] = "core"
-                delta.append(prompts.RUNTIME_NOTICES["memory.seeded"].format(label=label))
+                delta.append(errors.RUNTIME_NOTICES["memory.seeded"].format(label=label))
                 continue
         if state in ("core", "candidate") and learning.counter_value(entry.get("failed", 0)) > learning.counter_value(entry.get("confirmed", 0)):
             last = _timestamp(entry.get("last_seen")) or stamp
             if stamp - last >= ARCHIVE_AFTER_S:
                 entry["state"] = "archived"
-                delta.append(prompts.RUNTIME_NOTICES["memory.demoted"].format(label=label))
+                delta.append(errors.RUNTIME_NOTICES["memory.demoted"].format(label=label))
 
     # Resolve supersession only after every entry has been indexed. Applying it
     # during the first pass made results depend on whether the superseded lesson
@@ -179,7 +179,7 @@ def _compact_full(
             target = index.get(learning.lesson_key(old))
             if target and target is not entry and _state(target.get("state")) != "archived":
                 target["state"] = "archived"
-                delta.append(prompts.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
+                delta.append(errors.RUNTIME_NOTICES["memory.superseded"].format(label=str(old)[:48]))
 
     live = [x for x in unique if _state(x.get("state")) != "archived"]
     archived = [x for x in unique if _state(x.get("state")) == "archived"]
@@ -190,7 +190,7 @@ def _compact_full(
         for entry in dropped:
             entry["state"] = "archived"
         ranked = ranked[:cap]
-        delta.append(prompts.RUNTIME_NOTICES["memory.archived"].format(count=len(dropped)))
+        delta.append(errors.RUNTIME_NOTICES["memory.archived"].format(count=len(dropped)))
     full = ranked + archived
     for entry in full:
         text = learning.normalize_lesson_text(entry.get("evidence"))
@@ -248,7 +248,7 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
             # that could compact away a valid archive on the next save.
             ledger = learning.load_ledger(strict_archive=True)
         except Exception as exc:
-            logger.warning(prompts.LOG_MESSAGES['memory.ledger_rebuild_read_failed'], exc)
+            logger.warning(errors.LOG_MESSAGES['memory.ledger_rebuild_read_failed'], exc)
             return copy.deepcopy(cache.get("active") or []), []
         before = copy.deepcopy(ledger)
         full, delta = _compact_full(ledger.get("lessons"), stamp)
@@ -258,7 +258,7 @@ def rebuild_ledger(now: Optional[float] = None, force: bool = False) -> Tuple[Li
             ledger["last_delta"] = delta
             ledger["last_rebuild"] = _iso(stamp)
         if before != ledger and not learning.save_ledger(ledger):
-            logger.warning(prompts.LOG_MESSAGES['memory.lesson_rebuild_not_persisted'])
+            logger.warning(errors.LOG_MESSAGES['memory.lesson_rebuild_not_persisted'])
             return _active(full, stamp), delta
         active = _active(full, stamp)
         mt2, amt2 = _ledger_mtimes()

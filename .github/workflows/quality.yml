@@ -141,8 +141,10 @@ jobs:
               raise SystemExit("verification profile can pass before the integrated product exists")
           if "append a distinct final-verification task wave" not in prompts.TASK_PREFLIGHT_PROTOCOL:
               raise SystemExit("preflight does not plan a final independent verification pass")
-          if "command_sha256" not in prompts.TOOL_TEXT["bash_exec.description"]:
-              raise SystemExit("bash_exec host contract is missing an exact-command execution receipt")
+          if "command_sha256" in prompts.TOOL_TEXT["bash_exec.description"]:
+              raise SystemExit("bash_exec prompt still requires an editor-generated command hash")
+          if "content_sha256" in prompts.TOOL_TEXT["file_read.description"]:
+              raise SystemExit("file_read prompt still requires an editor-generated content hash")
 
           # The same renderer is used for coordinator and worker model passes.
           # Verify the unconditional overlay survives first/subsequent passes
@@ -262,6 +264,9 @@ jobs:
           }
           if tools_runtime.native_team_capacity(valid_host_team) != 5:
               raise SystemExit("valid no-downgrade host model policy did not authorize native capacity")
+          one_slot_host_team = {**valid_host_team, "max_concurrency": 1}
+          if tools_runtime.native_team_capacity(one_slot_host_team) != 1:
+              raise SystemExit("one verified native child slot was incorrectly rejected")
           editor_maximum_policy = {
               **valid_host_team,
               "model_policy": {**valid_host_team["model_policy"], "selection_source": "editor_maximum"},
@@ -332,8 +337,33 @@ jobs:
           from types import SimpleNamespace
           from unittest.mock import patch
 
-          from jinx import barrier as barrier_runtime, runner as runner_runtime, scope as scope_runtime
+          from jinx import barrier as barrier_runtime, recovery as recovery_runtime
+          from jinx import runner as runner_runtime, scope as scope_runtime, tools as tools_runtime
           from jinx import sessions as sessions_runtime, supervision as supervision_runtime
+
+          # One canonical host-result classifier is shared by the runner and
+          # recovery vault; keep refusals and failures consistent at both sites.
+          host_result_cases = (
+              ({"executed": True}, True, True),
+              ({"executed": True, "status": "blocked"}, False, False),
+              ({"executed": True, "status": "error"}, True, False),
+              ({"executed": True, "synthetic": True}, False, False),
+              ({"executed": True, "error": {"message": "failed"}}, True, False),
+          )
+          for host_result, was_executed, succeeded in host_result_cases:
+              assert tools_runtime.host_result_was_executed(host_result) is was_executed
+              assert tools_runtime.host_result_succeeded(host_result) is succeeded
+              assert runner_runtime._tool_result_was_executed(host_result) is was_executed
+              assert runner_runtime._tool_result_succeeded(host_result) is succeeded
+              assert recovery_runtime._host_result_reports_success(host_result) is succeeded
+          # Use the editor's native project search only when the active host
+          # explicitly advertises it; otherwise the model must retain its normal
+          # shell/read fallback instead of assuming a tool exists.
+          assert "prefer it over shell grep/rg" in prompts.TOOL_TEXT["project_search.description"]
+          advertised_tools = tools_runtime.tool_schema(host_capabilities=["project_search"])
+          fallback_tools = tools_runtime.tool_schema(host_capabilities=[])
+          assert any(item["name"] == "project_search" for item in advertised_tools)
+          assert not any(item["name"] == "project_search" for item in fallback_tools)
           assigned_worker = SimpleNamespace(split_task="task-a", split_team="root", session=None, sid="worker")
           joined_helper = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="helper", briefing=None, parent="")
           root_coordinator = SimpleNamespace(split_task="", split_team="", session=SimpleNamespace(card=lambda: {"room": "root"}), sid="root", briefing=None, parent="")
@@ -414,6 +444,41 @@ jobs:
           from tempfile import TemporaryDirectory
           from pathlib import Path
           from contextlib import nullcontext
+
+          # Preparing N writes should parse the existing recovery journal once,
+          # not once per tool call. Replays remain idempotent and payload changes
+          # under an existing tool_use_id must still be rejected.
+          with TemporaryDirectory() as recovery_root:
+              recovery_path = Path(recovery_root)
+              vault = recovery_runtime.RecoveryStore(
+                  project_root=recovery_path, store_dir=recovery_path / ".agent" / "recovery",
+              )
+              read_count = [0]
+              original_records = vault.records
+              def counted_records(session_id=None):
+                  read_count[0] += 1
+                  return original_records(session_id)
+              vault.records = counted_records
+              write_calls = [
+                  {"id": f"write-{index}", "name": "file_write",
+                   "params": {"path": f"reports/{index}.md", "content": f"report {index}"}}
+                  for index in range(4)
+              ]
+              first_preparation = vault.prepare_file_writes(write_calls, session_id="session-a")
+              if len(first_preparation) != 4 or read_count[0] != 1:
+                  raise SystemExit("recovery batch preparation rescanned the journal per file_write")
+              first_ids = [item["artifact_id"] for item in first_preparation]
+              replayed = vault.prepare_file_writes(write_calls, session_id="session-a")
+              if read_count[0] != 2 or [item["artifact_id"] for item in replayed] != first_ids:
+                  raise SystemExit("recovery file_write replay was not idempotent")
+              changed_call = [{**write_calls[0], "params": {"path": "reports/0.md", "content": "different"}}]
+              try:
+                  vault.prepare_file_writes(changed_call, session_id="session-a")
+              except recovery_runtime.RecoveryError:
+                  pass
+              else:
+                  raise SystemExit("recovery accepted a reused tool_use_id with a different payload")
+
           with TemporaryDirectory() as temp_dir:
               fake_office = _FakeOffice(Path(temp_dir))
               root_caller = {"room": "c3d4e", "state": "running"}
@@ -607,11 +672,9 @@ jobs:
           if not quality_review_case("source", reads=1, checks=1, output_mode="mixed"):
               raise SystemExit("mixed code deliverable did not require/accept executable evidence correctly")
 
-          # Only explicit, exact host execution receipts count. A dispatched
-          # command, missing metadata, stale hash or non-zero exit is not proof.
-          import hashlib
+          # Only explicit host execution receipts count. The exact call is
+          # associated through tool_use_id; the editor does not compute hashes.
           command = "npm test"
-          command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
           def recorded_check(host_result):
               ledger = runner_runtime._new_ledger()
               calls = {"check-1": {"name": "bash_exec", "params": {"script": command}}}
@@ -619,19 +682,22 @@ jobs:
               runner_runtime._record_tool_results(ledger, calls, [result])
               return ledger["round_checks"], ledger["round_successful_checks"], ledger["round_successful_check_ids"]
           valid_receipt = {"executed": True, "status": "success", "structured_content": {
-              "execution": {"executed": True, "exit_code": 0, "command_sha256": command_hash}}}
+              "execution": {"executed": True, "exit_code": 0}}}
           if recorded_check({"executed": True, "status": "failed"}) != (1, 0, []):
               raise SystemExit("failed bash_exec result was counted as a successful quality check")
           if recorded_check(valid_receipt) != (1, 1, ["check-1"]):
               raise SystemExit("valid bash_exec receipt was not recorded as successful evidence")
           bad_exit = {**valid_receipt, "structured_content": {"execution": {
-              "executed": True, "exit_code": 1, "command_sha256": command_hash}}}
+              "executed": True, "exit_code": 1}}}
           if recorded_check(bad_exit) != (1, 0, []):
               raise SystemExit("non-zero bash_exec exit was counted as success")
-          bad_hash = {**valid_receipt, "structured_content": {"execution": {
-              "executed": True, "exit_code": 0, "command_sha256": "0" * 64}}}
-          if recorded_check(bad_hash) != (1, 0, []):
-              raise SystemExit("mismatched command hash was counted as success")
+          missing_exit = {**valid_receipt, "structured_content": {"execution": {"executed": True}}}
+          if recorded_check(missing_exit) != (1, 0, []):
+              raise SystemExit("missing process exit code was counted as success")
+          boolean_exit = {**valid_receipt, "structured_content": {"execution": {
+              "executed": True, "exit_code": True}}}
+          if recorded_check(boolean_exit) != (1, 0, []):
+              raise SystemExit("boolean exit code was accepted as an integer process status")
           if recorded_check({"executed": True, "status": "success"}) != (1, 0, []):
               raise SystemExit("missing execution receipt was treated as a successful shell check")
           if recorded_check({"status": "success", "structured_content": valid_receipt["structured_content"]}) != (0, 0, []):
@@ -646,15 +712,13 @@ jobs:
           if reloaded["last_round_successful_check_ids"] != ["check-1"]:
               raise SystemExit("final-review shell evidence IDs were not durable across runner reload")
 
-          # File reads count as final-artifact evidence only when the host
-          # returns a matching path and SHA-256 for the exact returned bytes.
+          # File reads count as final-artifact evidence only when JINX can
+          # independently match the returned text to the requested on-disk file.
           read_content = "final report content"
-          read_hash = hashlib.sha256(read_content.encode("utf-8")).hexdigest()
           read_call = {"read-1": {"name": "file_read", "params": {"path": "reports/final.md"}}}
           valid_read = {"tool_use_id": "read-1", "executed": True, "status": "success",
                         "content": read_content, "structured_content": {"file": {
-                            "path": "reports/final.md", "read_success": True,
-                            "content_sha256": read_hash}}}
+                            "path": "reports/final.md", "read_success": True}}}
           # Read evidence is independently checked by JINX against actual disk
           # bytes, so this smoke test must use a real temporary project file.
           with TemporaryDirectory() as read_root:
@@ -675,9 +739,10 @@ jobs:
                   for invalid_read in (
                       {**valid_read, "executed": False},
                       {**valid_read, "structured_content": {"file": {
-                          "path": "reports/other.md", "read_success": True, "content_sha256": read_hash}}},
+                          "path": "reports/other.md", "read_success": True}}},
+                      {**valid_read, "content": "tampered read content"},
                       {**valid_read, "structured_content": {"file": {
-                          "path": "reports/final.md", "read_success": True, "content_sha256": "0" * 64}}},
+                          "path": "reports/final.md", "read_success": False}}},
                   ):
                       invalid_ledger = runner_runtime._new_ledger()
                       runner_runtime._record_tool_results(invalid_ledger, read_call, [invalid_read])
@@ -685,7 +750,7 @@ jobs:
                           raise SystemExit("invalid or mismatched file-read receipt was counted as verification")
 
           # The state validator binds each scored criterion to real retained
-          # host evidence, every deliverable read-back and a matching shell hash.
+          # host evidence, every deliverable read-back and a successful shell exit.
           from types import SimpleNamespace
           verified_preflight = state_runtime.TaskPreflight.model_construct(
               schema_version=3, output_mode="artifact",
@@ -701,7 +766,7 @@ jobs:
               {"tool_call_id": "read-1", "name": "file_read", "executed": True},
               {"tool_call_id": "check-1", "name": "bash_exec", "executed": True,
                "params": {"script": command},
-               "execution": {"executed": True, "exit_code": 0, "command_sha256": command_hash}},
+               "execution": {"executed": True, "exit_code": 0}},
           ]
           state_runtime._validate_quality_review_evidence(
               verified_review, score_rows, verified_preflight, evidence_ledger=host_evidence
@@ -709,7 +774,9 @@ jobs:
           invalid_evidence_cases = (
               [host_evidence[0]],
               [host_evidence[0], {**host_evidence[1], "execution": {
-                  "executed": True, "exit_code": 0, "command_sha256": "0" * 64}}],
+                  "executed": True, "exit_code": 1}}],
+              [host_evidence[0], {**host_evidence[1], "execution": {
+                  "executed": False, "exit_code": 0}}],
           )
           for invalid_evidence in invalid_evidence_cases:
               try:
@@ -741,7 +808,7 @@ jobs:
           if quality_review_case("report", reads=0, checks=0,
                                  requirement_evidence={"acceptance": ["read-1"], "integration": ["read-1"]}):
               raise SystemExit("non-code report passed without fresh inspection evidence")
-          print("intent-change, concept design, evidence traceability, exact shell receipts, independent verification and swarm contracts verified")
+          print("intent-change, concept design, evidence traceability, hash-free shell receipts, independent verification and swarm contracts verified")
           PY
 
   package-smoke:

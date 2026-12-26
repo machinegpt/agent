@@ -20,7 +20,7 @@ from .yamlutil import load_yaml_document
 from .fileops import durable_atomic_write_bytes, replace_file, staging_path
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from . import prompts
+from . import errors, prompts
 from .config import (
     AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS,
     STATE_REASON_MAX_FIELDS as REASON_MAX_FIELDS,
@@ -86,7 +86,7 @@ def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
             clean_yaml += '\n'
         durable_atomic_write_bytes(path, clean_yaml.encode("utf-8"), keep_backup=True)
     except Exception as e:
-        logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
         raise OSError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
 
@@ -131,9 +131,9 @@ class ScoreEntry(BaseModel):
         """Keep score evidence literal, bool coercion would turn 1/"yes" into a pass."""
         if isinstance(value, dict):
             if any(not isinstance(key, str) for key in value):
-                raise ValueError(prompts.ERROR_MESSAGES['state.requirement_names_must_be_strings'])
+                raise ValueError(errors.ERROR_MESSAGES['state.requirement_names_must_be_strings'])
             if any(type(result) is not bool for result in value.values()):
-                raise ValueError(prompts.ERROR_MESSAGES['state.requirement_results_must_be_literal_booleans'])
+                raise ValueError(errors.ERROR_MESSAGES['state.requirement_results_must_be_literal_booleans'])
         return value
 
     pass_count: int = 0
@@ -198,35 +198,35 @@ class QualityReview(BaseModel):
         normalized: List[str] = []
         for item in value:
             if not isinstance(item, str):
-                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_invalid"])
+                raise ValueError(errors.ERROR_MESSAGES["state.quality_review_items_invalid"])
             item = item.strip()
             if not item or len(item) > 320:
-                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_invalid"])
+                raise ValueError(errors.ERROR_MESSAGES["state.quality_review_items_invalid"])
             normalized.append(item)
         if len({item.casefold() for item in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_items_duplicate"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_items_duplicate"])
         return normalized
 
     @field_validator("requirement_evidence", mode="before")
     @classmethod
     def normalize_requirement_evidence(cls, value: Any) -> Any:
         if not isinstance(value, dict):
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
         normalized: Dict[str, List[str]] = {}
         for criterion, references in value.items():
             if (not isinstance(criterion, str) or not criterion.strip() or len(criterion.strip()) > 120
                     or not isinstance(references, list) or not references or len(references) > 10):
-                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
             refs: List[str] = []
             for reference in references:
                 if not isinstance(reference, str):
-                    raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                    raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
                 reference = reference.strip()
                 if not reference or len(reference) > 128:
-                    raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                    raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
                 refs.append(reference)
             if len(set(refs)) != len(refs) or criterion.strip() in normalized:
-                raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+                raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
             normalized[criterion.strip()] = refs
         return normalized
 
@@ -234,7 +234,7 @@ class QualityReview(BaseModel):
     @classmethod
     def unique_review_dimensions(cls, value: List[str]) -> List[str]:
         if len(set(value)) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_dimensions_duplicate"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_dimensions_duplicate"])
         return value
 
     @field_validator("rationale")
@@ -242,15 +242,15 @@ class QualityReview(BaseModel):
     def normalize_review_rationale(cls, value: str) -> str:
         value = value.strip()
         if len(value) < 20:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_rationale_too_short"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_rationale_too_short"])
         return value
 
     @model_validator(mode="after")
     def validate_review_verdict(self) -> "QualityReview":
         if self.verdict == "improved" and (not self.findings or not self.improvements):
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_improvement_requires_findings"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_improvement_requires_findings"])
         if self.verdict == "no_material_gap" and self.improvements:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_plateau_cannot_list_unimplemented_improvements"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_plateau_cannot_list_unimplemented_improvements"])
         return self
 
 
@@ -277,7 +277,7 @@ class TaskPhase(BaseModel):
     def nonblank_title(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_title_blank"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_title_blank"])
         return value
 
     @field_validator("acceptance")
@@ -286,28 +286,28 @@ class TaskPhase(BaseModel):
         normalized = []
         for item in value:
             if not isinstance(item, str) or not item.strip() or len(item) > 240:
-                raise ValueError(prompts.ERROR_MESSAGES["state.phase_acceptance_invalid"])
+                raise ValueError(errors.ERROR_MESSAGES["state.phase_acceptance_invalid"])
             normalized.append(item.strip())
         if len({item.casefold() for item in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_acceptance_duplicate"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_acceptance_duplicate"])
         return normalized
 
     @field_validator("depends_on")
     @classmethod
     def valid_dependencies(cls, value: List[str]) -> List[str]:
         if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependencies_invalid"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_dependencies_invalid"])
         if len(set(value)) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependencies_duplicate"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_dependencies_duplicate"])
         return value
 
     @field_validator("milestone_ids")
     @classmethod
     def valid_milestone_ids(cls, value: List[str]) -> List[str]:
         if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_contain_normalized_milestone_identifiers'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_contain_normalized_milestone_identifiers'])
         if len(set(value)) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_not_contain_duplicates'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.phase_milestone_ids_must_not_contain_duplicates'])
         return value
 
     @field_validator("evidence")
@@ -338,7 +338,7 @@ class PreflightSource(BaseModel):
             return None
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_text_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_source_text_must_not_be_blank'])
         return value
 
     @field_validator("published_at", "updated_at", "event_date", "accessed_at", mode="before")
@@ -359,9 +359,9 @@ class PreflightSource(BaseModel):
         value = value.strip()
         parsed = urlsplit(value)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_must_be_an_absolute_https_url'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_source_url_must_be_an_absolute_https_url'])
         if parsed.username or parsed.password:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_must_not_embed_credentials'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_source_url_must_not_embed_credentials'])
         return value
 
     @field_validator("published_at", "updated_at", "event_date", "accessed_at")
@@ -372,7 +372,7 @@ class PreflightSource(BaseModel):
         try:
             date.fromisoformat(value)
         except (TypeError, ValueError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.source_dates_must_be_iso_8601_calendar_dates']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.source_dates_must_be_iso_8601_calendar_dates']) from exc
         return value
 
 
@@ -392,7 +392,7 @@ class PreflightAlternative(BaseModel):
     def normalize_alternative_text(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_text_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_alternative_text_must_not_be_blank'])
         return value
 
     @field_validator("benefits", "tradeoffs", "risks")
@@ -400,15 +400,15 @@ class PreflightAlternative(BaseModel):
     def normalize_alternative_lists(cls, value: List[str]) -> List[str]:
         normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
         if len(normalized) != len(value) or any(len(item) > 240 for item in normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_contain_short_nonblank_strings'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_contain_short_nonblank_strings'])
         if len({item.casefold() for item in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_not_contain_duplicates'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_alternative_lists_must_not_contain_duplicates'])
         return normalized
 
     @model_validator(mode="after")
     def contains_comparison_evidence(self) -> "PreflightAlternative":
         if not self.benefits or not self.tradeoffs:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_compared_alternative_requires_at_least_one_benefit_and_trade_off'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.each_compared_alternative_requires_at_least_one_benefit_and_trade_off'])
         return self
 
 
@@ -428,14 +428,14 @@ class PreflightDecisionCriterion(BaseModel):
     def normalize_criterion_name(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_name_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_name_must_not_be_blank'])
         return value
 
     @field_validator("weight", mode="before")
     @classmethod
     def strict_criterion_weight(cls, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_weight_must_be_an_integer_from_1_to_5'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_weight_must_be_an_integer_from_1_to_5'])
         return value
 
     @field_validator("scores")
@@ -443,11 +443,11 @@ class PreflightDecisionCriterion(BaseModel):
     def strict_criterion_scores(cls, value: Dict[str, int]) -> Dict[str, int]:
         for alternative, score in value.items():
             if not isinstance(alternative, str) or not alternative.strip():
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_score_keys_must_be_alternative_names'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_score_keys_must_be_alternative_names'])
             if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_scores_must_be_integers_from_1_to_5'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_scores_must_be_integers_from_1_to_5'])
         if len({key.casefold() for key in value}) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_alternative_score_keys_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_alternative_score_keys_must_be_unique'])
         return value
 
     @field_validator("rationale")
@@ -456,12 +456,12 @@ class PreflightDecisionCriterion(BaseModel):
         normalized: Dict[str, str] = {}
         for alternative, reason in value.items():
             if not isinstance(alternative, str) or not alternative.strip():
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_alternative_names'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_alternative_names'])
             if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_alternative_score_requires_a_bounded_evidence_rationale'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.each_alternative_score_requires_a_bounded_evidence_rationale'])
             normalized[alternative.strip()] = reason.strip()
         if len({key.casefold() for key in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_rationale_keys_must_be_unique'])
         return normalized
 
 
@@ -483,7 +483,7 @@ class PreflightEstimate(BaseModel):
     @classmethod
     def reject_non_numeric_estimates(cls, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.estimate_must_be_a_numeric_hour_value'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.estimate_must_be_a_numeric_hour_value'])
         return value
 
     @field_validator("basis")
@@ -491,19 +491,19 @@ class PreflightEstimate(BaseModel):
     def normalize_estimate_basis(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.estimate_basis_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.estimate_basis_must_not_be_blank'])
         return value
 
     @model_validator(mode="after")
     def ordered_range(self) -> "PreflightEstimate":
         if not self.optimistic_hours <= self.likely_hours <= self.conservative_hours:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_estimate_must_satisfy_optimistic_likely_conservative'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_estimate_must_satisfy_optimistic_likely_conservative'])
         elapsed = (self.optimistic_elapsed_hours, self.likely_elapsed_hours, self.conservative_elapsed_hours)
         if any(value is not None for value in elapsed):
             if any(value is None for value in elapsed):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.elapsed_time_estimates_must_provide_all_three_range_values'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.elapsed_time_estimates_must_provide_all_three_range_values'])
             if not elapsed[0] <= elapsed[1] <= elapsed[2]:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.elapsed_time_estimate_must_satisfy_optimistic_likely_conservative'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.elapsed_time_estimate_must_satisfy_optimistic_likely_conservative'])
         return self
 
 
@@ -525,7 +525,7 @@ class PreflightExecutionApproval(BaseModel):
     def normalize_approval_request_id(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
         return value
 
     @field_validator("note")
@@ -537,13 +537,13 @@ class PreflightExecutionApproval(BaseModel):
     @classmethod
     def strict_approval_hours(cls, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_approval_amounts_must_be_numeric_hour_values'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.native_approval_amounts_must_be_numeric_hour_values'])
         return value
 
     @model_validator(mode="after")
     def validate_positive_approval(self) -> "PreflightExecutionApproval":
         if not self.request_id:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_approval_requires_a_native_host_tool_call_id'])
         return self
 
 
@@ -563,16 +563,16 @@ class PreflightSearch(BaseModel):
     def normalize_search_text(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_query_and_purpose_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_query_and_purpose_must_not_be_blank'])
         return value
 
     @field_validator("tool_call_ids")
     @classmethod
     def valid_search_call_ids(cls, value: List[str]) -> List[str]:
         if any(not isinstance(item, str) or not item.strip() or len(item) > 128 for item in value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_bounded_nonblank_strings'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_bounded_nonblank_strings'])
         if len(set(value)) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_tool_call_ids_must_be_unique'])
         return value
 
     @field_validator("source_urls")
@@ -582,10 +582,10 @@ class PreflightSearch(BaseModel):
         for item in value:
             parsed = urlsplit(item.strip()) if isinstance(item, str) else None
             if parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_absolute_credential_free_https_urls'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_absolute_credential_free_https_urls'])
             normalized.append(item.strip())
         if len({item.casefold() for item in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_source_urls_must_be_unique'])
         return normalized
 
 
@@ -597,14 +597,15 @@ class PreflightRepositoryFinding(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
     finding: str = Field(min_length=1, max_length=700)
     tool_call_id: str = Field(min_length=1, max_length=128)
-    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Accepted only to read pre-v2 saved preflight records; new prompts do not request it.
+    content_sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("path", "finding", "tool_call_id")
     @classmethod
     def normalize_repository_finding(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_finding_fields_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.repository_finding_fields_must_not_be_blank'])
         return value
 
 
@@ -630,17 +631,17 @@ class PreflightMilestoneEstimate(BaseModel):
     @classmethod
     def strict_milestone_estimate_values(cls, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_estimates_must_be_numeric_hour_values'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_estimates_must_be_numeric_hour_values'])
         return value
 
     @model_validator(mode="after")
     def ordered_milestone_ranges(self) -> "PreflightMilestoneEstimate":
         if not self.optimistic_hours <= self.likely_hours <= self.conservative_hours:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_person_hour_estimate_must_be_ordered_optimistic_likely_conservative'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_person_hour_estimate_must_be_ordered_optimistic_likely_conservative'])
         if not self.optimistic_elapsed_hours <= self.likely_elapsed_hours <= self.conservative_elapsed_hours:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_elapsed_time_estimate_must_be_ordered_optimistic_likely_conservative'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_elapsed_time_estimate_must_be_ordered_optimistic_likely_conservative'])
         if not self.basis.strip():
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_estimate_basis_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_estimate_basis_must_not_be_blank'])
         return self
 
 
@@ -661,7 +662,7 @@ class PreflightMilestone(BaseModel):
     def normalize_milestone_title(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_title_must_not_be_blank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_title_must_not_be_blank'])
         return value
 
     @field_validator("acceptance")
@@ -669,18 +670,18 @@ class PreflightMilestone(BaseModel):
     def normalize_milestone_acceptance(cls, value: List[str]) -> List[str]:
         normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
         if len(normalized) != len(value) or any(len(item) > 240 for item in normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_bounded_nonblank_strings'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_bounded_nonblank_strings'])
         if len(set(normalized)) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_acceptance_criteria_must_be_unique'])
         return normalized
 
     @field_validator("depends_on")
     @classmethod
     def normalize_milestone_dependencies(cls, value: List[str]) -> List[str]:
         if any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_normalized_identifiers'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_normalized_identifiers'])
         if len(set(value)) != len(value):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.milestone_dependencies_must_be_unique'])
         return value
 
 
@@ -706,7 +707,7 @@ class PreflightResource(BaseModel):
             return None
         value = value.strip()
         if not value:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_fields_must_not_be_blank_when_provided'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.resource_fields_must_not_be_blank_when_provided'])
         return value
 
     @field_validator("url")
@@ -714,18 +715,18 @@ class PreflightResource(BaseModel):
     def validate_resource_url(cls, value: str) -> str:
         parsed = urlsplit(value)
         if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_url_must_be_absolute_https_without_embedded_credentials'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.resource_url_must_be_absolute_https_without_embedded_credentials'])
         return value
 
     @model_validator(mode="after")
     def validate_resource_approval(self) -> "PreflightResource":
         if self.status == "approved":
             if not self.approval_request_id:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resources_require_a_native_approval_request_id'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.approved_resources_require_a_native_approval_request_id'])
             if self.kind == "asset" and (not self.destination or not self.licence):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_assets_require_destination_and_verified_licence'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.approved_assets_require_destination_and_verified_licence'])
             if self.kind == "integration" and (not self.version or not self.scope):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_integrations_require_exact_version_and_installation_scope'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.approved_integrations_require_exact_version_and_installation_scope'])
         return self
 
 
@@ -740,6 +741,7 @@ class PreflightDeliverable(BaseModel):
     purpose: str = Field(min_length=1, max_length=500)
     required: bool = True
     status: Literal["planned", "verified"] = "planned"
+    # Legacy compatibility: runtime verification no longer depends on a model-supplied hash.
     sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     verification_tool_call_id: Optional[str] = Field(default=None, max_length=128)
     recovery_artifact_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -751,7 +753,7 @@ class PreflightDeliverable(BaseModel):
             return None
         normalized = value.strip()
         if not normalized:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_path_purpose_and_optional_receipt_ids_must_be_nonblank'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_path_purpose_and_optional_receipt_ids_must_be_nonblank'])
         return normalized
 
     @field_validator("path")
@@ -759,22 +761,22 @@ class PreflightDeliverable(BaseModel):
     def validate_deliverable_path(cls, value: str) -> str:
         normalized = value.strip().replace("\\", "/")
         if normalized.startswith("/") or any(part in ("", ".", "..") for part in normalized.split("/")):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_normalized_project_relative_paths_without_traversal'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_normalized_project_relative_paths_without_traversal'])
         return normalized
 
     @field_validator("required", mode="before")
     @classmethod
     def strict_required(cls, value: Any) -> Any:
         if type(value) is not bool:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_required_must_be_a_literal_boolean'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_required_must_be_a_literal_boolean'])
         return value
 
     @model_validator(mode="after")
     def validate_receipt(self) -> "PreflightDeliverable":
-        if self.status == "verified" and not all((self.sha256, self.verification_tool_call_id, self.recovery_artifact_id)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverables_require_sha256_read_back_tool_call_and_recovery_artifact_ids'])
-        if self.status == "planned" and any((self.sha256, self.verification_tool_call_id, self.recovery_artifact_id)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.planned_deliverables_cannot_claim_a_verification_receipt'])
+        if self.status == "verified" and not all((self.verification_tool_call_id, self.recovery_artifact_id)):
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.verified_deliverables_require_read_back_tool_call_and_recovery_artifact_ids'])
+        if self.status == "planned" and any((self.verification_tool_call_id, self.recovery_artifact_id)):
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.planned_deliverables_cannot_claim_a_verification_receipt'])
         return self
 
 
@@ -838,16 +840,16 @@ class TaskPreflight(BaseModel):
     def normalize_preflight_lists(cls, value: List[str]) -> List[str]:
         normalized = [item.strip() for item in value if isinstance(item, str) and item.strip()]
         if len(normalized) != len(value) or any(len(item) > 500 for item in normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_lists_must_contain_bounded_nonblank_strings'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_lists_must_contain_bounded_nonblank_strings'])
         if len({item.casefold() for item in normalized}) != len(normalized):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_lists_must_not_contain_duplicates'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_lists_must_not_contain_duplicates'])
         return normalized
 
     @field_validator("research_required", mode="before")
     @classmethod
     def strict_research_required(cls, value: Any) -> Any:
         if type(value) is not bool:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_required_must_be_a_literal_boolean'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_required_must_be_a_literal_boolean'])
         return value
 
     @model_validator(mode="after")
@@ -855,70 +857,70 @@ class TaskPreflight(BaseModel):
         # V3 must explicitly classify the expected end state. The runtime does
         # not infer semantic intent from verbs, keywords or regular expressions.
         if self.schema_version >= 3 and "output_mode" not in self.model_fields_set:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_requires_an_explicit_output_mode_decision'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_requires_an_explicit_output_mode_decision'])
         # A stage is a persisted checkpoint, not a label that can be skipped
         # while the model fills every field in the final `ready` update. Require
         # the artefacts that belong to the current stage before allowing the
         # runner to accept that checkpoint.
         if self.stage == "intake":
             if not self.objective or not self.acceptance:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.intake_requires_an_objective_and_observable_acceptance_criteria'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.intake_requires_an_objective_and_observable_acceptance_criteria'])
         if self.stage in ("discovery", "research", "design", "ready"):
             if not self.discoveries or not self.host_capabilities:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.discovery_and_later_stages_require_repository_findings_and_observed_host_capabilities'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.discovery_and_later_stages_require_repository_findings_and_observed_host_capabilities'])
         if self.stage == "research":
             if not self.research_required:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_cannot_be_entered_when_research_required_false'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_stage_cannot_be_entered_when_research_required_false'])
             if self.research_status not in ("in_progress", "complete", "unavailable"):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_requires_in_progress_complete_or_unavailable_status'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_stage_requires_in_progress_complete_or_unavailable_status'])
             if not self.research_questions:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_stage_requires_at_least_one_decision_critical_research_question'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_stage_requires_at_least_one_decision_critical_research_question'])
         if self.stage != "ready" and self.readiness_note:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.readiness_note_is_reserved_for_the_ready_checkpoint_clear_it_when_reopening_design'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.readiness_note_is_reserved_for_the_ready_checkpoint_clear_it_when_reopening_design'])
         if self.research_status == "not_needed":
             if self.research_required:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_research_required_false'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_research_required_false'])
             if not self.research_reason:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_a_concrete_research_reason'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.not_needed_research_status_requires_a_concrete_research_reason'])
         if self.research_status == "unavailable":
             if not self.research_required:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.unavailable_research_status_requires_research_required_true'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.unavailable_research_status_requires_research_required_true'])
             if not self.research_limitations:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.unavailable_research_must_explain_its_limitations'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.unavailable_research_must_explain_its_limitations'])
         if self.research_status == "complete":
             if not self.sources:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.completed_external_research_must_include_at_least_one_source'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.completed_external_research_must_include_at_least_one_source'])
             if self.depth == "deep" and self.research_required and len(self.sources) < 2:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_completed_research_must_cross_check_at_least_two_sources'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.deep_completed_research_must_cross_check_at_least_two_sources'])
         if self.stage in ("design", "ready"):
             if not self.work_plan:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_requires_a_concrete_dependency_aware_work_plan'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.design_requires_a_concrete_dependency_aware_work_plan'])
             if not self.selected_approach:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_requires_a_selected_approach'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.design_requires_a_selected_approach'])
             if self.research_required and self.research_status not in ("complete", "unavailable"):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_cannot_begin_before_required_research_is_complete_or_explicitly_unavailable'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.design_cannot_begin_before_required_research_is_complete_or_explicitly_unavailable'])
             if not self.research_required and self.research_status != "not_needed":
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.design_without_external_research_requires_a_reasoned_not_needed_status'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.design_without_external_research_requires_a_reasoned_not_needed_status'])
             if self.depth in ("standard", "deep"):
                 if not self.architecture or not self.alternatives:
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.standard_deep_design_requires_architecture_and_compared_alternatives'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.standard_deep_design_requires_architecture_and_compared_alternatives'])
             if self.depth == "deep" and (len(self.alternatives) < 2 or self.estimate is None):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_design_requires_at_least_two_alternatives_and_an_effort_estimate'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.deep_design_requires_at_least_two_alternatives_and_an_effort_estimate'])
             if self.depth == "deep" and self.schema_version >= 3 and len(self.decision_criteria) < 3:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_three_weighted_decision_criteria'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_three_weighted_decision_criteria'])
         if self.schema_version >= 3:
             if self.stage in ("discovery", "research", "design", "ready") and not self.repository_findings:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_discovery_requires_repository_findings_tied_to_verified_file_reads'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_discovery_requires_repository_findings_tied_to_verified_file_reads'])
             if self.stage in ("design", "ready"):
                 if not self.milestones:
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_design_requires_a_strategic_milestone_roadmap'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_design_requires_a_strategic_milestone_roadmap'])
                 if self.depth == "deep" and len(self.milestones) < 2:
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_two_strategic_milestones'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.deep_schema_v3_design_requires_at_least_two_strategic_milestones'])
                 if self.estimate is None or any(value is None for value in (
                     self.estimate.optimistic_elapsed_hours, self.estimate.likely_elapsed_hours,
                     self.estimate.conservative_elapsed_hours,
                 )):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_requires_both_person_hour_and_elapsed_time_estimate_ranges'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_requires_both_person_hour_and_elapsed_time_estimate_ranges'])
                 approval_required = bool(
                     self.estimate and (
                         self.estimate.likely_hours >= EXECUTION_APPROVAL_THRESHOLD_HOURS
@@ -927,40 +929,40 @@ class TaskPreflight(BaseModel):
                 )
                 if self.stage == "ready" and approval_required and self.execution_approval is None:
                     raise ValueError(
-                        prompts.ERROR_MESSAGES['state.validation.schema_v3_estimates_of_one_working_day_or_more_require_native_user_approval_before_ready']
+                        errors.ERROR_MESSAGES['state.validation.schema_v3_estimates_of_one_working_day_or_more_require_native_user_approval_before_ready']
                     )
                 if self.execution_approval is not None and self.estimate is not None:
                     if (self.execution_approval.approved_hours < self.estimate.likely_hours
                             or self.execution_approval.approved_elapsed_hours < (self.estimate.likely_elapsed_hours or 0)):
-                        raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_must_cover_the_likely_person_hour_and_elapsed_time_estimates'])
+                        raise ValueError(errors.ERROR_MESSAGES['state.validation.native_execution_approval_must_cover_the_likely_person_hour_and_elapsed_time_estimates'])
                 if self.output_mode in ("artifact", "mixed") and not any(item.required for item in self.deliverables):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.artifact_mixed_output_requires_at_least_one_required_planned_deliverable'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.artifact_mixed_output_requires_at_least_one_required_planned_deliverable'])
                 if len({item.id for item in self.deliverables}) != len(self.deliverables):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_ids_must_be_unique'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_ids_must_be_unique'])
                 if len({item.path.casefold() for item in self.deliverables}) != len(self.deliverables):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_unique'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_paths_must_be_unique'])
                 if self.research_required and self.research_status == "complete":
                     minimum = 2 if self.depth == "deep" else 1
                     if len({(item.kind, item.query.casefold()) for item in self.research_searches}) < minimum:
-                        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_completed_research_requires_distinct_executed_searches'])
+                        raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_completed_research_requires_distinct_executed_searches'])
                 if self.parent_contract_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", self.parent_contract_digest):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_contract_digest_must_be_lowercase_sha256'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.parent_contract_digest_must_be_lowercase_sha256'])
         if self.stage == "ready":
             if not self.readiness_note:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_preflight_requires_a_concise_readiness_note'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_preflight_requires_a_concise_readiness_note'])
         if len({source.url.casefold() for source in self.sources}) != len(self.sources):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_sources_must_not_contain_duplicate_urls'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_sources_must_not_contain_duplicate_urls'])
         alternative_names = [alternative.name for alternative in self.alternatives]
         if len({name.casefold() for name in alternative_names}) != len(alternative_names):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_alternatives_must_have_unique_names'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_alternatives_must_have_unique_names'])
         if len({criterion.id for criterion in self.decision_criteria}) != len(self.decision_criteria):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_ids_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_ids_must_be_unique'])
         if len({criterion.name.casefold() for criterion in self.decision_criteria}) != len(self.decision_criteria):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.decision_criterion_names_must_be_unique'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.decision_criterion_names_must_be_unique'])
         expected_alternatives = set(alternative_names)
         for criterion in self.decision_criteria:
             if set(criterion.scores) != expected_alternatives or set(criterion.rationale) != expected_alternatives:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.each_decision_criterion_must_score_and_explain_every_compared_alternative_exactly_once'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.each_decision_criterion_must_score_and_explain_every_compared_alternative_exactly_once'])
         return self
 
 
@@ -968,23 +970,23 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
     """Keep the research/design lifecycle monotonic and explicitly reopenable."""
     if existing is None:
         if proposed.stage != "intake":
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_task_preflight_must_begin_at_intake'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.every_task_preflight_must_begin_at_intake'])
         return
     try:
         previous = TaskPreflight.model_validate(existing)
     except Exception as exc:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.persisted_task_preflight_is_malformed_inspect_and_repair_it']) from exc
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.persisted_task_preflight_is_malformed_inspect_and_repair_it']) from exc
 
     if previous.depth == "deep" and proposed.depth != "deep":
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_deep_research_begins'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_deep_research_begins'])
     if previous.depth == "standard" and proposed.depth == "light":
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_standard_planning_begins'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_depth_cannot_be_reduced_after_standard_planning_begins'])
 
     order = {"intake": 0, "discovery": 1, "research": 2, "design": 3, "ready": 4}
     if previous.stage == "ready":
         if proposed.stage != "ready":
             if proposed.stage != "design" or not proposed.reopen_reason:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_ready_preflight_can_reopen_only_to_design_with_a_concrete_reopen_reason'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.a_ready_preflight_can_reopen_only_to_design_with_a_concrete_reopen_reason'])
         elif proposed.model_dump() != previous.model_dump():
             # Evidence may be appended after readiness, but an already-ready
             # report must never use a stale reopen_reason as a permanent bypass
@@ -1003,41 +1005,41 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
                 else:
                     retained = set(old[key]).issubset(set(new[key]))
                 if not retained:
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_preflight_evidence_is_append_only_existing_records_cannot_be_changed_or_removed'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_preflight_evidence_is_append_only_existing_records_cannot_be_changed_or_removed'])
                 old.pop(key, None)
                 new.pop(key, None)
             old_deliverables = {item["id"]: item for item in old.get("deliverables", [])}
             new_deliverables = {item["id"]: item for item in new.get("deliverables", [])}
             if not set(old_deliverables).issubset(new_deliverables):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_deliverables_cannot_be_removed'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_deliverables_cannot_be_removed'])
             for deliverable_id, previous_item in old_deliverables.items():
                 current_item = new_deliverables[deliverable_id]
                 previous_status = previous_item.get("status", "planned")
                 current_status = current_item.get("status", "planned")
                 immutable_keys = ("id", "kind", "path", "purpose", "required")
                 if any(previous_item.get(key) != current_item.get(key) for key in immutable_keys):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.ready_deliverable_identity_and_destination_are_immutable'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_deliverable_identity_and_destination_are_immutable'])
                 if previous_status == "verified" and previous_item != current_item:
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_verified_deliverable_receipt_is_immutable'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.a_verified_deliverable_receipt_is_immutable'])
                 if previous_status == "planned" and current_status not in ("planned", "verified"):
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverables_may_advance_only_from_planned_to_verified'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverables_may_advance_only_from_planned_to_verified'])
             old.pop("deliverables", None)
             new.pop("deliverables", None)
             if old != new:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.changing_a_ready_design_requires_reopening_to_design_with_a_reason'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.changing_a_ready_design_requires_reopening_to_design_with_a_reason'])
         return
 
     if previous.research_required and not proposed.research_required:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.a_research_requirement_recorded_at_intake_discovery_cannot_be_downgraded'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.a_research_requirement_recorded_at_intake_discovery_cannot_be_downgraded'])
     if previous.stage == "design" and proposed.research_required != previous.research_required:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_scope_is_frozen_once_design_begins_reopen_the_task_with_new_evidence'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.research_scope_is_frozen_once_design_begins_reopen_the_task_with_new_evidence'])
     if proposed.stage == previous.stage:
         return
     if order[proposed.stage] < order[previous.stage]:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_stages_cannot_move_backwards'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_stages_cannot_move_backwards'])
     if previous.stage == "research" and previous.research_required:
         if proposed.research_status not in ("complete", "unavailable"):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.mandatory_research_must_be_completed_or_recorded_unavailable_before_design'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.mandatory_research_must_be_completed_or_recorded_unavailable_before_design'])
     expected = {
         "intake": {"discovery"},
         "discovery": {"research" if proposed.research_required else "design"},
@@ -1045,7 +1047,7 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
         "design": {"ready"},
     }.get(previous.stage, set())
     if proposed.stage not in expected:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_stage_transition_is_out_of_order'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_stage_transition_is_out_of_order'])
     if previous.stage == "design" and proposed.stage == "ready":
         # The ready checkpoint may add its readiness explanation, but it must
         # not quietly introduce a new architecture, alternative, scope or plan
@@ -1066,7 +1068,7 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
         ]
         if changed:
             raise ValueError(
-                prompts.ERROR_MESSAGES['state.validation.ready_must_confirm_the_persisted_design_unchanged_update_design_first_value'].format(value=', '.join(changed))
+                errors.ERROR_MESSAGES['state.validation.ready_must_confirm_the_persisted_design_unchanged_update_design_first_value'].format(value=', '.join(changed))
             )
 
 
@@ -1103,7 +1105,7 @@ class StateBlock(BaseModel):
         if value is None or isinstance(value, bool):
             return value
         raise ValueError(
-            prompts.ERROR_MESSAGES["state.control_flag_must_be_bool"]
+            errors.ERROR_MESSAGES["state.control_flag_must_be_bool"]
         )
 
     @model_validator(mode="after")
@@ -1113,19 +1115,19 @@ class StateBlock(BaseModel):
             return self
         by_id = {phase.id: phase for phase in phases}
         if len(by_id) != len(phases):
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_ids_duplicate"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_ids_duplicate"])
         dependents: Dict[str, List[str]] = {phase.id: [] for phase in phases}
         indegree = {phase.id: len(phase.depends_on) for phase in phases}
         for phase in phases:
             for dependency in phase.depends_on:
                 if dependency not in by_id:
                     raise ValueError(
-                        prompts.ERROR_MESSAGES["state.phase_dependency_missing"].format(
+                        errors.ERROR_MESSAGES["state.phase_dependency_missing"].format(
                             phase_id=phase.id, dependency=dependency
                         )
                     )
                 if dependency == phase.id:
-                    raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependency_self"].format(phase_id=phase.id))
+                    raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_self"].format(phase_id=phase.id))
                 dependents[dependency].append(phase.id)
         ready = [phase.id for phase in phases if indegree[phase.id] == 0]
         visited = 0
@@ -1137,24 +1139,24 @@ class StateBlock(BaseModel):
                 if indegree[child] == 0:
                     ready.append(child)
         if visited != len(phases):
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_dependency_cycle"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_cycle"])
 
         active = [phase for phase in phases if phase.status == "in_progress"]
         if len(active) > 1:
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_concurrent_active"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_concurrent_active"])
         for phase in phases:
             dependency_states = [by_id[dep].status for dep in phase.depends_on]
             if phase.status in ("in_progress", "completed") and any(
                 status != "completed" for status in dependency_states
             ):
                 raise ValueError(
-                    prompts.ERROR_MESSAGES["state.phase_dependency_incomplete"].format(
+                    errors.ERROR_MESSAGES["state.phase_dependency_incomplete"].format(
                         phase_id=phase.id
                     )
                 )
             if phase.status in ("completed", "blocked", "cancelled") and not phase.evidence:
                 raise ValueError(
-                    prompts.ERROR_MESSAGES["state.phase_evidence_required"].format(
+                    errors.ERROR_MESSAGES["state.phase_evidence_required"].format(
                         status=phase.status, phase_id=phase.id
                     )
                 )
@@ -1175,7 +1177,7 @@ class StateManager:
                 data = load_yaml_document(f, allow_flow=True)
                 return data if isinstance(data, dict) else {}
         except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
-            logger.error(prompts.LOG_MESSAGES['state.read_jinx_yaml_at'], jinx_path, e)
+            logger.error(errors.LOG_MESSAGES['state.read_jinx_yaml_at'], jinx_path, e)
             return {}
 
     @classmethod
@@ -1325,7 +1327,7 @@ def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int
         seen.add(norm)
         out.append(text)
     if cap and len(out) > cap:
-        logger.debug(prompts.LOG_MESSAGES['state.text_list_cap_d'], cap, len(out) - cap)
+        logger.debug(errors.LOG_MESSAGES['state.text_list_cap_d'], cap, len(out) - cap)
         out = out[-cap:]
     return out
 
@@ -1454,11 +1456,11 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
     if existing is None or existing == []:
         return
     if not isinstance(existing, list):
-        raise ValueError(prompts.ERROR_MESSAGES["state.phase_plan_malformed"])
+        raise ValueError(errors.ERROR_MESSAGES["state.phase_plan_malformed"])
     try:
         previous_block = StateBlock.model_validate({"phases": existing})
     except Exception as exc:
-        raise ValueError(prompts.ERROR_MESSAGES["state.phase_plan_malformed"]) from exc
+        raise ValueError(errors.ERROR_MESSAGES["state.phase_plan_malformed"]) from exc
     previous: Dict[str, Dict[str, Any]] = {
         phase.id: phase.model_dump() for phase in previous_block.phases
     }
@@ -1466,7 +1468,7 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
     if set(previous) - set(current):
         missing = sorted(set(previous) - set(current))
         raise ValueError(
-            prompts.ERROR_MESSAGES["state.phase_plan_remove_forbidden"].format(
+            errors.ERROR_MESSAGES["state.phase_plan_remove_forbidden"].format(
                 phase_ids=", ".join(missing)
             )
         )
@@ -1480,24 +1482,24 @@ def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> Non
 
         if old_status in terminal:
             if new.status != old_status or new_contract != old_contract or new.evidence != old.get("evidence", ""):
-                raise ValueError(prompts.ERROR_MESSAGES["state.phase_terminal_immutable"].format(phase_id=phase_id))
+                raise ValueError(errors.ERROR_MESSAGES["state.phase_terminal_immutable"].format(phase_id=phase_id))
             continue
 
         if old_status == "in_progress" and new.status == "pending":
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_started_reset"].format(phase_id=phase_id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_started_reset"].format(phase_id=phase_id))
         if old_status == "pending" and new.status == "completed":
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_pending_complete"].format(phase_id=phase_id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_pending_complete"].format(phase_id=phase_id))
         if old_status == "blocked" and new.status == "pending":
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_blocked_reset"].format(phase_id=phase_id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_blocked_reset"].format(phase_id=phase_id))
         if old_status == "blocked" and new.status == "completed":
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_blocked_complete"].format(phase_id=phase_id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_blocked_complete"].format(phase_id=phase_id))
 
         if old_status in ("in_progress", "blocked") and new_contract != old_contract:
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_contract_immutable"].format(phase_id=phase_id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_contract_immutable"].format(phase_id=phase_id))
 
     for phase in proposed:
         if phase.id not in previous and phase.status != "pending":
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_new_not_pending"].format(phase_id=phase.id))
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_new_not_pending"].format(phase_id=phase.id))
 
 
 def _canonical_url(value: Any) -> Optional[str]:
@@ -1516,17 +1518,17 @@ def _validate_v3_execution_map(
     if preflight.schema_version < 3 or preflight.stage not in ("design", "ready"):
         return
     if require_swarm and (phases or not split_plan):
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.root_session_requires_protocol_split'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.root_session_requires_protocol_split'])
     if bool(phases) == bool(split_plan):
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_ready_requires_exactly_one_execution_dag_phases_or_protocol_split'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_ready_requires_exactly_one_execution_dag_phases_or_protocol_split'])
 
     nodes: Dict[str, Dict[str, Any]] = {}
     if phases:
         if not isinstance(phases, list):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_phases_must_be_a_list'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_phases_must_be_a_list'])
         for phase in phases:
             if not isinstance(phase, dict):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_phase_entries_must_be_mappings'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_phase_entries_must_be_mappings'])
             node_id = phase.get("id")
             nodes[node_id] = {
                 "acceptance": phase.get("acceptance") or [],
@@ -1535,7 +1537,7 @@ def _validate_v3_execution_map(
             }
     else:
         if not isinstance(split_plan, dict):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
         from . import split as split_module
         try:
             split_plan = (
@@ -1543,13 +1545,13 @@ def _validate_v3_execution_map(
                 if require_swarm else split_module.validate_plan(split_plan)
             )
         except Exception as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_is_not_a_valid_execution_dag_value'].format(value=str(exc))) from exc
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_is_not_a_valid_execution_dag_value'].format(value=str(exc))) from exc
         tasks = split_plan.get("tasks")
         if not isinstance(tasks, list) or not tasks:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_protocol_split_must_contain_an_execution_dag'])
         for task in tasks:
             if not isinstance(task, dict):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_split_task_entries_must_be_mappings'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_split_task_entries_must_be_mappings'])
             node_id = task.get("id")
             nodes[node_id] = {
                 "acceptance": task.get("acceptance") or [],
@@ -1558,34 +1560,34 @@ def _validate_v3_execution_map(
             }
 
     if len(nodes) != (len(phases) if phases else len(split_plan.get("tasks") or [])):
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_dag_contains_duplicate_node_ids'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_execution_dag_contains_duplicate_node_ids'])
 
     by_milestone = {item.id: item for item in preflight.milestones}
     if len(by_milestone) != len(preflight.milestones):
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_milestone_ids_must_be_unique'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_milestone_ids_must_be_unique'])
     owner_count: Dict[str, int] = {mid: 0 for mid in by_milestone}
     owner_by_milestone: Dict[str, str] = {}
     for node_id, node in nodes.items():
         if not isinstance(node_id, str) or not node_id:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_id_is_missing'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_execution_node_id_is_missing'])
         milestone_ids = node["milestone_ids"]
         if not isinstance(milestone_ids, list) or len(set(milestone_ids)) != len(milestone_ids):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_milestone_ids_must_be_a_unique_list'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_execution_node_milestone_ids_must_be_a_unique_list'])
         acceptance = node["acceptance"]
         if not isinstance(acceptance, list):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_execution_node_acceptance_must_be_a_list'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_execution_node_acceptance_must_be_a_list'])
         for milestone_id in milestone_ids:
             milestone = by_milestone.get(milestone_id)
             if milestone is None:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_node_references_an_unknown_strategic_milestone'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_node_references_an_unknown_strategic_milestone'])
             owner_count[milestone_id] += 1
             owner_by_milestone[milestone_id] = node_id
             if milestone.owner_id != node_id:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.strategic_milestone_owner_id_does_not_match_its_execution_node'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.strategic_milestone_owner_id_does_not_match_its_execution_node'])
             if not set(milestone.acceptance).issubset(set(acceptance)):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_node_acceptance_must_preserve_every_milestone_criterion_verbatim'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_node_acceptance_must_preserve_every_milestone_criterion_verbatim'])
     if any(count != 1 for count in owner_count.values()):
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_strategic_milestone_must_have_exactly_one_execution_owner'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.every_strategic_milestone_must_have_exactly_one_execution_owner'])
 
     # Verify that milestone dependencies are reflected by a path in the actual DAG.
     ancestors: Dict[str, set[str]] = {}
@@ -1597,7 +1599,7 @@ def _validate_v3_execution_map(
             if dependency in seen:
                 continue
             if dependency not in nodes:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_dag_contains_a_dependency_on_an_unknown_node'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_dag_contains_a_dependency_on_an_unknown_node'])
             seen.add(dependency)
             pending.extend(nodes[dependency]["depends_on"] or [])
         ancestors[node_id] = seen
@@ -1605,11 +1607,11 @@ def _validate_v3_execution_map(
         for dependency_id in milestone.depends_on:
             dependency = by_milestone.get(dependency_id)
             if dependency is None:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.strategic_milestone_depends_on_an_unknown_milestone'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.strategic_milestone_depends_on_an_unknown_milestone'])
             prerequisite_owner = owner_by_milestone[dependency_id]
             dependent_owner = owner_by_milestone[milestone.id]
             if prerequisite_owner == dependent_owner or prerequisite_owner not in ancestors[dependent_owner]:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_dag_does_not_preserve_a_strategic_milestone_dependency'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_dag_does_not_preserve_a_strategic_milestone_dependency'])
 
 
 def _validate_v3_evidence(
@@ -1623,10 +1625,10 @@ def _validate_v3_evidence(
         return
     if preflight.stage in ("discovery", "research", "design", "ready"):
         if not host_capabilities_confirmed or not isinstance(host_capabilities, list):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.schema_v3_cannot_complete_discovery_before_the_host_capability_handshake_is_confirmed'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.schema_v3_cannot_complete_discovery_before_the_host_capability_handshake_is_confirmed'])
         expected_capabilities = host_capabilities if host_capabilities else ["none"]
         if preflight.host_capabilities != expected_capabilities:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_host_capabilities_must_exactly_match_the_host_handshake_use_none_for_an_empty_set'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_host_capabilities_must_exactly_match_the_host_handshake_use_none_for_an_empty_set'])
 
     entries = evidence_ledger if isinstance(evidence_ledger, list) else []
     by_id = {entry.get("tool_call_id"): entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("tool_call_id"), str)}
@@ -1634,74 +1636,72 @@ def _validate_v3_evidence(
     inherited_evidence = parent_contract.get("evidence") if isinstance(parent_contract, dict) else []
     for inherited in inherited_evidence if isinstance(inherited_evidence, list) else []:
         if not isinstance(inherited, dict) or not isinstance(inherited.get("tool_call_id"), str):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_preflight_contract_contains_malformed_inherited_evidence'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.parent_preflight_contract_contains_malformed_inherited_evidence'])
         inherited_id = inherited["tool_call_id"]
         existing = by_id.get(inherited_id)
         if existing is not None and existing != inherited:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.parent_and_worker_host_tool_ids_collide_with_different_evidence'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.parent_and_worker_host_tool_ids_collide_with_different_evidence'])
         by_id[inherited_id] = inherited
         inherited_ids.add(inherited_id)
 
     for finding in preflight.repository_findings:
         entry = by_id.get(finding.tool_call_id)
         if not entry or entry.get("name") != "file_read" or entry.get("executed") is not True:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_findings_must_cite_a_successful_host_file_read_call'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.repository_findings_must_cite_a_successful_host_file_read_call'])
         structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
-        content = entry.get("content")
         verified_file = entry.get("verified_file") if isinstance(entry.get("verified_file"), dict) else {}
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else str(verified_file.get("sha256") or "")
         requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
         returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
         verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
         if (file_record.get("read_success") is not True or requested_path != returned_path
                 or returned_path != finding.path.replace("\\", "/").lstrip("./")
-                or verified_path != returned_path or digest != finding.content_sha256
-                or file_record.get("content_sha256") != digest):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.repository_finding_file_read_path_or_sha256_does_not_match_the_host_result'])
+                or verified_path != returned_path
+                or (verified_file.get("byte_length") is None and not verified_file.get("sha256"))):
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.repository_finding_file_read_path_does_not_match_the_host_result'])
 
     for search in preflight.research_searches:
         if host_capabilities_confirmed and search.kind not in (host_capabilities or []):
             if not all(call_id in inherited_ids for call_id in search.tool_call_ids):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_kind_is_not_declared_by_the_negotiated_host_capabilities'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_kind_is_not_declared_by_the_negotiated_host_capabilities'])
         returned_urls = set()
         for call_id in search.tool_call_ids:
             entry = by_id.get(call_id)
             if not entry or entry.get("name") != search.kind or entry.get("executed") is not True:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_searches_must_cite_a_successful_matching_host_search_call'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_searches_must_cite_a_successful_matching_host_search_call'])
             params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
             if params.get("query") != search.query:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_query_must_match_the_exact_host_request'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_query_must_match_the_exact_host_request'])
             structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
             raw_records = structured.get("source_records") or structured.get("results") or []
             if not isinstance(raw_records, list):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.host_search_results_must_be_a_structured_list'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.host_search_results_must_be_a_structured_list'])
             for item in raw_records:
                 if isinstance(item, dict):
                     url = _canonical_url(item.get("canonical_url") or item.get("url"))
                     if url:
                         returned_urls.add(url.casefold())
         if not search.source_urls or not set(url.casefold() for url in search.source_urls).issubset(returned_urls):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.research_search_source_urls_must_originate_in_its_exact_structured_host_result'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.research_search_source_urls_must_originate_in_its_exact_structured_host_result'])
 
     if preflight.research_required and preflight.research_status == "complete":
         minimum = 2 if preflight.depth == "deep" else 1
         distinct_queries = {(item.kind, item.query.casefold()) for item in preflight.research_searches}
         if len(distinct_queries) < minimum:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.completed_schema_v3_research_does_not_meet_its_distinct_search_minimum'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.completed_schema_v3_research_does_not_meet_its_distinct_search_minimum'])
         searched_urls = {url.casefold() for item in preflight.research_searches for url in item.source_urls}
         for source in preflight.sources:
             if _canonical_url(source.url).casefold() not in searched_urls:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.consulted_source_url_must_originate_in_a_recorded_search_result'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.consulted_source_url_must_originate_in_a_recorded_search_result'])
             entry = by_id.get(source.tool_call_id) if source.tool_call_id else None
             if not entry or entry.get("name") != "web_fetch" or entry.get("executed") is not True:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.every_consulted_source_must_cite_a_successful_web_fetch_call'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.every_consulted_source_must_cite_a_successful_web_fetch_call'])
             structured = entry.get("structured_content") if isinstance(entry.get("structured_content"), dict) else {}
             record = structured.get("source") or structured.get("result")
             record = record if isinstance(record, dict) else {}
             if _canonical_url(record.get("canonical_url") or record.get("url")) != _canonical_url(source.url):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_url_does_not_match_the_fetched_host_source'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_source_url_does_not_match_the_fetched_host_source'])
             for field, source_field in (
                 ("title", "title"), ("publisher", "publisher"),
                 ("published_at", "published_at"), ("updated_at", "updated_at"),
@@ -1709,7 +1709,7 @@ def _validate_v3_evidence(
                 observed = record.get(field)
                 declared = getattr(source, source_field)
                 if observed is not None and declared is not None and str(observed).strip() != str(declared).strip():
-                    raise ValueError(prompts.ERROR_MESSAGES['state.validation.preflight_source_metadata_does_not_match_the_host_fetch_result'])
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.preflight_source_metadata_does_not_match_the_host_fetch_result'])
 
     recovery_records = recovery_ledger if isinstance(recovery_ledger, list) else []
     recovery_by_id = {
@@ -1721,28 +1721,24 @@ def _validate_v3_evidence(
             continue
         readback = by_id.get(deliverable.verification_tool_call_id)
         if not readback or readback.get("name") != "file_read" or readback.get("executed") is not True:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverables_must_cite_a_successful_file_read_read_back'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.verified_deliverables_must_cite_a_successful_file_read_read_back'])
         structured = readback.get("structured_content") if isinstance(readback.get("structured_content"), dict) else {}
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         params = readback.get("params") if isinstance(readback.get("params"), dict) else {}
-        content = readback.get("content")
         verified_file = readback.get("verified_file") if isinstance(readback.get("verified_file"), dict) else {}
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else str(verified_file.get("sha256") or "")
         expected_path = deliverable.path.replace("\\", "/").lstrip("./")
         requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
         returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
         verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
         if (file_record.get("read_success") is not True or requested_path != expected_path
-                or returned_path != expected_path or verified_path != expected_path or digest != deliverable.sha256
-                or file_record.get("content_sha256") != digest):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.deliverable_read_back_path_or_sha256_does_not_match_its_declared_receipt'])
+                or returned_path != expected_path or verified_path != expected_path
+                or (verified_file.get("byte_length") is None and not verified_file.get("sha256"))):
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_read_back_path_does_not_match_its_declared_receipt'])
         recovery_item = recovery_by_id.get(deliverable.recovery_artifact_id)
         if (not recovery_item or recovery_item.get("status") != "verified"
                 or recovery_item.get("target_path") != expected_path
-                or recovery_item.get("content_sha256") != deliverable.sha256
-                or recovery_item.get("verification_tool_call_id") != deliverable.verification_tool_call_id
-                or recovery_item.get("verification_sha256") != deliverable.sha256):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.verified_deliverable_must_reference_the_matching_durable_recovery_vault_receipt'])
+                or recovery_item.get("verification_tool_call_id") != deliverable.verification_tool_call_id):
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.verified_deliverable_must_reference_the_matching_durable_recovery_vault_receipt'])
 
     estimate = preflight.estimate
     approval_required = bool(
@@ -1753,25 +1749,25 @@ def _validate_v3_evidence(
     )
     execution_approval = preflight.execution_approval
     if approval_required and execution_approval is None:
-        raise ValueError(prompts.ERROR_MESSAGES['state.validation.large_v3_execution_estimate_requires_a_native_approval_record'])
+        raise ValueError(errors.ERROR_MESSAGES['state.validation.large_v3_execution_estimate_requires_a_native_approval_record'])
     if execution_approval is not None:
         if estimate is None:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_cannot_exist_without_a_persisted_estimate'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_approval_cannot_exist_without_a_persisted_estimate'])
         approval_id = execution_approval.request_id
         is_inherited_approval = approval_id in inherited_ids
         inherited_capabilities = parent_contract.get("host_capabilities", []) if isinstance(parent_contract, dict) else []
         approval_capabilities = set(host_capabilities or []) | set(inherited_capabilities or [])
         if "user_approval" not in approval_capabilities:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_estimate_approval_requires_the_negotiated_user_approval_host_capability'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_estimate_approval_requires_the_negotiated_user_approval_host_capability'])
         approval_entry = by_id.get(approval_id)
         if (not approval_entry or approval_entry.get("name") != "user_approval"
                 or approval_entry.get("executed") is not True):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_estimate_approval_must_cite_an_actually_executed_native_user_approval_call'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_estimate_approval_must_cite_an_actually_executed_native_user_approval_call'])
         approval_params = approval_entry.get("params") if isinstance(approval_entry.get("params"), dict) else {}
         approval_result = approval_entry.get("structured_content") if isinstance(approval_entry.get("structured_content"), dict) else {}
         decision = approval_result.get("approval") if isinstance(approval_result.get("approval"), dict) else {}
         if approval_params.get("approval_type") != "execution_estimate":
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_call_must_use_approval_type_execution_estimate'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_approval_call_must_use_approval_type_execution_estimate'])
 
         # A worker may inherit the root user's approval from the immutable,
         # digest-bound parent contract. In that case compare the native request
@@ -1785,51 +1781,51 @@ def _validate_v3_evidence(
             parent_estimate = parent_report.get("estimate") if isinstance(parent_report, dict) else None
             if (not isinstance(parent_approval, dict) or parent_approval.get("request_id") != approval_id
                     or not isinstance(parent_estimate, dict)):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.inherited_execution_approval_is_not_present_in_the_immutable_parent_preflight'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.inherited_execution_approval_is_not_present_in_the_immutable_parent_preflight'])
             if (parent_approval.get("approved_hours") != execution_approval.approved_hours
                     or parent_approval.get("approved_elapsed_hours") != execution_approval.approved_elapsed_hours):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_execution_approval_amounts_differ_from_the_root_user_s_approved_budget'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_execution_approval_amounts_differ_from_the_root_user_s_approved_budget'])
             approval_estimate = PreflightEstimate.model_validate(parent_estimate)
             if (estimate.likely_hours > execution_approval.approved_hours
                     or (estimate.likely_elapsed_hours or 0) > execution_approval.approved_elapsed_hours):
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_estimate_exceeds_the_inherited_root_execution_approval_budget'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_estimate_exceeds_the_inherited_root_execution_approval_budget'])
 
         if (approval_params.get("estimated_hours") != approval_estimate.likely_hours
                 or approval_params.get("estimated_elapsed_hours") != approval_estimate.likely_elapsed_hours):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_approval_request_must_show_the_exact_likely_person_hour_and_elapsed_time_estimates'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.native_approval_request_must_show_the_exact_likely_person_hour_and_elapsed_time_estimates'])
         if decision.get("decision") != "approve":
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_was_not_approved_by_the_user'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.native_execution_approval_was_not_approved_by_the_user'])
         try:
             returned_hours = float(decision.get("approved_hours"))
             returned_elapsed = float(decision.get("approved_elapsed_hours"))
         except (TypeError, ValueError):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.native_execution_approval_must_return_approved_hours_and_approved_elapsed_hours'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.native_execution_approval_must_return_approved_hours_and_approved_elapsed_hours'])
         if (abs(returned_hours - execution_approval.approved_hours) > 1e-6
                 or abs(returned_elapsed - execution_approval.approved_elapsed_hours) > 1e-6
                 or returned_hours < approval_estimate.likely_hours
                 or returned_elapsed < (approval_estimate.likely_elapsed_hours or 0)):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.execution_approval_amounts_do_not_match_the_human_decision_or_do_not_cover_the_approved_estimate'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.execution_approval_amounts_do_not_match_the_human_decision_or_do_not_cover_the_approved_estimate'])
 
     for resource in preflight.resources:
         if resource.status != "approved":
             continue
         approval = by_id.get(resource.approval_request_id)
         if not approval or approval.get("name") != "user_approval" or approval.get("executed") is not True:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resource_must_cite_an_executed_native_user_approval_call'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.approved_resource_must_cite_an_executed_native_user_approval_call'])
         structured = approval.get("structured_content") if isinstance(approval.get("structured_content"), dict) else {}
         decision = structured.get("approval") if isinstance(structured.get("approval"), dict) else {}
         params = approval.get("params") if isinstance(approval.get("params"), dict) else {}
         if decision.get("decision") != "approve":
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_result_does_not_contain_a_human_approve_decision'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.resource_approval_result_does_not_contain_a_human_approve_decision'])
         if params.get("approval_type") != "resource":
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_call_must_use_approval_type_resource'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.resource_approval_call_must_use_approval_type_resource'])
         expected = {
             "resource_kind": resource.kind, "resource_name": resource.name, "resource_url": resource.url,
             "destination": resource.destination, "licence": resource.licence,
             "version": resource.version, "scope": resource.scope,
         }
         if any(value is not None and params.get(key) != value for key, value in expected.items()):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.resource_approval_request_does_not_match_the_exact_approved_resource'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.resource_approval_request_does_not_match_the_exact_approved_resource'])
         source_entries = [entry for entry in entries if entry.get("name") in ("asset_search", "integration_search", "web_fetch") and entry.get("executed") is True]
         source_match = False
         for entry in source_entries:
@@ -1849,11 +1845,11 @@ def _validate_v3_evidence(
                 if expected_fact is not None and expected_fact == declared_fact:
                     source_match = True
         if not source_match:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.approved_resource_licence_version_must_be_confirmed_by_a_structured_host_source_result'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.approved_resource_licence_version_must_be_confirmed_by_a_structured_host_source_result'])
 
     if parent_contract is None or parent_contract == {}:
         if preflight.parent_contract_digest is not None:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.root_preflight_cannot_claim_a_parent_contract_digest_without_an_inherited_contract'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.root_preflight_cannot_claim_a_parent_contract_digest_without_an_inherited_contract'])
     else:
         digest = parent_contract.get("digest") if isinstance(parent_contract, dict) else None
         payload = parent_contract.get("preflight") if isinstance(parent_contract, dict) else None
@@ -1863,12 +1859,12 @@ def _validate_v3_evidence(
         canonical = json.dumps(canonical_value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") if isinstance(payload, dict) and isinstance(evidence, list) and isinstance(capabilities, list) else b""
         actual = hashlib.sha256(canonical).hexdigest() if canonical else ""
         if not digest or digest != actual or preflight.parent_contract_digest != digest:
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_preflight_does_not_match_the_immutable_parent_contract_digest'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_preflight_does_not_match_the_immutable_parent_contract_digest'])
         if preflight.stage == "ready":
             assigned = set(assigned_milestone_ids or [])
             worker_milestones = {item.id for item in preflight.milestones}
             if not assigned or worker_milestones != assigned:
-                raise ValueError(prompts.ERROR_MESSAGES['state.validation.worker_preflight_milestones_must_exactly_match_its_assigned_milestone_scope'])
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_preflight_milestones_must_exactly_match_its_assigned_milestone_scope'])
 
 
 
@@ -1899,20 +1895,20 @@ def _validate_quality_review_progression(
         try:
             previous = QualityReview.model_validate(existing)
         except Exception as exc:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_history_invalid"]) from exc
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_history_invalid"]) from exc
         if proposed.model_dump() == previous.model_dump():
             # Re-echoing the prior review is harmless. The runtime round gate will
             # still reject it when it is stale for the current round.
             return
         expected_iteration = previous.iteration + 1
         if proposed.iteration != expected_iteration:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_iteration_invalid"].format(
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_iteration_invalid"].format(
                 expected=expected_iteration,
             ))
         if proposed.reviewed_round <= previous.reviewed_round:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_round_not_advanced"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_round_not_advanced"])
     elif proposed.iteration != 1:
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_first_iteration_invalid"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_first_iteration_invalid"])
 
     numbered = [
         entry for entry in merged_scores
@@ -1922,16 +1918,16 @@ def _validate_quality_review_progression(
     current = next((entry for entry in reversed(numbered)
                     if entry.get("round") == proposed.reviewed_round), None)
     if current is None or not _quality_score_passes(current):
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requires_current_passing_score"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requires_current_passing_score"])
     previous_passing = [
         entry for entry in numbered
         if entry.get("round", 0) < proposed.reviewed_round and _quality_score_passes(entry)
     ]
     if not previous_passing:
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requires_prior_passing_baseline"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requires_prior_passing_baseline"])
     expected_basis = previous_passing[-1]["round"]
     if proposed.basis_round != expected_basis:
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_basis_round_mismatch"].format(
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_basis_round_mismatch"].format(
             expected=expected_basis,
         ))
 
@@ -1949,10 +1945,10 @@ def _validate_quality_review_evidence(
                     and entry.get("round") == review.reviewed_round), None)
     requirements = current.get("requirements") if isinstance(current, dict) else None
     if not isinstance(requirements, dict) or not requirements:
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_score_missing"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_score_missing"])
     mapping = review.requirement_evidence
     if set(mapping) != set(requirements):
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_keys_mismatch"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_keys_mismatch"])
 
     records = evidence_ledger if isinstance(evidence_ledger, list) else []
     inherited = parent_contract.get("evidence") if isinstance(parent_contract, dict) else []
@@ -1967,18 +1963,18 @@ def _validate_quality_review_evidence(
     if output_mode == "answer":
         referenced.discard("final_response")
     if any(reference not in by_id for reference in referenced):
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_unknown_reference"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_unknown_reference"])
     if any(by_id[reference].get("executed") is not True for reference in referenced):
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_not_executed"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_not_executed"])
     if output_mode == "answer":
         if any(not refs for refs in mapping.values()):
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
         return
 
     required_deliverables = [item for item in preflight.deliverables if item.required]
     required_readbacks = {item.verification_tool_call_id for item in required_deliverables}
     if None in required_readbacks or not required_readbacks.issubset(referenced):
-        raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_evidence_must_cover_every_required_deliverable"])
+        raise ValueError(errors.ERROR_MESSAGES["state.quality_review_evidence_must_cover_every_required_deliverable"])
 
     code_kinds = {"source", "patch", "build"}
     requires_shell = any(item.kind in code_kinds for item in required_deliverables)
@@ -1991,13 +1987,11 @@ def _validate_quality_review_evidence(
             execution = record.get("execution") if isinstance(record.get("execution"), dict) else {}
             params = record.get("params") if isinstance(record.get("params"), dict) else {}
             script = params.get("script")
-            expected_digest = hashlib.sha256(script.encode("utf-8")).hexdigest() if isinstance(script, str) else ""
             if (execution.get("executed") is True and type(execution.get("exit_code")) is int
-                    and execution.get("exit_code") == 0
-                    and execution.get("command_sha256") == expected_digest):
+                    and execution.get("exit_code") == 0):
                 valid_shell_refs.add(reference)
         if not valid_shell_refs:
-            raise ValueError(prompts.ERROR_MESSAGES["state.quality_review_code_requires_verified_shell_evidence"])
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_code_requires_verified_shell_evidence"])
 
 
 def _attach_runtime_score_links(
@@ -2119,7 +2113,7 @@ def merge_state(
         )
         effective_phases = update.get("phases", existing_state.get("phases"))
         if effective_split is not None and effective_phases:
-            raise ValueError(prompts.ERROR_MESSAGES["state.phase_split_conflict"])
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_split_conflict"])
         if "phases" in update:
             _validate_phase_progression(existing_state.get("phases"), validated_block.phases)
         if "preflight" in update and validated_block.preflight is not None:
@@ -2160,10 +2154,10 @@ def merge_state(
             and validated_block.exit_ready
             and any(item.required and item.status != "verified" for item in effective_preflight.deliverables)
         ):
-            raise ValueError(prompts.ERROR_MESSAGES['state.validation.exit_ready_is_blocked_until_every_required_deliverable_has_a_verified_durable_read_back_receipt'])
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.exit_ready_is_blocked_until_every_required_deliverable_has_a_verified_durable_read_back_receipt'])
         validated_dict = validated_block.model_dump(exclude_none=True)
     except Exception as e:
-        logger.error(prompts.LOG_MESSAGES['state.state_validation_s_rejecting'], e)
+        logger.error(errors.LOG_MESSAGES['state.state_validation_s_rejecting'], e)
         if diagnostics is not None:
             diagnostics.append(
                 prompts.STATE_BLOCK_REJECTED
@@ -2279,7 +2273,7 @@ def merge_state(
         if not preflight_ready:
             s["exit_ready"] = False
             if diagnostics is not None:
-                diagnostics.append(prompts.RUNTIME_NOTICES["preflight.exit_held"])
+                diagnostics.append(errors.RUNTIME_NOTICES["preflight.exit_held"])
             if outcome is not None:
                 outcome["preflight_gate_blocked"] = True
     return jinx

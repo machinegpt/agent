@@ -22,13 +22,15 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from . import prompts, context as runtime_context
+from . import context as runtime_context, errors, prompts
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
 )
 from .tools import (
     HOST_FACILITY_NAMES, OPTIONAL_CAPABILITY_NAMES, host_capability_request,
+    host_result_succeeded as _tool_result_succeeded,
+    host_result_was_executed as _tool_result_was_executed,
     native_coordinator_shell_policy, native_model_policy, native_session_lifecycle, native_team_capacity,
     native_worker_spawn_policy, tool_schema,
 )
@@ -144,7 +146,7 @@ class Yaml:
                 path, clean_yaml.encode("utf-8"), keep_backup=Path(path).name in critical_names,
             )
         except Exception as e:
-            logger.error(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
+            logger.error(errors.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
             raise IPCError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
     @staticmethod
@@ -153,7 +155,7 @@ class Yaml:
         try:
             target = Path(path)
             if is_link_or_reparse_point(target) or not target.is_file():
-                raise ValueError(prompts.ERROR_MESSAGES['runner.yaml_path_must_be_a_regular_non_symlink_file'])
+                raise ValueError(errors.ERROR_MESSAGES['runner.yaml_path_must_be_a_regular_non_symlink_file'])
             raw = read_bytes(target, MAX_YAML_DOCUMENT_BYTES)
             return load_yaml_document(raw, max_bytes=MAX_YAML_DOCUMENT_BYTES)
         except Exception as e:
@@ -239,7 +241,7 @@ def parse_state_block(text: str) -> Optional[Dict[str, Any]]:
                 # an earlier fence that holds the real state must not be lost to a later one that does not parse.
                 continue
 
-    logger.debug(prompts.LOG_MESSAGES['runner.no_valid_state_block'])
+    logger.debug(errors.LOG_MESSAGES['runner.no_valid_state_block'])
     return None
 
 
@@ -254,7 +256,7 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
     params = block.get("input") if ("input" in block) else {}
 
     if not isinstance(tool_use_id, str) or not isinstance(name, str):
-        logger.error(prompts.LOG_MESSAGES['runner.malformed_tool_use_block'], tool_use_id, name)
+        logger.error(errors.LOG_MESSAGES['runner.malformed_tool_use_block'], tool_use_id, name)
         return None, None, None, {
             "type": "tool_result", "tool_use_id": tool_use_id or "",
             "content": prompts.MALFORMED_TOOL_BLOCK_MSG
@@ -264,7 +266,7 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
         params = {}
 
     if not isinstance(params, dict):
-        logger.error(prompts.LOG_MESSAGES['runner.malformed_tool_use_block_2'], params)
+        logger.error(errors.LOG_MESSAGES['runner.malformed_tool_use_block_2'], params)
         return None, None, None, {
             "type": "tool_result", "tool_use_id": tool_use_id,
             "content": prompts.INVALID_TOOL_BLOCK_INPUT_MSG
@@ -321,7 +323,7 @@ def _validated_tool_calls(
     hand-crafted responses that ignore the current per-request tool schema.
     """
     valid_calls: List[Dict[str, Any]] = []
-    errors: List[Dict[str, Any]] = []
+    rejections: List[Dict[str, Any]] = []
     advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
     preflight_resources = getattr(preflight, "resources", []) if preflight is not None else []
     previously_used_ids = set(used_tool_ids or ())
@@ -334,22 +336,22 @@ def _validated_tool_calls(
     for block in tool_blocks:
         tool_use_id, name, params, error = _validate_tool_use_block(block)
         if error:
-            errors.append(error)
+            rejections.append(error)
             continue
         if not tool_use_id.strip():
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected a tool call with an empty tool_use_id.",
             })
             continue
         if tool_use_id in previously_used_ids:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected a reused tool_use_id. Every tool call ID must be unique within the run.",
             })
             continue
         if batch_id_counts.get(tool_use_id, 0) > 1:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected every call using a duplicated tool_use_id in the same response. Generate a new unique ID for each call.",
             })
@@ -357,25 +359,25 @@ def _validated_tool_calls(
         if name == "file_write":
             path_error = _file_write_policy_error(params.get("path"))
             if path_error:
-                errors.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": path_error})
+                rejections.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": path_error})
                 continue
         if name == "file_write" and not file_write_allowed:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
-                "content": prompts.ERROR_MESSAGES["preflight.file_write_blocked"],
+                "content": errors.ERROR_MESSAGES["preflight.file_write_blocked"],
             })
             continue
         if name not in {"file_read", "bash_exec", "file_write"} and name not in advertised:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
-                "content": prompts.RUNTIME_NOTICES["tool.host_capability_unavailable"],
+                "content": errors.RUNTIME_NOTICES["tool.host_capability_unavailable"],
             })
             continue
         if name in ("asset_download", "integration_install"):
             if not file_write_allowed or getattr(preflight, "schema_version", 0) < 3 or getattr(preflight, "stage", None) != "ready":
-                errors.append({
+                rejections.append({
                     "type": "tool_result", "tool_use_id": tool_use_id,
-                    "content": prompts.RUNTIME_NOTICES["tool.resource_install_waits_for_ready_preflight"],
+                    "content": errors.RUNTIME_NOTICES["tool.resource_install_waits_for_ready_preflight"],
                 })
                 continue
             expected_kind = "asset" if name == "asset_download" else "integration"
@@ -392,13 +394,13 @@ def _validated_tool_calls(
                 if matched and params.get("approval_request_id") == resource.approval_request_id:
                     matches.append(resource)
             if not matches:
-                errors.append({
+                rejections.append({
                     "type": "tool_result", "tool_use_id": tool_use_id,
-                    "content": prompts.RUNTIME_NOTICES["tool.resource_request_not_approved"],
+                    "content": errors.RUNTIME_NOTICES["tool.resource_request_not_approved"],
                 })
                 continue
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
-    return valid_calls, errors
+    return valid_calls, rejections
 
 
 def _clean_block(block: Any) -> Dict[str, Any]:
@@ -686,7 +688,7 @@ def _abort_no_progress(ledger: Dict[str, Any], rnd: int) -> str:
     ledger["dead_streak"] = 0
     ledger["round_calls"] = 0
     ledger["round_novel"] = 0
-    logger.warning(prompts.LOG_MESSAGES['runner.jinx_entering_recovery_stage'], stage, rnd)
+    logger.warning(errors.LOG_MESSAGES['runner.jinx_entering_recovery_stage'], stage, rnd)
     return (
         prompts.NO_PROGRESS_RECOVERY % {
             "rnd": rnd, "streak": streak, "attempt": recoveries,
@@ -1010,7 +1012,7 @@ def _gate_keep(active: Any, sid: str, now: float) -> List[Dict[str, Any]]:
         try:
             stamp = item.get("updated_at")
             if isinstance(stamp, bool):
-                raise ValueError(prompts.ERROR_MESSAGES['runner.boolean_gate_timestamp'])
+                raise ValueError(errors.ERROR_MESSAGES['runner.boolean_gate_timestamp'])
             stamp = float(stamp or 0)
             fresh = math.isfinite(stamp) and now - stamp <= GATE_ACTIVE_TTL_S
         except (TypeError, ValueError, OverflowError):
@@ -1065,9 +1067,9 @@ def _write_jinx_gate(waiting_state: str) -> None:
         if _JINX_GATE_TOKEN is None:
             try:
                 if is_link_or_reparse_point(token_path):
-                    raise OSError(prompts.ERROR_MESSAGES['runner.gate_token_path_is_a_symlink_or_reparse_point'])
+                    raise OSError(errors.ERROR_MESSAGES['runner.gate_token_path_is_a_symlink_or_reparse_point'])
                 if token_path.exists() and not token_path.is_file():
-                    raise OSError(prompts.ERROR_MESSAGES['runner.gate_token_path_is_not_a_regular_file'])
+                    raise OSError(errors.ERROR_MESSAGES['runner.gate_token_path_is_not_a_regular_file'])
                 _JINX_GATE_TOKEN = read_bytes(token_path, 4096).decode("utf-8").strip() or None
             except (OSError, UnicodeError, ValueError):
                 _JINX_GATE_TOKEN = None
@@ -1109,10 +1111,10 @@ def _write_jinx_gate(waiting_state: str) -> None:
         # ledger uses, so two writers cannot drop each other's entry.
         gate_lock = JINX_GATE_PATH.with_suffix(".lock")
         if is_link_or_reparse_point(JINX_GATE_PATH) or is_link_or_reparse_point(gate_lock):
-            raise OSError(prompts.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
+            raise OSError(errors.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
         with process_lock(gate_lock, 2.0) as held:
             if not held:
-                logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate'])
+                logger.warning(errors.LOG_MESSAGES['runner.skipping_shared_jinx_gate'])
             else:
                 try:
                     old = Yaml.load_from_file(JINX_GATE_PATH) if JINX_GATE_PATH.exists() else None
@@ -1130,7 +1132,7 @@ def _write_jinx_gate(waiting_state: str) -> None:
                                      runner_gate_token=_JINX_GATE_TOKEN, runner_gate_updated_at=marker["updated_at"],
                                      runner_waiting_for=waiting_state)
     except Exception as e:
-        logger.warning(prompts.LOG_MESSAGES['runner.not_write_jinx_gate'], e)
+        logger.warning(errors.LOG_MESSAGES['runner.not_write_jinx_gate'], e)
 
 
 def _clear_jinx_gate() -> None:
@@ -1154,10 +1156,10 @@ def _clear_jinx_gate() -> None:
             # take the other sessions' entries with it, and they would look gone to an editor or a host.
             gate_lock = JINX_GATE_PATH.with_suffix(".lock")
         if is_link_or_reparse_point(JINX_GATE_PATH) or is_link_or_reparse_point(gate_lock):
-            raise OSError(prompts.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
+            raise OSError(errors.ERROR_MESSAGES['runner.shared_gate_path_or_lock_is_unsafe'])
         with process_lock(gate_lock, 2.0) as held:
                 if not held:
-                    logger.warning(prompts.LOG_MESSAGES['runner.skipping_shared_jinx_gate_2'])
+                    logger.warning(errors.LOG_MESSAGES['runner.skipping_shared_jinx_gate_2'])
                     return
                 data = Yaml.load_from_file(JINX_GATE_PATH)
                 active = data.get("active") if isinstance(data, dict) else None
@@ -1209,7 +1211,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
     """The handler of the signals that end a run: removes the IPC files if this process created them (and
     ``JINX_KEEP_IPC_ON_SIGNAL`` is not set), then ends the process."""
     try:
-        logger.info(prompts.LOG_MESSAGES['runner.signal_s_received_cleaning'], signum)
+        logger.info(errors.LOG_MESSAGES['runner.signal_s_received_cleaning'], signum)
     except Exception:
         pass
     # Escape hatch: keep the IPC files so a run interrupted mid-round can be
@@ -1220,7 +1222,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
     if keep:
         try:
             logger.warning(
-                prompts.LOG_MESSAGES['runner.jinx_keep_ipc_signal']
+                errors.LOG_MESSAGES['runner.jinx_keep_ipc_signal']
             )
         except Exception:
             pass
@@ -1237,7 +1239,7 @@ def _signal_cleanup(signum=None, frame=None) -> None:
             # record of the current round.
             try:
                 logger.warning(
-                    prompts.LOG_MESSAGES['runner.signal_s_received_process'], signum, AGENT_DIR,
+                    errors.LOG_MESSAGES['runner.signal_s_received_process'], signum, AGENT_DIR,
                 )
             except Exception:
                 pass
@@ -1323,7 +1325,7 @@ def _refresh_recovery_state(run_state: Dict[str, Any], *, session_id: Optional[s
         run_state["recovery_ledger"] = vault.snapshot(session_id=session_id)
         notice = vault.startup_notice()
         if restored:
-            notice = (notice + "\n" if notice else "") + prompts.RUNTIME_NOTICES[
+            notice = (notice + "\n" if notice else "") + errors.RUNTIME_NOTICES[
                 "recovery.automatically_restored_count"
             ].format(count=len(restored))
         run_state["recovery_notice"] = notice
@@ -1331,7 +1333,7 @@ def _refresh_recovery_state(run_state: Dict[str, Any], *, session_id: Optional[s
         return notice
     except recovery.RecoveryError as exc:
         run_state["recovery_blocked"] = True
-        notice = prompts.RUNTIME_NOTICES["recovery.integrity_blocked_notice"].format(error=exc)
+        notice = errors.RUNTIME_NOTICES["recovery.integrity_blocked_notice"].format(error=exc)
         run_state["recovery_notice"] = notice
         return notice
 
@@ -1391,7 +1393,7 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
             digest = str(parent_contract.get("digest") or "")
             parent_report = parent_contract.get("preflight") if isinstance(parent_contract.get("preflight"), dict) else {}
             if digest:
-                facts.append(prompts.RUNTIME_NOTICES["worker.parent_contract"].format(
+                facts.append(errors.RUNTIME_NOTICES["worker.parent_contract"].format(
                     digest=digest, objective=str(parent_report.get("objective") or "")[:800],
                 ))
                 facts.append("PARENT_SELECTED_APPROACH=" + str(parent_report.get("selected_approach") or "")[:1200])
@@ -1401,7 +1403,7 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
                 parent_approval = parent_report.get("execution_approval") if isinstance(parent_report.get("execution_approval"), dict) else None
                 parent_estimate = parent_report.get("estimate") if isinstance(parent_report.get("estimate"), dict) else {}
                 if parent_approval:
-                    facts.append(prompts.RUNTIME_NOTICES["worker.parent_execution_budget"].format(
+                    facts.append(errors.RUNTIME_NOTICES["worker.parent_execution_budget"].format(
                         approved_hours=parent_approval.get("approved_hours"),
                         approved_elapsed_hours=parent_approval.get("approved_elapsed_hours"),
                         likely_hours=parent_estimate.get("likely_hours"),
@@ -1444,7 +1446,6 @@ def _init_new_session(task: str, jinx: Dict[str, Any]) -> None:
                     if isinstance(finding, dict):
                         facts.append(
                             "PARENT_REPOSITORY_FINDING=" + str(finding.get("path", ""))[:500]
-                            + ", sha256=" + str(finding.get("content_sha256", ""))
                             + ", finding=" + str(finding.get("finding", ""))[:700]
                         )
                 milestone_records = [item for item in parent_report.get("milestones", []) if isinstance(item, dict)]
@@ -1752,33 +1753,13 @@ def _call_label(call: Dict[str, Any]) -> str:
     return "%s `%s`" % (name, detail) if detail else name
 
 
-def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
-    """Accept execution only when the host explicitly reports ``executed: true``.
-
-    Missing metadata is unverified, not backward-compatible success. This is
-    deliberately strict: an omitted result envelope must never become execution
-    evidence. A command's stdout is never parsed for refusal-looking prefixes.
-    """
-    if result.get("executed") is not True:
-        return False
-    if result.get("blocked") is True or result.get("synthetic") is True:
-        return False
-    status = result.get("status")
-    if isinstance(status, str) and status.strip().casefold() in {
-        "blocked", "refused", "denied", "not_executed", "not-executed",
-    }:
-        return False
-    return True
-
-
 def _shell_execution_receipt(
     call: Dict[str, Any], result: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """Return a trustworthy success receipt for the exact bash_exec payload.
 
     A successful tool dispatch is not proof that the command exited cleanly.
-    The host must explicitly report execution, a literal zero exit code and the
-    SHA-256 of the exact UTF-8 script received by the editor.
+    The host must explicitly report execution and the literal process exit code.
     """
     if (call.get("name") != "bash_exec" or not _tool_result_was_executed(result)
             or result.get("executed") is not True):
@@ -1796,33 +1777,7 @@ def _shell_execution_receipt(
     exit_code = execution.get("exit_code")
     if execution.get("executed") is not True or type(exit_code) is not int or exit_code != 0:
         return None
-    digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
-    if execution.get("command_sha256") != digest:
-        return None
-    return {"executed": True, "exit_code": 0, "command_sha256": digest}
-
-
-def _tool_result_succeeded(result: Dict[str, Any]) -> bool:
-    """Return whether the host reports a result as successful.
-
-    Older bridges omit structured status. Those results remain compatible
-    with the historical success assumption.
-    """
-    if not _tool_result_was_executed(result):
-        return False
-    if result.get("success") is False or result.get("ok") is False:
-        return False
-    status = result.get("status")
-    if isinstance(status, str) and status.strip().casefold() in {
-        "error", "failed", "failure", "timeout", "cancelled", "canceled",
-    }:
-        return False
-    if result.get("isError") is True or result.get("is_error") is True:
-        return False
-    error = result.get("error")
-    if error not in (None, False, "", {}):
-        return False
-    return True  # Older editor bridges do not provide a structured status field.
+    return {"executed": True, "exit_code": 0}
 
 
 def _tool_calls_in(history: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -2263,7 +2218,7 @@ def _round_verdict(
     """Return exit, recovery-needed (deadlock), or an ordinary continuing round."""
     flags = jinx.setdefault("state", {})
     if _quality_review_pending(jinx, scores, rnd, ledger) and scores and _score_entry_passes(scores[-1]):
-        diagnostics.append(prompts.RUNTIME_NOTICES["quality_review.required"])
+        diagnostics.append(errors.RUNTIME_NOTICES["quality_review.required"])
     counted_dead = dead and ledger["dead"] <= DEAD_ROUND_CAP
     confirmation_pending = bool(ledger.get("confirmation_pending_round"))
     if flags.get("exit_ready") and confirmation_pending:
@@ -2327,7 +2282,7 @@ def _inject_knowledge(run_state: Dict[str, Any], task: str = "") -> str:
     try:
         rendered = knowledge.render_for_run(task)
     except Exception as e:  # never let the store break a round
-        logger.error(prompts.LOG_MESSAGES['runner.knowledge_injection_s'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.knowledge_injection_s'], e, exc_info=True)
         return ""
     run_state["applied_knowledge"] = list(rendered.get("applied") or [])
     run_state["knowledge_omitted"] = int(rendered.get("omitted") or 0)
@@ -2357,7 +2312,7 @@ def _inject_lessons(run_state: Dict[str, Any]) -> Tuple[str, List[str]]:
     try:
         rendered = memory.render_for_run(run_state, task=task)
     except Exception as e:  # never let the learning store break a round
-        logger.error(prompts.LOG_MESSAGES['runner.lesson_injection_s'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.lesson_injection_s'], e, exc_info=True)
         return knowledge_text, []
     run_state["applied_lessons"] = rendered.get("applied", [])
     run_state["memory_omitted"] = rendered.get("omitted", 0)
@@ -2376,7 +2331,7 @@ def _close_lesson_bookkeeping(
     try:
         memory.record_outcome_for_run(applied, bool(passed))
     except Exception as e:
-        logger.error(prompts.LOG_MESSAGES['runner.lesson_bookkeeping_s'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.lesson_bookkeeping_s'], e, exc_info=True)
     finally:
         run_state.pop("applied_lessons", None)
 
@@ -2974,7 +2929,7 @@ def _request_messages(
     dropped.extend(compacted.dropped)
     if compacted.saved_chars:
         logger.debug(
-            prompts.LOG_MESSAGES['runner.jinx_context_compacted_d'],
+            errors.LOG_MESSAGES['runner.jinx_context_compacted_d'],
             compacted.input_chars, compacted.output_chars, runtime_context.budget_chars(),
             len(compacted.dropped), compacted.shortened_blocks,
         )
@@ -3013,7 +2968,7 @@ def _patch_tracking_status() -> str:
     try:
         round_state = SESSION.round
     except Exception as exc:
-        logger.debug(prompts.LOG_MESSAGES['runner.round_patch_tracking_inspect_failed'], exc, exc_info=True)
+        logger.debug(errors.LOG_MESSAGES['runner.round_patch_tracking_inspect_failed'], exc, exc_info=True)
         return prompts.PATCH_TRACKING_TEXT["inspection_unknown"]
 
     if not round_state.git:
@@ -3405,7 +3360,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             supervision.ensure_watchdog_daemon(SESSION.office, room)
             supervision.watchdog_tick(SESSION.office, room, SESSION.sid)
         except Exception:
-            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_tick_failed"], exc_info=True)
+            logger.debug(errors.LOG_MESSAGES["runner.supervisor_tick_failed"], exc_info=True)
     # Claimed here rather than at each write site: the IPC files are written by
     # four different helpers (write_llm_request, _write_tool_request,
     # _write_llm_request_no_tools and _handle_tool_response), and a run that
@@ -3418,7 +3373,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
 
     if not is_resuming:
         if not task:
-            logger.error(prompts.LOG_MESSAGES['runner.cannot_start_new_session'])
+            logger.error(errors.ERROR_MESSAGES["sessions.task_required"])
             sys.exit(1)
 
         jinx = read_jinx()
@@ -3471,7 +3426,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 min_override=min_override, rounds=ledger,
             )
         except (IPCError, OSError, JinxError) as e:
-            logger.error(prompts.LOG_MESSAGES['runner.write_initial_llm_request'], e, exc_info=True)
+            logger.error(errors.LOG_MESSAGES['runner.write_initial_llm_request'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -3483,14 +3438,14 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         if not isinstance(run_state, dict):
             raise ValueError(prompts.RUN_STATE_NOT_MAPPING)
     except Exception as e:       # includes oversized, non-UTF-8 and redirected state files
-        logger.error(prompts.LOG_MESSAGES['runner.load_run_state_s'], e)
+        logger.error(errors.LOG_MESSAGES['runner.load_run_state_s'], e)
         clean_up_ipc_files()
         sys.exit(1)
 
     required_keys = ("rnd", "tool_depth", "history", "waiting_for", "min_rounds")
     missing = [k for k in required_keys if k not in run_state]
     if missing:
-        logger.error(prompts.LOG_MESSAGES['runner.run_state_incomplete_missing'], ", ".join(missing))
+        logger.error(errors.LOG_MESSAGES['runner.run_state_incomplete_missing'], ", ".join(missing))
         clean_up_ipc_files()
         sys.exit(1)
 
@@ -3532,7 +3487,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except Exception as exc:
-            logger.error(prompts.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
+            logger.error(errors.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
     recovery_sid = SESSION.sid if SESSION is not None else "shared"
@@ -3543,7 +3498,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except Exception as exc:
-            logger.error(prompts.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
+            logger.error(errors.LOG_MESSAGES["runner.recovery_notice_persist_failed"], exc, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
     rnd = run_state["rnd"]
@@ -3558,7 +3513,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                 run_state["history"] = history
                 Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except Exception:
-            logger.debug(prompts.LOG_MESSAGES["runner.supervisor_notice_failed"], exc_info=True)
+            logger.debug(errors.LOG_MESSAGES["runner.supervisor_notice_failed"], exc_info=True)
     waiting_for = run_state["waiting_for"]
     min_rounds = 0  # legacy run-state field. No fixed cycle floor is enforced
     if SESSION is not None:
@@ -3567,7 +3522,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     if not RESPONSE_PATH.exists():
         if _is_run_state_stale(run_state):
             logger.warning(
-                prompts.LOG_MESSAGES['runner.jinx_host_drive_required_2'],
+                errors.LOG_MESSAGES['runner.jinx_host_drive_required_2'],
                 waiting_for, BACKGROUND_WAIT_TIMEOUT, _host_resume_command(),
             )
             if waiting_for == "tool_calls":
@@ -3579,7 +3534,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
                               force_team=(waiting_for == "team"))
             return
         logger.error(
-            prompts.LOG_MESSAGES['runner.jinx_host_drive_required'],
+            errors.LOG_MESSAGES['runner.jinx_host_drive_required'],
             waiting_for, RESPONSE_PATH, _host_resume_command(),
         )
         sys.exit(1)
@@ -3587,7 +3542,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     try:
         response_data = Yaml.load_from_file(RESPONSE_PATH) or {}
     except Exception as e:       # not UTF-8, oversized or redirected editor responses are rejected
-        logger.error(prompts.LOG_MESSAGES['runner.read_response_yaml_s'], e)
+        logger.error(errors.LOG_MESSAGES['runner.read_response_yaml_s'], e)
         sys.exit(1)
 
     RESPONSE_PATH.unlink(missing_ok=True)
@@ -3597,30 +3552,30 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             try:
                 _handle_llm_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_llm_response'], e, exc_info=True)
+                logger.error(errors.LOG_MESSAGES['runner.ipc_handling_llm_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         elif waiting_for == "tool_calls":
             try:
                 _handle_tool_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_tool_response'], e, exc_info=True)
+                logger.error(errors.LOG_MESSAGES['runner.ipc_handling_tool_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         elif waiting_for == "team":
             try:
                 _handle_team_response(response_data, history, rnd, tool_depth, min_rounds, run_state)
             except (IPCError, OSError, JinxError) as e:
-                logger.error(prompts.LOG_MESSAGES['runner.ipc_handling_team_response'], e, exc_info=True)
+                logger.error(errors.LOG_MESSAGES['runner.ipc_handling_team_response'], e, exc_info=True)
                 clean_up_ipc_files()
                 sys.exit(1)
         else:
-            logger.error(prompts.LOG_MESSAGES['runner.unexpected_waiting_state_s'], waiting_for)
+            logger.error(errors.LOG_MESSAGES['runner.unexpected_waiting_state_s'], waiting_for)
             clean_up_ipc_files()
             sys.exit(1)
     except OSError as e:
         # Handle persistence failures (e.g. write_jinx -> StateManager.persist_state)
-        logger.error(prompts.LOG_MESSAGES['runner.file_ipc_persistence_error'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.file_ipc_persistence_error'], e, exc_info=True)
         # Ensure temporary IPC artifacts are removed so a stale RUN_STATE_PATH
         # cannot block future runs when the response file has already been removed.
         clean_up_ipc_files()
@@ -3871,22 +3826,22 @@ def _host_evidence_entry(
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         requested = str(params.get("path") or "").replace("\\", "/").lstrip("./")
         returned = str(file_record.get("path") or "").replace("\\", "/").lstrip("./")
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        content_bytes = content.encode("utf-8")
         store = recovery.RecoveryStore(project_root=sessions.project_root())
         if (file_record.get("read_success") is not True or requested != returned
-                or file_record.get("content_sha256") != digest or len(content) > 100000
+                or len(content_bytes) > 100000
                 or not store.verify_file_read_result(call, result)):
             return None
-        # The exact text is needed only to compute the digest at ingestion.
-        # Retain the verified path/hash receipt, not potentially large file bodies.
-        entry["verified_file"] = {"path": returned, "sha256": digest}
+        # Retain only the path and byte count. The exact text was independently
+        # compared with the requested on-disk range by RecoveryStore.
+        entry["verified_file"] = {"path": returned, "byte_length": len(content_bytes)}
     elif name == "file_write":
         if not verified_file_write:
             return None
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         entry["verified_file_write"] = {
             "path": str(file_record.get("path") or ""),
-            "sha256": str(file_record.get("content_sha256") or ""),
+            "byte_length": file_record.get("byte_length"),
         }
     else:
         # Research extracts and structured records remain bounded in the run ledger.
@@ -3935,7 +3890,7 @@ def _handle_llm_response(
         run_state["updated_at"] = time.time()
         Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except Exception as exc:
-        logger.warning(prompts.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
+        logger.warning(errors.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
     # The reply is a file the editor wrote by hand: a bare string or a list of blocks, with no mapping around
     # it, is still the reply, and so is a block whose text YAML read as a number, a boolean or nothing.
     raw_content = response_data.get("content") if isinstance(response_data, dict) else response_data
@@ -3997,7 +3952,7 @@ def _handle_llm_response(
         try:
             _write_tool_request(valid_calls, history, rnd, tool_depth + 1, run_state)
         except (IPCError, OSError, JinxError) as e:
-            logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_tool_calls'], e, exc_info=True)
+            logger.error(errors.LOG_MESSAGES['runner.ipc_writing_tool_calls'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -4047,7 +4002,7 @@ def _handle_llm_response(
                 try:
                     memory.add_lessons_for_run(incoming)
                 except Exception as e:
-                    logger.error(prompts.LOG_MESSAGES['runner.not_persist_lessons_s'], e, exc_info=True)
+                    logger.error(errors.LOG_MESSAGES['runner.not_persist_lessons_s'], e, exc_info=True)
             _close_lesson_bookkeeping(run_state, _latest_scores(scores)[1])
 
             verdict = _round_verdict(
@@ -4074,7 +4029,7 @@ def _handle_llm_response(
                 force_recovery_handoff = (SESSION is not None and round_ledger.get("recoveries", 0) >= 2)
         else:
             logger.warning(
-                prompts.LOG_MESSAGES['runner.state_block_rejected_ignoring']
+                errors.LOG_MESSAGES['runner.state_block_rejected_ignoring']
             )
 
     if round_ledger.get("confirmation_pending_round"):
@@ -4095,11 +4050,11 @@ def _handle_llm_response(
     terminal_reached, terminal_notice = _advance_round_checkpoint(round_ledger, rnd)
     if terminal_reached:
         print(terminal_notice or prompts.HARD_CAP_REACHED, flush=True)
-        logger.error(prompts.LOG_MESSAGES['runner.final_run_limit_d'])
+        logger.error(errors.LOG_MESSAGES['runner.final_run_limit_d'])
         _finish_run("hard_cap")
         sys.exit(2)
     if terminal_notice:
-        logger.warning(prompts.LOG_MESSAGES['runner.jinx_round_checkpoint_now'])
+        logger.warning(errors.LOG_MESSAGES['runner.jinx_round_checkpoint_now'])
     rnd += 1
 
     jinx = read_jinx()
@@ -4142,7 +4097,7 @@ def _handle_llm_response(
             rounds=round_ledger, force_team=force_recovery_handoff,
         )
     except (IPCError, OSError, JinxError) as e:
-        logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_next_llm'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.ipc_writing_next_llm'], e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
 
@@ -4162,7 +4117,7 @@ def _handle_team_response(
         run_state["updated_at"] = time.time()
         Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
     except Exception as exc:
-        logger.warning(prompts.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
+        logger.warning(errors.LOG_MESSAGES["runner.host_capability_handshake_persist_failed"], exc)
     summary = sessions.split_status(SESSION) if SESSION is not None else prompts.SESSION_SPLIT_RESULTS_UNAVAILABLE
     if isinstance(response_data, dict) and response_data.get("summary"):
         summary += "\nHost summary: " + str(response_data["summary"])[:2000]
@@ -4230,18 +4185,18 @@ def _handle_tool_response(
                     "type": "text",
                     "text": "JINX_RECOVERY_" + label + ": artifact_id=" + str(item.get("artifact_id"))
                     + " path=" + str(item.get("target_path"))
-                    + " sha256=" + str(item.get("content_sha256"))
+                    + " byte_length=" + str(item.get("byte_length"))
                     + (" verification_tool_call_id=" + str(item.get("verification_tool_call_id")) if category == "verified" else ""),
                 })
         if recovery_notes.get("recovered"):
-            tool_results.append({"type": "text", "text": prompts.RUNTIME_NOTICES["recovery.restored_tool_result"].format(count=len(recovery_notes["recovered"]))})
+            tool_results.append({"type": "text", "text": errors.RUNTIME_NOTICES["recovery.restored_tool_result"].format(count=len(recovery_notes["recovered"]))})
     except recovery.RecoveryError as exc:
         # Do not hide an integrity failure in the recovery vault. All future
         # file writes remain blocked until the journal is repaired or exported.
         run_state["recovery_blocked"] = True
         verified_file_write_ids = set()
-        logger.error(prompts.LOG_MESSAGES["runner.recovery_journal_update_failed"], exc, exc_info=True)
-        tool_results.append({"type": "text", "text": prompts.RUNTIME_NOTICES["recovery.integrity_blocked_tool_result"].format(error=exc)})
+        logger.error(errors.LOG_MESSAGES["runner.recovery_journal_update_failed"], exc, exc_info=True)
+        tool_results.append({"type": "text", "text": errors.RUNTIME_NOTICES["recovery.integrity_blocked_tool_result"].format(error=exc)})
     _append_host_evidence(
         run_state, calls_by_id, results,
         verified_file_write_ids=verified_file_write_ids,
@@ -4270,14 +4225,14 @@ def _handle_tool_response(
         tool_results.append({"type": "text", "text": prompts.note_repeated_call(repeats)})
 
     if tool_depth >= TOOL_DEPTH_CAP:
-        logger.warning(prompts.LOG_MESSAGES['runner.tool_depth_limit_reached'])
+        logger.warning(errors.LOG_MESSAGES['runner.tool_depth_limit_reached'])
         tool_results.append({"type": "text", "text": TOOL_DEPTH_CRITICAL_MSG})
         history.append({"role": "user", "content": tool_results})
         run_state["rounds"] = round_ledger
         try:
             _write_llm_request_no_tools(history, rnd, run_state)
         except (IPCError, OSError, JinxError) as e:
-            logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_final_summary'], e, exc_info=True)
+            logger.error(errors.LOG_MESSAGES['runner.ipc_writing_final_summary'], e, exc_info=True)
             clean_up_ipc_files()
             sys.exit(1)
         return
@@ -4306,14 +4261,14 @@ def _handle_tool_response(
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except JinxError as e:
-            logger.warning(prompts.LOG_MESSAGES['runner.atomic_write_s_s'], RUN_STATE_PATH, e)
+            logger.warning(errors.LOG_MESSAGES['runner.atomic_write_s_s'], RUN_STATE_PATH, e)
     except Exception:
-        logger.debug(prompts.LOG_MESSAGES['runner.unable_update_tool_result'], exc_info=True)
+        logger.debug(errors.LOG_MESSAGES['runner.unable_update_tool_result'], exc_info=True)
 
     try:
         write_llm_request(history, rnd, tool_depth, min_rounds, rounds=round_ledger)
     except (IPCError, OSError, JinxError) as e:
-        logger.error(prompts.LOG_MESSAGES['runner.ipc_writing_llm_request'], e, exc_info=True)
+        logger.error(errors.LOG_MESSAGES['runner.ipc_writing_llm_request'], e, exc_info=True)
         clean_up_ipc_files()
         sys.exit(1)
 
@@ -4326,7 +4281,7 @@ def _write_tool_request(
     """Writes a tool_calls request and updates run state."""
     _supervisor_guard_or_exit()
     if run_state.get("recovery_blocked") is True and any(call.get("name") == "file_write" for call in tool_calls):
-        raise IPCError(prompts.ERROR_MESSAGES['runner.validation.jinx_recovery_integrity_is_blocked_refusing_file_write_until_recovery_is_repaired'])
+        raise IPCError(errors.ERROR_MESSAGES['runner.validation.jinx_recovery_integrity_is_blocked_refusing_file_write_until_recovery_is_repaired'])
     persisted_history = _persist_window(history)
     processed_ids: List[str] = _processed_ids_for_history(
         run_state.get("processed_tool_use_ids"), persisted_history
@@ -4352,7 +4307,7 @@ def _write_tool_request(
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except Exception as exc:
-            raise IPCError(prompts.ERROR_MESSAGES['runner.validation.jinx_recovery_checkpoint_was_not_persisted_file_write_was_not_dispatched']) from exc
+            raise IPCError(errors.ERROR_MESSAGES['runner.validation.jinx_recovery_checkpoint_was_not_persisted_file_write_was_not_dispatched']) from exc
 
     request_payload = {
         "type": "tool_calls", "calls": tool_calls,

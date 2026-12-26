@@ -22,7 +22,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from . import mail, prompts
+from . import errors, mail, prompts
 from .config import (
     SWARM_METRICS_BACKUP_COUNT,
     SWARM_METRICS_EVENT_MAX_BYTES,
@@ -46,13 +46,13 @@ from .yamlutil import load_yaml_document
 
 def _path(office: mail.Office, parent_sid: str) -> Path:
     if not isinstance(parent_sid, str) or not mail._SID_RE.fullmatch(parent_sid):
-        raise ValueError(prompts.ERROR_MESSAGES["metrics.invalid_parent_session_id"])
+        raise ValueError(errors.ERROR_MESSAGES["metrics.invalid_parent_session_id"])
     folder = office.sessions_dir / parent_sid
     if is_link_or_reparse_point(folder) or not folder.is_dir():
-        raise ValueError(prompts.ERROR_MESSAGES["metrics.unsafe_session_directory"])
+        raise ValueError(errors.ERROR_MESSAGES["metrics.unsafe_session_directory"])
     path = folder / "swarm_events.yaml"
     if is_link_or_reparse_point(path):
-        raise ValueError(prompts.ERROR_MESSAGES["metrics.unsafe_event_log"])
+        raise ValueError(errors.ERROR_MESSAGES["metrics.unsafe_event_log"])
     return path
 
 

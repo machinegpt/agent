@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from . import mail, prompts, split
+from . import errors, mail, prompts, split
 from .config import (
     AGENT_DIR, TEAM_SUPERVISOR_EVENT_LIMIT, TEAM_SUPERVISOR_GRACE_S,
     TEAM_SUPERVISOR_REPAIR_AFTER,
@@ -105,7 +105,7 @@ class SupervisorError(RuntimeError):
 
 def _sid(value: Any) -> str:
     if not isinstance(value, str) or not mail._SID_RE.fullmatch(value):
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.invalid_session_id"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.invalid_session_id"])
     return value
 
 
@@ -134,7 +134,7 @@ def _read_yaml(path: Path, limit: int = _MAX_STATE_BYTES) -> Dict[str, Any]:
 def _write_yaml(path: Path, value: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not _safe_path(path.parent, directory=True) or not _safe_path(path):
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
     mail.atomic_write(path, mail.dump_yaml(value), fsync=True)
 
 
@@ -145,11 +145,11 @@ def _supervision_dir(office: mail.Office, parent_sid: str) -> Path:
     for path in (base, room):
         path.mkdir(parents=True, exist_ok=True)
         if is_link_or_reparse_point(path) or not path.is_dir():
-            raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"])
+            raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
     try:
         room.resolve(strict=True).relative_to(base.resolve(strict=True))
     except (OSError, ValueError, RuntimeError):
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"]) from None
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"]) from None
     return room
 
 
@@ -157,10 +157,10 @@ def control_path(office: mail.Office, sid: str) -> Path:
     sid = _sid(sid)
     directory = office._session_dir(sid)
     if directory is None:
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
     path = directory / "supervisor-control.yaml"
     if not _safe_path(path):
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
     return path
 
 
@@ -321,14 +321,14 @@ def persist_queue_snapshot(office: mail.Office, parent_sid: str, payload: str) -
     while replacing it.
     """
     if not isinstance(payload, str) or len(payload.encode("utf-8")) > split.MAX_QUEUE_BYTES:
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.snapshot_invalid_or_too_large"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.snapshot_invalid_or_too_large"])
     directory, latest_path = _snapshot_paths(office, parent_sid)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     filename = f"queue-snapshot-{time.time_ns()}-{digest[:16]}.yaml"
     snapshot = directory / filename
     metadata_path = directory / (filename + ".meta.yaml")
     if not _safe_path(snapshot) or not _safe_path(metadata_path) or not _safe_path(latest_path):
-        raise SupervisorError(prompts.ERROR_MESSAGES["supervision.unsafe_control_path"])
+        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
     mail.atomic_write(snapshot, payload, fsync=True)
     mail.atomic_write(metadata_path, mail.dump_yaml({
         "version": 2, "parent": _sid(parent_sid), "filename": filename,
@@ -1227,7 +1227,7 @@ def ensure_watchdog_daemon(office: mail.Office, parent_sid: str, *, known_active
         try:
             child = subprocess.Popen(command, **kwargs)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            logger.error(prompts.LOG_MESSAGES["runner.supervisor_daemon_start_failed"], exc)
+            logger.error(errors.LOG_MESSAGES["runner.supervisor_daemon_start_failed"], exc)
             return {"status": "start_failed", "error": str(exc)[:500]}
         birth_token = None
         for _ in range(10):
@@ -1260,7 +1260,7 @@ def run_watchdog_daemon(office: mail.Office, parent_sid: str) -> int:
         if not birth:
             # The service may still inspect and publish evidence, but it cannot
             # claim a stable owner identity on a host without process tokens.
-            logger.error(prompts.LOG_MESSAGES["supervision.daemon_unexpected_exit"], "process identity unavailable")
+            logger.error(errors.LOG_MESSAGES["supervision.daemon_unexpected_exit"], "process identity unavailable")
             return 1
         mail.atomic_write(status_path, mail.dump_yaml({
             "version": 1, "parent": parent_sid, "state": "running",
@@ -1341,7 +1341,7 @@ def run_watchdog_daemon(office: mail.Office, parent_sid: str) -> int:
                 }), fsync=True)
             except Exception:
                 pass
-            logger.exception(prompts.LOG_MESSAGES["supervision.daemon_unexpected_exit"], type(exc).__name__)
+            logger.exception(errors.LOG_MESSAGES["supervision.daemon_unexpected_exit"], type(exc).__name__)
             return 1
 
 

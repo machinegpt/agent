@@ -33,7 +33,7 @@ import yaml
 
 from .yamlutil import load_yaml_document
 
-from . import export, identity, mail, prompts, scope, split, team
+from . import errors, export, identity, mail, prompts, scope, split, team
 from .pathutil import is_link_or_reparse_point, relative_posix
 from .fileops import read_bytes
 from .state import AGENT_DIR
@@ -176,12 +176,12 @@ def _seed(ctx: Context, office: mail.Office) -> None:
         try:
             shutil.copyfile(base, ctx.manifest)
         except OSError as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_seed_s_s'], ctx.manifest, base, e)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_seed_s_s'], ctx.manifest, base, e)
     try:
         for sid in scope.reap(office):             # runs started inside others that nobody drives any more
-            logger.info(prompts.LOG_MESSAGES['sessions.session_s_closed_as'], sid)
+            logger.info(errors.LOG_MESSAGES['sessions.session_s_closed_as'], sid)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_look_abandoned_runs'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_look_abandoned_runs'], e)
     office.sweep()
 
 
@@ -200,7 +200,7 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
     """
     active = _active(office)
     if not active:
-        raise SessionError(prompts.SESSION_TASK_REQUIRED)
+        raise SessionError(errors.ERROR_MESSAGES["sessions.task_required"])
     if len(active) == 1:
         return office.session(active[0])
     marks = {s: [str(t) for t in (office.card(s).get("who") or [])] for s in active}
@@ -378,12 +378,12 @@ def _join(
     try:
         ctx.briefing = team.briefing(office, host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
     if notify_host:
         try:
             sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
         except (OSError, mail.MailError) as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
     return ctx
 
 
@@ -515,7 +515,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
             if session_id and (office.sessions_dir / session_id).exists():
                 if not ambient:
                     raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
-                logger.info(prompts.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
+                logger.info(errors.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
                 session_id = None
             with scope.admission(office):        # serialize card publication, admission no longer applies a count ceiling
                 extra = _lineage(office, task, parent, split_worker=split_worker)
@@ -589,7 +589,7 @@ def _require_open(ctx: Context) -> None:
     card = ctx.session.card()
     ended = {k: card.get(k) for k in ("ended", "closed_by")}
     if is_link_or_reparse_point(ctx.response):
-        raise SessionError(prompts.ERROR_MESSAGES['sessions.session_response_path_is_unsafe'])
+        raise SessionError(errors.ERROR_MESSAGES['sessions.session_response_path_is_unsafe'])
     pending_response = read_bytes(ctx.response, MAX_YAML_DOCUMENT_BYTES) if ctx.response.exists() else None
     if card.get("state") != "done":
         orphaned = scope.orphan_close(ctx.office, ctx.sid, card)
@@ -630,7 +630,7 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
                 if isinstance(restored, dict):
                     ctx.split_assignment = restored
             except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
-                logger.warning(prompts.LOG_MESSAGES['sessions.not_restore_split_assignment'], ctx.sid, exc)
+                logger.warning(errors.LOG_MESSAGES['sessions.not_restore_split_assignment'], ctx.sid, exc)
         if not fresh:
             old, n = [str(t) for t in (card.get("who") or [])], int(card.get("who_n") or 0)
             tokens, seen = identity.refine(old, who, n)
@@ -639,7 +639,7 @@ def _finish(ctx: Context, who: List[str], fresh: bool) -> Context:
         ctx.resume_cmd = _resume_command(ctx)
         ctx.others = len(ctx.office.peers(exclude=ctx.sid))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_note_which_editor'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_note_which_editor'], ctx.sid, e)
     return ctx
 
 
@@ -734,13 +734,13 @@ def heartbeat(ctx: Context, rnd: Optional[int] = None) -> None:
         except Exception as e:
             # Vedic is advisory: a projection failure must never interrupt a run
             # or prevent the authoritative heartbeat from being written.
-            logger.debug(prompts.LOG_MESSAGES['sessions.vedic_focus_publish_failed'], ctx.sid, e)
+            logger.debug(errors.LOG_MESSAGES['sessions.vedic_focus_publish_failed'], ctx.sid, e)
         ctx.session.beat(**fields)
     except (OSError, mail.MailError) as e:
         # A malformed or legacy card must not be overwritten by a heartbeat, but
         # it must not crash the active run either. The next coordinator can
         # surface the preserved card as an unreadable peer record.
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_refresh_session_heartbeat'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_refresh_session_heartbeat'], e)
 
 
 def mark_waiting(ctx: Context, kind: str) -> None:
@@ -752,7 +752,7 @@ def mark_waiting(ctx: Context, kind: str) -> None:
     try:
         ctx.session.beat(waiting=kind)
     except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_what_session'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_record_what_session'], ctx.sid, e)
 
 
 def declare_scope(ctx: Context, protocol: Any) -> None:
@@ -770,7 +770,7 @@ def declare_scope(ctx: Context, protocol: Any) -> None:
         if (ctx.session.card().get("limits") or {}) != {}:
             ctx.session.beat(limits={})
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_room_session'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_record_room_session'], ctx.sid, e)
 
 
 def _pending_peer_mail(ctx: Context) -> Tuple[List[str], List[str]]:
@@ -827,7 +827,7 @@ def _swarm_peers_not_ready(ctx: Context) -> List[str]:
         try:
             manifest_path = sid_dir / "JINX.yaml"
             if is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
-                raise ValueError(prompts.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
+                raise ValueError(errors.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
             data = mail.load_yaml(read_bytes(manifest_path, mail.MAX_YAML_BYTES))
             state = data.get("state") if isinstance(data, dict) else {}
             ready = bool(isinstance(state, dict) and state.get("exit_ready"))
@@ -860,7 +860,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
         try:
             queue = split.read_plan(ctx.office, parent_sid)
         except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], parent_sid, exc)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_read_split_status'], parent_sid, exc)
             return prompts.SUPERVISOR_OBSERVER_QUEUE_UNAVAILABLE % exc
         tasks = queue.get("tasks") if isinstance(queue, dict) else {}
         plan = queue.get("plan") if isinstance(queue, dict) else {}
@@ -894,7 +894,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     try:
         state = split.read_plan(ctx.office, ctx.sid)
     except (OSError, ValueError, TypeError, mail.MailError, split.SplitError) as exc:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
         # An unreadable durable queue cannot be assumed complete. Fail closed so
         # the coordinator can repair/report the state instead of claiming exit.
         return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
@@ -907,7 +907,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
     if manifest_path is not None:
         try:
             if is_link_or_reparse_point(Path(manifest_path)):
-                raise ValueError(prompts.ERROR_MESSAGES['sessions.session_manifest_path_is_unsafe'])
+                raise ValueError(errors.ERROR_MESSAGES['sessions.session_manifest_path_is_unsafe'])
             manifest_bytes = read_bytes(Path(manifest_path), REQUEST_READ_CAP)
             manifest = load_yaml_document(manifest_bytes, max_bytes=REQUEST_READ_CAP) or {}
             protocol = manifest.get("protocol") if isinstance(manifest, dict) else None
@@ -920,7 +920,7 @@ def _split_work_exit_hold(ctx: Context) -> Optional[str]:
                     return prompts.SESSION_SPLIT_REVIEW_PENDING_EXIT_HOLD
             declared_plan = protocol.get("split") if isinstance(protocol, dict) else None
         except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError) as exc:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, exc)
             return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % exc
         if declared_plan is not None:
             try:
@@ -958,7 +958,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
     try:
         ctx.session._reconcile_awaiting()
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_reconcile_awaited_peer'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_reconcile_awaited_peer'], ctx.sid, e)
     try:
         split_pending = _split_work_exit_hold(ctx)
         if split_pending:
@@ -982,7 +982,7 @@ def hold_exit(ctx: Context) -> Optional[str]:
         ctx.session.beat(exit_held=held + 1)
         return scope.hold_note(ctx.office, kids)
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_check_exit_hold'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_check_exit_hold'], ctx.sid, e)
         return None
 
 
@@ -1026,7 +1026,7 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
             _note_outbox(ctx, *item)
         d = ctx.session.digest(round_start=round_start, working=lambda: working_set(ctx))
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_build_mail_digest'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_build_mail_digest'], e)
         d = None
     extra = ctx.pending_notes
     swarm = None
@@ -1034,7 +1034,7 @@ def digest_message(ctx: Context, round_start: bool = True) -> Optional[Dict[str,
         try:
             swarm = team.swarm_context(ctx.office, ctx.sid)
         except (OSError, ValueError, TypeError, mail.MailError) as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_build_shared_swarm'], e)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_build_shared_swarm'], e)
     if d is None and not extra and not ctx.briefing and not swarm:
         return None
     ctx.pending_digest = d
@@ -1063,7 +1063,7 @@ def commit_digest(ctx: Context) -> None:
     try:
         ctx.session.commit_digest(d)
     except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_mark_mail_as'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_mark_mail_as'], e)
     flush_outbox(ctx)
 
 
@@ -1187,7 +1187,7 @@ def _auto_nudge_awaiting(ctx: Context) -> None:
             # only the cooldown timestamp, never the reservation owner token.
             release(message_id, reservation_id, rollback=not bool(receipt.delivered))
     except Exception as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.auto_nudge_s'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.auto_nudge_s'], e)
 
 def flush_outbox(ctx: Context) -> None:
     """Delivers the drafts in the outbox of this session. The ones that are refused are reported with the next
@@ -1196,7 +1196,7 @@ def flush_outbox(ctx: Context) -> None:
         for item in ctx.session.flush_outbox():
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_outbox_s'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_deliver_outbox_s'], e)
     _auto_nudge_awaiting(ctx)
 
 
@@ -1241,7 +1241,7 @@ def record_file_read(ctx: Context, params: Dict[str, Any]) -> None:
         if not _in_ipc(ctx, rel):
             ctx.round.note_read(rel)
     except (OSError, ValueError, mail.MailError) as exc:
-        logger.debug(prompts.LOG_MESSAGES['sessions.file_read_record_failed'], raw, exc)
+        logger.debug(errors.LOG_MESSAGES['sessions.file_read_record_failed'], raw, exc)
 
 
 def _own_prefixes(ctx: Context) -> List[str]:
@@ -1279,7 +1279,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         elapsed = time.monotonic() - t0
         if elapsed > SHELL_WATCH_BUDGET_S:
             rnd.watch = False
-            logger.warning(prompts.LOG_MESSAGES['sessions.inspecting_working_tree_took'], elapsed)
+            logger.warning(errors.LOG_MESSAGES['sessions.inspecting_working_tree_took'], elapsed)
         rnd.shell = {
             "started": started,
             "dirty": {path: (list(entry) if entry else None) for path, entry in pre.items()},
@@ -1291,7 +1291,7 @@ def before_batch(ctx: Context, calls: List[Dict[str, Any]]) -> None:
         if shell_scripts:
             ctx.session.beat(shell=started)
     except (OSError, ValueError, mail.MailError) as exc:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_pre_shell'], exc)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_record_pre_shell'], exc)
 
 
 def _mentions(script: str, rel: str) -> bool:
@@ -1393,7 +1393,7 @@ def after_batch(ctx: Context) -> None:
             rnd.notes["shell_unattributed"] = kept[:SHELL_UNATTRIBUTED_CAP]
             rnd._save()
     except (OSError, ValueError, mail.MailError) as exc:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_attribute_shell_changes'], exc)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_attribute_shell_changes'], exc)
 
 
 # ------------------------------------------------------------------------------ rounds and the end
@@ -1408,17 +1408,17 @@ def _prepare_split_plan(ctx: Context) -> None:
 
     try:
         if is_link_or_reparse_point(ctx.manifest) or not ctx.manifest.is_file():
-            raise OSError(prompts.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
+            raise OSError(errors.ERROR_MESSAGES['sessions.session_manifest_is_not_a_regular_file'])
         raw_state = load_yaml_document(
             read_bytes(ctx.manifest, REQUEST_READ_CAP), max_bytes=REQUEST_READ_CAP
         ) or {}
         if not isinstance(raw_state, dict):
-            raise ValueError(prompts.ERROR_MESSAGES["sessions.manifest_mapping_required"])
+            raise ValueError(errors.ERROR_MESSAGES["sessions.manifest_mapping_required"])
         protocol = raw_state.get("protocol")
         if protocol is None:
             return
         if not isinstance(protocol, dict):
-            raise ValueError(prompts.ERROR_MESSAGES["sessions.protocol_mapping_required"])
+            raise ValueError(errors.ERROR_MESSAGES["sessions.protocol_mapping_required"])
 
         raw_plan = protocol.get("split")
         session_state = raw_state.get("state")
@@ -1457,7 +1457,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                         if require_swarm else split.validate_plan(raw_plan)
                     )
                     for warning in split.plan_diagnostics(plan):
-                        add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
+                        add_note(errors.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
                     if native_capacity < 1:
                         add_note(
                             "[JINX_TEAM] Split plan was not published: the editor has not confirmed "
@@ -1468,7 +1468,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                     elif (isinstance(parent_preflight, dict)
                             and parent_preflight.get("schema_version") == 3
                             and parent_preflight.get("stage") != "ready"):
-                        add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
+                        add_note(errors.RUNTIME_NOTICES["split.plan_held"])
                     else:
                         # Only the root coordinator publishes the root DAG. Native capacity
                         # is a host-owned concurrency bound; ancestors from a nested
@@ -1483,7 +1483,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                             from . import supervision
                             supervision.ensure_watchdog_daemon(ctx.office, ctx.sid, known_active=True)
                         except Exception:
-                            logger.warning(prompts.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
+                            logger.warning(errors.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)
@@ -1624,7 +1624,7 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
         note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e
         if note not in ctx.pending_notes:
             ctx.pending_notes.append(note)
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_prepare_split_handoff'], ctx.sid, e)
         return None
 
 
@@ -1662,7 +1662,7 @@ def split_status(ctx: Context) -> str:
             pass
         return prompts.SESSION_SPLIT_RESULTS % ("\n".join(lines) if lines else prompts.SESSION_SPLIT_RESULTS_EMPTY)
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_read_split_status'], ctx.sid, e)
         return prompts.SESSION_SPLIT_STATUS_UNAVAILABLE % e
 
 
@@ -1677,7 +1677,7 @@ def round_closed(ctx: Context, rnd: int, summary: str, evidence: Optional[Dict[s
     try:
         out = ctx.round.close(rnd, summary, evidence)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_record_round_s'], rnd, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_record_round_s'], rnd, e)
     _prepare_split_plan(ctx)
     _publish_round(ctx, rnd, summary)
     return out
@@ -1715,7 +1715,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
                         normalized = split._path(changed)
                         key = split._path_key(normalized)
                     except (TypeError, ValueError, split.SplitError):
-                        normalized = prompts.ERROR_MESSAGES["sessions.split_scope_invalid_observation"]
+                        normalized = errors.ERROR_MESSAGES["sessions.split_scope_invalid_observation"]
                         key = normalized
                     if not any(key == root or key.startswith(root.rstrip("/") + "/")
                                for root in allowed_keys):
@@ -1730,7 +1730,7 @@ def _publish_round(ctx: Context, rnd: int, summary: str) -> None:
             fields["doing"] = mail._short(summary, 100)
         ctx.session.beat(**fields)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_update_session_card'], rnd, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_update_session_card'], rnd, e)
 
 
 def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
@@ -1744,9 +1744,9 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
             if isinstance(supplied, dict):
                 report.update(supplied)
     except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError):
-        report["unresolved"] = [prompts.ERROR_MESSAGES["sessions.split_result_read_failed"]]
+        report["unresolved"] = [errors.ERROR_MESSAGES["sessions.split_result_read_failed"]]
     if not isinstance(report.get("summary"), str) or not report.get("summary", "").strip():
-        report["summary"] = mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or prompts.ERROR_MESSAGES["sessions.split_result_summary_fallback"]
+        report["summary"] = mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or errors.ERROR_MESSAGES["sessions.split_result_summary_fallback"]
 
     card = ctx.session.card()
     observed_raw = card.get("split_changed_files") or []
@@ -1757,7 +1757,7 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     elif not isinstance(reported_raw, list):
         reported_raw = []
         unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
-        report["unresolved"] = [*unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"]]
+        report["unresolved"] = [*unresolved, errors.ERROR_MESSAGES["sessions.split_result_invalid_fallback"]]
 
     normalized_observed: List[str] = []
     normalized_all: List[str] = []
@@ -1768,13 +1768,13 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     def collect(values: List[Any], destination: Optional[List[str]] = None) -> None:
         for value in values:
             if not isinstance(value, str):
-                diagnostic = prompts.ERROR_MESSAGES["sessions.split_result_invalid_path_value"]
+                diagnostic = errors.ERROR_MESSAGES["sessions.split_result_invalid_path_value"]
                 invalid_paths.append(diagnostic)
                 continue
             try:
                 normalized = split._path(value)
             except (TypeError, ValueError, split.SplitError):
-                diagnostic = prompts.ERROR_MESSAGES["sessions.split_result_invalid_path"]
+                diagnostic = errors.ERROR_MESSAGES["sessions.split_result_invalid_path"]
                 invalid_paths.append(diagnostic)
                 continue
             key = split._path_key(normalized)
@@ -1798,7 +1798,7 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     if raw_scope_violations is not None and not isinstance(raw_scope_violations, list):
         unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
         report["unresolved"] = [
-            *unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
+            *unresolved, errors.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
         ]
     violations: List[Any] = (
         list(raw_scope_violations) if isinstance(raw_scope_violations, list) else []
@@ -1811,7 +1811,7 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
         if isinstance(persisted_violations, list):
             violations.extend(persisted_violations)
         if card.get("split_scope_violations_overflow"):
-            violations.append(prompts.ERROR_MESSAGES["sessions.split_scope_history_overflow"])
+            violations.append(errors.ERROR_MESSAGES["sessions.split_scope_history_overflow"])
         # Invalid paths are recorded in `unresolved` below. Do not copy their
         # diagnostic text into the path-only scope_violations field.
         for path in normalized_all:
@@ -1842,7 +1842,7 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
     if invalid_scope_evidence:
         unresolved = report.get("unresolved") if isinstance(report.get("unresolved"), list) else []
         report["unresolved"] = [
-            *unresolved, prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
+            *unresolved, errors.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
         ]
     try:
         return split._normalize_report(report, fallback=mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS))
@@ -1850,10 +1850,10 @@ def _worker_split_report(ctx: Context, fallback_summary: str) -> Dict[str, Any]:
         # Keep the durable queue moving to the review state. The coordinator will
         # see the malformed report as an unresolved issue and must not accept it.
         return split._normalize_report({
-            "summary": mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or prompts.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
+            "summary": mail._short(fallback_summary, SPLIT_REPORT_SUMMARY_CHARS) or errors.ERROR_MESSAGES["sessions.split_result_invalid_fallback"],
             "observed_files": normalized_observed[:SPLIT_MAX_REPORT_FILES],
             "scope_violations": report.get("scope_violations", []),
-            "unresolved": [prompts.ERROR_MESSAGES["sessions.split_result_rejected"].format(error=exc)],
+            "unresolved": [errors.ERROR_MESSAGES["sessions.split_result_rejected"].format(error=exc)],
         })
 
 
@@ -1883,7 +1883,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             # Failed/aborted workers report a concise failure reason, not a
             # structured success report that the queue would stringify as an error.
             result = (
-                mail._short(f"{status}: {result_summary or prompts.ERROR_MESSAGES['sessions.split_worker_failed']}", SPLIT_REPORT_SUMMARY_CHARS)
+                mail._short(f"{status}: {result_summary or errors.ERROR_MESSAGES['sessions.split_worker_failed']}", SPLIT_REPORT_SUMMARY_CHARS)
                 if failed else _worker_split_report(ctx, result_summary)
             )
             split.complete_task(
@@ -1892,12 +1892,12 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
                 expected_generation=ctx.split_generation or None,
             )
         except (OSError, ValueError, mail.MailError, split.SplitError) as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_record_split_task'], ctx.split_task, e)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_record_split_task'], ctx.split_task, e)
     try:
         for item in ctx.session.flush_outbox():     # drafts written in the last round still go out
             _note_outbox(ctx, *item)
     except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_deliver_last_drafts'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_deliver_last_drafts'], e)
     try:
         if completed and ctx.office.teammates(ctx.session.sid):
             card = ctx.session.card()
@@ -1907,7 +1907,7 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             body: Dict[str, Any] = {"status": status, "rounds": card.get("round"), "changed_rounds": len(changed)}
             ctx.session.send("room", "tell", prompts.TEAM_FINISHED_SUMMARY.format(status=status, task=task), body=body, refs=refs)
     except (OSError, ValueError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_announce_end_session'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_announce_end_session'], e)
     exported = ""
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
@@ -1934,19 +1934,19 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
             if close_children else ([], [])
         )
         if closed:
-            logger.info(prompts.LOG_MESSAGES['sessions.closed_s_s'], ctx.sid, ", ".join(closed))
+            logger.info(errors.LOG_MESSAGES['sessions.closed_s_s'], ctx.sid, ", ".join(closed))
         if busy:
-            logger.warning(prompts.LOG_MESSAGES['sessions.still_being_advanced_so'], ctx.sid, ", ".join(busy))
+            logger.warning(errors.LOG_MESSAGES['sessions.still_being_advanced_so'], ctx.sid, ", ".join(busy))
     except (OSError, ValueError, TypeError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_runs_inside'], ctx.sid, e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_close_runs_inside'], ctx.sid, e)
     try:
         ended = (scope.COMPLETE if status == "exit" else status) if completed else scope.ABORTED
         ctx.session.close(ended=ended, closed_by="self", closed_at=mail.utc_iso())
     except OSError as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_close_session_cleanly'], e)
+        logger.warning(errors.LOG_MESSAGES['sessions.not_close_session_cleanly'], e)
     else:
         try:
             scope.discard_files(ctx.office, ctx.sid)
         except (OSError, ValueError, TypeError) as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.not_discard_batch_files'], ctx.sid, e)
+            logger.warning(errors.LOG_MESSAGES['sessions.not_discard_batch_files'], ctx.sid, e)
     return exported

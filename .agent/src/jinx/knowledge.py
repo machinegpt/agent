@@ -35,7 +35,7 @@ rejected without losing the store.
 from __future__ import annotations
 
 
-from . import prompts
+from . import errors, prompts
 import contextlib
 import hashlib
 import io
@@ -249,7 +249,7 @@ class KnowledgeState(BaseModel):
     @classmethod
     def _stale(cls, value: Any) -> bool:
         if not isinstance(value, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.stale_must_be_a_boolean'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.stale_must_be_a_boolean'])
         return value
 
     @field_validator("confidence", mode="before")
@@ -258,13 +258,13 @@ class KnowledgeState(BaseModel):
         if value is None or value == "":
             return 0.6
         if isinstance(value, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
         try:
             number = float(value)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number']) from exc
         if not math.isfinite(number):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
         return max(0.0, min(1.0, number))
 
     @field_validator("confirmations", mode="before")
@@ -273,16 +273,16 @@ class KnowledgeState(BaseModel):
         if value is None or value == "":
             return 0
         if isinstance(value, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer'])
         try:
             if isinstance(value, float) and not value.is_integer():
-                raise ValueError(prompts.ERROR_MESSAGES['knowledge.fractional_confirmations'])
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_confirmations'])
             result = int(value)
             if result < 0:
-                raise ValueError(prompts.ERROR_MESSAGES['knowledge.negative_confirmations'])
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.negative_confirmations'])
             return result
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer']) from exc
 
     @field_validator("validators", mode="before")
     @classmethod
@@ -328,15 +328,15 @@ class KnowledgeRecord(BaseModel):
     @classmethod
     def _record_schema_version(cls, value: Any) -> int:
         if isinstance(value, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
         try:
             version = int(value)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version']) from exc
         if isinstance(value, float) and not value.is_integer():
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
         if version != 1:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version_value'] % value)
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version_value'] % value)
         return version
 
     @model_validator(mode="before")
@@ -501,15 +501,15 @@ class StoreData(BaseModel):
     @classmethod
     def _store_schema_version(cls, value: Any) -> int:
         if isinstance(value, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
         try:
             version = int(value)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version']) from exc
         if isinstance(value, float) and not value.is_integer():
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
         if version != 1:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version_value'] % value)
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version_value'] % value)
         return version
 
 
@@ -574,11 +574,11 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     """Read the store. Malformed or unsupported data is never silently rewritten."""
     try:
         if is_link_or_reparse_point(path):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
         if not path.exists():
             return StoreData()
         if not path.is_file():
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
         raw = load_yaml_document(read_bytes(path, MAX_YAML_DOCUMENT_BYTES),
                                  max_bytes=MAX_YAML_DOCUMENT_BYTES)
     except FileNotFoundError:
@@ -602,21 +602,21 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     schema_raw = raw.get("schema_version", raw.get("schema", 1))
     try:
         if isinstance(schema_raw, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.boolean_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_schema_version'])
         schema_version = int(schema_raw)
         if isinstance(schema_raw, float) and not schema_raw.is_integer():
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.fractional_schema_version'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_schema_version'])
         if "schema" in raw and "schema_version" in raw:
             alias_raw = raw.get("schema")
             if isinstance(alias_raw, bool):
-                raise ValueError(prompts.ERROR_MESSAGES['knowledge.boolean_legacy_schema_version'])
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_legacy_schema_version'])
             alias_version = int(alias_raw)
             if isinstance(alias_raw, float) and not alias_raw.is_integer():
-                raise ValueError(prompts.ERROR_MESSAGES['knowledge.fractional_legacy_schema_version'])
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_legacy_schema_version'])
             if alias_version != schema_version:
-                raise ValueError(prompts.ERROR_MESSAGES['knowledge.conflicting_schema_and_schema_version_values'])
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.conflicting_schema_and_schema_version_values'])
         if schema_version != 1:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.unsupported_schema_version_value'] % schema_raw)
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_schema_version_value'] % schema_raw)
     except (TypeError, ValueError, OverflowError) as e:
         message = prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)
         if strict:
@@ -630,7 +630,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     if not isinstance(records_raw, list):
         message = prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=1)
         if strict:
-            raise KnowledgeError(prompts.ERROR_MESSAGES["knowledge.records_must_be_list"].format(message=message))
+            raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.records_must_be_list"].format(message=message))
         logger.error(message)
         return _unwritable_empty_store()
 
@@ -676,7 +676,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
             if extra:
                 skipped += 1
                 logger.warning(
-                    prompts.LOG_MESSAGES['knowledge.unsupported_record_fields'],
+                    errors.LOG_MESSAGES['knowledge.unsupported_record_fields'],
                     path, ', '.join(sorted(str(key) for key in extra)),
                 )
         try:
@@ -731,7 +731,7 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
 
 def _save(path: Path, data: StoreData) -> None:
     if not isinstance(data, StoreData):
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.refusing_to_write_an_unvalidated_knowledge_store'])
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unvalidated_knowledge_store'])
     if getattr(data, "_load_skipped", 0):
         raise KnowledgeError(prompts.KNOWLEDGE_WRITE_INVALID_RECORDS)
     try:
@@ -739,14 +739,14 @@ def _save(path: Path, data: StoreData) -> None:
         # post-construction mutations cannot serialize invalid values.
         data = StoreData.model_validate(data.model_dump(mode="python"))
     except Exception as exc:
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.refusing_to_write_invalid_knowledge_data'].format(error=exc)) from exc
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_invalid_knowledge_data'].format(error=exc)) from exc
     if type(data.schema_version) is not int or data.schema_version != 1:
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_store_schema'])
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_store_schema'])
     record_ids = [record.id for record in data.records]
     if len(record_ids) != len(set(record_ids)):
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.refusing_to_write_duplicate_knowledge_record_ids'])
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_duplicate_knowledge_record_ids'])
     if any(record.schema_version != 1 for record in data.records):
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_record_schema'])
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_record_schema'])
     if len(data.records) > MAX_RECORDS:
         # Keep the records a reader is most likely to need: live knowledge first,
         # then the most recently touched. Archived/retracted history is valuable
@@ -770,7 +770,7 @@ def _save(path: Path, data: StoreData) -> None:
     if serialized and not serialized.endswith("\n"):
         serialized += "\n"
     if len(serialized.encode("utf-8")) > MAX_YAML_DOCUMENT_BYTES:
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
             size=len(serialized.encode("utf-8")), limit=MAX_YAML_DOCUMENT_BYTES,
         ))
     atomic_write_yaml(path, document)
@@ -1440,11 +1440,11 @@ class KnowledgeStore:
         """One load-modify-save cycle under an OS file lock shared by sessions."""
         lock_path = self.path.with_name(self.path.name + ".lock")
         if is_link_or_reparse_point(lock_path):
-            raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.knowledge_lock_path_must_not_be_a_symlink_or_reparse_point'])
+            raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.knowledge_lock_path_must_not_be_a_symlink_or_reparse_point'])
         with process_lock(lock_path, timeout) as held:
             if not held:
                 raise KnowledgeBusy(
-                    prompts.ERROR_MESSAGES['knowledge.lock_timeout'].format(timeout=timeout)
+                    errors.ERROR_MESSAGES['knowledge.lock_timeout'].format(timeout=timeout)
                 )
             yield
 
@@ -1586,13 +1586,13 @@ class KnowledgeStore:
             raise ValueError(prompts.KNOWLEDGE_CONFIRM_UNKNOWN.format(id=raw.get("id")))
         delta_raw = raw.get("confidence_delta", raw.get("delta", 0.05))
         if isinstance(delta_raw, bool):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number'])
         try:
             delta = float(delta_raw)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number']) from exc
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number']) from exc
         if not math.isfinite(delta):
-            raise ValueError(prompts.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number'])
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_delta_must_be_a_finite_number'])
         record.state.confidence = max(0.0, min(1.0, record.state.confidence + delta))
         record.state.confirmations += 1
         validator = _clip(raw.get("by") or self.actor or self.session, 160)
@@ -1775,7 +1775,7 @@ class KnowledgeStore:
         if len(ops) > MAX_BATCH_OPS:
             summary["errors"].append({
                 "index": MAX_BATCH_OPS, "op": "batch",
-                "error": prompts.ERROR_MESSAGES["knowledge.operation_batch_limit"].format(limit=MAX_BATCH_OPS),
+                "error": errors.ERROR_MESSAGES["knowledge.operation_batch_limit"].format(limit=MAX_BATCH_OPS),
             })
             return summary
         if not ops:
@@ -1801,7 +1801,7 @@ class KnowledgeStore:
                         message = "%s: %s" % (type(e).__name__, e)
                         summary["errors"].append({"index": index, "op": op_name, "error": message})
                         if diagnostics is not None:
-                            diagnostics.append(prompts.RUNTIME_NOTICES["knowledge.operation_rejected"].format(
+                            diagnostics.append(errors.RUNTIME_NOTICES["knowledge.operation_rejected"].format(
                                 index=index, operation=op_name, error=message))
                         continue
                     data = candidate
@@ -1816,7 +1816,7 @@ class KnowledgeStore:
                     except Exception as e:
                         summary["errors"].append({
                             "index": 0, "op": "save",
-                            "error": prompts.RUNTIME_NOTICES["knowledge.persist_failed"].format(
+                            "error": errors.RUNTIME_NOTICES["knowledge.persist_failed"].format(
                                 count=len(pending), type=type(e).__name__, error=e),
                         })
                         return summary
@@ -1903,10 +1903,10 @@ def _default_store_path() -> Path:
         if path.is_absolute():
             return path
         if project_agent is None:
-            raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.jinx_knowledge_path_is_relative_but_no_installed_project_w'])
+            raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.jinx_knowledge_path_is_relative_but_no_installed_project_w'])
         return project_agent / path
     if project_agent is None:
-        raise KnowledgeError(prompts.ERROR_MESSAGES['knowledge.no_installed_jinx_project_was_found_from_the_current_direc'])
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.no_installed_jinx_project_was_found_from_the_current_direc'])
     return project_agent / "knowledge" / "store.yaml"
 
 
@@ -1945,16 +1945,16 @@ def _read_ops(path: str) -> Any:
         try:
             raw = read_bytes(Path(path), MAX_OPERATIONS_BYTES)
         except ValueError as exc:
-            raise KnowledgeError(prompts.ERROR_MESSAGES["knowledge.operations_file_byte_limit"].format(limit=MAX_OPERATIONS_BYTES)) from exc
+            raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.operations_file_byte_limit"].format(limit=MAX_OPERATIONS_BYTES)) from exc
     if isinstance(raw, str):
         try:
             too_large = len(raw.encode("utf-8", "strict")) > MAX_OPERATIONS_BYTES
         except UnicodeEncodeError as exc:
-            raise KnowledgeError(prompts.ERROR_MESSAGES["knowledge.operations_input_utf8_invalid"]) from exc
+            raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.operations_input_utf8_invalid"]) from exc
     else:
         too_large = len(raw) > MAX_OPERATIONS_BYTES
     if too_large:
-        raise KnowledgeError(prompts.ERROR_MESSAGES["knowledge.operations_input_byte_limit"].format(limit=MAX_OPERATIONS_BYTES))
+        raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.operations_input_byte_limit"].format(limit=MAX_OPERATIONS_BYTES))
     data = load_yaml_document(raw)
     if isinstance(data, dict):
         for key in ("knowledge", "ops", "operations", "records"):

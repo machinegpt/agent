@@ -16,6 +16,7 @@ import os
 import sys
 from typing import Callable, Optional, Sequence
 
+from . import errors
 from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
 from .config import (
@@ -335,7 +336,7 @@ def main() -> None:
                 print(prompts.CLI_CLOSED_PREFIX + str(e), flush=True)
                 sys.exit(1)
             except sessions.SessionError as e:
-                logger.error(prompts.LOG_MESSAGES['cli.s'], e)
+                logger.error(errors.LOG_MESSAGES['cli.s'], e)
                 sys.exit(1)
             runner.bind_session(ctx)
             cleanup_ctx = ctx
@@ -373,10 +374,10 @@ def main() -> None:
         try:
             runner.run(task_str if task_str else None, args.min)
         except KeyboardInterrupt:
-            logger.warning(prompts.LOG_MESSAGES['cli.jinx_session_execution_interrupted'])
+            logger.warning(errors.LOG_MESSAGES['cli.jinx_session_execution_interrupted'])
             sys.exit(1)
         except Exception as e:
-            logger.critical(prompts.LOG_MESSAGES['cli.unexpected_runtime_exception_encountered'], e, exc_info=True)
+            logger.critical(errors.LOG_MESSAGES['cli.unexpected_runtime_exception_encountered'], e, exc_info=True)
             sys.exit(1)
 
     # A completed root swarm is now outside its session step lock. Remove only

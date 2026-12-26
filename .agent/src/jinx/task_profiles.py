@@ -22,7 +22,7 @@ import yaml
 
 from .fileops import read_bytes, replace_file
 from .package_data import PackageDataError, load_yaml_text
-from . import prompts
+from . import errors, prompts
 from .config import (
     MAX_PROFILE_BYTES,
     MAX_PROFILE_RENDER_CHARS,
@@ -88,49 +88,49 @@ def _validate_tree(value: Any, *, path: str, depth: int = 0, budget: list[int] |
         budget = [0]
     budget[0] += 1
     if budget[0] > PROFILE_NODES_LIMIT or depth > PROFILE_DEPTH_LIMIT:
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.tree_limit"].format(path=path))
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.tree_limit"].format(path=path))
     if value is None or type(value) in (bool, int):
         return
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.non_finite_number"].format(path=path))
+            raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.non_finite_number"].format(path=path))
         return
     if isinstance(value, str):
         if len(value) > PROFILE_STRING_CHARS_LIMIT or "\x00" in value:
-            raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.invalid_string"].format(path=path))
+            raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.invalid_string"].format(path=path))
         return
     if isinstance(value, list):
         if len(value) > PROFILE_COLLECTION_ITEMS_LIMIT:
-            raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.too_many_items"].format(path=path))
+            raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.too_many_items"].format(path=path))
         for index, item in enumerate(value):
             _validate_tree(item, path="%s[%d]" % (path, index), depth=depth + 1, budget=budget)
         return
     if isinstance(value, dict):
         if len(value) > PROFILE_COLLECTION_ITEMS_LIMIT:
-            raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.too_many_fields"].format(path=path))
+            raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.too_many_fields"].format(path=path))
         for key, item in value.items():
             if not isinstance(key, str) or not key or len(key) > PROFILE_KEY_CHARS_LIMIT or "\x00" in key:
-                raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.invalid_mapping_key"].format(path=path))
+                raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.invalid_mapping_key"].format(path=path))
             _validate_tree(item, path="%s.%s" % (path, key), depth=depth + 1, budget=budget)
         return
-    raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.unsupported_value"].format(path=path))
+    raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.unsupported_value"].format(path=path))
 
 
 def _validate_document(document: Any, *, kind: str) -> dict[str, Any]:
     """Validate the small stable header and allow arbitrary task-specific YAML data."""
     if kind not in _PROFILE_FORMATS:
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.unknown_kind"])
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.unknown_kind"])
     if not isinstance(document, dict):
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.root_mapping_required"])
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.root_mapping_required"])
     if type(document.get("schema_version")) is not int or document.get("schema_version") != 1:
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.schema_version_invalid"])
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.schema_version_invalid"])
     if document.get("format") != _PROFILE_FORMATS[kind]:
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.format_invalid"])
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.format_invalid"])
     for key, value in document.items():
         if key in ("schema_version", "format"):
             continue
         if not isinstance(key, str) or not key or len(key) > PROFILE_KEY_CHARS_LIMIT or "\x00" in key:
-            raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.top_level_key_invalid"])
+            raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.top_level_key_invalid"])
         _validate_tree(value, path=key)
     return document
 
@@ -141,7 +141,7 @@ def load_profile(path: Path | str, *, kind: str) -> dict[str, Any]:
     try:
         raw = read_bytes(source, MAX_PROFILE_BYTES).decode("utf-8")
     except (OSError, UnicodeError, ValueError) as exc:
-        raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.read_failed"].format(name=source.name, error=exc)) from exc
+        raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.read_failed"].format(name=source.name, error=exc)) from exc
     try:
         document = load_yaml_text(raw, source=str(source))
     except PackageDataError as exc:
@@ -175,8 +175,8 @@ def render_session_context(
             document = load_profile(path, kind=kind)
             payload = _dump(document)
             if len(payload) > MAX_PROFILE_RENDER_CHARS:
-                raise TaskProfileError(prompts.ERROR_MESSAGES["task_profile.render_limit"].format(limit=MAX_PROFILE_RENDER_CHARS))
+                raise TaskProfileError(errors.ERROR_MESSAGES["task_profile.render_limit"].format(limit=MAX_PROFILE_RENDER_CHARS))
             rendered.append(payload.rstrip())
         except TaskProfileError as exc:
-            rendered.append(prompts.TASK_PROFILE_INVALID_PROFILE.format(error=exc))
+            rendered.append(errors.ERROR_MESSAGES["task_profiles.invalid_profile"].format(error=exc))
     return "\n".join(rendered)

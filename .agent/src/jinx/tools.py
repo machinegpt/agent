@@ -11,9 +11,46 @@ names stable across supported editor integrations.
 """
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 
 from . import prompts
+
+
+_EXECUTION_REFUSAL_STATUSES = frozenset((
+    "blocked", "refused", "denied", "not_executed", "not-executed",
+))
+_FAILURE_STATUSES = frozenset((
+    "error", "failed", "failure", "timeout", "cancelled", "canceled",
+))
+
+
+def host_result_was_executed(result: Mapping[str, Any]) -> bool:
+    """Whether the host explicitly says this exact tool call was executed.
+
+    This is an unsigned host assertion, not cryptographic proof. Keep the
+    rejection rules shared by the runner and recovery store so they cannot
+    disagree about blocked, synthetic, stale or refused results.
+    """
+    if result.get("executed") is not True:
+        return False
+    if result.get("blocked") is True or result.get("synthetic") is True:
+        return False
+    status = result.get("status")
+    return not (isinstance(status, str) and status.strip().casefold() in _EXECUTION_REFUSAL_STATUSES)
+
+
+def host_result_succeeded(result: Mapping[str, Any]) -> bool:
+    """Whether an executed host result is free of explicit failure metadata."""
+    if not host_result_was_executed(result):
+        return False
+    if result.get("success") is False or result.get("ok") is False:
+        return False
+    status = result.get("status")
+    if isinstance(status, str) and status.strip().casefold() in _FAILURE_STATUSES:
+        return False
+    if result.get("isError") is True or result.get("is_error") is True:
+        return False
+    return result.get("error") in (None, False, "", {})
 
 
 TOOL_SCHEMA: List[Dict[str, Any]] = [
@@ -422,13 +459,13 @@ def host_capability_request() -> Dict[str, Any]:
             "refusal_fields": {"executed": False, "blocked": True},
             "result_id_scope": "exactly_one_result_for_each_call_in_the_current_pending_request",
             "unknown_stale_duplicate_or_missing_results": "rejected_and_never_count_as_execution_evidence",
-            "file_read_evidence": "JINX independently reads the in-project file and compares the exact requested line range and SHA-256",
-            "file_write_evidence": "JINX independently reads the in-project target after the host receipt and compares exact bytes, path, length, and SHA-256",
+            "file_read_evidence": "JINX independently reads the in-project file and compares the exact requested line range",
+            "file_write_evidence": "JINX independently reads the in-project target after the host receipt and compares exact bytes, path, and byte length",
             "legacy_missing_executed_field": "unverified; never treated as success",
             "attestation": "unsigned_yaml_host_assertion; not cryptographically authenticated by JINX",
             "security_boundary": "JINX validates request/result identity and independently checks in-project file bytes, but cannot authenticate shell execution from the response YAML or prevent native editor tools outside JINX",
             "file_write_policy": "JINX rejects canonical file_write targets outside the project and protected .agent control-plane, IPC session-control, and recovery-vault paths; this does not constrain shell or other native editor write surfaces",
-            "bash_exec_limit": "exit_code and command_sha256 remain a host assertion; this protocol does not prevent native editor shell tools outside JINX",
+            "bash_exec_limit": "exit_code remains a host assertion; this protocol does not prevent native editor shell tools outside JINX",
         },
         "host_facilities": {
             "response_field": "JINX_HOST_METADATA_JSON.host_facilities",
