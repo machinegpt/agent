@@ -28,6 +28,7 @@ import yaml
 from . import mail, prompts, split
 from .config import (
     AGENT_DIR, TEAM_SUPERVISOR_EVENT_LIMIT, TEAM_SUPERVISOR_GRACE_S,
+    TEAM_SUPERVISOR_REPAIR_AFTER,
     TEAM_SUPERVISOR_LOOP_STREAK, TEAM_SUPERVISOR_REPEAT_LIMIT,
     TEAM_SUPERVISOR_STALE_S, TEAM_SUPERVISOR_POLL_S, TEAM_SUPERVISOR_TERMINAL_GRACE_S,
 )
@@ -256,9 +257,9 @@ def _write_control(office: mail.Office, sid: str, data: Dict[str, Any]) -> None:
 
 def _append_event(
     office: mail.Office, parent_sid: str, event: Dict[str, Any],
-    *, dedupe_latest_fields: Optional[Sequence[str]] = None,
+    *, dedupe_event_fields: Optional[Sequence[str]] = None,
 ) -> bool:
-    """Append one supervisor event, optionally suppressing an identical latest event."""
+    """Append one supervisor event, optionally suppressing a retained duplicate."""
     directory = _supervision_dir(office, parent_sid)
     path = directory / "latest.yaml"
     lock_path = directory / ".events.lock"
@@ -266,10 +267,13 @@ def _append_event(
         if not held:
             return False
         current = _read_yaml(path, _MAX_CONTROL_BYTES)
-        latest = current.get("latest") if isinstance(current.get("latest"), dict) else {}
-        if dedupe_latest_fields and all(latest.get(key) == event.get(key) for key in dedupe_latest_fields):
-            return False
         events = current.get("events") if isinstance(current.get("events"), list) else []
+        if dedupe_event_fields and any(
+            isinstance(existing, dict)
+            and all(existing.get(key) == event.get(key) for key in dedupe_event_fields)
+            for existing in events
+        ):
+            return False
         events.append(event)
         current = {
             "version": 1,
@@ -771,6 +775,96 @@ def promote_observer_to_recovery(
     }
 
 
+def _record_root_repair_recommendation(
+    office: mail.Office, parent_sid: str, task_id: str, recovery_count: int, signals: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Persist evidence for root review after repeated recoveries; never create work.
+
+    Staffing and DAG changes remain exclusively owned by the root coordinator. This
+    helper only writes a bounded, durable recommendation into the supervisor event
+    stream so the coordinator can make an evidence-backed decision.
+    """
+    if (isinstance(recovery_count, bool) or not isinstance(recovery_count, int)
+            or recovery_count < TEAM_SUPERVISOR_REPAIR_AFTER):
+        return None
+    normalized_signals = sorted({
+        value for value in signals
+        if isinstance(value, str) and value and len(value) <= 64
+    })[:16]
+    if not normalized_signals:
+        return None
+
+    try:
+        state = split.read_plan(office, parent_sid)
+    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
+        return {
+            "status": "record_failed", "task_id": task_id,
+            "reason": "queue_unavailable",
+        }
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    item = tasks.get(task_id)
+    if not isinstance(item, dict) or item.get("recovery_count") != recovery_count:
+        return None
+    generation = item.get("generation")
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+        return None
+
+    history = item.get("recovery_history") if isinstance(item.get("recovery_history"), list) else []
+    evidence = []
+    for entry in history[-3:]:
+        if not isinstance(entry, dict):
+            continue
+        evidence.append({
+            "at": entry.get("at"),
+            "worker": str(entry.get("worker") or "")[:128],
+            "generation": entry.get("generation"),
+            "reason": str(entry.get("reason") or "")[:400],
+            "process_stopped": bool(entry.get("process_stopped")),
+            "isolated_workspace": bool(entry.get("isolated_workspace")),
+        })
+
+    event_id = hashlib.sha256(
+        f"{parent_sid}\0{task_id}\0{generation}\0{recovery_count}".encode("utf-8")
+    ).hexdigest()[:24]
+    event = {
+        "at": time.time(),
+        "kind": "coordinator_action_required",
+        "event_id": event_id,
+        "coordinator": parent_sid,
+        "task_id": task_id,
+        "generation": generation,
+        "recovery_count": recovery_count,
+        "required_after": TEAM_SUPERVISOR_REPAIR_AFTER,
+        "signals": normalized_signals,
+        "recovery_evidence": evidence,
+        "action": "root_review_required",
+        "summary": (
+            "Repeated independent worker recoveries require root review. Inspect the evidence; "
+            "the supervisor has not changed the DAG or staffing."
+        ),
+    }
+    appended = _append_event(office, parent_sid, event, dedupe_event_fields=("event_id",))
+    if appended:
+        return {
+            "status": "recorded", "event_id": event_id,
+            "task_id": task_id, "generation": generation,
+            "recovery_count": recovery_count,
+        }
+
+    stored = _read_yaml(_supervision_dir(office, parent_sid) / "latest.yaml", _MAX_CONTROL_BYTES)
+    events = stored.get("events") if isinstance(stored.get("events"), list) else []
+    if any(isinstance(existing, dict) and existing.get("event_id") == event_id for existing in events):
+        return {
+            "status": "already_recorded", "event_id": event_id,
+            "task_id": task_id, "generation": generation,
+            "recovery_count": recovery_count,
+        }
+    return {
+        "status": "record_failed", "task_id": task_id,
+        "reason": "supervisor_event_store_unavailable",
+    }
+
+
 def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[Dict[str, Any]]:
     parent_sid = _sid(parent_sid)
     actor_sid = _sid(actor_sid)
@@ -859,7 +953,12 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                         list(recovered_item.get("supervisor_signals") or []),
                     )
                     if escalation:
-                        actions.append({"status": "root_review_recommended", "task_id": str(task_id), "result": escalation})
+                        action_status = (
+                            "root_review_recommended"
+                            if escalation.get("status") in ("recorded", "already_recorded")
+                            else "root_review_record_failed"
+                        )
+                        actions.append({"status": action_status, "task_id": str(task_id), "result": escalation})
                 continue
             if not severe:
                 if control.get("action") == "nudge" and control.get("generation") == item.get("generation"):
@@ -882,7 +981,12 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
                         list(recovered_item.get("supervisor_signals") or []),
                     )
                     if escalation:
-                        actions.append({"status": "root_review_recommended", "task_id": str(task_id), "result": escalation})
+                        action_status = (
+                            "root_review_recommended"
+                            if escalation.get("status") in ("recorded", "already_recorded")
+                            else "root_review_record_failed"
+                        )
+                        actions.append({"status": action_status, "task_id": str(task_id), "result": escalation})
             elif not same_nudge:
                 _write_control(office, worker_sid, {
                     "version": 1, "action": "nudge", "parent": parent_sid,
