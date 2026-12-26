@@ -620,7 +620,7 @@ jobs:
               return ledger["round_checks"], ledger["round_successful_checks"], ledger["round_successful_check_ids"]
           valid_receipt = {"executed": True, "status": "success", "structured_content": {
               "execution": {"executed": True, "exit_code": 0, "command_sha256": command_hash}}}
-          if recorded_check({"status": "failed"}) != (1, 0, []):
+          if recorded_check({"executed": True, "status": "failed"}) != (1, 0, []):
               raise SystemExit("failed bash_exec result was counted as a successful quality check")
           if recorded_check(valid_receipt) != (1, 1, ["check-1"]):
               raise SystemExit("valid bash_exec receipt was not recorded as successful evidence")
@@ -634,7 +634,7 @@ jobs:
               raise SystemExit("mismatched command hash was counted as success")
           if recorded_check({"executed": True, "status": "success"}) != (1, 0, []):
               raise SystemExit("missing execution receipt was treated as a successful shell check")
-          if recorded_check({"status": "success", "structured_content": valid_receipt["structured_content"]}) != (1, 0, []):
+          if recorded_check({"status": "success", "structured_content": valid_receipt["structured_content"]}) != (0, 0, []):
               raise SystemExit("missing explicit host execution flag was treated as successful shell evidence")
           ledger = runner_runtime._new_ledger()
           calls = {"check-1": {"name": "bash_exec", "params": {"script": command}}}
@@ -655,27 +655,34 @@ jobs:
                         "content": read_content, "structured_content": {"file": {
                             "path": "reports/final.md", "read_success": True,
                             "content_sha256": read_hash}}}
-          read_ledger = runner_runtime._new_ledger()
-          runner_runtime._record_tool_results(read_ledger, read_call, [valid_read])
-          if read_ledger["round_verified_read_ids"] != ["read-1"]:
-              raise SystemExit("valid exact file-read receipt was not recorded")
-          runner_runtime._finish_round(read_ledger, [], 2)
-          if read_ledger["last_round_verified_read_ids"] != ["read-1"]:
-              raise SystemExit("verified file-read ID was not isolated to its final review round")
-          reloaded_read = runner_runtime._ledger_of({"rounds": read_ledger})
-          if reloaded_read["last_round_verified_read_ids"] != ["read-1"]:
-              raise SystemExit("verified file-read IDs were not durable across runner reload")
-          for invalid_read in (
-              {**valid_read, "executed": False},
-              {**valid_read, "structured_content": {"file": {
-                  "path": "reports/other.md", "read_success": True, "content_sha256": read_hash}}},
-              {**valid_read, "structured_content": {"file": {
-                  "path": "reports/final.md", "read_success": True, "content_sha256": "0" * 64}}},
-          ):
-              invalid_ledger = runner_runtime._new_ledger()
-              runner_runtime._record_tool_results(invalid_ledger, read_call, [invalid_read])
-              if invalid_ledger["round_verified_read_ids"]:
-                  raise SystemExit("invalid or mismatched file-read receipt was counted as verification")
+          # Read evidence is independently checked by JINX against actual disk
+          # bytes, so this smoke test must use a real temporary project file.
+          with TemporaryDirectory() as read_root:
+              read_file = Path(read_root) / "reports" / "final.md"
+              read_file.parent.mkdir(parents=True)
+              read_file.write_text(read_content, encoding="utf-8")
+              with patch.object(runner_runtime.sessions, "project_root", return_value=Path(read_root)):
+                  read_ledger = runner_runtime._new_ledger()
+                  runner_runtime._record_tool_results(read_ledger, read_call, [valid_read])
+                  if read_ledger["round_verified_read_ids"] != ["read-1"]:
+                      raise SystemExit("valid exact file-read receipt was not recorded")
+                  runner_runtime._finish_round(read_ledger, [], 2)
+                  if read_ledger["last_round_verified_read_ids"] != ["read-1"]:
+                      raise SystemExit("verified file-read ID was not isolated to its final review round")
+                  reloaded_read = runner_runtime._ledger_of({"rounds": read_ledger})
+                  if reloaded_read["last_round_verified_read_ids"] != ["read-1"]:
+                      raise SystemExit("verified file-read IDs were not durable across runner reload")
+                  for invalid_read in (
+                      {**valid_read, "executed": False},
+                      {**valid_read, "structured_content": {"file": {
+                          "path": "reports/other.md", "read_success": True, "content_sha256": read_hash}}},
+                      {**valid_read, "structured_content": {"file": {
+                          "path": "reports/final.md", "read_success": True, "content_sha256": "0" * 64}}},
+                  ):
+                      invalid_ledger = runner_runtime._new_ledger()
+                      runner_runtime._record_tool_results(invalid_ledger, read_call, [invalid_read])
+                      if invalid_ledger["round_verified_read_ids"]:
+                          raise SystemExit("invalid or mismatched file-read receipt was counted as verification")
 
           # The state validator binds each scored criterion to real retained
           # host evidence, every deliverable read-back and a matching shell hash.

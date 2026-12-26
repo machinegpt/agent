@@ -74,6 +74,7 @@ def staging_path(path: PathLike) -> Path:
 def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool = False) -> None:
     """Atomically persist bytes, fsync the file and directory, and optionally keep a last-good copy.
 
+    Existing regular files retain their permission bits across the inode swap.
     ``keep_backup`` writes the previous regular file to ``<name>.bak`` before
     replacing it. If staging or backup persistence fails, the original remains
     untouched and the exception is propagated to the caller.
@@ -84,6 +85,18 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
         raise ValueError(prompts.ERROR_MESSAGES['fileops.validation.refusing_to_atomically_replace_a_symbolic_link_value'].format(target=target))
+
+    # Atomic replacement swaps the inode. Preserve an existing regular file's
+    # permission bits (especially executable bits) on the staging inode.
+    existing_mode: Optional[int] = None
+    try:
+        existing_stat = target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISREG(existing_stat.st_mode):
+            existing_mode = stat.S_IMODE(existing_stat.st_mode)
+
     temp = staging_path(target)
     backup = target.with_name(target.name + ".bak")
     backup_temp = staging_path(backup) if keep_backup else None
@@ -91,6 +104,8 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
         with open(temp, "xb") as stream:
             stream.write(data)
             stream.flush()
+            if existing_mode is not None:
+                os.chmod(temp, existing_mode)
             os.fsync(stream.fileno())
 
         if keep_backup and target.exists():

@@ -291,7 +291,7 @@ content:
     id: call_123
     name: bash_exec
     input:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 ```
 
 `content` may also be supplied as a plain string. JINX normalizes it into a single `text` block. Any `tool_use` block that is missing `id`/`name`, or whose `input` is not an object, is rejected and fed back to the model as a `tool_result` error instead of aborting the round.
@@ -305,7 +305,7 @@ calls:
   - id: call_123
     name: bash_exec
     params:
-      script: pytest tests/test_state.py
+      script: python -c "print('hello')"
 processed_tool_use_ids:  # earlier executed calls remain in the run ledger
   - call_00
   - call_01
@@ -321,8 +321,17 @@ retry: false
 ```yaml
 results:
   - tool_use_id: call_123
-    content: "59 passed in 0.14s"
+    content: "hello"
+    executed: true
+    success: true
+    structured_content:
+      execution:
+        executed: true
+        exit_code: 0
+        command_sha256: 3ccfce50fa56bee2a9f453113f257a85e3ee116fe22e039a990342c906501ccb
 ```
+
+Every host tool result must include an explicit boolean `executed` field. Set it to `true` only when the exact call ran; missing or invalid metadata is unverified and never counts as execution evidence. For `bash_exec`, include `structured_content.execution` with `executed: true`, the actual integer `exit_code`, and the SHA-256 of the exact UTF-8 `script`. A command that ran and returned a nonzero exit code is still executed; refusals and synthetic results must use `executed: false`.
 
 <a id="run-state-contract--jinx_run_stateyaml"></a>
 #### Run State Contract: `jinx_run_state.yaml`
@@ -645,6 +654,10 @@ The V3 `output_mode` is the explicit contract for the expected end state: `answe
 * **Execution:** once the report is `ready`, use the existing `state.phases` DAG or `protocol.split` DAG (never both), existing task profiles and swarm review. If new evidence invalidates the decision, reopen the report to `design` with a concrete `reopen_reason`. Update pending work and continue.
 
 The runner enforces stage progression and refuses `exit_ready` until the report is valid and ready. The canonical `file_write` action is omitted from the host tool schema and rejected if returned through stale IPC before readiness, root team handoff is also withheld. The cognitive self-model shows the reduced action set and current preflight stage. This is deliberately not described as a security sandbox: `bash_exec` remains an editor-controlled shell with the permissions the host grants, so read-only shell use before readiness is a protocol requirement, not a guarantee enforced by JINX. Existing sessions/manifests without the new code-owned flag retain legacy behavior.
+
+**IPC result integrity (protocol v8).** A tool result is accepted only when it has explicit boolean `executed: true`, matches one outstanding `tool_use_id` in the current request, and is the only result for that ID. Unknown, stale, duplicate, omitted and legacy results without the execution flag are rejected or converted to synthetic refusals; they never count as execution evidence. For in-project `file_read`, JINX independently reads the current file and compares the exact requested line range and SHA-256. For in-project `file_write`, JINX verifies the host receipt and independently reads the resulting file back, comparing its path, byte length and SHA-256 to the checkpointed payload. Writes outside the project are not credited as verified artifacts.
+
+**Host boundary remains explicit.** This hardening prevents stale/fabricated IPC result IDs and prevents a host-supplied file receipt from proving a file that is not actually present with the requested bytes. It does not intercept native editor shell, write, patch, Python, or other tools invoked outside JINX. `bash_exec` exit status and command digest are still assertions returned by the host, not cryptographically authenticated execution receipts. To prevent those external actions, each editor must be launched with its own enforceable permission policy or inside an OS-level sandbox; a shared prompt or `AGENTS.md` instruction cannot provide that boundary. An editor without verified host enforcement must not be described as running in a secure/locked-down mode.
 
 JINX exposes only tools and capabilities that the active editor actually provides. Optional network, project-search, approval, download and integration actions are never assumed or simulated. When the host does not provide a required capability, JINX records the concrete limitation and continues only with work that remains possible.
 
@@ -1188,6 +1201,7 @@ The following script implements the host-side File-IPC execution protocol:
 
 ```python
 import re
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -1196,6 +1210,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
+from jinx.fileops import durable_atomic_write_bytes
 from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
@@ -1270,23 +1285,76 @@ def call_llm(request: Dict[str, Any], run: Run) -> Dict[str, Any]:
     )}]}
 
 
-def run_tool(name: str, params: Dict[str, Any]) -> str:
-    if name == "bash_exec":
-        return subprocess.run(
-            params["script"], shell=True, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        ).stdout
-    if name == "file_read":
-        lines = Path(params["path"]).read_text(encoding="utf-8").splitlines()
-        start = max(1, int(params.get("start_line", 1)))
-        end = int(params.get("end_line", len(lines)))
-        return "\n".join(lines[start - 1:end])
-    if name == "file_write":
-        target = Path(params["path"])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(params["content"], encoding="utf-8")
-        return "Success"
-    return f"Error: unknown tool '{name}'"
+def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one current JINX call and attach receipts from this host process."""
+    call_id = call["id"]
+    name, params = call["name"], call.get("params") or {}
+    try:
+        if name == "bash_exec":
+            script = params["script"]
+            completed = subprocess.run(
+                script, shell=True, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+            )
+            return {
+                "tool_use_id": call_id,
+                "content": completed.stdout,
+                "executed": True,
+                "success": completed.returncode == 0,
+                "structured_content": {"execution": {
+                    "executed": True,
+                    "exit_code": completed.returncode,
+                    "command_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_read":
+            target = Path(params["path"])
+            text = target.read_bytes().decode("utf-8")  # preserve exact CRLF/LF bytes as text
+            lines = text.splitlines(keepends=True)
+            start = max(1, int(params.get("start_line") or 1))
+            end = params.get("end_line")
+            content = "".join(lines[start - 1:end]) if end is not None else "".join(lines[start - 1:])
+            return {
+                "tool_use_id": call_id,
+                "content": content,
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "read_success": True,
+                    "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_write":
+            target = Path(params["path"])
+            payload = params["content"].encode("utf-8")
+            durable_atomic_write_bytes(target, payload)
+            return {
+                "tool_use_id": call_id,
+                "content": "Success",
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "write_success": True,
+                    "content_sha256": hashlib.sha256(payload).hexdigest(),
+                    "byte_length": len(payload),
+                    "atomic_replace": True,
+                    "fsync": True,
+                }},
+            }
+        return {
+            "tool_use_id": call_id, "content": f"Error: unknown tool {name!r}",
+            "executed": False, "blocked": True, "success": False,
+        }
+    except Exception as exc:
+        return {
+            "tool_use_id": call_id,
+            "content": f"{type(exc).__name__}: {exc}",
+            "executed": False,
+            "blocked": True,
+            "success": False,
+        }
 
 
 def dispatch(request: Dict[str, Any], run: Run) -> None:
@@ -1298,20 +1366,18 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # Replay memoized results instead of repeating the side effect. A call id
         # alone is not enough: the cache carries what the call actually produced.
         cache = request.get("tool_result_cache") or {}
-        execution_cache = request.get("tool_execution_cache") or {}
         done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                result = {"tool_use_id": cid, "content": cache[cid]}
-                if execution_cache.get(cid) is False:
-                    result["executed"] = False
-                done.append(result)
+                # Cached text can be replayed for context, but this is not a new
+                # execution receipt and must never add fresh evidence.
+                done.append({
+                    "tool_use_id": cid, "content": cache[cid],
+                    "executed": False, "synthetic": True, "status": "replayed",
+                })
                 continue
-            done.append({
-                "tool_use_id": cid,
-                "content": run_tool(call["name"], call.get("params") or {}),
-            })
+            done.append(execute_tool(call))
         response = {"results": done}
     elif request_type == "team":
         raise RuntimeError(
@@ -1367,10 +1433,12 @@ if __name__ == "__main__":
 | `type` | Read from request | Write to response |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:` list of `text` / `tool_use` blocks |
-| `tool_calls` | `calls[]` with `id`, `name`, `params` | `results[]` with `tool_use_id`, `content`, and optional execution metadata (`executed`, `blocked`, `synthetic`, `status`) |
+| `tool_calls` | `calls[]` with `id`, `name`, `params` | Exactly one `results[]` entry per current `tool_use_id`, with `executed` (`true` only when the host adapter actually ran the call; this is an unsigned host assertion, not cryptographic proof) and the required `structured_content` receipt for file/shell evidence |
 | `team` | `parent`, `host_team`, `workers`, `worker_command`, `resume_sessions`, `plan`, `status`, `instructions` | Top-level `host_team` dispatch result plus acknowledgement, optional `summary` is added to the parent context |
 
-The two execution request types, `llm_generate` and `tool_calls`, carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. The control-plane `team` request does not. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. Hosts replaying a cached result must copy `executed: false` from `tool_execution_cache` into that result, otherwise a synthetic refusal could be mistaken for an executed command.
+The canonical JINX `file_write` route rejects paths outside the project and protects `.agent` control-plane, per-session IPC control, and recovery-vault paths. This protects only writes routed through JINX `file_write`; it does not stop a native editor shell, patch, or other tool from modifying those paths outside IPC.
+
+The two execution request types, `llm_generate` and `tool_calls`, carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. The control-plane `team` request does not. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. A cached result may be replayed for context only as `executed: false`, `synthetic: true`; it is not fresh evidence. The host must not upgrade cached text to `executed: true` or fabricate a structured receipt. The response YAML itself is not signed: JINX can validate tool IDs and independently read back in-project file contents, but it cannot authenticate a shell execution claim from `executed`, `exit_code` or `command_sha256` alone, nor prevent the editor from using native tools outside JINX.
 
 `team` is a distinct control-plane request, not another spelling of `tool_calls`. It is emitted only when a parent session has an active validated split plan (or is resuming a team wave) and the host has confirmed native child-agent support. Each `llm_generate` request includes `host_capability_request`. The host must return a top-level `host_team` field in its response. `available: true` is valid only when the current CLI context actually exposes a callable native child-agent spawn tool. Report its exact name and verified `max_concurrency` (the number of concurrent native children, excluding the coordinator). JINX requires capacity for at least five workers. If the tool or its capacity cannot be verified, return `available: false`. JINX uses `state.phases` as the single-session fallback. IPC sessions, shell commands, terminals, tmux panes, background processes and helper sessions do not count as native subagents.
 
