@@ -654,7 +654,7 @@ def _bound_swarm_context(
         if assignment is not None:
             minimal_assignment = {
                 key: assignment.get(key) for key in (
-                    "id", "attempt", "files_total", "files_omitted", "reads_total", "reads_omitted",
+                    "id", "scratch_root", "attempt", "files_total", "files_omitted", "reads_total", "reads_omitted",
                     "writes_total", "writes_omitted", "artifacts_total", "artifacts_omitted",
                     "files_source", "files_note", "dependency_results_total", "dependency_results_omitted",
                 )
@@ -779,6 +779,13 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             write_paths = list(own_assignment.get("writes") or [])
         own_context["assignment"] = {
             "id": str(card.get("split_task")),
+            # Disposable test probes, generated fixtures and logs belong only
+            # in this task-owned namespace. Root removes it after acceptance.
+            "scratch_root": (
+                f".agent/tmp/jinx-swarm/{room}/{card.get('split_task')}"
+                if mail._SID_RE.fullmatch(room) and split._ID.fullmatch(str(card.get("split_task") or ""))
+                else ".agent/tmp/jinx-swarm/invalid-assignment"
+            ),
             "context": mail._short(own_assignment.get("context"), config.TEAM_SWARM_OWN_CONTEXT_CHARS),
             "acceptance": [mail._short(x, config.TEAM_SWARM_ACCEPTANCE_CONTEXT_CHARS) for x in list(own_assignment.get("acceptance") or [])[:config.TEAM_SWARM_ACCEPTANCE_CONTEXT_ITEMS]],
             "acceptance_total": len(list(own_assignment.get("acceptance") or [])),
@@ -830,25 +837,11 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
     if len(members) > len(shown_members):
         result["more_members"] = len(members) - len(shown_members)
 
-    # A nested helper can own a split plan of its own. Discover the plan for each live
-    # coordinator (and each worker's recorded split_team), not just the room root's queue.
-    # This keeps second- and third-level work visible in the same swarm snapshot.
-    queue_owners = {room}
-    for member in members:
-        member_id = str(member.get("id") or "")
-        if member_id and not member.get("split_task"):
-            # Non-workers may be coordinating their own nested split plan.
-            queue_owners.add(member_id)
-        split_team = str(member.get("split_team") or "")
-        if split_team:
-            queue_owners.add(split_team)
-    current_split_team = str(card.get("split_team") or "")
-    ordered_owners = ([room] + ([current_split_team] if current_split_team and current_split_team != room else [])
-                      + sorted(queue_owners - {room, current_split_team}))
-
+    # The room root is the sole owner of the DAG. Never discover or surface
+    # per-member/nested queues: that would make a helper or worker appear to be
+    # an alternate coordinator even if admission currently prevents new workers.
     queue_views = []
-    more_queues = 0
-    for owner in ordered_owners:
+    for owner in (room,):
         try:
             queue = split.read_plan(office, owner)
         except (OSError, ValueError, TypeError, mail.MailError):
@@ -866,7 +859,6 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
             "parent": owner,
             "status": str(queue.get("status") or "active"),
             "counts": counts,
-            "max_concurrency": plan.get("max_concurrency"),
             "workspace_mode": str(plan.get("workspace_mode") or "shared"),
             "plan_diagnostics": split.plan_diagnostics(plan)[:config.TEAM_SWARM_PLAN_DIAGNOSTICS_SHOWN],
         }
@@ -975,18 +967,11 @@ def swarm_context(office: mail.Office, session_id: str, *, member_limit: int = T
         terminal.sort(key=lambda row: row[0], reverse=True)
         if terminal:
             queue_view["recent_outcomes"] = [row[1] for row in terminal[:config.TEAM_SWARM_RECENT_OUTCOMES_INITIAL]]
-        if len(queue_views) < max(1, queue_limit):
-            queue_views.append(queue_view)
-        else:
-            more_queues += 1
+        queue_views.append(queue_view)
     if queue_views:
         result["split_queues"] = queue_views
-        if len(queue_views) == 1 and not more_queues:
-            # Keep the original single-queue key for consumers that expect it.
-            result["split_queue"] = queue_views[0]
-    if more_queues:
-        result["more_split_queues"] = more_queues
-    plan_owner = str(card.get("split_team") or card.get("parent") or room)
+        result["split_queue"] = queue_views[0]
+    plan_owner = room
     try:
         files_source = office.path("sessions", plan_owner, "split.yaml")
     except AttributeError:

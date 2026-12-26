@@ -10,8 +10,8 @@
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
-every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build and Kimi Code CLI, ``GEMINI.md``
-for Gemini CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
+every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI, ``GEMINI.md``
+for Gemini CLI and Antigravity CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
 keep JINX's runtime payload and local state out of git into ``.gitignore``. In other projects, the installed runtime, copied licenses and JINX-only
 skill folders and instruction files created solely by JINX are ignored. Mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
 ``uv tool upgrade jinx --python 3.15``, then run ``jinx install`` in a project when its copied runtime or skills need updating.
@@ -82,22 +82,23 @@ _UV_MIN = (0, 13, 15)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
 # AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md. Grok Build reads both files. Kimi Code CLI reads
-# AGENTS.md and no other of the three.
+# AGENTS.md and no other of the three. Antigravity CLI reads both AGENTS.md and GEMINI.md; JINX uses the shared
+# always-on contract in AGENTS.md and the shared reusable skill in .agents/skills.
 INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
-                     ("AGENTS.md", "Codex CLI, OpenCode, Grok Build and Kimi Code CLI"),
-                     ("GEMINI.md", "Gemini CLI"))
+                     ("AGENTS.md", "Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"),
+                     ("GEMINI.md", "Gemini CLI and Antigravity CLI"))
 # The skill that is `/jinx`, in the folder each group of editors reads. A skill is a SKILL.md that the model of the editor
 # loads by its name when the rules (or the person) tell it to. OpenCode reads both folders and takes the second, so does
 # Grok Build (its search tries `.agents` before `.claude`, and the first skill of a name is the one it keeps). Kimi Code CLI
-# reads `.agents/skills` (and its own `.kimi-code/skills`), not `.claude/skills`.
+# and Antigravity CLI read `.agents/skills` (and Antigravity also reads additional Gemini-specific global paths).
 CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
 AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
-SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI"))
+SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"))
 LEGACY_BUILTIN_SKILLS = frozenset(("find-skills", "jinx-config", "skill-creator", "skill-preparer"))
 # The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
 # Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
 _NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
-_EDITORS = ("claude", "codex", "opencode", "gemini", "grok", "kimi")        # how the editors are started
+_EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")        # how the editors are started
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
 _REQUIRED_RUNTIME_FILES = (

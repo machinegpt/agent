@@ -106,10 +106,21 @@ def hosts(office: Any, sid: str) -> List[str]:
 
 
 def handoff(ctx: Any) -> Optional[str]:
+    """Attach a completed root coordinator to one other active root room.
+
+    This legacy collaboration bridge reuses an existing live helper when one
+    is already attached. It never turns a helper into a DAG worker and never
+    grants it scheduling or fan-out authority.
+    """
     try:
         office = ctx.office
         sid = str(getattr(ctx, "sid", "") or "")
-        # The claim must belong to the finishing worker, not the target host.
+        card = _card(office, sid)
+        if (not sessions._is_root_coordinator_card(sid, card)
+                or card.get("state") == "done"
+                or getattr(ctx, "split_team", "") or getattr(ctx, "split_task", "")):
+            return None
+        # The claim must belong to the finishing root coordinator, not the target host.
         # Claims are re-entrant for the same session id, using the host as owner
         # lets two different workers appear to be one claimant and both create a
         # helper concurrently.
@@ -152,7 +163,9 @@ def handoff(ctx: Any) -> Optional[str]:
                 except Exception:
                     pass
             else:
-                helper = sessions._join(office, host, None, None, identity.fingerprint())
+                helper = sessions._join(
+                    office, host, None, None, identity.fingerprint(), automatic_helper_by=sid,
+                )
                 helper_sid = helper.sid
                 command = f"{office.cmd} --session {helper_sid}"
                 owner.beat(**{HELP_KEY: helper_sid, HELP_CMD_KEY: command})

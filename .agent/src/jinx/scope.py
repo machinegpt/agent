@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""The lifecycle of a session as a *scope*, and what follows from it for runs that are started inside other runs.
+"""Session lifecycle, caller lineage, and admission for root-owned split workers.
 
-A JINX run is a state machine whose every transition is a process of its own: ``jinx.py`` is called, does one step and
-exits, and between two calls the editor works. A model that is asked to use JINX for a part of its job can therefore
-start another JINX run from a shell command of its own (``bash_exec``), and that run can do the same again. Nothing
-in the runtime used to say whether such a run was *inside* another one, whether it was still open, or whether the run
-around it could end first. This module gives every session an explicit scope with an exact beginning and end, decided
-by code and not by anything the model is told:
+A JINX run advances through short-lived CLI invocations. Historically, a model could start another JINX run from a
+shell command, creating an independent delegation path outside the root coordinator's durable task DAG. New linked
+sessions are now admitted only as ``--split-worker`` assignments from a verified root session. Worker prompts alone
+are not a security boundary: the host must also enforce per-worker tool denial and block shell-launched CLI/JINX
+re-entry. This module records lifecycle and lineage so refused or legacy launches can be handled safely:
 
 ``open`` -> ``closed``
     A session is *open* from the moment it is created until ``sessions.end`` closes it, and it is closed exactly once.
@@ -18,14 +17,15 @@ by code and not by anything the model is told:
     A session that is not closed and has not been heard from for its lease is *lost*: nobody drives it any more.
 
 lineage
-    A session that is started from a tool call of another one is its *child*: its card names ``parent``, ``root`` and
-    ``depth``. The link is made only from evidence, never guessed (see :func:`resolve_parent`): the caller said so
-    (``--parent``, ``JINX_PARENT``), or exactly one live session is waiting for a tool batch that contains this very launch.
-    A launch that cannot be linked is an ordinary, unrelated session, as it always was.
+    Legacy lineage fields remain readable for cleanup. A new linked session is admitted only when ``--split-worker``
+    is explicitly set and the linked parent card is a root coordinator. ``--parent`` and ``JINX_PARENT`` are evidence
+    about the caller, not authorization to create a child; unlinked shell-launched CLI re-entry must be blocked by the
+    host adapter in every worker context.
 
 rules (all enforced here, in code)
-    * recursive repetition of an ancestor task is refused. There is no runtime ceiling on child count,
-      nesting depth or project-wide session count,
+    * new linked child sessions are admitted only as direct ``--split-worker`` assignments from a root coordinator;
+      arbitrary nested JINX launches are refused, and the split queue separately verifies that only such direct
+      root workers may claim assignments (manual room peers are not workers),
     * two calls never advance one session at the same moment (:func:`step_lock`), and launches that start together publish
       their session cards one at a time (:func:`admission`),
     * a run that is ready to end waits (a bounded number of rounds) for the children that are still open, and when it
@@ -48,6 +48,8 @@ import logging
 import math
 import os
 import re
+import shlex
+import ntpath
 import stat
 import time
 from pathlib import Path
@@ -230,8 +232,79 @@ class Link(NamedTuple):
 
 
 _NOT_ALNUM = re.compile(r"[\W_]+")
-# What starts JINX from a shell: the entry point, the console script, the module.
-_LAUNCH = re.compile(r"jinx\.py\b|\bjinx-cli\b|\bjinx\.cli\b", re.I)
+_JINX_EXECUTABLES = frozenset(("jinx", "jinx.exe", "jinx-cli", "jinx-cli.exe"))
+_PYTHON_EXECUTABLE = re.compile(r"^(?:python(?:[0-9]+(?:\.[0-9]+)*)?|py)(?:\.exe)?$", re.I)
+_SHELL_WRAPPERS = frozenset(("bash", "sh", "zsh", "cmd", "cmd.exe", "powershell", "pwsh"))
+_COMMAND_PREFIXES = frozenset(("&", "command", "exec", "nohup", "time", "sudo", "nice"))
+
+
+def _basename(token: str) -> str:
+    """Portable executable basename for POSIX and Windows command strings."""
+    return ntpath.basename(token.replace("/", "\\")).casefold()
+
+
+def _shell_commands(script: str) -> List[List[str]]:
+    """Tokenize top-level shell commands without treating argument text as an executable."""
+    try:
+        lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        commands: List[List[str]] = []
+        current: List[str] = []
+        for token in lexer:
+            if token and all(char in ";&|" for char in token):
+                if current:
+                    commands.append(current)
+                    current = []
+            else:
+                current.append(token)
+        if current:
+            commands.append(current)
+        return commands
+    except (ValueError, TypeError):
+        return []
+
+
+def _command_starts_jinx(argv: Sequence[str], *, depth: int = 0) -> bool:
+    """Recognize a real JINX executable/module invocation, not a mention in arguments."""
+    if not argv or depth > 3:
+        return False
+    args = list(argv)
+    while args:
+        name = _basename(args[0])
+        if name in _COMMAND_PREFIXES:
+            args.pop(0)
+            continue
+        if name == "env":
+            args.pop(0)
+            while args and (args[0].startswith("-") or ("=" in args[0] and not args[0].startswith("="))):
+                args.pop(0)
+            continue
+        if name in ("uv", "poetry", "pipenv", "pdm", "rye", "pipx"):
+            args.pop(0)
+            if args and args[0].casefold() in ("run", "exec"):
+                args.pop(0)
+            continue
+        if name in _SHELL_WRAPPERS:
+            for index, token in enumerate(args[1:], 1):
+                if token in ("-c", "-lc", "/c", "-command", "-Command") and index + 1 < len(args):
+                    nested = args[index + 1]
+                    return any(_command_starts_jinx(command, depth=depth + 1)
+                               for command in _shell_commands(nested))
+            return False
+        if name in _JINX_EXECUTABLES or name == "jinx.py":
+            return True
+        if _PYTHON_EXECUTABLE.fullmatch(name):
+            for index, token in enumerate(args[1:], 1):
+                if token == "-m" and index + 1 < len(args):
+                    return args[index + 1].casefold() in ("jinx", "jinx.cli")
+                if _basename(token) == "jinx.py":
+                    return True
+            return False
+        # A Python launcher can be invoked through the Windows `py -3.x` form;
+        # other executables mentioning jinx in flags or filenames are not launches.
+        return False
+    return False
 
 
 def task_key(text: Any) -> str:
@@ -256,12 +329,13 @@ def _load_capped(path: Path) -> Any:
 
 
 def _launch_scripts(calls: Iterable[Tuple[Any, Any]]) -> List[str]:
-    """The shell scripts among ``(tool name, parameters)`` pairs that start JINX."""
+    """Return only shell scripts containing an actual JINX command invocation."""
     out: List[str] = []
     for name, params in calls:
         script = params.get("script") if isinstance(params, dict) else None
-        if name == "bash_exec" and isinstance(script, str) and _LAUNCH.search(script):
-            out.append(script)
+        if name == "bash_exec" and isinstance(script, str):
+            if any(_command_starts_jinx(command) for command in _shell_commands(script)):
+                out.append(script)
     return out
 
 
@@ -329,12 +403,12 @@ def find_parent_by_batch(office: mail.Office, cards: Dict[str, Dict[str, Any]], 
 
 def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, flag: Optional[str],
                    env: Optional[str], task: str, now: Optional[float] = None) -> Optional[Link]:
-    """The session this launch runs inside, or None for an independent one.
+    """Identify the calling session for admission checks, or return None for an independent launch.
 
-    ``flag`` (``--parent``) is a statement of the caller: it must name a session that is not closed, or the launch is
-    refused. ``env`` (``JINX_PARENT``) can be left over in a shell, so it counts only while that session is alive and
-    waits for a tool batch, and is ignored otherwise. Without either, the pending batches are looked at
-    (find_parent_by_batch).
+    ``flag`` (``--parent``) and ``env`` (``JINX_PARENT``) are caller evidence only; they do not grant permission to
+    create a child. A linked worker must separately pass ``sessions._validate_split_parent`` with ``--split-worker``
+    and a root-coordinator parent. Without an explicit hint, pending batches are inspected by
+    :func:`find_parent_by_batch` so an unapproved nested launch can be refused rather than admitted.
     """
     if flag:
         card = cards.get(flag)
@@ -352,11 +426,11 @@ def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, fla
 
 
 def admit(cards: Dict[str, Dict[str, Any]], task: str, link: Optional[Link]) -> Dict[str, Any]:
-    """Record lineage without applying numerical swarm ceilings.
+    """Record lineage for a root-assigned split worker.
 
-    The one retained refusal is exact recursive repetition of an ancestor task,
-    which prevents a task from spawning itself forever without limiting unrelated
-    workers, sibling count, project session count or nesting depth.
+    Authorization is checked by ``sessions._validate_split_parent`` before this
+    helper is called. This function only records ancestry and blocks exact task
+    recursion as a secondary consistency guard.
     """
     fields: Dict[str, Any] = {}
     if link is not None:

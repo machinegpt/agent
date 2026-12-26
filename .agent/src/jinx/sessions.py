@@ -41,7 +41,7 @@ from .config import (
     LEASE_S, SESSIONS_ENABLED, MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, SHELL_STALE_S,
     SHELL_UNATTRIBUTED_CAP, SHELL_ADOPT_CAP,
     SHELL_WATCH_BUDGET_S, SHELL_SCRIPT_KEEP_CHARS, RECENT_READS, MAX_TOUCHED,
-    TEAM_SWARM_MEMBER_LIMIT, SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP,
+    SCOPE_REQUEST_READ_CAP as REQUEST_READ_CAP,
     MAX_YAML_DOCUMENT_BYTES,
     SPLIT_MAX_REPORT_FILES, SPLIT_REPORT_SUMMARY_CHARS, SPLIT_REPORT_ITEM_CHARS,
     SPLIT_STATUS_DETAIL_CHARS, SPLIT_REVIEW_REASON_CHARS,
@@ -191,29 +191,6 @@ def _unfinished(office: mail.Office) -> str:
                      for s in _active(office))
 
 
-def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Optional[str]:
-    """Pick another active session this idle agent can help, or None.
-
-    Used when an agent is started with no task: instead of failing, it joins an
-    unfinished peer so idle agents contribute to active work. Deterministic:
-    prefer lower round, then session id.
-    """
-    candidates = []
-    for sid in _active(office):
-        if sid == exclude:
-            continue
-        card = office.card(sid)
-        if not office.alive(sid, card):
-            # `_active` only says a run-state file exists. A session nobody has driven for its lease is not a
-            # peer to join. Joining it would brief a helper about work that is not being advanced.
-            continue
-        candidates.append((int(card.get("round") or 0), sid))
-    if not candidates:
-        return None
-    candidates.sort()
-    return candidates[0][1]
-
-
 def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
     """The session of a call that names none: the only unfinished one, or the one this editor has been using.
 
@@ -234,20 +211,118 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
     raise SessionError(prompts.SEVERAL_SESSIONS % (_unfinished(office), office.cmd))
 
 
-def _auto_join_idle(office: mail.Office, who: List[str], explicit_session: Optional[str] = None) -> Optional[Context]:
-    """If this agent has no task, join an active peer so idle agents help by default.
+def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Optional[str]:
+    """Choose one live root coordinator that can use an already-started idle editor session.
 
-    Returns a Context for a new helper session, or None when there is no peer to
-    help or identity is ambiguous for an explicit non-existent resume attempt.
+    This reuses a process the host has already started; it does not launch another
+    process, create a DAG task, or choose the root swarm's staffing level.
     """
-    target = _idle_help_target(office, exclude=explicit_session)
+    from . import barrier
+
+    candidates = []
+    for sid in _active(office):
+        if sid == exclude:
+            continue
+        card = office.card(sid)
+        if (not _is_root_coordinator_card(sid, card) or card.get("state") == "done"
+                or not office.alive(sid, card) or barrier._has_live_helper(office, card)):
+            continue
+        try:
+            round_no = max(0, int(card.get("round") or 0))
+        except (TypeError, ValueError, OverflowError):
+            round_no = 0
+        candidates.append((round_no, sid))
+    return min(candidates)[1] if candidates else None
+
+
+def _discard_unclaimed_helper(ctx: Context) -> None:
+    """Close a just-created idle peer when another helper won the host claim."""
+    try:
+        ctx.session.close(ended=scope.CANCELLED, closed_by="self", closed_at=mail.utc_iso())
+    except (OSError, mail.MailError) as exc:
+        logger.warning("Could not close an unclaimed idle helper %s: %s", ctx.sid, exc)
+    try:
+        scope.discard_files(ctx.office, ctx.sid)
+    except (OSError, ValueError, TypeError, mail.MailError) as exc:
+        logger.warning("Could not discard IPC for unclaimed idle helper %s: %s", ctx.sid, exc)
+
+
+def _auto_join_idle(office: mail.Office, who: List[str]) -> Optional[Context]:
+    """Attach an already-started idle CLI process to one active root that needs help.
+
+    The unique session claim prevents two idle processes from registering for the
+    same root. Existing helpers are reused by the root-side barrier; idle attach
+    never creates another host process or changes the root DAG/concurrency.
+    """
+    from . import barrier
+
+    target = _idle_help_target(office)
     if not target:
         return None
-    return _join(office, target, None, None, who)
+    try:
+        helper = _join(office, target, None, None, who, notify_host=False)
+    except (OSError, ValueError, TypeError, mail.MailError, SessionError, scope.Refused) as exc:
+        logger.info("An idle session could not join root %s: %s", target, exc)
+        return None
+    try:
+        lock = office.path("sessions", target, "auto-helper")
+    except Exception:
+        # Match the root-side barrier claim path when a host exposes no path helper.
+        lock = f"sessions/{target}/auto-helper"
+    claim = None
+    owner = None
+    registered = False
+    discard = False
+    try:
+        claim = helper.session.claim(lock)
+        if not claim.ok:
+            discard = True
+            return None
+        host_card = office.card(target)
+        if (not _is_root_coordinator_card(target, host_card) or host_card.get("state") == "done"
+                or not office.alive(target, host_card) or barrier._has_live_helper(office, host_card)):
+            discard = True
+            return None
+        command = f"{office.cmd} --session {helper.sid}"
+        owner = office.session(target)
+        owner.beat(auto_helper=helper.sid, auto_helper_cmd=command)
+        registered = True
+        helper.session.send(
+            target, "tell", prompts.TEAM_JOINED_SUMMARY.format(
+                session=helper.sid, task=mail._short(host_card.get("task") or "", 100),
+            ),
+        )
+        return helper
+    except (OSError, ValueError, TypeError, mail.MailError) as exc:
+        logger.warning("Could not attach an idle session to root %s: %s", target, exc)
+        if registered and owner is not None:
+            try:
+                owner.beat(auto_helper="", auto_helper_cmd="")
+            except (OSError, ValueError, TypeError, mail.MailError):
+                logger.warning("Could not clear failed idle-helper registration for %s", target, exc_info=True)
+        discard = True
+        return None
+    finally:
+        if claim is not None and claim.ok:
+            try:
+                helper.session.release(lock, record={"helper": helper.sid} if not discard else None)
+            except (OSError, ValueError, TypeError, mail.MailError) as exc:
+                logger.warning("Could not release idle-helper claim for %s: %s", target, exc)
+        if discard:
+            _discard_unclaimed_helper(helper)
 
 
-def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optional[str], who: List[str]) -> Context:
-    """A new session that joins ``host`` to help: same team, its own files, a briefing about the host."""
+def _join(
+    office: mail.Office, host: str, task: Optional[str], session_id: Optional[str], who: List[str],
+    *, automatic_helper_by: Optional[str] = None, notify_host: bool = True,
+) -> Context:
+    """Join an existing root room as a non-dispatching peer.
+
+    A manual join remains user initiated. A completed root may invoke the
+    bounded automatic bridge, and an already-started idle host process may
+    attach when it has no task. Neither path creates a native worker, receives
+    parent/DAG authority, or changes root-selected swarm size.
+    """
     hcard = office.card(host) if mail._SID_RE.match(host) else {}
     if not hcard:
         raise SessionError(prompts.SESSION_JOIN_MISSING.format(session=host, unfinished=_unfinished(office) or "none"))
@@ -256,20 +331,59 @@ def _join(office: mail.Office, host: str, task: Optional[str], session_id: Optio
     if session_id and (office.sessions_dir / session_id).exists():
         raise SessionError(prompts.SESSION_ALREADY_EXISTS.format(session=session_id))
     text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
+    # Automatic helper attachment is a separate, bounded room-assistance path,
+    # not DAG-worker creation. It is authorized only by the root coordinator
+    # that is currently ending; worker/helper contexts cannot call it.
+    automatic = False
+    if automatic_helper_by is not None:
+        caller_sid = str(automatic_helper_by).strip()
+        caller_card = office.card(caller_sid) if mail._SID_RE.fullmatch(caller_sid) else {}
+        automatic = bool(
+            caller_sid != host
+            and _is_root_coordinator_card(caller_sid, caller_card)
+            and caller_card.get("state") != "done"
+            and office.alive(caller_sid, caller_card)
+            and _is_root_coordinator_card(host, hcard)
+        )
+        if not automatic:
+            raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
+    else:
+        # --join is a deliberate human-operated collaboration command, not a
+        # worker delegation primitive. Refuse it from active JINX contexts or
+        # detected tool batches; workers use the root-owned split DAG.
+        ambient_sid = (os.environ.get("JINX_SESSION") or "").strip()
+        if ambient_sid and mail._SID_RE.fullmatch(ambient_sid):
+            ambient_card = office.card(ambient_sid)
+            if ambient_card and ambient_card.get("state") != "done":
+                raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
+        cards = scope.cards_of(office)
+        env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
+        if env_parent and not mail._SID_RE.fullmatch(env_parent):
+            env_parent = None
+        caller = scope.resolve_parent(office, cards, flag=None, env=env_parent, task=text)
+        if caller is not None:
+            raise scope.Refused(prompts.SCOPE_JOIN_FROM_SESSION)
     with scope.admission(office):
         scope.admit({}, text, None)  # a joined helper has no lineage. Session ceilings are disabled
+        extra = ({
+            "automatic_helper": True,
+            "automatic_helper_for": host,
+            "automatic_helper_authorized_by": automatic_helper_by,
+        } if automatic else None)
         sess = office.new_session(text, sid=session_id or None, editor=os.environ.get("JINX_EDITOR", ""),
-                                  lease_s=_lease(), room=hcard.get("room") or host, who=who)
+                                  lease_s=_lease(), room=hcard.get("room") or host, who=who,
+                                  extra=extra)
     ctx = Context(office, sess)
     _seed(ctx, office)
     try:
         ctx.briefing = team.briefing(office, host, office.cmd)
     except (OSError, ValueError, mail.MailError) as e:
         logger.warning(prompts.LOG_MESSAGES['sessions.not_prepare_briefing_about'], host, e)
-    try:
-        sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
-    except (OSError, mail.MailError) as e:
-        logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
+    if notify_host:
+        try:
+            sess.send(host, "tell", prompts.TEAM_JOINED_SUMMARY.format(session=sess.sid, task=mail._short(text, 100)))
+        except (OSError, mail.MailError) as e:
+            logger.warning(prompts.LOG_MESSAGES['sessions.not_tell_s_s'], host, sess.sid, e)
     return ctx
 
 
@@ -287,12 +401,38 @@ def _lineage_room(office: mail.Office, lineage: Dict[str, Any]) -> Optional[str]
     return str(card.get("room") or lineage.get("root") or parent)
 
 
-def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str, Any]:
-    """The lineage fields for the card of a new session (``parent``, ``root``, ``depth``, ``via``), or {} for an independent one.
+def _is_root_coordinator_card(session_id: str, card: Dict[str, Any]) -> bool:
+    """Whether a session card identifies a root coordinator rather than a worker/helper."""
+    room = str(card.get("room") or session_id)
+    return bool(
+        session_id
+        and not card.get("parent")
+        and not card.get("split_task")
+        and not card.get("split_team")
+        and room == session_id
+    )
 
-    Raises ``scope.Refused`` only when the launch repeats an ancestor task and would recurse indefinitely. Child count,
-    nesting depth and project-wide session count have no numeric ceiling. ``parent`` is ``--parent``, ``JINX_PARENT`` is
-    read here too (see scope.resolve_parent).
+
+def _validate_split_parent(cards: Dict[str, Dict[str, Any]], link: Optional[scope.Link],
+                           *, split_worker: bool) -> None:
+    """Require every programmatic child session to be an assignment from a root-owned split DAG."""
+    if link is None:
+        if split_worker:
+            raise scope.Refused(prompts.SESSION_SPLIT_PARENT_INVALID)
+        return
+    if not split_worker:
+        raise scope.Refused(prompts.SCOPE_CHILD_REQUIRES_SPLIT)
+    parent_card = cards.get(link.parent)
+    if not isinstance(parent_card, dict) or not _is_root_coordinator_card(link.parent, parent_card):
+        raise scope.Refused(prompts.SCOPE_ONLY_ROOT_CAN_SPAWN)
+
+
+def _lineage(office: mail.Office, task: str, parent: Optional[str], *,
+             split_worker: bool = False) -> Dict[str, Any]:
+    """Create lineage only for workers explicitly assigned by the root coordinator's split DAG.
+
+    Arbitrary nested JINX CLI launches are not a second delegation mechanism. A linked child is
+    admitted only through ``--split-worker`` and only when its parent card is a root coordinator.
     """
     env_parent = (os.environ.get("JINX_PARENT") or "").strip() or None
     if env_parent and not mail._SID_RE.fullmatch(env_parent):
@@ -325,6 +465,7 @@ def _lineage(office: mail.Office, task: str, parent: Optional[str]) -> Dict[str,
         # exactly one live waiting caller is required before JINX may infer lineage.
         cards = scope.cards_of(office)
     link = scope.resolve_parent(office, cards, flag=parent, env=env_parent, task=task)
+    _validate_split_parent(cards, link, split_worker=split_worker)
     return scope.admit(cards, task, link)
 
 
@@ -343,8 +484,9 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                  hold: Optional[contextlib.ExitStack] = None, split_worker: bool = False) -> Context:
     """Finds or creates the session for this invocation.
 
-    The launch command is the same for every agent. A task starts a new session (``join`` makes it a helper
-    in the team of another one, ``parent`` says it runs inside that session, see scope.py). Without a task the
+    The launch command is the same for every agent. A root-assigned worker must use ``split_worker`` with
+    an explicit root ``parent``. ``join`` remains a user-operated room peer outside an active JINX run; it is
+    not a worker/delegation mechanism. Without a task the
     session is the one named with ``--session`` (or JINX_SESSION), with neither, the session the runtime
     recognises as this editor's, which is the only unfinished one when there is just one.
 
@@ -376,7 +518,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                 logger.info(prompts.LOG_MESSAGES['sessions.jinx_session_s_names'], session_id)
                 session_id = None
             with scope.admission(office):        # serialize card publication, admission no longer applies a count ceiling
-                extra = _lineage(office, task, parent)
+                extra = _lineage(office, task, parent, split_worker=split_worker)
                 # A child keeps its private session directory but joins the parent's room. This
                 # makes nested workers visible to the same board and reachable via to: room.
                 room = _lineage_room(office, extra)
@@ -419,7 +561,10 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
                     # in another room: pending responses would be lost and awaited asks would target a dead id.
                     raise
             else:
-                # Idle agent with no task: help an active peer by joining, not by resuming its session.
+                # A host-created idle CLI process may join one active root so
+                # already-available capacity is not left unused. This does not
+                # spawn a process or alter staffing: root-owned protocol.split
+                # remains the only path that creates/assigns native DAG workers.
                 ctx = _auto_join_idle(office, who)
                 if ctx is not None:
                     _hold(ctx, hold)
@@ -1252,46 +1397,6 @@ def after_batch(ctx: Context) -> None:
 
 
 # ------------------------------------------------------------------------------ rounds and the end
-def _waiting_split_ancestor_count(ctx: Context) -> int:
-    """Count live ancestors that must remain in this room while a nested coordinator runs.
-
-    A nested coordinator and its parent share one room. The parent is therefore
-    a mandatory occupied member, not a worker slot. Count only live ancestors
-    waiting for their tool batch. Unrelated workers in the room are deliberately
-    excluded because their temporary occupancy should defer dispatch, not reject
-    publication of an otherwise useful durable queue.
-    """
-    current_card = ctx.session.card()
-    parent_sid = str(current_card.get("parent") or ctx.parent or "")
-    if not parent_sid:
-        return 0
-
-    lineage = scope.ancestry_cards(ctx.office, ctx.sid)
-    if parent_sid not in lineage:
-        raise split.SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(
-            error="cannot verify the nested session's parent lineage"
-        ))
-
-    room = str(current_card.get("room") or ctx.sid)
-    waiting: set[str] = set()
-    for ancestor_sid, card in lineage.items():
-        if ancestor_sid == ctx.sid:
-            continue
-        if str(card.get("room") or ancestor_sid) != room:
-            continue
-        if card.get("state") == "done" or card.get("waiting") != "tool_calls":
-            continue
-        try:
-            alive = ctx.office.alive(ancestor_sid, card)
-        except (OSError, TypeError, ValueError, OverflowError) as exc:
-            raise split.SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(
-                error=exc
-            )) from None
-        if alive:
-            waiting.add(ancestor_sid)
-    return len(waiting)
-
-
 def _prepare_split_plan(ctx: Context) -> None:
     """Publish root work and apply coordinator cancellation requests after each round."""
     if is_swarm_worker(ctx):
@@ -1321,7 +1426,7 @@ def _prepare_split_plan(ctx: Context) -> None:
         if raw_plan is not None:
             if existing_phases:
                 add_note(prompts.SESSION_SPLIT_MODE_CONFLICT)
-            elif not SESSIONS_ENABLED or TEAM_SWARM_MEMBER_LIMIT < 6:
+            elif not SESSIONS_ENABLED:
                 add_note(prompts.SESSION_SPLIT_UNAVAILABLE_SINGLE_SESSION)
             else:
                 try:
@@ -1342,7 +1447,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                     parent_evidence = parent_run_state.get("host_evidence") if isinstance(parent_run_state.get("host_evidence"), list) else []
                     parent_capabilities = parent_run_state.get("host_capabilities") if isinstance(parent_run_state.get("host_capabilities"), list) else []
                     require_swarm = bool(
-                        SESSIONS_ENABLED and native_capacity >= 5
+                        SESSIONS_ENABLED and native_capacity >= 1
                         and isinstance(parent_preflight, dict)
                         and parent_preflight.get("schema_version") == 3
                         and parent_preflight.get("stage") in ("design", "ready")
@@ -1353,10 +1458,10 @@ def _prepare_split_plan(ctx: Context) -> None:
                     )
                     for warning in split.plan_diagnostics(plan):
                         add_note(prompts.RUNTIME_NOTICES["split.plan_critic_prefix"] + warning)
-                    if native_capacity < 5:
+                    if native_capacity < 1:
                         add_note(
                             "[JINX_TEAM] Split plan was not published: the editor has not confirmed "
-                            "a native child-agent API with capacity for at least five concurrent workers. "
+                            "a native child-agent API with capacity for at least one concurrent worker. "
                             "Do not emulate workers with shell processes or extra terminals. Keep the task "
                             "in state.phases until the host capability is verified."
                         )
@@ -1365,28 +1470,20 @@ def _prepare_split_plan(ctx: Context) -> None:
                             and parent_preflight.get("stage") != "ready"):
                         add_note(prompts.RUNTIME_NOTICES["split.plan_held"])
                     else:
-                        ancestors = _waiting_split_ancestor_count(ctx)
-                        free_slots = max(0, min(
-                            TEAM_SWARM_MEMBER_LIMIT - 1 - ancestors,
-                            native_capacity,
-                        ))
-                        if free_slots < 5:
-                            add_note(prompts.SESSION_SPLIT_NESTED_CAPACITY.format(
-                                ancestors=ancestors,
-                                limit=min(TEAM_SWARM_MEMBER_LIMIT, native_capacity + 1),
-                            ))
-                        else:
-                            split.create_plan(
-                                ctx.office, ctx.session, raw_plan,
-                                parent_preflight=parent_preflight,
-                                parent_evidence_ledger=parent_evidence,
-                                parent_host_capabilities=parent_capabilities,
-                            )
-                            try:
-                                from . import supervision
-                                supervision.ensure_watchdog_daemon(ctx.office, ctx.sid, known_active=True)
-                            except Exception:
-                                logger.warning(prompts.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
+                        # Only the root coordinator publishes the root DAG. Native capacity
+                        # is a host-owned concurrency bound; ancestors from a nested
+                        # coordinator are no longer deducted because workers cannot nest.
+                        split.create_plan(
+                            ctx.office, ctx.session, raw_plan,
+                            parent_preflight=parent_preflight,
+                            parent_evidence_ledger=parent_evidence,
+                            parent_host_capabilities=parent_capabilities,
+                        )
+                        try:
+                            from . import supervision
+                            supervision.ensure_watchdog_daemon(ctx.office, ctx.sid, known_active=True)
+                        except Exception:
+                            logger.warning(prompts.LOG_MESSAGES['runner.supervisor_daemon_start_failed'], exc_info=True)
                 except (OSError, ValueError, mail.MailError, split.SplitError) as exc:
                     note = prompts.SESSION_SPLIT_PLAN_NOT_DISPATCHED % exc
                     add_note(note)
@@ -1455,6 +1552,26 @@ def _prepare_split_plan(ctx: Context) -> None:
                         continue
                     manifest_changed = True
                     add_note(prompts.SESSION_SPLIT_REVIEW_APPLIED % (review["task_id"], outcome))
+                    if outcome == "completed" and not is_swarm_worker(ctx):
+                        # The accepted report is durable in the root DAG now.
+                        # Remove only this task's disposable scratch namespace and
+                        # its closed JINX worker session; busy workers are retried
+                        # by root cleanup after their step lock is released.
+                        try:
+                            from . import swarm_cleanup
+                            cleanup = swarm_cleanup.cleanup_accepted_task(
+                                ctx.office, ctx.root, ctx.sid, review["task_id"],
+                            )
+                            if cleanup.get("scratch_removed") or cleanup.get("worker_session_removed"):
+                                logger.info(
+                                    "Cleaned accepted JINX task %s: scratch=%s worker_session=%s",
+                                    review["task_id"], cleanup.get("scratch_removed", 0),
+                                    cleanup.get("worker_session_removed", False),
+                                )
+                        except Exception:
+                            logger.warning(
+                                "Could not clean accepted JINX task %s", review["task_id"], exc_info=True,
+                            )
                 protocol["split_review"] = remaining_reviews or None
 
         if manifest_changed:
@@ -1472,7 +1589,9 @@ def _prepare_split_plan(ctx: Context) -> None:
 
 
 def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, Any]]:
-    """Return a native-agent handoff only when the host has verified child-agent support."""
+    """Return a native-agent handoff only for the root coordinator."""
+    if is_swarm_worker(ctx):
+        return None
     try:
         parent_run_state: Dict[str, Any] = {}
         if ctx.run_state.exists() and not is_link_or_reparse_point(ctx.run_state):
@@ -1486,7 +1605,7 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
             parent_run_state.get("host_team"),
             confirmed=parent_run_state.get("host_team_confirmed") is True,
         )
-        if native_capacity < 5:
+        if native_capacity < 1:
             return None
         host_team = parent_run_state.get("host_team")
         if not isinstance(host_team, dict):
@@ -1497,6 +1616,9 @@ def split_handoff(ctx: Context, *, force: bool = False) -> Optional[Dict[str, An
             native_spawn_tool=host_team.get("spawn_tool"),
             native_resume_tool=host_team.get("resume_tool"),
             native_model_policy=host_team.get("model_policy"),
+            native_worker_spawn_policy=host_team.get("worker_spawn_policy"),
+            native_coordinator_shell_policy=host_team.get("coordinator_shell_policy"),
+            native_session_lifecycle=host_team.get("session_lifecycle"),
         )
     except (OSError, ValueError, mail.MailError, split.SplitError) as e:
         note = prompts.SESSION_SPLIT_HANDOFF_BLOCKED % e
@@ -1747,19 +1869,13 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     A completed run that changed files also has its rounds collected into one .mbox and .yaml
     (export.py). What comes back is the ``[JINX_EXPORT]`` line for the editor to pass on, or "".
 
-    ``close_children`` (default True) closes still-unfinished child runs. A
-    no-progress stop passes False so it cannot orphan children (in particular
-    any held for exit).
+    ``close_children`` (default True) closes still-unfinished sessions explicitly
+    attached to this run. A no-progress stop passes False so it cannot orphan
+    active child runs. Root-DAG workers are leaf sessions and never spawn helpers.
     """
-    if completed:
-        # Any orderly terminal stop (exit, deadlock or hard_cap) may leave live
-        # teammates behind. Hand off to an unfinished host before closing this
-        # session, aborted/error/signal exits still must not start new work.
-        try:
-            from . import barrier as _barrier
-            _barrier.handoff(ctx)
-        except Exception as e:
-            logger.warning(prompts.LOG_MESSAGES['sessions.team_handoff_s_s'], ctx.sid, e)
+    # Native worker assignments are dispatched only from the root's durable
+    # split DAG. The separate room-helper bridge below reuses an already-running
+    # root process and grants no DAG, spawn, or staffing authority.
     if ctx.split_team and ctx.split_task:
         try:
             failed = not completed or status != "exit"
@@ -1795,6 +1911,18 @@ def end(ctx: Context, *, completed: bool = False, status: str = "exit", close_ch
     exported = ""
     if completed:
         exported = export.auto(ctx.office, ctx.root, ctx.session.sid, export_dir())
+    # Root coordinators retain the automatic helper bridge: when another
+    # independent root is still active, attach to an existing live helper or
+    # create exactly one room peer and publish the exact resume command. A DAG
+    # worker or already-joined helper can never trigger this path.
+    if completed and not ctx.split_team and not ctx.split_task:
+        try:
+            current_card = ctx.session.card()
+            if _is_root_coordinator_card(ctx.sid, current_card):
+                from . import barrier as _barrier
+                _barrier.handoff(ctx)
+        except (OSError, ValueError, TypeError, mail.MailError) as exc:
+            logger.warning("Automatic helper handoff was not completed for %s: %s", ctx.sid, exc)
     # No scope outlives the one it was started in: runs that are still open inside this one are closed with it.
     # A no-progress stop (close_children=False) does NOT orphan still-unfinished
     # children, in particular any child held for exit. They are left for their own

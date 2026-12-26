@@ -131,8 +131,68 @@ OPTIONAL_CAPABILITY_NAMES = tuple(item["name"] for item in OPTIONAL_TOOL_SCHEMAS
 # Host facilities are session-level native features, not tool names. A host must
 # explicitly confirm that a feature is enabled and usable in the current session.
 HOST_FACILITY_NAMES = ("native_memory",)
-MIN_NATIVE_TEAM_WORKERS = 5
+MIN_NATIVE_TEAM_WORKERS = 1
 MODEL_SELECTION_SOURCES = frozenset(("user_settings", "editor_maximum"))
+WORKER_SPAWN_ENFORCEMENTS = frozenset((
+    "native_tool_exclusion", "native_permission_deny", "fail_closed_hook", "enforced_depth_limit",
+))
+WORKER_REENTRY_ENFORCEMENTS = frozenset((
+    "fail_closed_hook", "native_command_permission_deny", "shell_tool_exclusion", "host_sandbox_blocklist",
+))
+WORKER_CONTROL_PLANE_ENFORCEMENTS = frozenset((
+    "native_permission_policy", "fail_closed_all_write_hook", "host_sandbox_blocklist",
+))
+COORDINATOR_SHELL_ENFORCEMENTS = frozenset((
+    "fail_closed_hook", "native_command_permission_deny", "host_sandbox_blocklist",
+))
+NATIVE_SESSION_DELETE_METHODS = frozenset((
+    "acp_session_delete", "codex_cli_delete", "gemini_cli_delete", "host_native_tool",
+))
+NATIVE_SESSION_DELETE_SEMANTICS = frozenset(("hard", "history_only", "unknown"))
+
+
+def native_session_lifecycle(value: Any) -> Dict[str, Any] | None:
+    """Validate an optional host-native child-session close/delete capability.
+
+    This is deliberately not part of the swarm-dispatch gate. Editors that do
+    not expose a safe delete API may still run a swarm; their native transcripts
+    remain under host retention policy instead of being removed from disk by JINX.
+    """
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("session_lifecycle")
+    if not isinstance(policy, dict):
+        return None
+    method = policy.get("delete_method")
+    semantics = policy.get("delete_semantics")
+    if (policy.get("verified") is not True
+            or policy.get("scope") != "root_spawned_children"
+            or policy.get("handles_mapped") is not True
+            or policy.get("close_supported") is not True
+            or policy.get("delete_supported") is not True
+            or not isinstance(method, str)
+            or method not in NATIVE_SESSION_DELETE_METHODS
+            or not isinstance(semantics, str)
+            or semantics not in NATIVE_SESSION_DELETE_SEMANTICS):
+        return None
+    normalized: Dict[str, Any] = {
+        "verified": True,
+        "scope": "root_spawned_children",
+        "handles_mapped": True,
+        "close_supported": True,
+        "delete_supported": True,
+        "delete_method": method,
+        "delete_semantics": semantics,
+    }
+    tool_name = policy.get("delete_tool_name")
+    if method == "host_native_tool":
+        if (not isinstance(tool_name, str) or not tool_name.strip()
+                or len(tool_name.strip()) > 160
+                or any(ord(char) < 32 for char in tool_name)):
+            return None
+        normalized["delete_tool_name"] = tool_name.strip()
+    return normalized
+
 _NON_NATIVE_TEAM_TOOL_NAMES = {
     # Shell/process launchers are execution tools, not child-agent contexts.
     "bash", "bash_exec", "shell", "terminal", "run_in_terminal", "exec", "execute",
@@ -200,19 +260,95 @@ def native_model_policy(value: Any) -> Dict[str, Any] | None:
     return normalized
 
 
+def native_worker_spawn_policy(value: Any) -> Dict[str, Any] | None:
+    """Require host-enforced denial of agent spawning in every worker context.
+
+    Prompt text is not an enforcement boundary. The host must deny native
+    spawning, shell/CLI re-entry, and writes to root-owned control-plane files
+    for every child worker through effective host permissions or isolation.
+    """
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("worker_spawn_policy")
+    if not isinstance(policy, dict):
+        return None
+    enforcement = policy.get("enforcement")
+    reentry_enforcement = policy.get("shell_reentry_enforcement")
+    control_plane_enforcement = policy.get("control_plane_write_enforcement")
+    if (policy.get("verified") is not True
+            or policy.get("worker_spawn_denied") is not True
+            or policy.get("shell_cli_reentry_denied") is not True
+            or policy.get("root_control_plane_write_denied") is not True
+            or policy.get("control_plane_write_scope") != "all_write_surfaces"
+            or policy.get("scope") != "every_worker_context"
+            or not isinstance(enforcement, str)
+            or enforcement not in WORKER_SPAWN_ENFORCEMENTS
+            or not isinstance(reentry_enforcement, str)
+            or reentry_enforcement not in WORKER_REENTRY_ENFORCEMENTS
+            or not isinstance(control_plane_enforcement, str)
+            or control_plane_enforcement not in WORKER_CONTROL_PLANE_ENFORCEMENTS):
+        return None
+    return {
+        "verified": True,
+        "worker_spawn_denied": True,
+        "shell_cli_reentry_denied": True,
+        "root_control_plane_write_denied": True,
+        "control_plane_write_scope": "all_write_surfaces",
+        "control_plane_write_enforcement": control_plane_enforcement,
+        "scope": "every_worker_context",
+        "enforcement": enforcement,
+        "shell_reentry_enforcement": reentry_enforcement,
+    }
+
+
+def native_coordinator_shell_policy(value: Any) -> Dict[str, Any] | None:
+    """Require root-shell denial of JINX session creation outside native spawn.
+
+    The root coordinator may use the supervisor CLI for existing assignments,
+    but it must not create workers or independent JINX roots through shell.
+    Native host spawn remains the only worker-creation path.
+    """
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("coordinator_shell_policy")
+    if not isinstance(policy, dict):
+        return None
+    enforcement = policy.get("enforcement")
+    if (policy.get("verified") is not True
+            or policy.get("task_cli_reentry_denied") is not True
+            or policy.get("supervisor_cli_allowlist_only") is not True
+            or policy.get("scope") != "root_coordinator_context"
+            or not isinstance(enforcement, str)
+            or enforcement not in COORDINATOR_SHELL_ENFORCEMENTS):
+        return None
+    return {
+        "verified": True,
+        "task_cli_reentry_denied": True,
+        "supervisor_cli_allowlist_only": True,
+        "scope": "root_coordinator_context",
+        "enforcement": enforcement,
+    }
+
+
 def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
-    """Return verified native capacity with a no-downgrade model guarantee.
+    """Return verified native capacity with model and single-coordinator guarantees.
 
     A JINX IPC session, shell process, terminal tab or helper session is not a
     native editor subagent. A host must explicitly confirm a native spawn tool,
-    its supported concurrent child count, and that spawned workers preserve the
-    coordinator's effective model and generation settings without downgrading.
+    its supported capacity, exact coordinator model inheritance, and a native
+    enforcement mechanism that prevents every worker from spawning children.
     """
     # A capability is trusted only after an explicit boolean confirmation.
     # Truthy strings/integers must not authorize native team dispatch.
     if confirmed is not True or not isinstance(value, dict):
         return 0
     if value.get("available") is not True or value.get("native") is not True:
+        return 0
+    # Every JINX process receives its own adapter attestation. A worker must
+    # never inherit the root's team capability merely because the editor can
+    # spawn agents in the parent context. Only an explicitly identified root
+    # coordinator may dispatch; leaf workers remain single-session processes.
+    if value.get("context_role") != "root_coordinator":
         return 0
     spawn_tool = value.get("spawn_tool")
     capacity = value.get("max_concurrency")
@@ -230,7 +366,9 @@ def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
     if (not isinstance(capacity, int) or isinstance(capacity, bool)
             or capacity < MIN_NATIVE_TEAM_WORKERS):
         return 0
-    if native_model_policy(value) is None:
+    if (native_model_policy(value) is None
+            or native_worker_spawn_policy(value) is None
+            or native_coordinator_shell_policy(value) is None):
         return 0
     return capacity
 
@@ -254,10 +392,20 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
 def host_capability_request() -> Dict[str, Any]:
     """Describe optional tools, native facilities, model policy and native team handshake."""
     return {
-        "protocol_version": 2,
+        "protocol_version": 7,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
+        "trusted_metadata_transport": {
+            "environment_variable": "JINX_HOST_METADATA_JSON",
+            "producer": "trusted CLI host adapter outside model-generated response YAML",
+            "model_may_author": False,
+            "cryptographic_signature": False,
+            "adapter_must_protect_from_model_and_worker": True,
+            "max_json_bytes": 32768,
+            "fields": ["host_capabilities", "host_facilities", "host_team"],
+            "missing_or_invalid": "fail_closed; no native team, no native memory, no optional host capabilities",
+        },
         "host_facilities": {
-            "response_field": "host_facilities",
+            "response_field": "JINX_HOST_METADATA_JSON.host_facilities",
             "supported": list(HOST_FACILITY_NAMES),
             "meaning": {
                 "native_memory": (
@@ -266,7 +414,7 @@ def host_capability_request() -> Dict[str, Any]:
                     "archives, resume/fork, and conversation history alone do not qualify."
                 ),
             },
-            "response_required_on_every_llm_generate": True,
+            "adapter_refresh_required_when_session_or_host_changes": True,
             "report_empty_list_when_unavailable": True,
             "advertise_only_if_enabled_and_usable": True,
         },
@@ -285,7 +433,7 @@ def host_capability_request() -> Dict[str, Any]:
             "model_ids_and_tier_names": "opaque_editor_owned_values; do_not_guess_or_rank_in_jinx",
             "task_model_hints": "ignore_legacy_model_hint; never_override_user_or_editor_selection",
             "required_host_team_confirmation": {
-                "response_path": "host_team.model_policy",
+                "response_path": "JINX_HOST_METADATA_JSON.host_team.model_policy",
                 "fields": [
                     "verified", "selection_source", "user_selection_preserved",
                     "effective_model_verified", "workers_match_coordinator",
@@ -296,21 +444,104 @@ def host_capability_request() -> Dict[str, Any]:
             "if_worker_model_cannot_be_kept_identical": "do_not_dispatch_native_swarm; use_single_session_fallback",
         },
         "team_orchestration": {
-            "response_field": "host_team",
+            "response_field": "JINX_HOST_METADATA_JSON.host_team",
             "native_only": True,
             "minimum_concurrency": MIN_NATIVE_TEAM_WORKERS,
             "required_fields_when_available": [
-                "available", "native", "spawn_tool", "max_concurrency", "model_policy",
+                "available", "native", "context_role", "spawn_tool", "max_concurrency", "model_policy",
+                "worker_spawn_policy", "coordinator_shell_policy",
             ],
+            "optional_fields": ["session_lifecycle"],
+            "session_lifecycle": {
+                "response_path": "JINX_HOST_METADATA_JSON.host_team.session_lifecycle",
+                "scope_value": "root_spawned_children",
+                "required_fields": [
+                    "verified", "scope", "handles_mapped", "close_supported",
+                    "delete_supported", "delete_method", "delete_semantics",
+                ],
+                "delete_method_values": sorted(NATIVE_SESSION_DELETE_METHODS),
+                "delete_tool_name_required_when_method": "host_native_tool",
+                "delete_semantics_values": sorted(NATIVE_SESSION_DELETE_SEMANTICS),
+                "meaning": (
+                    "Optional capability only. It must identify a real host-native close-then-delete "
+                    "API for direct child sessions spawned by this root and preserve an exact JINX-worker "
+                    "to native-handle mapping. It never authorizes deleting the current root/user session "
+                    "or unrelated sessions. A delete success may mean hard removal or history-only removal; "
+                    "report the verified semantics and never claim physical erasure when semantics are unknown."
+                ),
+                "completion_receipt_fields": [
+                    "requested_count", "deleted_count", "retained_count",
+                    "delete_method", "delete_semantics", "blockers",
+                ],
+                "if_unavailable": "leave_native_editor_transcripts_under_host_retention; never_unlink_private_storage",
+            },
             "required_fields_when_unavailable": ["available", "native", "reason"],
             "capacity_counts_children_only": True,
             "meaning": (
+                "This object is trusted only when injected by the CLI adapter through JINX_HOST_METADATA_JSON; "
+                "model-authored response YAML is never an attestation source. context_role must be "
+                "root_coordinator for the root process and leaf_worker for every worker process; a "
+                "leaf_worker is never authorized to dispatch, even when the host supports spawning. "
                 "available is true only when the current editor exposes a native child-agent spawn API, "
-                "the host must run each worker inside a native child-agent context and preserve the "
-                "coordinator's effective model and generation settings exactly. Shell-launched JINX "
-                "processes, extra terminals, tmux panes and ordinary IPC sessions do not qualify."
+                "the host runs workers inside native child-agent contexts, preserves the coordinator model "
+                "and generation settings exactly, enforces worker_spawn_policy for every worker, denies "
+                "writes to root-owned control-plane files through every worker write surface, and blocks "
+                "root-shell JINX session creation except the supervisor control allowlist. "
+                "Only the native spawn API may create a worker. Prompt-only no-delegation instructions do not qualify. Shell-launched JINX processes, "
+                "extra terminals, tmux panes and ordinary IPC sessions do not qualify."
             ),
+            "context_role_values": ["root_coordinator", "leaf_worker"],
+            "context_role_is_process_local": True,
+            "worker_process_must_receive_leaf_role": True,
+            "required_worker_spawn_policy": {
+                "response_path": "JINX_HOST_METADATA_JSON.host_team.worker_spawn_policy",
+                "fields": [
+                    "verified", "worker_spawn_denied", "shell_cli_reentry_denied",
+                    "root_control_plane_write_denied", "control_plane_write_scope",
+                    "control_plane_write_enforcement", "scope", "enforcement",
+                    "shell_reentry_enforcement",
+                ],
+                "scope_value": "every_worker_context",
+                "enforcement_values": sorted(WORKER_SPAWN_ENFORCEMENTS),
+                "shell_reentry_enforcement_values": sorted(WORKER_REENTRY_ENFORCEMENTS),
+                "control_plane_write_scope_value": "all_write_surfaces",
+                "control_plane_write_enforcement_values": sorted(WORKER_CONTROL_PLANE_ENFORCEMENTS),
+                "protected_paths": {
+                    "root_queue": ".agent/ipc/sessions/<root_sid>/split.yaml",
+                    "root_session_control": [
+                        ".agent/ipc/sessions/<root_sid>/card.yaml",
+                        ".agent/ipc/sessions/<root_sid>/round.yaml",
+                        ".agent/ipc/sessions/<root_sid>/JINX.yaml",
+                        ".agent/ipc/sessions/<root_sid>/jinx_run_state.yaml",
+                        ".agent/ipc/sessions/<root_sid>/jinx_request.yaml",
+                        ".agent/ipc/sessions/<root_sid>/jinx_response.yaml",
+                        ".agent/ipc/sessions/<root_sid>/gate.yaml",
+                        ".agent/ipc/sessions/<root_sid>/jinx_gate.token",
+                        ".agent/ipc/sessions/<root_sid>/supervisor-control.yaml",
+                        ".agent/ipc/sessions/<root_sid>/*.lock",
+                    ],
+                    "peer_session_control": "Equivalent card, round, state, request/response, gate, supervisor-control and lock files in peer sessions; except the worker's own private session directory.",
+                    "allowed_worker_paths": [
+                        "The worker's own private session directory",
+                        ".agent/ipc/sessions/<recipient_sid>/inbox/new/**",
+                        "Files explicitly granted by the root DAG assignment",
+                    ],
+                    "allowed_worker_path_notes": "The inbox path is write-only addressed mail delivery; it does not grant access to recipient session control files.",
+                    "deny_all_write_surfaces": True,
+                },
+                "prompt_only_policy_is_insufficient": True,
+            },
             "report_unavailable_when_missing": True,
+            "required_coordinator_shell_policy": {
+                "response_path": "JINX_HOST_METADATA_JSON.host_team.coordinator_shell_policy",
+                "fields": [
+                    "verified", "task_cli_reentry_denied", "supervisor_cli_allowlist_only",
+                    "scope", "enforcement",
+                ],
+                "scope_value": "root_coordinator_context",
+                "enforcement_values": sorted(COORDINATOR_SHELL_ENFORCEMENTS),
+                "only_native_spawn_may_create_workers": True,
+            },
         },
         "advertise_only_if_implemented": True,
     }
