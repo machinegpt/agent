@@ -602,7 +602,7 @@ class RecoveryStore:
                         if observed_hash == record.get("content_sha256"):
                             blob_hash = self._store_object(observed)
                             verified = {
-                                **record, "host_receipt": True,
+                                **record, "status": "verified", "host_receipt": True,
                                 "snapshot_sha256": blob_hash,
                                 "verification_sha256": observed_hash,
                                 "verification_tool_call_id": "recovery-startup-readback",
@@ -638,7 +638,10 @@ class RecoveryStore:
                 if _sha256(blob) != expected_hash:
                     raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_snapshot_digest_does_not_match_the_intended_artifact'])
                 _atomic_bytes(target, blob)
-                update = {**record, "restored_at": time.time(), "restored_sha256": expected_hash}
+                update = {
+                    **record, "status": "restored",
+                    "restored_at": time.time(), "restored_sha256": expected_hash,
+                }
                 self._append("restored", update)
                 recovered.append(update)
             except (OSError, ValueError, RecoveryError) as exc:
@@ -666,7 +669,10 @@ class RecoveryStore:
         if _sha256(content) != record.get("content_sha256"):
             raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.stored_recovery_snapshot_failed_sha256_verification'])
         _atomic_bytes(target, content)
-        update = {**record, "restored_at": time.time(), "restored_sha256": digest}
+        update = {
+            **record, "status": "restored",
+            "restored_at": time.time(), "restored_sha256": digest,
+        }
         self._append("restored", update)
         return update
 

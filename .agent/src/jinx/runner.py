@@ -323,7 +323,7 @@ def _validated_tool_calls(
     hand-crafted responses that ignore the current per-request tool schema.
     """
     valid_calls: List[Dict[str, Any]] = []
-    errors: List[Dict[str, Any]] = []
+    rejections: List[Dict[str, Any]] = []
     advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
     preflight_resources = getattr(preflight, "resources", []) if preflight is not None else []
     previously_used_ids = set(used_tool_ids or ())
@@ -336,22 +336,22 @@ def _validated_tool_calls(
     for block in tool_blocks:
         tool_use_id, name, params, error = _validate_tool_use_block(block)
         if error:
-            errors.append(error)
+            rejections.append(error)
             continue
         if not tool_use_id.strip():
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected a tool call with an empty tool_use_id.",
             })
             continue
         if tool_use_id in previously_used_ids:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected a reused tool_use_id. Every tool call ID must be unique within the run.",
             })
             continue
         if batch_id_counts.get(tool_use_id, 0) > 1:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": "JINX rejected every call using a duplicated tool_use_id in the same response. Generate a new unique ID for each call.",
             })
@@ -359,23 +359,23 @@ def _validated_tool_calls(
         if name == "file_write":
             path_error = _file_write_policy_error(params.get("path"))
             if path_error:
-                errors.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": path_error})
+                rejections.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": path_error})
                 continue
         if name == "file_write" and not file_write_allowed:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": errors.ERROR_MESSAGES["preflight.file_write_blocked"],
             })
             continue
         if name not in {"file_read", "bash_exec", "file_write"} and name not in advertised:
-            errors.append({
+            rejections.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
                 "content": errors.RUNTIME_NOTICES["tool.host_capability_unavailable"],
             })
             continue
         if name in ("asset_download", "integration_install"):
             if not file_write_allowed or getattr(preflight, "schema_version", 0) < 3 or getattr(preflight, "stage", None) != "ready":
-                errors.append({
+                rejections.append({
                     "type": "tool_result", "tool_use_id": tool_use_id,
                     "content": errors.RUNTIME_NOTICES["tool.resource_install_waits_for_ready_preflight"],
                 })
@@ -394,13 +394,13 @@ def _validated_tool_calls(
                 if matched and params.get("approval_request_id") == resource.approval_request_id:
                     matches.append(resource)
             if not matches:
-                errors.append({
+                rejections.append({
                     "type": "tool_result", "tool_use_id": tool_use_id,
                     "content": errors.RUNTIME_NOTICES["tool.resource_request_not_approved"],
                 })
                 continue
         valid_calls.append({"id": tool_use_id, "name": name, "params": params})
-    return valid_calls, errors
+    return valid_calls, rejections
 
 
 def _clean_block(block: Any) -> Dict[str, Any]:
