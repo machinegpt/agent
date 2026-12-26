@@ -3218,6 +3218,9 @@ def write_llm_request(
         "host_facilities_confirmed": carried.get("host_facilities_confirmed") is True,
         "host_team": dict(carried.get("host_team") or {}) if isinstance(carried.get("host_team"), dict) else {},
         "host_team_confirmed": carried.get("host_team_confirmed") is True,
+        # A failed concrete host dispatch must stay blocked for this root run;
+        # the unchanged startup attestation must not cause an infinite retry.
+        "native_dispatch_blocked": carried.get("native_dispatch_blocked") is True,
         "host_evidence": list(carried.get("host_evidence") or []),
         "parent_preflight_contract": carried.get("parent_preflight_contract") or {},
         "assigned_milestone_ids": list(carried.get("assigned_milestone_ids") or []),
@@ -3570,8 +3573,10 @@ def _update_host_capabilities(run_state: Dict[str, Any], response_data: Any) -> 
     run_state["host_capabilities_confirmed"] = True
 
 
-def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) -> None:
-    """Accept native team capability only from trusted, host-injected metadata.
+def _update_host_team_capability(
+    run_state: Dict[str, Any], response_data: Any, *, dispatch_response: bool = False,
+) -> None:
+    """Accept capability from host metadata and deny-only failure from team dispatch.
 
     The model-authored response YAML is not an attestation channel. Without a
     host adapter setting JINX_HOST_METADATA_JSON, JINX fails closed to one session.
@@ -3581,7 +3586,7 @@ def _update_host_team_capability(run_state: Dict[str, Any], response_data: Any) 
     # The host may advertise a new capability in a fresh root JINX process.
     if run_state.get("native_dispatch_blocked") is True:
         return
-    if isinstance(response_data, dict):
+    if dispatch_response and isinstance(response_data, dict):
         host_result = response_data.get("host_team")
         if isinstance(host_result, dict) and host_result.get("available") is False:
             reason = host_result.get("reason")
@@ -3983,7 +3988,7 @@ def _handle_team_response(
     # and a later dispatch (for example, after a provider limit or permission
     # change). Persist that explicit negative result so the next round does not
     # keep requesting a team handoff that the host cannot carry out.
-    _update_host_team_capability(run_state, response_data)
+    _update_host_team_capability(run_state, response_data, dispatch_response=True)
     _update_host_facilities(run_state, response_data)
     try:
         run_state["updated_at"] = time.time()

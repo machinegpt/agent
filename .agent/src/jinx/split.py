@@ -64,7 +64,8 @@ from .config import (
 )
 
 
-PROTOCOL_VERSION = 1  # additive fields keep existing v1 queue files readable
+PROTOCOL_VERSION = 2  # v2 makes the dynamic-workforce plan contract explicit
+SUPPORTED_PROTOCOL_VERSIONS = frozenset((1, PROTOCOL_VERSION))  # read v1; write v2
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
 _PROFILES = frozenset(("general", "research", "implementation", "verification", "architecture", "observer", "recovery"))
@@ -171,7 +172,8 @@ def _queue_time(state: Mapping[str, Any], candidate: Optional[float] = None) -> 
 def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_internal_fields: bool = False) -> Dict[str, Any]:
     """Validate and normalize a complete split plan before any task is created.
 
-    Plan shape: v1 plus optional scheduling and handoff metadata. Legacy
+    Plan shape: v2 has dynamic task/workforce semantics. Version-1 queues are
+    accepted for forward migration, but normalized and written as v2. Legacy
     ``files`` remains a read/context hint, ``writes`` is a cooperative write
     reservation used by the scheduler, not a host-level security boundary.
     """
@@ -183,7 +185,7 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
             scope="plan", fields=", ".join(sorted(str(key) for key in unknown_plan_fields)[:SPLIT_UNKNOWN_FIELDS_LIMIT])
         ))
     version = raw.get("version", PROTOCOL_VERSION)
-    if type(version) is not int or version != PROTOCOL_VERSION:
+    if type(version) is not int or version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise SplitError(prompts.SPLIT_PLAN_VERSION.format(version=version))
     tasks_raw = raw.get("tasks")
     if not isinstance(tasks_raw, list) or len(tasks_raw) < 1:
@@ -810,7 +812,7 @@ def _validate_queue_state(
         state.get("parent") != parent_sid
         or state.get("status") not in ("active", "completed", "failed")
         or type(state.get("version")) is not int
-        or state.get("version") != PROTOCOL_VERSION
+        or state.get("version") not in SUPPORTED_PROTOCOL_VERSIONS
         or not _valid_timestamp(state.get("created_at"))
         or not _valid_timestamp(state.get("updated_at"))
         or state.get("updated_at") < state.get("created_at")
@@ -1180,7 +1182,7 @@ def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
     if (
         not isinstance(data, dict)
         or type(data.get("version")) is not int
-        or data.get("version") != PROTOCOL_VERSION
+        or data.get("version") not in SUPPORTED_PROTOCOL_VERSIONS
     ):
         raise SplitError(prompts.SPLIT_STATE_INVALID)
     sid = _session_id(parent_sid)
@@ -1196,6 +1198,12 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
     canonical_path = _queue_path(office, parent_sid)
     if path != canonical_path or path.is_symlink():
         raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE)
+    # Every mutation upgrades legacy v1 queues to the explicit v2 contract.
+    # Older runtimes intentionally reject v2 rather than silently misread a
+    # dynamic one-task/multi-task DAG as the legacy fixed-roster format.
+    state["version"] = PROTOCOL_VERSION
+    if isinstance(state.get("plan"), dict):
+        state["plan"]["version"] = PROTOCOL_VERSION
     state["updated_at"] = _queue_time(state)
     _validate_queue_state(state, parent_sid)
     payload = mail.dump_yaml(state)

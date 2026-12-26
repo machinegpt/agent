@@ -200,6 +200,30 @@ jobs:
               raise SystemExit("single-session capability limitation is not disclosed")
           from jinx import split as split_runtime, state as state_runtime
           from jinx import tools as tools_runtime
+
+          # Installed editor skills must describe the trusted adapter contract,
+          # not ask the model to author host metadata in response YAML.
+          for skill_path in (".agents/skills/jinx/SKILL.md", ".claude/skills/jinx/SKILL.md"):
+              skill_text = Path(skill_path).read_text(encoding="utf-8")
+              capability_line = next((line for line in skill_text.splitlines() if line.startswith("CAPABILITY_HANDSHAKE:")), "")
+              facilities_line = next((line for line in skill_text.splitlines() if line.startswith("NATIVE_FACILITIES:")), "")
+              if ("JINX_HOST_METADATA_JSON" not in capability_line
+                      or "context_role: root_coordinator" not in capability_line
+                      or "leaf_worker" not in capability_line
+                      or "Never author a top-level `host_team`" not in capability_line):
+                  raise SystemExit(f"{skill_path} does not define trusted process-role metadata")
+              if ("Never author `host_facilities`" not in facilities_line
+                      or "JINX_HOST_METADATA_JSON" not in facilities_line
+                      or "host_facilities: []" not in facilities_line
+                      or "On every `llm_generate` response" in facilities_line):
+                  raise SystemExit(f"{skill_path} does not use trusted host-facilities metadata")
+
+          # v2 makes dynamic-workforce queues explicit. New readers keep v1
+          # compatibility; old v1-only readers must reject v2 instead of
+          # silently accepting a shape they cannot validate.
+          if (split_runtime.PROTOCOL_VERSION != 2
+                  or not {1, 2}.issubset(split_runtime.SUPPORTED_PROTOCOL_VERSIONS)):
+              raise SystemExit("split queue protocol does not expose the v1-read/v2-write compatibility contract")
           model_request = tools_runtime.host_capability_request()
           model_policy_request = model_request.get("generation_model_policy", {})
           if model_policy_request.get("selection_order") != ["user_settings", "editor_maximum"]:
@@ -255,12 +279,16 @@ jobs:
           for invalid_host_team in invalid_model_policies:
               if tools_runtime.native_team_capacity(invalid_host_team) != 0:
                   raise SystemExit("native team dispatch accepted an absent or unsafe model policy")
-          valid_plan = {"version": 1, "max_concurrency": None, "workspace_mode": "worktree", "tasks": [
+          valid_plan = {"version": split_runtime.PROTOCOL_VERSION, "max_concurrency": None, "workspace_mode": "worktree", "tasks": [
               {"id": "primary", "description": "Research and prepare the requested outcome", "profile": "research", "acceptance": ["Primary findings are evidenced"], "depends_on": [], "reads": ["docs/requirements.md"], "writes": ["reports/primary.md"]},
               {"id": "review", "description": "Independently verify assumptions and risks", "profile": "verification", "acceptance": ["Independent review identifies gaps"], "depends_on": [], "reads": ["docs/constraints.md"], "writes": []},
               {"id": "integrate", "description": "Integrate accepted findings", "profile": "implementation", "acceptance": ["Integrated outcome is ready"], "depends_on": ["primary", "review"], "reads": ["reports/primary.md"], "writes": ["reports/final.md"]},
           ]}
           split_runtime.validate_required_swarm_plan(valid_plan)
+          legacy_v1_plan = {**valid_plan, "version": 1}
+          migrated_v1_plan = split_runtime.validate_plan(legacy_v1_plan)
+          if migrated_v1_plan.get("version") != split_runtime.PROTOCOL_VERSION:
+              raise SystemExit("legacy v1 split plan was not normalized to the current v2 writer format")
           # Staffing and concurrency are dynamic: one-task projects, four-way
           # parallelism and an unspecified legacy hint are valid. The runtime
           # dispatches only up to current trusted host capacity.
@@ -321,12 +349,30 @@ jobs:
               assert capability_state == {"host_capabilities": [], "host_capabilities_confirmed": True}
               runner_runtime._update_host_team_capability(
                   capability_state, {"host_team": {"available": False, "reason": "adapter refused"}},
+                  dispatch_response=True,
               )
               assert capability_state["host_team"]["available"] is False
               assert capability_state["native_dispatch_blocked"] is True
               with patch.object(runner_runtime, "_host_metadata_from_environment", return_value={"host_team": valid_host_team}):
                   runner_runtime._update_host_team_capability(capability_state, {})
               assert capability_state["host_team"]["available"] is False
+
+          with patch.object(runner_runtime, "_host_metadata_from_environment", return_value={"host_team": valid_host_team}):
+              llm_claim_state = {}
+              runner_runtime._update_host_team_capability(
+                  llm_claim_state, {"host_team": {"available": False, "reason": "model-authored denial"}},
+              )
+              assert runner_runtime._native_team_capacity(llm_claim_state) == 5
+              assert llm_claim_state.get("native_dispatch_blocked") is not True
+              dispatch_state = {}
+              runner_runtime._update_host_team_capability(
+                  dispatch_state, {"host_team": {"available": False, "reason": "native spawn rejected"}},
+                  dispatch_response=True,
+              )
+              assert dispatch_state.get("native_dispatch_blocked") is True
+              assert runner_runtime._native_team_capacity(dispatch_state) == 0
+              persisted_dispatch_state = runner_runtime._compact_run_state_for_storage(dispatch_state)
+              assert persisted_dispatch_state.get("native_dispatch_blocked") is True
 
           # A root-authorized internal handoff does not depend on an ambient
           # JINX_SESSION variable, which is not guaranteed by every editor CLI.
