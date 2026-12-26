@@ -55,6 +55,23 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _host_result_reports_success(result: Mapping[str, Any]) -> bool:
+    """Reject contradictory error/refusal metadata on a host execution receipt."""
+    if (result.get("executed") is not True or result.get("blocked") is True
+            or result.get("synthetic") is True or result.get("success") is False
+            or result.get("ok") is False or result.get("isError") is True
+            or result.get("is_error") is True):
+        return False
+    status = result.get("status")
+    if isinstance(status, str) and status.strip().casefold() in {
+        "blocked", "refused", "denied", "not_executed", "not-executed",
+        "error", "failed", "failure", "timeout", "cancelled", "canceled",
+    }:
+        return False
+    error = result.get("error")
+    return error in (None, False, "", {})
+
+
 def _fsync_directory(path: Path) -> None:
     """Persist directory-entry changes where the platform exposes directory fsync."""
     if os.name == "nt":
@@ -403,7 +420,7 @@ class RecoveryStore:
                 continue
             name = call.get("name")
             params = call.get("params") if isinstance(call.get("params"), Mapping) else {}
-            executed = result.get("executed") is True and result.get("blocked") is not True
+            executed = _host_result_reports_success(result)
             structured = result.get("structured_content")
             structured = structured if isinstance(structured, dict) else {}
             file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
@@ -413,16 +430,36 @@ class RecoveryStore:
                     continue
                 returned_path = str(file_record.get("path") or "")
                 try:
-                    returned_label, _ = _normalize_path(returned_path, self.root)
+                    returned_label, safe_target = _normalize_path(returned_path, self.root)
                 except RecoveryError:
-                    returned_label = ""
+                    returned_label, safe_target = "", None
+                # A host-reported receipt is necessary but not sufficient: read
+                # the target back in the JINX process and compare exact bytes with
+                # the checkpointed payload. This detects path/content mismatches
+                # and post-write changes. The host's atomic_replace/fsync flags
+                # remain unsigned assertions; this read-back does not authenticate them.
+                disk_matches = False
+                if safe_target is not None:
+                    try:
+                        if (safe_target.exists() and safe_target.is_file()
+                                and not is_link_or_reparse_point(safe_target)):
+                            actual_bytes = read_bytes(safe_target, MAX_RECOVERY_FILE_BYTES)
+                            disk_matches = (
+                                len(actual_bytes) == target.get("byte_length")
+                                and _sha256(actual_bytes) == target.get("content_sha256")
+                            )
+                    except (OSError, ValueError, RecoveryError):
+                        disk_matches = False
                 valid = (
-                    executed and file_record.get("write_success") is True
+                    executed and target.get("in_project") is True and safe_target is not None
+                    and file_record.get("write_success") is True
                     and returned_label == target.get("target_path")
                     and file_record.get("content_sha256") == target.get("content_sha256")
+                    and type(file_record.get("byte_length")) is int
                     and file_record.get("byte_length") == target.get("byte_length")
                     and file_record.get("atomic_replace") is True
                     and file_record.get("fsync") is True
+                    and disk_matches
                 )
                 action = "host_written" if valid else "host_unconfirmed"
                 update = {**target, "host_receipt": valid, "host_result_tool_call_id": call_id}
@@ -432,7 +469,9 @@ class RecoveryStore:
 
             elif name == "file_read":
                 content = result.get("content")
-                if not executed or not isinstance(content, str) or file_record.get("read_success") is not True:
+                if (not executed or not isinstance(content, str)
+                        or file_record.get("read_success") is not True
+                        or not self.verify_file_read_result(call, result)):
                     continue
                 raw_returned = str(file_record.get("path") or "")
                 try:
@@ -486,6 +525,49 @@ class RecoveryStore:
 
         notes["recovered"] = self.recover_confirmed(session_id=session_id)
         return notes
+
+    def verify_file_read_result(
+        self, call: Mapping[str, Any], result: Mapping[str, Any],
+    ) -> bool:
+        """Verify a file_read receipt against bytes read independently by JINX.
+
+        Only in-project regular files are eligible as verified read evidence. A
+        host-provided path/hash pair is not enough: the returned text must equal
+        the exact requested line range from the current on-disk file.
+        """
+        if call.get("name") != "file_read" or not _host_result_reports_success(result):
+            return False
+        params = call.get("params") if isinstance(call.get("params"), Mapping) else {}
+        raw_path = params.get("path")
+        content = result.get("content")
+        structured = result.get("structured_content")
+        file_record = structured.get("file") if isinstance(structured, dict) else None
+        if (not isinstance(raw_path, str) or not isinstance(content, str)
+                or not isinstance(file_record, dict) or file_record.get("read_success") is not True):
+            return False
+        try:
+            requested_label, target = _normalize_path(raw_path, self.root)
+            returned_label, _ = _normalize_path(str(file_record.get("path") or ""), self.root)
+            if (target is None or requested_label != returned_label
+                    or is_link_or_reparse_point(target) or not target.is_file()):
+                return False
+            actual_bytes = read_bytes(target, MAX_RECOVERY_FILE_BYTES)
+            actual_text = actual_bytes.decode("utf-8")
+        except (OSError, UnicodeError, ValueError, RecoveryError):
+            return False
+
+        digest = _sha256(content.encode("utf-8"))
+        if file_record.get("content_sha256") != digest:
+            return False
+
+        start_value = params.get("start_line")
+        start = 1 if start_value is None else start_value
+        end = params.get("end_line")
+        if type(start) is not int or start < 1 or (end is not None and (type(end) is not int or end < start)):
+            return False
+        lines = actual_text.splitlines(keepends=True)
+        expected = "".join(lines[start - 1:end])
+        return content == expected
 
     def _find_record_by_call(self, session_id: str, call_id: str) -> Optional[Dict[str, Any]]:
         return next((item for item in reversed(self.records(session_id)) if item.get("tool_call_id") == call_id), None)

@@ -630,6 +630,10 @@ flowchart TD
 
 Раннер контролирует переходы этапов и не принимает `exit_ready`, пока отчёт новой задачи не станет корректным и не достигнет ready. Канонический инструмент `file_write` исключается из схемы инструментов хоста и отклоняется, если поступает через устаревший IPC до готовности, передача root-задачи команде также удерживается. Когнитивная модель показывает текущий этап и сокращённый набор разрешённых действий. Это намеренно не называется песочницей безопасности: `bash_exec` остаётся shell редактора с теми правами, которые дал хост, поэтому требование не менять файлы до ready, правило протокола, а не техническая гарантия JINX. Существующие манифесты/сессии без нового флага сохраняют прежнее поведение.
 
+**Целостность IPC (протокол v8).** Результат инструмента принимается только при наличии явного булева `executed: true`, совпадении `tool_use_id` с одним незавершённым вызовом текущего запроса и ровно одном результате для этого ID. Неизвестные, устаревшие, повторные и отсутствующие результаты, а также ответы старых мостов без флага выполнения отклоняются или превращаются в синтетический отказ и никогда не считаются доказательством выполнения. Для `file_read` внутри проекта JINX самостоятельно читает текущий файл и сверяет точный запрошенный диапазон строк и SHA-256. Для `file_write` JINX проверяет receipt хоста и самостоятельно читает результат с диска, сверяя путь, размер и SHA-256 с сохранённым до вызова содержимым. Записи вне проекта не засчитываются как проверенные артефакты.
+
+**Граница хоста остаётся явной.** Эти изменения блокируют устаревшие/поддельные ID в IPC и не позволяют одному лишь receipt хоста подтвердить файл, которого нет на диске с требуемым содержимым. Но они не перехватывают нативные shell, write, patch, Python и другие инструменты редактора, запущенные вне JINX. Код возврата `bash_exec` и хэш команды остаются утверждениями хоста, а не криптографически подтверждёнными квитанциями выполнения. Чтобы запретить такие внешние действия, каждый редактор должен запускаться с собственной принудительной политикой разрешений или внутри OS-level sandbox. Общий prompt либо инструкция в `AGENTS.md` не создаёт такой границы. Редактор без проверенного host enforcement нельзя называть работающим в защищённом/заблокированном режиме.
+
 Человеко-часы и календарное время, разные величины, ни одна из них не гарантирует непрерывную фоновую работу. Для новых задач v3, если вероятная оценка человеко-часов **или** календарного времени достигает 8 часов (условный рабочий день), переход в `ready` требует отдельного нативного `user_approval` с `approval_type: execution_estimate`. Хост обязан показать обе оценки и вернуть решение человека и утверждённые значения. Runtime сверяет их с точной оценкой и ID вызова. Если подтверждение отклонено или хост не умеет реально приостанавливать/возобновлять сессию, реализация не начинается: можно пересмотреть объём и оценку на этапе design, но нельзя занижать их для обхода gate. Для конкретного ассета или интеграции требуется отдельное согласование `approval_type: resource` до скачивания/установки. Вопрос, написанный самой моделью в тексте, не является нативным подтверждением.
 
 JINX использует только те инструменты и возможности, которые действительно предоставляет активный CLI-редактор. Сетевой поиск, поиск по проекту, согласования, скачивание и установка интеграций не предполагаются и не имитируются, если хост не предоставляет необходимую возможность, JINX фиксирует конкретное ограничение и продолжает только ту работу, которая остаётся возможной.
@@ -1178,6 +1182,7 @@ knowledge:
 
 ```python
 import re
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -1186,6 +1191,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
+from jinx.fileops import durable_atomic_write_bytes
 from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
@@ -1260,23 +1266,76 @@ def call_llm(request: Dict[str, Any], run: Run) -> Dict[str, Any]:
     )}]}
 
 
-def run_tool(name: str, params: Dict[str, Any]) -> str:
-    if name == "bash_exec":
-        return subprocess.run(
-            params["script"], shell=True, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        ).stdout
-    if name == "file_read":
-        lines = Path(params["path"]).read_text(encoding="utf-8").splitlines()
-        start = max(1, int(params.get("start_line", 1)))
-        end = int(params.get("end_line", len(lines)))
-        return "\n".join(lines[start - 1:end])
-    if name == "file_write":
-        target = Path(params["path"])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(params["content"], encoding="utf-8")
-        return "Success"
-    return f"Error: unknown tool '{name}'"
+def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one current JINX call and attach receipts from this host process."""
+    call_id = call["id"]
+    name, params = call["name"], call.get("params") or {}
+    try:
+        if name == "bash_exec":
+            script = params["script"]
+            completed = subprocess.run(
+                script, shell=True, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+            )
+            return {
+                "tool_use_id": call_id,
+                "content": completed.stdout,
+                "executed": True,
+                "success": completed.returncode == 0,
+                "structured_content": {"execution": {
+                    "executed": True,
+                    "exit_code": completed.returncode,
+                    "command_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_read":
+            target = Path(params["path"])
+            text = target.read_bytes().decode("utf-8")  # preserve exact CRLF/LF bytes as text
+            lines = text.splitlines(keepends=True)
+            start = max(1, int(params.get("start_line") or 1))
+            end = params.get("end_line")
+            content = "".join(lines[start - 1:end]) if end is not None else "".join(lines[start - 1:])
+            return {
+                "tool_use_id": call_id,
+                "content": content,
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "read_success": True,
+                    "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_write":
+            target = Path(params["path"])
+            payload = params["content"].encode("utf-8")
+            durable_atomic_write_bytes(target, payload)
+            return {
+                "tool_use_id": call_id,
+                "content": "Success",
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "write_success": True,
+                    "content_sha256": hashlib.sha256(payload).hexdigest(),
+                    "byte_length": len(payload),
+                    "atomic_replace": True,
+                    "fsync": True,
+                }},
+            }
+        return {
+            "tool_use_id": call_id, "content": f"Error: unknown tool {name!r}",
+            "executed": False, "blocked": True, "success": False,
+        }
+    except Exception as exc:
+        return {
+            "tool_use_id": call_id,
+            "content": f"{type(exc).__name__}: {exc}",
+            "executed": False,
+            "blocked": True,
+            "success": False,
+        }
 
 
 def dispatch(request: Dict[str, Any], run: Run) -> None:
@@ -1289,20 +1348,18 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # эффекта. Одного идентификатора вызова недостаточно: кэш хранит то, что
         # вызов действительно вернул.
         cache = request.get("tool_result_cache") or {}
-        execution_cache = request.get("tool_execution_cache") or {}
         done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                result = {"tool_use_id": cid, "content": cache[cid]}
-                if execution_cache.get(cid) is False:
-                    result["executed"] = False
-                done.append(result)
+                # Cached text can be replayed for context, but this is not a new
+                # execution receipt and must never add fresh evidence.
+                done.append({
+                    "tool_use_id": cid, "content": cache[cid],
+                    "executed": False, "synthetic": True, "status": "replayed",
+                })
                 continue
-            done.append({
-                "tool_use_id": cid,
-                "content": run_tool(call["name"], call.get("params") or {}),
-            })
+            done.append(execute_tool(call))
         response = {"results": done}
     elif request_type == "team":
         raise RuntimeError(
@@ -1358,10 +1415,12 @@ if __name__ == "__main__":
 | `type` | Читать из запроса | Записать в ответ |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:`, список блоков `text` / `tool_use` |
-| `tool_calls` | `calls[]` с `id`, `name`, `params` | `results[]` с `tool_use_id`, `content` и необязательными метаданными выполнения (`executed`, `blocked`, `synthetic`, `status`) |
+| `tool_calls` | `calls[]` с `id`, `name`, `params` | Ровно одна запись `results[]` на каждый текущий `tool_use_id`, с `executed` (`true` только если host adapter действительно выполнил вызов; это неподписанное утверждение host, а не криптографическое доказательство) и необходимым `structured_content` для file/shell evidence |
 | `team` | `parent`, `host_team`, `workers`, `worker_command`, `resume_sessions`, `plan`, `status`, `instructions` | Результат диспетчеризации в top-level `host_team` и подтверждение хоста, необязательный `summary` добавляется в контекст родителя |
 
-Два типа запросов исполнения, `llm_generate` и `tool_calls`, содержат `tool_result_cache`. Это отображение связывает `tool_use_id` с текстом результата. Управляющий запрос `team` такого кэша не содержит. File-IPC запросы `tool_calls` дополнительно содержат `tool_execution_cache`, параллельное отображение, которое сохраняет признак фактического выполнения каждого кэшированного результата. Оба кэша ограничены `JINX_TOOL_RESULT_CACHE_CAP` (по умолчанию **64**, вытесняются самые старые записи), поэтому повторное ожидание сохраняет и текст вывода, и статус выполнения. При воспроизведении кэшированного результата хост должен переносить `executed: false` из `tool_execution_cache` в соответствующий элемент `results`, иначе синтетический отказ может ошибочно стать доказательством выполнения команды.
+Канонический маршрут JINX `file_write` отклоняет пути за пределами проекта и защищает файлы управляющего контура `.agent`, IPC-состояние сессий и хранилище recovery. Это ограничение действует только для записи через JINX `file_write`; оно не блокирует нативный shell, patch или другие инструменты редактора вне IPC.
+
+Два типа запросов исполнения, `llm_generate` и `tool_calls`, содержат `tool_result_cache`. Это отображение связывает `tool_use_id` с текстом результата. Управляющий запрос `team` такого кэша не содержит. File-IPC запросы `tool_calls` дополнительно содержат `tool_execution_cache`, параллельное отображение, которое сохраняет признак фактического выполнения каждого кэшированного результата. Оба кэша ограничены `JINX_TOOL_RESULT_CACHE_CAP` (по умолчанию **64**, вытесняются самые старые записи), поэтому повторное ожидание сохраняет и текст вывода, и статус выполнения. Кэшированный результат можно повторить только как контекст с `executed: false`, `synthetic: true`; он не является новым доказательством. Хост не должен повышать кэшированный текст до `executed: true` или выдумывать структурированную квитанцию. Сам YAML-ответ не подписан: JINX проверяет идентификаторы вызовов и независимо перечитывает содержимое файлов внутри проекта, но не может аутентифицировать утверждение о запуске shell только по `executed`, `exit_code` или `command_sha256` и не блокирует нативные инструменты редактора вне JINX.
 
 `team` представляет собой отдельный запрос управляющего уровня, а не другое написание `tool_calls`. Он появляется только тогда, когда у родительской сессии есть активный проверенный план разделения задач (или она возобновляет очередную волну команды) и хост подтвердил нативную поддержку дочерних агентов. В каждом `llm_generate` хост получает `host_capability_request`. В ответе он обязан передать top-level `host_team`. Значение `available: true` допустимо только если в текущем CLI-контексте действительно виден и вызываем нативный инструмент создания дочернего агента. Хост должен указать его точное имя и проверенную вместимость `max_concurrency` (число одновременно работающих дочерних агентов, без координатора). Для роя JINX требуется вместимость не менее пяти. Если такой инструмент или проверенная вместимость отсутствуют, хост явно возвращает `available: false`, а JINX использует `state.phases` как single-session fallback. Наличие IPC, shell, терминала, tmux, фонового процесса или helper-сессии не считается нативной поддержкой субагентов.
 

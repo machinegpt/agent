@@ -1162,6 +1162,7 @@ JINX 改为使用**当前编辑器 CLI 自带的会话档案**。多数受支持
 
 ```python
 import re
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -1170,6 +1171,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str((Path(".agent") / "src").resolve()))
 
 import yaml
+from jinx.fileops import durable_atomic_write_bytes
 from jinx.yamlutil import load_yaml_document
 
 AGENT = Path(".agent")
@@ -1243,23 +1245,76 @@ def call_llm(request: Dict[str, Any], run: Run) -> Dict[str, Any]:
     )}]}
 
 
-def run_tool(name: str, params: Dict[str, Any]) -> str:
-    if name == "bash_exec":
-        return subprocess.run(
-            params["script"], shell=True, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        ).stdout
-    if name == "file_read":
-        lines = Path(params["path"]).read_text(encoding="utf-8").splitlines()
-        start = max(1, int(params.get("start_line", 1)))
-        end = int(params.get("end_line", len(lines)))
-        return "\n".join(lines[start - 1:end])
-    if name == "file_write":
-        target = Path(params["path"])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(params["content"], encoding="utf-8")
-        return "Success"
-    return f"Error: unknown tool '{name}'"
+def execute_tool(call: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one current JINX call and attach receipts from this host process."""
+    call_id = call["id"]
+    name, params = call["name"], call.get("params") or {}
+    try:
+        if name == "bash_exec":
+            script = params["script"]
+            completed = subprocess.run(
+                script, shell=True, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+            )
+            return {
+                "tool_use_id": call_id,
+                "content": completed.stdout,
+                "executed": True,
+                "success": completed.returncode == 0,
+                "structured_content": {"execution": {
+                    "executed": True,
+                    "exit_code": completed.returncode,
+                    "command_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_read":
+            target = Path(params["path"])
+            text = target.read_bytes().decode("utf-8")  # preserve exact CRLF/LF bytes as text
+            lines = text.splitlines(keepends=True)
+            start = max(1, int(params.get("start_line") or 1))
+            end = params.get("end_line")
+            content = "".join(lines[start - 1:end]) if end is not None else "".join(lines[start - 1:])
+            return {
+                "tool_use_id": call_id,
+                "content": content,
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "read_success": True,
+                    "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                }},
+            }
+        if name == "file_write":
+            target = Path(params["path"])
+            payload = params["content"].encode("utf-8")
+            durable_atomic_write_bytes(target, payload)
+            return {
+                "tool_use_id": call_id,
+                "content": "Success",
+                "executed": True,
+                "success": True,
+                "structured_content": {"file": {
+                    "path": str(target),
+                    "write_success": True,
+                    "content_sha256": hashlib.sha256(payload).hexdigest(),
+                    "byte_length": len(payload),
+                    "atomic_replace": True,
+                    "fsync": True,
+                }},
+            }
+        return {
+            "tool_use_id": call_id, "content": f"Error: unknown tool {name!r}",
+            "executed": False, "blocked": True, "success": False,
+        }
+    except Exception as exc:
+        return {
+            "tool_use_id": call_id,
+            "content": f"{type(exc).__name__}: {exc}",
+            "executed": False,
+            "blocked": True,
+            "success": False,
+        }
 
 
 def dispatch(request: Dict[str, Any], run: Run) -> None:
@@ -1271,20 +1326,18 @@ def dispatch(request: Dict[str, Any], run: Run) -> None:
         # 重放已记忆化的结果，而不是重复产生副作用。仅有调用 ID 并不够：
         # 缓存中保存的是该调用实际返回的内容。
         cache = request.get("tool_result_cache") or {}
-        execution_cache = request.get("tool_execution_cache") or {}
         done: List[Dict[str, Any]] = []
         for call in request.get("calls", []):
             cid = call["id"]
             if cid in cache:
-                result = {"tool_use_id": cid, "content": cache[cid]}
-                if execution_cache.get(cid) is False:
-                    result["executed"] = False
-                done.append(result)
+                # Cached text can be replayed for context, but this is not a new
+                # execution receipt and must never add fresh evidence.
+                done.append({
+                    "tool_use_id": cid, "content": cache[cid],
+                    "executed": False, "synthetic": True, "status": "replayed",
+                })
                 continue
-            done.append({
-                "tool_use_id": cid,
-                "content": run_tool(call["name"], call.get("params") or {}),
-            })
+            done.append(execute_tool(call))
         response = {"results": done}
     elif request_type == "team":
         raise RuntimeError(
@@ -1340,10 +1393,12 @@ if __name__ == "__main__":
 | `type` | 从请求中读取 | 写入响应 |
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
-| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | `results[]`，含 `tool_use_id`、`content` 及可选执行元数据（`executed`、`blocked`、`synthetic`、`status`） |
+| `tool_calls` | `calls[]`，含 `id`、`name`、`params` | 每个当前 `tool_use_id` 恰好一个 `results[]` 条目，带有 `executed`（仅 host adapter 实际执行后才为 `true`；这是未签名的主机声明，不是密码学证明）以及文件/命令证据所需的 `structured_content` 收据 |
 | `team` | `parent`、`host_team`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 顶层 `host_team` 分发结果及确认，可选 `summary` 会附加到父会话上下文 |
 
-两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射，控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。宿主重放缓存结果时，必须将 `tool_execution_cache` 中的 `executed: false` 复制到对应的 `results` 项，否则合成拒绝结果可能被误认为已执行的命令。
+JINX 的标准 `file_write` 路径会拒绝项目目录之外的目标，并保护 `.agent` 控制面、每个会话的 IPC 控制文件和 recovery vault。此限制仅适用于通过 JINX `file_write` 执行的写入；它不会阻止编辑器在 IPC 之外使用原生 shell、patch 或其他工具修改这些路径。
+
+两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射，控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。缓存结果只能作为上下文重放，并标记为 `executed: false`、`synthetic: true`；它不是新的执行证据。宿主不得将缓存文本升级为 `executed: true`，也不得伪造结构化收据。 响应 YAML 本身没有签名：JINX 可以校验工具 ID 并独立回读项目内文件内容，但仅凭 `executed`、`exit_code` 或 `command_sha256` 无法认证 shell 执行声明，也不能阻止编辑器在 JINX 之外调用原生工具。
 
 `team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`，宿主必须在响应顶层返回 `host_team`。只有当前 CLI 上下文确实暴露可调用的原生子代理 spawn 工具时，`available: true` 才有效，宿主必须报告准确的工具名称和经过验证的 `max_concurrency`（仅计算同时运行的原生子代理，不含协调者）。JINX 的根 swarm 至少需要五个子代理。如果工具或容量无法验证，宿主应返回带具体原因的 `available: false`，JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
 

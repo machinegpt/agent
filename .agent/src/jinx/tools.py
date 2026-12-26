@@ -386,13 +386,24 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
     ]
     advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
     optional = [tool for tool in OPTIONAL_TOOL_SCHEMAS if tool.get("name") in advertised]
-    return copy.deepcopy(list(tools) + optional)
+    result = copy.deepcopy(list(tools) + optional)
+    receipt_rule = (
+        " Host result contract: include `executed: true` only after this exact call actually ran; "
+        "for a refusal or synthetic result return `executed: false` and `blocked: true`. "
+        "This YAML field is an unsigned host assertion, not cryptographic proof. "
+        "Never fabricate a result or reuse a result from another tool_use_id."
+    )
+    for tool in result:
+        description = tool.get("description")
+        if isinstance(description, str) and "Host result contract:" not in description:
+            tool["description"] = description + receipt_rule
+    return result
 
 
 def host_capability_request() -> Dict[str, Any]:
     """Describe optional tools, native facilities, model policy and native team handshake."""
     return {
-        "protocol_version": 7,
+        "protocol_version": 8,
         "optional_capabilities": list(OPTIONAL_CAPABILITY_NAMES),
         "trusted_metadata_transport": {
             "environment_variable": "JINX_HOST_METADATA_JSON",
@@ -403,6 +414,21 @@ def host_capability_request() -> Dict[str, Any]:
             "max_json_bytes": 32768,
             "fields": ["host_capabilities", "host_facilities", "host_team"],
             "missing_or_invalid": "fail_closed; no native team, no native memory, no optional host capabilities",
+        },
+        "tool_execution_receipts": {
+            "protocol": "jinx.tool-results.v2",
+            "required_result_fields": ["tool_use_id", "executed"],
+            "executed_true_means": "the exact requested operation actually ran",
+            "refusal_fields": {"executed": False, "blocked": True},
+            "result_id_scope": "exactly_one_result_for_each_call_in_the_current_pending_request",
+            "unknown_stale_duplicate_or_missing_results": "rejected_and_never_count_as_execution_evidence",
+            "file_read_evidence": "JINX independently reads the in-project file and compares the exact requested line range and SHA-256",
+            "file_write_evidence": "JINX independently reads the in-project target after the host receipt and compares exact bytes, path, length, and SHA-256",
+            "legacy_missing_executed_field": "unverified; never treated as success",
+            "attestation": "unsigned_yaml_host_assertion; not cryptographically authenticated by JINX",
+            "security_boundary": "JINX validates request/result identity and independently checks in-project file bytes, but cannot authenticate shell execution from the response YAML or prevent native editor tools outside JINX",
+            "file_write_policy": "JINX rejects canonical file_write targets outside the project and protected .agent control-plane, IPC session-control, and recovery-vault paths; this does not constrain shell or other native editor write surfaces",
+            "bash_exec_limit": "exit_code and command_sha256 remain a host assertion; this protocol does not prevent native editor shell tools outside JINX",
         },
         "host_facilities": {
             "response_field": "JINX_HOST_METADATA_JSON.host_facilities",

@@ -17,7 +17,7 @@ import signal
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import yaml
 
 from .yamlutil import load_yaml_document
@@ -273,9 +273,46 @@ def _validate_tool_use_block(block: Dict[str, Any]) -> Tuple[Optional[str], Opti
     return tool_use_id, name, params, None
 
 
+def _file_write_policy_error(raw_path: Any) -> Optional[str]:
+    """Reject file_write targets outside the project and JINX-owned control files.
+
+    This is an IPC policy check, not a filesystem sandbox: native editor shell,
+    patch, or external tools still require host/OS enforcement.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return "JINX rejected file_write: path must be a non-empty string."
+    try:
+        label, target = recovery._normalize_path(raw_path, sessions.project_root())
+    except recovery.RecoveryError as exc:
+        return f"JINX rejected this file_write path: {exc}"
+    if target is None:
+        return "JINX rejected file_write outside the project root. Use an approved project-relative path."
+
+    parts = tuple(part.casefold() for part in PurePosixPath(label).parts)
+    filename = parts[-1] if parts else ""
+    protected_names = {
+        "jinx.yaml", "jinx_run_state.yaml", "jinx_request.yaml", "jinx_response.yaml",
+        "jinx_gate.yaml", "jinx_gate.token", "supervisor-control.yaml", "card.yaml",
+        "round.yaml", "gate.yaml", "split.yaml",
+    }
+    is_agent_root_control = len(parts) == 2 and parts[0] == ".agent" and filename in {
+        "jinx.yaml", "jinx_run_state.yaml", "jinx_request.yaml", "jinx_response.yaml",
+        "jinx_gate.yaml", "jinx_gate.token", "supervisor-control.yaml",
+    }
+    is_session_control = (
+        len(parts) >= 4 and parts[:3] == (".agent", "ipc", "sessions")
+        and (filename in protected_names or filename.endswith(".lock"))
+    )
+    is_recovery_control = len(parts) >= 2 and parts[:2] == (".agent", "recovery")
+    if is_agent_root_control or is_session_control or is_recovery_control:
+        return f"JINX rejected file_write to protected control-plane path: {label}"
+    return None
+
+
 def _validated_tool_calls(
     tool_blocks: List[Dict[str, Any]], *, file_write_allowed: bool,
     host_capabilities: Any = None, preflight: Any = None,
+    used_tool_ids: Optional[set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Validate model tool blocks and enforce the preflight write gate.
 
@@ -287,11 +324,41 @@ def _validated_tool_calls(
     errors: List[Dict[str, Any]] = []
     advertised = set(host_capabilities) if isinstance(host_capabilities, list) else set()
     preflight_resources = getattr(preflight, "resources", []) if preflight is not None else []
+    previously_used_ids = set(used_tool_ids or ())
+    batch_id_counts: Dict[str, int] = {}
+    for candidate in tool_blocks:
+        if isinstance(candidate, dict):
+            candidate_id = candidate.get("id")
+            if isinstance(candidate_id, str) and candidate_id:
+                batch_id_counts[candidate_id] = batch_id_counts.get(candidate_id, 0) + 1
     for block in tool_blocks:
         tool_use_id, name, params, error = _validate_tool_use_block(block)
         if error:
             errors.append(error)
             continue
+        if not tool_use_id.strip():
+            errors.append({
+                "type": "tool_result", "tool_use_id": tool_use_id,
+                "content": "JINX rejected a tool call with an empty tool_use_id.",
+            })
+            continue
+        if tool_use_id in previously_used_ids:
+            errors.append({
+                "type": "tool_result", "tool_use_id": tool_use_id,
+                "content": "JINX rejected a reused tool_use_id. Every tool call ID must be unique within the run.",
+            })
+            continue
+        if batch_id_counts.get(tool_use_id, 0) > 1:
+            errors.append({
+                "type": "tool_result", "tool_use_id": tool_use_id,
+                "content": "JINX rejected every call using a duplicated tool_use_id in the same response. Generate a new unique ID for each call.",
+            })
+            continue
+        if name == "file_write":
+            path_error = _file_write_policy_error(params.get("path"))
+            if path_error:
+                errors.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": path_error})
+                continue
         if name == "file_write" and not file_write_allowed:
             errors.append({
                 "type": "tool_result", "tool_use_id": tool_use_id,
@@ -1686,14 +1753,15 @@ def _call_label(call: Dict[str, Any]) -> str:
 
 
 def _tool_result_was_executed(result: Dict[str, Any]) -> bool:
-    """Read explicit host execution metadata without inspecting result text.
+    """Accept execution only when the host explicitly reports ``executed: true``.
 
-    Newer editor bridges may report ``executed: false`` or ``blocked: true``
-    when a tool request was synthetically refused. Older bridges omit these
-    fields. Those results remain treated as executed for backward compatibility.
-    A command's stdout is never parsed for refusal-looking prefixes.
+    Missing metadata is unverified, not backward-compatible success. This is
+    deliberately strict: an omitted result envelope must never become execution
+    evidence. A command's stdout is never parsed for refusal-looking prefixes.
     """
-    if result.get("executed") is False or result.get("blocked") is True or result.get("synthetic") is True:
+    if result.get("executed") is not True:
+        return False
+    if result.get("blocked") is True or result.get("synthetic") is True:
         return False
     status = result.get("status")
     if isinstance(status, str) and status.strip().casefold() in {
@@ -1794,7 +1862,7 @@ def _file_write_payload_identity(call: Dict[str, Any]) -> Optional[Tuple[str, st
 
 def _record_tool_results(
     ledger: Dict[str, Any], calls_by_id: Dict[str, Dict[str, Any]],
-    results: List[Dict[str, Any]],
+    results: List[Dict[str, Any]], *, verified_file_write_ids: Optional[set[str]] = None,
 ) -> List[Tuple[str, int]]:
     """Notes what a tool batch returned and reports the calls that are only repeating.
 
@@ -1831,20 +1899,23 @@ def _record_tool_results(
                     successful_ids.append(tool_use_id)
                     del successful_ids[:-64]
         elif call.get("name") == "file_read":
-            ledger["round_reads"] = ledger.get("round_reads", 0) + 1
             read_evidence = _host_evidence_entry(call, result)
             verified_file = read_evidence.get("verified_file") if isinstance(read_evidence, dict) else None
             if isinstance(verified_file, dict) and isinstance(tool_use_id, str):
+                ledger["round_reads"] = ledger.get("round_reads", 0) + 1
                 verified_ids = ledger.setdefault("round_verified_read_ids", [])
                 if tool_use_id not in verified_ids:
                     verified_ids.append(tool_use_id)
                     del verified_ids[:-64]
         elif call.get("name") == "file_write":
-            # A check in the same round as a write cannot prove the final file
-            # version: tool batches may be reordered or executed concurrently
-            # by the host. Require a later, write-free round for confirmation.
-            ledger["round_file_writes"] = ledger.get("round_file_writes", 0) + 1
-            ledger["file_write_count"] = ledger.get("file_write_count", 0) + 1
+            # A model/host receipt alone is not enough. RecoveryStore has already
+            # checked the exact target path and read the file back from disk.
+            if isinstance(tool_use_id, str) and tool_use_id in (verified_file_write_ids or set()):
+                # A check in the same round as a write cannot prove the final file
+                # version: tool batches may be reordered or executed concurrently
+                # by the host. Require a later, write-free round for confirmation.
+                ledger["round_file_writes"] = ledger.get("round_file_writes", 0) + 1
+                ledger["file_write_count"] = ledger.get("file_write_count", 0) + 1
         key = _call_fingerprint(call.get("name"), call.get("params"))
         outcome = _digest(_result_text(result.get("content")))
         previous = seen.pop(key, None)
@@ -1856,7 +1927,9 @@ def _record_tool_results(
         seen[key] = [outcome, same, total]
         if same == 1:
             ledger["round_novel"] += 1
-        if call.get("name") == "file_write" and _tool_result_succeeded(result):
+        if (call.get("name") == "file_write" and _tool_result_succeeded(result)
+                and isinstance(tool_use_id, str)
+                and tool_use_id in (verified_file_write_ids or set())):
             identity = _file_write_payload_identity(call)
             if identity is not None:
                 path_key, payload_digest = identity
@@ -2415,6 +2488,78 @@ def _extract_last_tool_calls(history: List[Dict[str, Any]]) -> List[Dict[str, An
 # state keeps full inputs, because a call that has to be re-issued needs them.
 # Bound on the memoized tool results kept in the run state. Large enough to cover
 # a deep tool loop, small enough that the cache never dominates the file.
+
+
+def _validate_tool_result_batch(
+    raw_results: Any, expected_calls: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Accept exactly one result for each tool call in the current outstanding batch.
+
+    Results for historical, unknown, or duplicate IDs are rejected. Missing or
+    ambiguous results become explicit synthetic refusals so they cannot be
+    counted as execution and cannot leave the IPC loop waiting indefinitely.
+    """
+    expected: Dict[str, Dict[str, Any]] = {}
+    expected_counts: Dict[str, int] = {}
+    for call in expected_calls:
+        if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+            continue
+        call_id = call["id"]
+        expected_counts[call_id] = expected_counts.get(call_id, 0) + 1
+        expected.setdefault(call_id, call)
+    duplicate_expected_ids = {call_id for call_id, count in expected_counts.items() if count != 1}
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    diagnostics: List[str] = []
+    if isinstance(raw_results, dict):
+        raw_results = [raw_results]
+    if not isinstance(raw_results, list):
+        raw_results = []
+        diagnostics.append("host response did not contain a results list")
+
+    for raw in raw_results:
+        if not isinstance(raw, dict):
+            diagnostics.append("ignored a non-mapping tool result")
+            continue
+        call_id = raw.get("tool_use_id")
+        if not isinstance(call_id, str) or call_id not in expected:
+            diagnostics.append("ignored a result for an unknown or non-pending tool_use_id")
+            continue
+        if call_id in duplicate_expected_ids:
+            diagnostics.append("ignored a result for a duplicated pending tool_use_id")
+            continue
+        grouped.setdefault(call_id, []).append(raw)
+
+    accepted: List[Dict[str, Any]] = []
+    for call_id in expected:
+        matches = grouped.get(call_id, [])
+        if call_id in duplicate_expected_ids:
+            reason = "JINX history contains a duplicated pending tool_use_id"
+        elif len(matches) != 1:
+            reason = "host omitted the result" if not matches else "host returned duplicate results"
+        else:
+            reason = ""
+        if reason:
+            diagnostics.append(f"{reason} for pending tool_use_id {call_id}")
+            accepted.append({
+                "tool_use_id": call_id,
+                "content": f"JINX rejected this result: {reason}; no execution evidence was recorded.",
+                "executed": False,
+                "blocked": True,
+                "synthetic": True,
+                "status": "unverified",
+            })
+            continue
+
+        result = dict(matches[0])
+        if not _tool_result_was_executed(result):
+            result["executed"] = False
+            result["blocked"] = True
+            if not isinstance(result.get("content"), str) or not result.get("content"):
+                result["content"] = "JINX rejected this host result: explicit executed: true evidence is missing."
+        accepted.append(result)
+
+    return accepted, diagnostics
+
 
 
 def _has_orphan_tool_result(msg: Dict[str, Any]) -> bool:
@@ -3695,7 +3840,9 @@ def _compact_structured_result(value: Any, *, depth: int = 0) -> Any:
     return str(value)[:1000]
 
 
-def _host_evidence_entry(call: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _host_evidence_entry(
+    call: Dict[str, Any], result: Dict[str, Any], *, verified_file_write: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Build a bounded evidence record only from explicitly executed structured host results."""
     if not _tool_result_was_executed(result) or result.get("executed") is not True:
         return None
@@ -3704,6 +3851,8 @@ def _host_evidence_entry(call: Dict[str, Any], result: Dict[str, Any]) -> Option
     params = call.get("params") if isinstance(call.get("params"), dict) else {}
     structured = result.get("structured_content")
     if not isinstance(call_id, str) or not isinstance(name, str) or not isinstance(structured, dict):
+        return None
+    if name not in {"bash_exec", "file_read", "file_write"} and not _tool_result_succeeded(result):
         return None
     content = result.get("content")
     if content is not None and not isinstance(content, str):
@@ -3723,19 +3872,32 @@ def _host_evidence_entry(call: Dict[str, Any], result: Dict[str, Any]) -> Option
         requested = str(params.get("path") or "").replace("\\", "/").lstrip("./")
         returned = str(file_record.get("path") or "").replace("\\", "/").lstrip("./")
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        store = recovery.RecoveryStore(project_root=sessions.project_root())
         if (file_record.get("read_success") is not True or requested != returned
-                or file_record.get("content_sha256") != digest or len(content) > 100000):
+                or file_record.get("content_sha256") != digest or len(content) > 100000
+                or not store.verify_file_read_result(call, result)):
             return None
         # The exact text is needed only to compute the digest at ingestion.
         # Retain the verified path/hash receipt, not potentially large file bodies.
         entry["verified_file"] = {"path": returned, "sha256": digest}
+    elif name == "file_write":
+        if not verified_file_write:
+            return None
+        file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
+        entry["verified_file_write"] = {
+            "path": str(file_record.get("path") or ""),
+            "sha256": str(file_record.get("content_sha256") or ""),
+        }
     else:
         # Research extracts and structured records remain bounded in the run ledger.
         entry["content"] = content[:12000] if isinstance(content, str) else ""
     return entry
 
 
-def _append_host_evidence(run_state: Dict[str, Any], calls_by_id: Dict[str, Dict[str, Any]], results: List[Dict[str, Any]]) -> None:
+def _append_host_evidence(
+    run_state: Dict[str, Any], calls_by_id: Dict[str, Dict[str, Any]], results: List[Dict[str, Any]],
+    *, verified_file_write_ids: Optional[set[str]] = None,
+) -> None:
     entries = run_state.get("host_evidence") if isinstance(run_state.get("host_evidence"), list) else []
     by_id = {entry.get("tool_call_id"): entry for entry in entries if isinstance(entry, dict)}
     for result in results:
@@ -3745,7 +3907,10 @@ def _append_host_evidence(run_state: Dict[str, Any], calls_by_id: Dict[str, Dict
         call = calls_by_id.get(call_id) if isinstance(call_id, str) else None
         if call is None:
             continue
-        entry = _host_evidence_entry(call, result)
+        entry = _host_evidence_entry(
+            call, result,
+            verified_file_write=(isinstance(call_id, str) and call_id in (verified_file_write_ids or set())),
+        )
         if entry is not None:
             by_id.pop(entry["tool_call_id"], None)
             by_id[entry["tool_call_id"]] = entry
@@ -3808,10 +3973,13 @@ def _handle_llm_response(
         current_preflight = StateBlock.model_validate({"preflight": raw_state.get("preflight")}).preflight
     except Exception:
         current_preflight = None
+    used_tool_ids = set(_tool_calls_in(history[:-1]))
+    used_tool_ids.update(_clean_processed_tool_ids(run_state.get("processed_tool_use_ids")))
     valid_calls, malformed_results = _validated_tool_calls(
         tool_blocks, file_write_allowed=write_allowed,
         host_capabilities=run_state.get("host_capabilities") if run_state.get("host_capabilities_confirmed") else [],
         preflight=current_preflight,
+        used_tool_ids=used_tool_ids,
     )
     if SESSION is not None:
         for call in valid_calls:
@@ -4008,33 +4176,37 @@ def _handle_tool_response(
     run_state: Dict[str, Any]
 ) -> None:
     """Handles the response from tool execution."""
-    # Written by hand, like the reply: a list of results with no mapping around it, or a single result, is
-    # understood, whatever is not a mapping cannot be matched to a call and is left out, not a reason to crash.
+    # Host results are accepted only for the outstanding calls in this request.
+    # A stale result from an earlier round, an invented ID, or duplicate results
+    # must not be attached to an older tool_use block in the persisted history.
     _update_host_capabilities(run_state, response_data)
     _update_host_facilities(run_state, response_data)
     _update_host_team_capability(run_state, response_data)
     raw_results = response_data.get("results") if isinstance(response_data, dict) else response_data
-    if isinstance(raw_results, dict):
-        raw_results = [raw_results]
-    results = [r for r in raw_results if isinstance(r, dict)] if isinstance(raw_results, list) else []
+    expected_calls = _extract_last_tool_calls(history)
+    results, batch_diagnostics = _validate_tool_result_batch(raw_results, expected_calls)
     tool_results = [
         # Only a missing content is empty: a command that printed 0 (or false) did produce an output.
         {"type": "tool_result", "tool_use_id": r.get("tool_use_id"),
          "content": "" if r.get("content") is None else r.get("content")}
         for r in results
     ]
+    if batch_diagnostics:
+        tool_results.append({
+            "type": "text",
+            "text": "JINX_HOST_RESULT_REJECTED: " + "; ".join(batch_diagnostics[:20]),
+        })
 
-    all_calls_by_id = _tool_calls_in(history)
-    # The model still receives every tool result. Only explicitly executed host
-    # calls contribute command/progress evidence.
+    expected_calls_by_id = {call["id"]: call for call in expected_calls}
+    # Only explicitly executed results matching this exact request can contribute
+    # host evidence. The full history is deliberately not a lookup namespace.
     calls_by_id = {
-        r["tool_use_id"]: all_calls_by_id[r["tool_use_id"]]
+        r["tool_use_id"]: expected_calls_by_id[r["tool_use_id"]]
         for r in results
         if _tool_result_was_executed(r)
         and isinstance(r.get("tool_use_id"), str)
-        and r["tool_use_id"] in all_calls_by_id
+        and r["tool_use_id"] in expected_calls_by_id
     }
-    _append_host_evidence(run_state, calls_by_id, results)
     recovery_session_id = SESSION.sid if SESSION is not None else "shared"
     recovery_vault = recovery.RecoveryStore(project_root=sessions.project_root())
     try:
@@ -4044,8 +4216,12 @@ def _handle_tool_response(
         deliverables = preflight_data.get("deliverables") if isinstance(preflight_data.get("deliverables"), list) else []
         expected_paths = [item.get("path") for item in deliverables if isinstance(item, dict) and item.get("required")]
         recovery_notes = recovery_vault.record_tool_results(
-            all_calls_by_id, results, session_id=recovery_session_id, expected_paths=expected_paths,
+            expected_calls_by_id, results, session_id=recovery_session_id, expected_paths=expected_paths,
         )
+        verified_file_write_ids = {
+            str(item.get("tool_call_id")) for item in recovery_notes.get("prepared", [])
+            if isinstance(item, dict) and isinstance(item.get("tool_call_id"), str)
+        }
         run_state["recovery_ledger"] = recovery_vault.snapshot(session_id=recovery_session_id)
         run_state["recovery_notice"] = recovery_vault.startup_notice()
         for category, label in (("prepared", "CHECKPOINTED"), ("verified", "VERIFIED")):
@@ -4063,8 +4239,13 @@ def _handle_tool_response(
         # Do not hide an integrity failure in the recovery vault. All future
         # file writes remain blocked until the journal is repaired or exported.
         run_state["recovery_blocked"] = True
+        verified_file_write_ids = set()
         logger.error(prompts.LOG_MESSAGES["runner.recovery_journal_update_failed"], exc, exc_info=True)
         tool_results.append({"type": "text", "text": prompts.RUNTIME_NOTICES["recovery.integrity_blocked_tool_result"].format(error=exc)})
+    _append_host_evidence(
+        run_state, calls_by_id, results,
+        verified_file_write_ids=verified_file_write_ids,
+    )
     if SESSION is not None:
         sessions.after_batch(SESSION)
 
@@ -4081,7 +4262,10 @@ def _handle_tool_response(
         _record_shell_write_generation(
             round_ledger, SESSION.round.shell_write_generation,
         )
-    repeats = _record_tool_results(round_ledger, calls_by_id, results)
+    repeats = _record_tool_results(
+        round_ledger, calls_by_id, results,
+        verified_file_write_ids=verified_file_write_ids,
+    )
     if repeats:
         tool_results.append({"type": "text", "text": prompts.note_repeated_call(repeats)})
 
