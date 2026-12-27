@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   quality:
-    name: Static analysis and smoke checks (${{ matrix.os }})
+    name: Static analysis and smoke checks (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,6 +28,7 @@ jobs:
         # macOS API coverage does not require Apple Silicon. Use the supported Intel pool
         # while standard hosted macOS ARM64 capacity is constrained.
         os: [ubuntu-latest, windows-latest, macos-15-intel]
+        python: ["3.13.5", "3.15"]
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -39,10 +40,10 @@ jobs:
           cache-dependency-glob: pyproject.toml
 
       - name: Install the supported Python
-        run: uv python install 3.15
+        run: uv python install ${{ matrix.python }}
 
       - name: Install project and quality tools
-        run: uv sync --group dev
+        run: uv sync --python ${{ matrix.python }} --group dev
 
       - name: Check undefined names and high-signal lint errors
         run: uv run ruff check --output-format=github .agent/src/jinx .agent/jinx.py setup.py
@@ -826,14 +827,14 @@ jobs:
           cache-dependency-glob: pyproject.toml
 
       - name: Install the supported Python
-        run: uv python install 3.15
+        run: uv python install 3.13.5
 
       - name: Build wheel and source distribution
         run: uv build --no-sources
 
       - name: Verify release payloads and exclude test trees
         run: |
-          uv run --no-project --python 3.15 --with "pyyaml>=6.0.5" python - <<'PY'
+          uv run --no-project --python 3.13.5 --with "pyyaml>=6.0.5" python - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
           from hashlib import sha256
@@ -1046,9 +1047,9 @@ jobs:
 
       - name: Create clean wheel and sdist-derived environments
         run: |
-          uv venv --python 3.15 .wheel-venv
+          uv venv --python 3.13.5 .wheel-venv
           uv pip install --python .wheel-venv/bin/python dist/*.whl
-          uv venv --python 3.15 .sdist-venv
+          uv venv --python 3.13.5 .sdist-venv
           uv pip install --python .sdist-venv/bin/python dist/from-sdist/*.whl
 
       - name: Install both distributions into clean editor projects

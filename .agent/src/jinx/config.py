@@ -22,26 +22,26 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from .package_data import PackageDataError
-from . import errors, prompts
+from . import errors
 
-AGENT_DIR = Path(__file__).resolve().parent.parent.parent
-PACKAGE_DIR = Path(__file__).resolve().parent
-_ROOT_FIELDS = frozenset(("schema_version", "format", "description"))
-_ENTRY_FIELDS = frozenset((
-    "export", "default", "default_from", "derive_from", "derive", "suffix",
-    "type", "base", "env", "env_cast", "minimum", "maximum",
-    "minimum_from", "maximum_from", "strip", "description",
-))
-_TYPES = frozenset((
-    "integer", "number", "boolean", "string", "path", "optional_integer",
-    "mapping", "tuple",
-))
-_FALSE_WORDS = frozenset(("0", "false", "no", "off", "disabled"))
-_TRUE_WORDS = frozenset(("1", "true", "yes", "on", "enabled"))
+# --------------------------------------------------------------------------- config_defaults (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 
-# Canonical engine defaults. Keep these out of task-editable YAML so workers can
-# rewrite their own config.yaml without changing JINX process behavior.
+
+
+
+
+
+
+
+
+
+from . import prompts
+
+
 DEFAULT_CONFIG_DOCUMENT = {'schema_version': 1,
  'format': 'jinx-config',
  'description': prompts.CONFIG_TEXT['config.root.description'],
@@ -1827,6 +1827,22 @@ DEFAULT_CONFIG_DOCUMENT = {'schema_version': 1,
                                         'minimum': 1,
                                         'maximum': 900,
                                         'description': prompts.CONFIG_TEXT['config.root.install.install_lock_timeout_s.description']}}}
+
+
+AGENT_DIR = Path(__file__).resolve().parent.parent.parent
+PACKAGE_DIR = Path(__file__).resolve().parent
+_ROOT_FIELDS = frozenset(("schema_version", "format", "description"))
+_ENTRY_FIELDS = frozenset((
+    "export", "default", "default_from", "derive_from", "derive", "suffix",
+    "type", "base", "env", "env_cast", "minimum", "maximum",
+    "minimum_from", "maximum_from", "strip", "description",
+))
+_TYPES = frozenset((
+    "integer", "number", "boolean", "string", "path", "optional_integer",
+    "mapping", "tuple",
+))
+_FALSE_WORDS = frozenset(("0", "false", "no", "off", "disabled"))
+_TRUE_WORDS = frozenset(("1", "true", "yes", "on", "enabled"))
 
 
 def _is_finite_number(value: Any) -> bool:

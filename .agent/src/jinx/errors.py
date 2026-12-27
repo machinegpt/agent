@@ -13,8 +13,21 @@ from __future__ import annotations
 from string import Formatter
 from typing import Any
 
-# Shared installation instructions belong to the diagnostic catalog because
-# both doctor messages describe the same repair procedure.
+
+# --------------------------------------------------------------------------- error_catalog (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
 _COMMON_UV_INSTALL_COMMANDS = (
     ": macOS/Linux `curl --proto '=https' --tlsv1.2 -LsSf "
     "https://astral.sh/uv/install.sh | sh`. Windows PowerShell `powershell "
@@ -402,6 +415,7 @@ ERROR_MESSAGES = {
  'state.requirement_results_must_be_literal_booleans': 'requirement results must be literal '
                                                        'booleans',
  'timeutil.timestamp_must_be_a_finite_number': 'timestamp must be a finite number',
+ 'timeutil.timestamp_out_of_range': 'timestamp is outside the supported datetime range',
  'timeutil.value_must_be_a_datetime': 'value must be a datetime',
  'vedic.a_symbol_coordinate_must_contain_exactly_three_digits': 'a symbol coordinate must contain '
                                                                 'exactly three digits',
@@ -1776,17 +1790,6 @@ ERROR_MESSAGES = {
  'prompts.catalog_mapping_invalid': 'prompt catalog {name} must map NUL-free string keys to '
                                     'NUL-free string values'}
 
-
-
-# Domain-specific aliases share their canonical wording instead of duplicating it.
-ERROR_MESSAGES["task_profiles.invalid_profile"] = "INVALID OR MISSING PROFILE: {error}\nRepair this file before relying on its contents."
-ERROR_MESSAGES["recovery.project_missing"] = "Project directory does not exist: {root}"
-ERROR_MESSAGES["recovery.empty"] = "No JINX recovery checkpoints found."
-ERROR_MESSAGES["recovery.restored"] = "Restored {artifact_id} -> {target_path}"
-ERROR_MESSAGES["recovery.failed"] = "Recovery failed: {error}"
-
-
-
 DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
  'runtime.missing': 'run `jinx install` in this folder',
  'runtime.version': 'runtime version {version}',
@@ -1818,22 +1821,22 @@ DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
                               '`.gitignore` cannot untrack them. Run `git rm --cached -r '
                               '--ignore-unmatch -- {command}`, then commit the removals (the local '
                               'files stay on disk)',
- 'python.minimum': 'CPython {major}.{minor}+ is required',
- 'python.install': 'Install or update uv 0.13.15+, uv automatically downloads CPython 3.15 when '
+ 'python.minimum': 'CPython {major}.{minor}.{micro}+ is required',
+ 'python.install': 'Install or update uv 0.13.15+, uv automatically downloads CPython 3.13.5 when '
                    'needed. Upgrade an existing JINX tool with `uv tool upgrade jinx --python '
-                   '3.15` or install it with `uv tool install --managed-python --python 3.15 '
+                   '3.13.5` or install it with `uv tool install --managed-python --python 3.13.5 '
                    'git+https://github.com/machinegpt/agent`. Run `uv tool update-shell`, then run '
-                   '`uv tool run --python 3.15 jinx install` from the project folder',
+                   '`uv tool run --python 3.13.5 jinx install` from the project folder',
  'python.available': '`{python}` runs CPython {version}',
  'python.probe_failed': 'the configured interpreter could not be started or did not return a valid '
                         'CPython version',
  'dependencies.label': 'runtime dependencies import in {python}',
- 'dependencies.repair': 'Repair the managed environment with `uv tool upgrade jinx --python 3.15`, '
+ 'dependencies.repair': 'Repair the managed environment with `uv tool upgrade jinx --python 3.13.5`, '
                         'if the tool is missing, use `uv tool install --managed-python --python '
-                        '3.15 git+https://github.com/machinegpt/agent`, then run `uv tool '
-                        'update-shell` and `uv tool run --python 3.15 jinx install` from the '
+                        '3.13.5 git+https://github.com/machinegpt/agent`, then run `uv tool '
+                        'update-shell` and `uv tool run --python 3.13.5 jinx install` from the '
                         'project folder.',
- 'uv.minimum': 'uv {major}.{minor}.{patch}+ is required for managed CPython 3.15 installations',
+ 'uv.minimum': 'uv {major}.{minor}.{patch}+ is required for managed CPython 3.13.5 installations',
  'uv.install': (
      'Use the editor CLI to install uv' + _COMMON_UV_INSTALL_COMMANDS
  ),
@@ -1894,17 +1897,17 @@ DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
  'skill.outdated.hint': '{editors}: `jinx install` updates it (a file changed by hand is kept. '
                         "This release's version is written to {path})",
  'skill.python_missing.label': '/jinx in {name} runs `{python}`, which this machine does not have',
- 'skill.python_missing.hint': 'Install/update uv 0.13.15+ and CPython 3.15. Upgrade the managed '
-                              'JINX tool with `uv tool upgrade jinx --python 3.15` or install it '
-                              'if missing, then run `uv tool run --python 3.15 jinx install` from '
+ 'skill.python_missing.hint': 'Install/update uv 0.13.15+ and CPython 3.13.5. Upgrade the managed '
+                              'JINX tool with `uv tool upgrade jinx --python 3.13.5` or install it '
+                              'if missing, then run `uv tool run --python 3.13.5 jinx install` from '
                               'the project folder` (available CPython: {usable})',
  'skill.python_old.label': '/jinx in {name} is bound to unsupported CPython {version}',
  'skill.python_old.hint': 'Upgrade the existing managed CLI with `uv tool upgrade jinx --python '
-                          '3.15` or install it with `uv tool install --managed-python --python '
-                          '3.15 git+https://github.com/machinegpt/agent`. Run `uv tool '
-                          'update-shell`, then `uv tool run --python 3.15 jinx install` from the '
+                          '3.13.5` or install it with `uv tool install --managed-python --python '
+                          '3.13.5 git+https://github.com/machinegpt/agent`. Run `uv tool '
+                          'update-shell`, then `uv tool run --python 3.13.5 jinx install` from the '
                           'project folder. If managed Python itself is stale, run `uv python '
-                          'upgrade 3.15` first.',
+                          'upgrade 3.13.5` first.',
  'skill.ready.label': '/jinx is in {name}',
  'report.ready': 'JINX is ready. Open this folder in your editor (Claude Code, Codex CLI, '
                  'OpenCode, Gemini CLI, Grok Build or Kimi Code CLI). All project/codebase '
@@ -2070,6 +2073,20 @@ RUNTIME_NOTICES = {
     'team.assignment_path_sample_note': 'Only a sample is shown. Read the referenced shared split plan for the complete list when it helps understand the task. Native editor permissions govern access.',
     'split.plan_critic_prefix': '[split plan critic] ',
 }
+
+
+
+# Domain-specific aliases share their canonical wording instead of duplicating it.
+ERROR_MESSAGES["task_profiles.invalid_profile"] = "INVALID OR MISSING PROFILE: {error}\nRepair this file before relying on its contents."
+ERROR_MESSAGES["recovery.project_missing"] = "Project directory does not exist: {root}"
+ERROR_MESSAGES["recovery.empty"] = "No JINX recovery checkpoints found."
+ERROR_MESSAGES["recovery.restored"] = "Restored {artifact_id} -> {target_path}"
+ERROR_MESSAGES["recovery.failed"] = "Recovery failed: {error}"
+
+
+
+
+
 
 def _validate_template(template: str, message_key: str, depth: int = 0) -> None:
     if depth > 8:

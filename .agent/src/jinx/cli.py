@@ -2,31 +2,48 @@
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""Canonical command-line parser definitions and runtime delegation for JINX.
+"""Runtime command dispatch and delegation for JINX.
 
-All argparse construction, option names, defaults, and help wiring live here.
-Command modules own their execution logic and obtain parsed arguments through
-these factories, preventing editor/CLI entry points from drifting apart.
+Argument definitions live in :mod:`jinx.cli_parser`; this module translates
+parsed invocations into domain operations while preserving the public CLI
+entry point and its compatibility imports.
 """
 
-import argparse
 import contextlib
 import logging
 import os
 import sys
-from typing import Callable, Optional, Sequence
 
 from . import errors
+
+
+
+
+
 from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
+# --------------------------------------------------------------------------- cli_parser (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+import argparse
+from typing import Callable, Optional, Sequence
+
+from . import mail, prompts
 from .config import (
     AWAIT_TIMEOUT_S, AWAIT_POLL_S,
     KNOWLEDGE_SEARCH_LIMIT, KNOWLEDGE_BUDGET_CHARS, KNOWLEDGE_INJECT_LIMIT,
     TEAM_STALLED_MIN_AGE_S,
 )
-
-# Setup a dedicated stderr logger for internal CLI logs
-logger = logging.getLogger("jinx.cli")
 
 
 def add_peek_arguments(parser: argparse.ArgumentParser) -> None:
@@ -199,10 +216,6 @@ def parse_knowledge_args(argv: Optional[Sequence[str]] = None) -> argparse.Names
     return build_knowledge_parser().parse_args(list(argv) if argv is not None else None)
 
 
-
-
-
-
 def build_install_parser(kit_version: str) -> argparse.ArgumentParser:
     """Build the installer/doctor/knowledge dispatcher parser."""
     parser = argparse.ArgumentParser(
@@ -246,6 +259,9 @@ def parse_install_args(
         return None
     return args
 
+
+# Setup a dedicated stderr logger for internal CLI logs
+logger = logging.getLogger("jinx.cli")
 
 def main() -> None:
     """Parses command-line arguments and invokes the JINX cognitive loop."""
@@ -406,7 +422,6 @@ def main() -> None:
             # Cleanup is best-effort after accepted results are safely integrated;
             # a cleanup failure must not turn a successful project task into a failure.
             logger.warning("Could not clean completed JINX swarm %s", cleanup_ctx.sid, exc_info=True)
-
 
 if __name__ == "__main__":
     main()

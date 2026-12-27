@@ -12,9 +12,138 @@ on the prompt catalog and is available during prompt self-validation.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 import yaml
+# --------------------------------------------------------------------------- yamlcore (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
+
+
+from collections.abc import Callable, Iterable
+from typing import Any, NoReturn
+
+COLLECTION_TYPES = (dict, list, tuple, set, frozenset)
+GraphFailure = Callable[[str, int | None], NoReturn]
+
+
+def duplicate_mapping_key(loader: Any, node: Any) -> tuple[Any, Any] | None:
+    """Return the first duplicate YAML key and its node, if one exists.
+
+    Key construction is delegated to PyYAML's active loader so custom scalar
+    resolvers and the C-backed mail loader retain their normal behavior. An
+    unhashable key is left for PyYAML to reject with its canonical error.
+    """
+    seen: set[Any] = set()
+    for key_node, _value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            if key in seen:
+                return key, key_node
+            seen.add(key)
+        except TypeError:
+            # SafeLoader will reject unhashable mapping keys when it builds the
+            # mapping. Do not replace its more precise constructor diagnostic.
+            continue
+    return None
+
+
+def validate_collection_graph(
+    value: Any,
+    *,
+    max_nodes: int,
+    max_depth: int,
+    on_failure: GraphFailure,
+) -> None:
+    """Reject cycles and overlarge/deep collection graphs without recursion.
+
+    YAML aliases create object graphs rather than necessarily creating trees.
+    Counting depth only on the first encounter of an object is unsafe: a
+    shared subtree may first be reached shallowly and later through a much
+    deeper path. This post-order traversal computes each collection's height
+    once and folds that height into every parent, so the root height represents
+    the longest path through the complete graph.
+
+    ``max_depth`` follows the project's existing convention: a scalar root has
+    depth zero, and each nested collection adds one level. ``max_nodes`` counts
+    unique collection objects, not alias references.
+    """
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 0:
+        raise ValueError("max_nodes must be a non-negative integer")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise ValueError("max_depth must be a non-negative integer")
+
+    if not isinstance(value, COLLECTION_TYPES):
+        return
+
+    active: set[int] = set()
+    heights: dict[int, int] = {}
+    stack: list[tuple[Any, bool]] = [(value, False)]
+    visited = 0
+
+    while stack:
+        current, leaving = stack.pop()
+        if not isinstance(current, COLLECTION_TYPES):
+            continue
+
+        identity = id(current)
+        if leaving:
+            active.discard(identity)
+            children: Iterable[Any]
+            if isinstance(current, dict):
+                children = (part for pair in current.items() for part in pair)
+            else:
+                children = current
+
+            child_height = -1
+            for child in children:
+                if isinstance(child, COLLECTION_TYPES):
+                    # Every child is post-ordered before its parent. A missing
+                    # height here would indicate an internal traversal defect.
+                    child_height = max(child_height, heights[id(child)])
+            # A leaf collection has height/depth zero. Each nested collection
+            # adds one edge, matching both pre-existing validators' contract.
+            height = child_height + 1
+            if height > max_depth:
+                on_failure("nesting_limit", max_depth)
+            heights[identity] = height
+            continue
+
+        if identity in active:
+            on_failure("recursive_alias", None)
+        if identity in heights:
+            continue
+
+        visited += 1
+        if visited > max_nodes:
+            on_failure("collection_limit", max_nodes)
+
+        active.add(identity)
+        stack.append((current, True))
+        if isinstance(current, dict):
+            children = (part for pair in current.items() for part in pair)
+        else:
+            children = current
+        for child in reversed(list(children)):
+            if not isinstance(child, COLLECTION_TYPES):
+                continue
+            child_id = id(child)
+            if child_id in active:
+                on_failure("recursive_alias", None)
+            if child_id not in heights:
+                stack.append((child, False))
+
 
 
 class PackageDataError(ValueError):
@@ -29,74 +158,39 @@ def _message(message_key: str, **values: Any) -> str:
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys instead of overwriting them."""
+    """Safe YAML loader that rejects duplicate mapping keys."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         if not isinstance(node, yaml.MappingNode):
             raise PackageDataError(_message("package_data.root_mapping_required"))
-        seen = set()
-        for key_node, _value_node in node.value:
-            key = self.construct_object(key_node, deep=True)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                continue
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    None,
-                    None,
-                    _message("package_data.duplicate_yaml_key", key=key),
-                    key_node.start_mark,
-                )
-            seen.add(key)
+
+
+        duplicate = duplicate_mapping_key(self, node)
+        if duplicate is not None:
+            key, key_node = duplicate
+            raise yaml.constructor.ConstructorError(
+                None, None, _message("package_data.duplicate_yaml_key", key=key),
+                key_node.start_mark,
+            )
         return super().construct_mapping(node, deep=deep)
 
 
 def _reject_recursive_aliases(
     value: Any, *, source: str, max_nodes: int, max_depth: int,
 ) -> None:
-    """Reject cyclic YAML aliases while allowing ordinary shared aliases.
+    """Reject cyclic or over-deep aliases in built-in and task-local data."""
 
-    PyYAML's safe loader intentionally supports recursive aliases. They are
-    valid YAML, but cyclic configuration/prompt data is not a useful runtime
-    representation and can trigger unbounded recursion in later consumers.
-    The iterative walk also applies a conservative structural depth/node cap.
-    """
-    active: set[int] = set()
-    complete: set[int] = set()
-    stack: list[tuple[Any, bool, int]] = [(value, False, 0)]
-    visited_nodes = 0
 
-    while stack:
-        current, leaving, depth = stack.pop()
-        if not isinstance(current, (dict, list, tuple, set, frozenset)):
-            continue
-        identity = id(current)
-        if leaving:
-            active.discard(identity)
-            complete.add(identity)
-            continue
-        if identity in active:
+    def fail(kind: str, limit: int | None) -> NoReturn:
+        if kind == "recursive_alias":
             raise PackageDataError(_message("package_data.recursive_alias", source=source))
-        if identity in complete:
-            continue
-        if depth > max_depth:
+        if kind == "nesting_limit":
             raise PackageDataError(_message("package_data.nesting_limit", source=source))
-        visited_nodes += 1
-        if visited_nodes > max_nodes:
-            raise PackageDataError(_message("package_data.collection_limit", source=source))
-        active.add(identity)
-        stack.append((current, True, depth))
-        if isinstance(current, dict):
-            children = []
-            for key, item in current.items():
-                children.append(key)
-                children.append(item)
-        else:
-            children = list(current)
-        for child in reversed(children):
-            if isinstance(child, (dict, list, tuple, set, frozenset)):
-                stack.append((child, False, depth + 1))
+        raise PackageDataError(_message("package_data.collection_limit", source=source))
+
+    validate_collection_graph(
+        value, max_nodes=max_nodes, max_depth=max_depth, on_failure=fail,
+    )
 
 
 def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:

@@ -29,6 +29,14 @@ from .yamlutil import load_yaml_document
 from .pathutil import is_link_or_reparse_point
 
 from . import errors, mail, prompts
+
+
+
+
+
+
+
+
 from .config import (
     SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
     SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS,
@@ -62,22 +70,70 @@ from .config import (
     AGENT_DIR,
     SPLIT_LOCK_TIMEOUT_S, SPLIT_LOCK_POLL_MAX_S,
 )
+# --------------------------------------------------------------------------- split_validation (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
+import math
+import os
+import re
+import time
+import unicodedata
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import yaml
+
+from . import errors, mail, prompts
+from .config import (
+    SPLIT_DEFAULT_MAX_ATTEMPTS as DEFAULT_MAX_ATTEMPTS,
+    SPLIT_MAX_ATTEMPTS as MAX_ATTEMPTS,
+    SPLIT_MAX_FILES_PER_TASK as MAX_FILES_PER_TASK,
+    SPLIT_MAX_PLAN_BYTES as MAX_PLAN_BYTES,
+    SPLIT_MAX_QUEUE_BYTES as MAX_QUEUE_BYTES,
+    SPLIT_MAX_CRITERIA as MAX_CRITERIA,
+    SPLIT_MAX_TEXT_CHARS as MAX_TEXT,
+    SPLIT_DEFAULT_ESTIMATED_SECONDS, SPLIT_MAX_ESTIMATED_SECONDS,
+    SPLIT_MAX_MODEL_HINT_CHARS, SPLIT_MAX_REPORT_FILES,
+    SPLIT_REPORT_SUMMARY_CHARS, SPLIT_REPORT_ITEM_CHARS, SPLIT_REPORT_BRANCH_CHARS,
+    SPLIT_REPORT_EVIDENCE_PER_CRITERION, SPLIT_PLAN_WARNING_TASK_COUNT,
+    SPLIT_PLAN_WARNING_DEPENDENCY_COUNT, SPLIT_PLAN_DIAGNOSTICS_LIMIT,
+    SPLIT_WORKSPACE_ROOT_CHARS, SPLIT_UNKNOWN_FIELDS_LIMIT, SPLIT_ACCEPTANCE_ITEM_CHARS,
+    AGENT_DIR,
+)
 
 
 PROTOCOL_VERSION = 2  # v2 makes the dynamic-workforce plan contract explicit
+
+
 SUPPORTED_PROTOCOL_VERSIONS = frozenset((1, PROTOCOL_VERSION))  # read v1; write v2
+
+
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+
+
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
+
+
 _PROFILES = frozenset(("general", "research", "implementation", "verification", "architecture", "observer", "recovery"))
+
+
 _OBSERVER_KINDS = frozenset(("liveness", "loop", "communication"))
 
 
 class SplitError(ValueError):
     """A malformed plan, stale claim, or unsafe task transition."""
-
-
-class SplitBusy(SplitError):
-    """The shared plan lease is held by another live session."""
 
 
 def _session_id(value: Any) -> str:
@@ -508,55 +564,6 @@ def ready_tasks(plan: Mapping[str, Any], completed: Sequence[str]) -> List[Dict[
     return [task for task in plan["tasks"] if set(task["depends_on"]) <= done]
 
 
-def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Prioritize the weighted critical path, with stable author-order ties.
-
-    ``estimated_seconds`` is a hint, not a promise. Existing plans receive a
-    conservative one-minute default. Task duration telemetry is recorded for
-    later tuning without allowing an untrusted estimate to bypass concurrency
-    or acceptance checks.
-    """
-    tasks = list(plan.get("tasks") or [])
-    dependents: Dict[str, List[str]] = {str(task["id"]): [] for task in tasks}
-    for task in tasks:
-        for dependency in task.get("depends_on") or []:
-            if dependency in dependents:
-                dependents[dependency].append(str(task["id"]))
-
-    # Compute a topological order iteratively. A model may produce a long chain,
-    # recursive memoization would fail at Python's recursion limit even though
-    # the plan itself is valid.
-    indegree = {str(task["id"]): len(task.get("depends_on") or []) for task in tasks}
-    ready = deque(task_id for task_id, degree in indegree.items() if degree == 0)
-    topological: List[str] = []
-    while ready:
-        current = ready.popleft()
-        topological.append(current)
-        for child in dependents[current]:
-            indegree[child] -= 1
-            if indegree[child] == 0:
-                ready.append(child)
-
-    # The plan is validated before reaching the scheduler. Retain a deterministic
-    # fallback for a damaged persisted plan rather than recursing or crashing.
-    remaining: Dict[str, float] = {task_id: 60.0 for task_id in dependents}
-    estimates = {
-        str(task["id"]): float(task.get("estimated_seconds", 60.0))
-        for task in tasks
-    }
-    if len(topological) == len(tasks):
-        for task_id in reversed(topological):
-            remaining[task_id] = estimates.get(task_id, 60.0) + max(
-                (remaining[child] for child in dependents[task_id]), default=0.0
-            )
-
-    positions = {str(task["id"]): index for index, task in enumerate(tasks)}
-    return sorted(
-        candidates,
-        key=lambda task: (-remaining.get(str(task["id"]), 60.0), positions.get(str(task["id"]), len(positions))),
-    )
-
-
 def _attempt_budget(plan: Mapping[str, Any]) -> int:
     """Return a safe retry budget, legacy or malformed queues retain one-shot behavior."""
     value = plan.get("max_attempts", 1)
@@ -726,76 +733,6 @@ def _normalize_report(raw: Any, fallback: str = "") -> Dict[str, Any]:
         "unresolved": strings("unresolved", limit=MAX_CRITERIA),
         "artifacts": strings("artifacts", paths=True, limit=SPLIT_MAX_REPORT_FILES),
     }
-
-
-def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
-    """Requeue abandoned workers, but never steal a task with outstanding IPC.
-
-    An expired heartbeat alone is not proof that the editor-host cycle stopped:
-    the host may still be waiting on a provider or a tool. A durable request or
-    response therefore keeps the assignment parked for explicit host recovery.
-    This trades automatic recovery of an ambiguous crash for avoiding duplicate
-    writers in the shared working tree.
-    """
-    tasks = state.get("tasks")
-    plan = state.get("plan")
-    if not isinstance(tasks, dict) or not isinstance(plan, dict):
-        raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
-    max_attempts = _attempt_budget(plan)
-    now = _queue_time(state)
-    changed = False
-    for task_id, item in tasks.items():
-        if not isinstance(item, dict) or item.get("status") != "running":
-            continue
-        old_sid = str(item.get("worker") or "")
-        card = office.card(old_sid) if old_sid else {}
-        # A running task stays assigned to the session identity. It is reclaimed
-        # only when that session ends or its heartbeat expires, moving a live
-        # session between rooms does not transfer its durable task assignment.
-        abandoned = not old_sid or card.get("state") == "done" or not office.alive(old_sid, card)
-        if abandoned and old_sid and card.get("state") != "done":
-            session_dir = office.sessions_dir / old_sid
-            pending_ipc = any(
-                (session_dir / name).exists()
-                for name in ("jinx_request.yaml", "jinx_response.yaml")
-            )
-            # A host may have consumed the request file and still be executing
-            # the shell batch. The session card records shell start/end markers,
-            # an unclosed batch or a tool-call wait is ambiguous, not proof of
-            # death. Never reassign its write set until the host explicitly
-            # resumes/closes the session, even when the heartbeat lease expired.
-            try:
-                shell_started = float(card.get("shell") or 0.0)
-                shell_ended = float(card.get("shell_ended") or 0.0)
-            except (TypeError, ValueError, OverflowError):
-                shell_started, shell_ended = 0.0, 0.0
-            host_work_pending = (
-                pending_ipc
-                or card.get("waiting") == "tool_calls"
-                or (shell_started > 0 and shell_ended < shell_started)
-            )
-            if host_work_pending:
-                # team.stalled_rows exposes a safe-to-resume diagnostic. Keep
-                # the task's write reservation until the host drives that session.
-                try:
-                    from .swarm_metrics import record
-                    record(office, str(state.get("parent") or ""), "worker_recovery_deferred",
-                           task_id=task_id, worker=old_sid)
-                except Exception:
-                    pass
-                continue
-        if abandoned:
-            reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
-            _mark_failed(item, reason, max_attempts, now)
-            changed = True
-            try:
-                from .swarm_metrics import record
-                record(office, str(state.get("parent") or ""), "worker_recovered",
-                       task_id=task_id,
-                       worker=old_sid)
-            except Exception:
-                pass
-    return changed
 
 
 def _validate_queue_state(
@@ -1075,6 +1012,139 @@ def _validate_queue_state(
         raise SplitError(prompts.SPLIT_STATE_INVALID)
 
 
+def _workspace_root() -> str:
+    """Resolve the worker's current checkout, keeping shared IPC independent of its cwd."""
+    raw = os.environ.get("JINX_PROJECT_ROOT")
+    candidate = Path(raw).expanduser() if raw else AGENT_DIR.parent
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_unavailable"].format(error=exc)) from None
+    if not resolved.is_dir():
+        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_invalid"])
+    return str(resolved)
+
+
+class SplitBusy(SplitError):
+    """The shared plan lease is held by another live session."""
+
+def _critical_first(plan: Mapping[str, Any], candidates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Prioritize the weighted critical path, with stable author-order ties.
+
+    ``estimated_seconds`` is a hint, not a promise. Existing plans receive a
+    conservative one-minute default. Task duration telemetry is recorded for
+    later tuning without allowing an untrusted estimate to bypass concurrency
+    or acceptance checks.
+    """
+    tasks = list(plan.get("tasks") or [])
+    dependents: Dict[str, List[str]] = {str(task["id"]): [] for task in tasks}
+    for task in tasks:
+        for dependency in task.get("depends_on") or []:
+            if dependency in dependents:
+                dependents[dependency].append(str(task["id"]))
+
+    # Compute a topological order iteratively. A model may produce a long chain,
+    # recursive memoization would fail at Python's recursion limit even though
+    # the plan itself is valid.
+    indegree = {str(task["id"]): len(task.get("depends_on") or []) for task in tasks}
+    ready = deque(task_id for task_id, degree in indegree.items() if degree == 0)
+    topological: List[str] = []
+    while ready:
+        current = ready.popleft()
+        topological.append(current)
+        for child in dependents[current]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+
+    # The plan is validated before reaching the scheduler. Retain a deterministic
+    # fallback for a damaged persisted plan rather than recursing or crashing.
+    remaining: Dict[str, float] = {task_id: 60.0 for task_id in dependents}
+    estimates = {
+        str(task["id"]): float(task.get("estimated_seconds", 60.0))
+        for task in tasks
+    }
+    if len(topological) == len(tasks):
+        for task_id in reversed(topological):
+            remaining[task_id] = estimates.get(task_id, 60.0) + max(
+                (remaining[child] for child in dependents[task_id]), default=0.0
+            )
+
+    positions = {str(task["id"]): index for index, task in enumerate(tasks)}
+    return sorted(
+        candidates,
+        key=lambda task: (-remaining.get(str(task["id"]), 60.0), positions.get(str(task["id"]), len(positions))),
+    )
+
+def _recover_lost_workers(office: mail.Office, state: Dict[str, Any]) -> bool:
+    """Requeue abandoned workers, but never steal a task with outstanding IPC.
+
+    An expired heartbeat alone is not proof that the editor-host cycle stopped:
+    the host may still be waiting on a provider or a tool. A durable request or
+    response therefore keeps the assignment parked for explicit host recovery.
+    This trades automatic recovery of an ambiguous crash for avoiding duplicate
+    writers in the shared working tree.
+    """
+    tasks = state.get("tasks")
+    plan = state.get("plan")
+    if not isinstance(tasks, dict) or not isinstance(plan, dict):
+        raise SplitError(prompts.SPLIT_STATE_INCOMPLETE)
+    max_attempts = _attempt_budget(plan)
+    now = _queue_time(state)
+    changed = False
+    for task_id, item in tasks.items():
+        if not isinstance(item, dict) or item.get("status") != "running":
+            continue
+        old_sid = str(item.get("worker") or "")
+        card = office.card(old_sid) if old_sid else {}
+        # A running task stays assigned to the session identity. It is reclaimed
+        # only when that session ends or its heartbeat expires, moving a live
+        # session between rooms does not transfer its durable task assignment.
+        abandoned = not old_sid or card.get("state") == "done" or not office.alive(old_sid, card)
+        if abandoned and old_sid and card.get("state") != "done":
+            session_dir = office.sessions_dir / old_sid
+            pending_ipc = any(
+                (session_dir / name).exists()
+                for name in ("jinx_request.yaml", "jinx_response.yaml")
+            )
+            # A host may have consumed the request file and still be executing
+            # the shell batch. The session card records shell start/end markers,
+            # an unclosed batch or a tool-call wait is ambiguous, not proof of
+            # death. Never reassign its write set until the host explicitly
+            # resumes/closes the session, even when the heartbeat lease expired.
+            try:
+                shell_started = float(card.get("shell") or 0.0)
+                shell_ended = float(card.get("shell_ended") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                shell_started, shell_ended = 0.0, 0.0
+            host_work_pending = (
+                pending_ipc
+                or card.get("waiting") == "tool_calls"
+                or (shell_started > 0 and shell_ended < shell_started)
+            )
+            if host_work_pending:
+                # team.stalled_rows exposes a safe-to-resume diagnostic. Keep
+                # the task's write reservation until the host drives that session.
+                try:
+                    from .swarm_metrics import record
+                    record(office, str(state.get("parent") or ""), "worker_recovery_deferred",
+                           task_id=task_id, worker=old_sid)
+                except Exception:
+                    pass
+                continue
+        if abandoned:
+            reason = prompts.SPLIT_WORKER_STOPPED.format(session=old_sid or prompts.SPLIT_UNKNOWN_SESSION)
+            _mark_failed(item, reason, max_attempts, now)
+            changed = True
+            try:
+                from .swarm_metrics import record
+                record(office, str(state.get("parent") or ""), "worker_recovered",
+                       task_id=task_id,
+                       worker=old_sid)
+            except Exception:
+                pass
+    return changed
+
 def _queue_path(office: mail.Office, parent_sid: str) -> Path:
     sid = _session_id(parent_sid)
     sessions_root = office.sessions_dir.resolve()
@@ -1089,10 +1159,8 @@ def _queue_path(office: mail.Office, parent_sid: str) -> Path:
         raise SplitError(prompts.SPLIT_STATE_PATH_UNSAFE) from None
     return session_dir / "split.yaml"
 
-
 def _lock_name(office: mail.Office, parent_sid: str) -> str:
     return office.path("sessions", _session_id(parent_sid), "split-plan")
-
 
 @contextmanager
 def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
@@ -1122,7 +1190,6 @@ def _locked(office: mail.Office, parent_sid: str, owner: mail.Session,
         yield _queue_path(office, parent_sid)
     finally:
         owner.release(lock_name)
-
 
 def _legacy_write_scope_markers(path: Path, plan_raw: Any) -> Dict[str, bool]:
     """Recover original ``writes`` declarations for pre-marker durable queues.
@@ -1161,7 +1228,6 @@ def _legacy_write_scope_markers(path: Path, plan_raw: Any) -> Dict[str, bool]:
     except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError, RecursionError):
         return {}
 
-
 def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
     try:
         if is_link_or_reparse_point(path):
@@ -1191,7 +1257,6 @@ def _load(path: Path, parent_sid: str) -> Dict[str, Any]:
     data["parent_preflight_contract"] = _validate_preflight_contract(contract)
     _validate_queue_state(data, sid, legacy_markers)
     return data
-
 
 def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
     parent_sid = _session_id(state.get("parent") if isinstance(state, dict) else None)
@@ -1225,7 +1290,6 @@ def _save(office: mail.Office, path: Path, state: Dict[str, Any]) -> None:
             errors.LOG_MESSAGES["split.queue_snapshot_write_failed"], parent_sid, exc
         )
 
-
 def plans_equivalent(stored: Any, declared: Any) -> bool:
     """Compare a durable plan with a declaration, including legacy v1 queues.
 
@@ -1251,7 +1315,6 @@ def plans_equivalent(stored: Any, declared: Any) -> bool:
         expected.pop("max_attempts", None)
         return dict(stored) == expected
     return False
-
 
 def _preflight_contract(
     preflight: Any, evidence_ledger: Any = None, host_capabilities: Any = None,
@@ -1296,7 +1359,6 @@ def _preflight_contract(
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {**canonical, "digest": hashlib.sha256(encoded).hexdigest()}
 
-
 def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
     if value in (None, {}):
         return {}
@@ -1335,7 +1397,6 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
         raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_contains_an_unexecuted_evidence_record'])
     return canonical | {"digest": digest}
 
-
 def _plan_is_append_only(previous: Any, current: Mapping[str, Any]) -> bool:
     """Only allow a coordinator to extend a durable DAG. Never rewrite accepted work."""
     if not isinstance(previous, Mapping):
@@ -1348,7 +1409,6 @@ def _plan_is_append_only(previous: Any, current: Mapping[str, Any]) -> bool:
     if previous.get("workspace_mode", "shared") != current.get("workspace_mode", "shared"):
         return False
     return all(old == new for old, new in zip(old_tasks, new_tasks[:len(old_tasks)]))
-
 
 def _require_root_coordinator(session: mail.Session, parent_sid: str) -> None:
     """Fail closed unless the mutating caller is the room's actual root session.
@@ -1370,7 +1430,6 @@ def _require_root_coordinator(session: mail.Session, parent_sid: str) -> None:
             or card.get("split_team")
             or str(card.get("room") or session.sid) != session.sid):
         raise SplitError(errors.ERROR_MESSAGES["split.review_root_required"])
-
 
 def create_plan(
     office: mail.Office, parent: mail.Session, raw: Any,
@@ -1450,12 +1509,10 @@ def create_plan(
         _save(office, path, state)
         return state
 
-
 def read_plan(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
     """Read a validated durable plan and execution state for a parent session."""
     sid = _session_id(parent_sid)
     return _load(_queue_path(office, sid), sid)
-
 
 def _refresh_status(state: Dict[str, Any], *, now: Optional[float] = None) -> float:
     """Refresh dependency-derived task states using one queue-monotonic timestamp."""
@@ -1494,7 +1551,6 @@ def _refresh_status(state: Dict[str, Any], *, now: Optional[float] = None) -> fl
     state["updated_at"] = now
     return now
 
-
 def _bounded_path_sample(value: Any, limit: int) -> tuple[List[str], int, int]:
     """Return complete, readable paths and counts without publishing clipped paths."""
     if not isinstance(value, list):
@@ -1505,7 +1561,6 @@ def _bounded_path_sample(value: Any, limit: int) -> tuple[List[str], int, int]:
     ]
     sample = readable[:max(0, limit)]
     return sample, len(value), max(0, len(value) - len(sample))
-
 
 def _compact_dependency_report(report: Any) -> Dict[str, Any]:
     """Keep dependency handoffs useful without copying a worker transcript into every child."""
@@ -1527,7 +1582,6 @@ def _compact_dependency_report(report: Any) -> Dict[str, Any]:
         elif field in ("acceptance", "tests") and isinstance(value, list):
             out[field] = value[:SPLIT_DEPENDENCY_EVIDENCE_LIMIT]
     return out
-
 
 def dependency_handoff_text(results: Any, limit: int) -> tuple[str, bool]:
     """Serialize complete dependency records within a character budget.
@@ -1577,7 +1631,6 @@ def dependency_handoff_text(results: Any, limit: int) -> tuple[str, bool]:
             output.append(minimal)
     text = encoded(output)
     return (text, omitted or len(output) < len(results)) if len(text) <= limit else ("[]", True)
-
 
 def _assignment(
     plan: Mapping[str, Any], task_id: str, item: Mapping[str, Any],
@@ -1637,7 +1690,6 @@ def _assignment(
     }
     return assignment
 
-
 def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
     """Return a bounded presence-card copy, full assignments are rebuilt from the queue."""
     card = {key: value for key, value in assignment.items()
@@ -1664,7 +1716,6 @@ def _card_assignment(assignment: Mapping[str, Any]) -> Dict[str, Any]:
     )
     return card
 
-
 def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
     """Return a verified room roster. Never treat an IPC error as free capacity."""
     try:
@@ -1680,7 +1731,6 @@ def _team_peers(office: mail.Office, parent_sid: str) -> List[Dict[str, Any]]:
             raise SplitError(prompts.SPLIT_TEAM_MEMBERS_UNAVAILABLE.format(error="invalid or duplicate session id"))
         seen.add(sid)
     return peers
-
 
 def _require_root_split_worker(office: mail.Office, parent_sid: str, worker: mail.Session) -> None:
     """Allow queue claims only from a direct worker admitted by the root.
@@ -1711,7 +1761,6 @@ def _require_root_split_worker(office: mail.Office, parent_sid: str, worker: mai
             or card.get("state") == "done"):
         raise SplitError(errors.ERROR_MESSAGES["split.worker_admission_required"])
 
-
 def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
     """Return session IDs that still own durable running assignments."""
     tasks = state.get("tasks")
@@ -1725,7 +1774,6 @@ def _running_worker_ids(state: Mapping[str, Any]) -> set[str]:
         and isinstance(item.get("worker"), str)
         and mail._SID_RE.fullmatch(item["worker"])
     }
-
 
 def _dispatchable_worker_count(ready_count: int, native_capacity: int,
                                occupied_workers: int) -> int:
@@ -1745,7 +1793,6 @@ def _dispatchable_worker_count(ready_count: int, native_capacity: int,
         return 0
     return min(ready_count, max(0, native_capacity - occupied_workers))
 
-
 def _active_task_conflicts(candidate: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
     """True when two concurrently active tasks declare read/write overlap."""
     candidate_reads = list(candidate.get("reads", candidate.get("files", [])) or [])
@@ -1761,20 +1808,6 @@ def _active_task_conflicts(candidate: Mapping[str, Any], active: Mapping[str, An
             if _paths_overlap(str(left), str(right)):
                 return True
     return False
-
-
-def _workspace_root() -> str:
-    """Resolve the worker's current checkout, keeping shared IPC independent of its cwd."""
-    raw = os.environ.get("JINX_PROJECT_ROOT")
-    candidate = Path(raw).expanduser() if raw else AGENT_DIR.parent
-    try:
-        resolved = candidate.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_unavailable"].format(error=exc)) from None
-    if not resolved.is_dir():
-        raise SplitError(errors.ERROR_MESSAGES["split.worker_root_invalid"])
-    return str(resolved)
-
 
 def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Optional[Dict[str, Any]]:
     """Atomically claim a ready task for a root-admitted native worker only."""
@@ -1937,7 +1970,6 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         _save(office, path, state)
         return None
 
-
 def requeue_fenced_task(
     office: mail.Office, parent_sid: str, coordinator: mail.Session, task_id: str,
     worker_sid: str, expected_generation: int, reason: str,
@@ -1993,7 +2025,6 @@ def requeue_fenced_task(
         _refresh_status(state, now=now)
         _save(office, path, state)
         return "requeued"
-
 
 def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, task_id: str,
                   result: Any = "", *, failed: bool = False,
@@ -2073,7 +2104,6 @@ def complete_task(office: mail.Office, parent_sid: str, worker: mail.Session, ta
         except (OSError, mail.MailError):
             pass
         return outcome
-
 
 def review_task(
     office: mail.Office,
@@ -2210,7 +2240,6 @@ def review_task(
             pass
         return outcome
 
-
 def cancel_task(
     office: mail.Office,
     parent_sid: str,
@@ -2293,7 +2322,6 @@ def cancel_task(
         _refresh_status(state, now=now)
         _save(office, path, state)
         return branch
-
 
 def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
                     *, force: bool = False, native_capacity: Optional[int] = None,
@@ -2476,7 +2504,6 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
             } if native_capacity is not None else None),
             "instructions": prompts.SPLIT_HOST_INSTRUCTIONS,
         }
-
 
 def task_status(state: Mapping[str, Any]) -> Dict[str, str]:
     """A compact status map suitable for a team digest, tolerant of bad UI input."""

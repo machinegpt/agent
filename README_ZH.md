@@ -20,9 +20,9 @@
 
 ---
 
-## 使用托管的 CPython 3.15 安装
+## 使用托管的 CPython 3.13.5 安装
 
-JINX 需要 **CPython 3.15 或更高版本**，不再支持旧版 Python。无需预先安装 Python、创建虚拟环境或手动运行 `pip`：[uv](https://docs.astral.sh/uv/) 会自动下载并管理当前可用的最新 CPython 3.15 补丁版本，以及隔离的 JINX 工具环境。需要 uv 0.13.15 或更高版本。
+JINX 需要 **CPython 3.13.5 或更高版本**，不再支持旧版 Python。无需预先安装 Python、创建虚拟环境或手动运行 `pip`：[uv](https://docs.astral.sh/uv/) 会自动下载 CPython 3.13.5 或更高版本，并管理隔离的 JINX 工具环境。需要 uv 0.13.15 或更高版本。
 
 通过编辑器自带的终端/CLI 一次性安装 uv。如果 `uv --version` 已显示 0.13.15 或更高版本，可跳过此步骤。
 
@@ -38,13 +38,13 @@ Windows PowerShell：
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-然后安装 JINX、更新持久 PATH 并运行项目安装器。`uv tool install` 会将 CLI 安装到持久隔离的工具环境中，如果尚未安装托管 CPython 3.15，uv 会自动下载。首次安装到项目时，运行 `uv tool run --python 3.15`，由于上一步已经安装了 CLI，uv 会复用已安装的 JINX。首次调用不依赖当前终端是否已经刷新 PATH：
+然后安装 JINX、更新持久 PATH 并运行项目安装器。`uv tool install` 会将 CLI 安装到持久隔离的工具环境中，如果尚未安装托管 CPython 3.13.5，uv 会自动下载。首次安装到项目时，运行 `uv tool run --python 3.13.5`，由于上一步已经安装了 CLI，uv 会复用已安装的 JINX。首次调用不依赖当前终端是否已经刷新 PATH：
 
 ```bash
-uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+uv tool install --managed-python --python 3.13.5 git+https://github.com/machinegpt/agent
 uv tool update-shell
 cd /path/to/your/project
-uv tool run --python 3.15 jinx install
+uv tool run --python 3.13.5 jinx install
 ```
 ### Docker 与容器
 
@@ -70,8 +70,8 @@ export PATH="$HOME/.local/bin:$PATH"
 command -v uv
 uv --version  # 必须为 0.13.15 或更高版本
 
-# 为该用户安装 CLI 和受管理的 CPython 3.15 环境。
-uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+# 为该用户安装 CLI 和受管理的 CPython 3.13.5 环境。
+uv tool install --managed-python --python 3.13.5 git+https://github.com/machinegpt/agent
 command -v jinx
 jinx --help
 
@@ -86,34 +86,34 @@ jinx doctor
 容器 shell、`docker exec`、终端、tmux 面板或后台进程**不属于编辑器原生子代理 API**。只有当实际运行任务的编辑器提供可调用的原生 spawn/resume API，并能让每个子上下文访问同一挂载项目和共享 IPC 根目录时，宿主才可以声明 `host_team.available: true`。否则必须报告该能力不可用，JINX 将使用单会话 `state.phases` 流程。仓库没有 Docker 构建配置，因此这里没有可运行的仓库自带镜像构建流程。
 **所有涉及项目或代码库的请求都必须使用 FULL**，包括实现、调试、测试、构建、架构设计、代码问题、解释、搜索以及看似简单的微小修改。不存在自动的只读问题或小改动例外。`light` 预检深度会按任务规模控制调研和设计的深度，但不会跳过任务接收、代码库发现和设计阶段。**只有用户明确要求直接处理/不使用 JINX 时才允许 DIRECT**，与该项目无关的一般对话无需项目路由。显式调用 `/jinx` 始终使用 FULL。
 
-**从源码仓库安装。** `.python-version` 选择 CPython 3.15。克隆仓库后运行 `uv tool install --managed-python --python 3.15 .`（首次安装时不要使用 `--force`），然后运行 `uv tool update-shell`。如果尚未安装托管 Python 3.15，uv 会自动下载。首次安装到另一个项目时，运行 `uv tool run --python 3.15 jinx install /path/to/your/project`，重启终端/编辑器后即可直接运行 `jinx install /path/to/your/project`。这会创建持久隔离的 CLI 工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。在克隆仓库中开发时，使用 `uv sync --managed-python --python 3.15` 和 `uv run --managed-python --python 3.15 ...` 执行本地命令。
+**从源码仓库安装。** `.python-version` 选择 CPython 3.13.5。克隆仓库后运行 `uv tool install --managed-python --python 3.13.5 .`（首次安装时不要使用 `--force`），然后运行 `uv tool update-shell`。如果尚未安装托管 Python 3.13.5，uv 会自动下载。首次安装到另一个项目时，运行 `uv tool run --python 3.13.5 jinx install /path/to/your/project`，重启终端/编辑器后即可直接运行 `jinx install /path/to/your/project`。这会创建持久隔离的 CLI 工具环境，不会让目标项目的 `/jinx` 技能依赖源码克隆中的临时 `.venv`。在克隆仓库中开发时，使用 `uv sync --managed-python --python 3.13.5` 和 `uv run --managed-python --python 3.13.5 ...` 执行本地命令。
 
 `jinx install` 会设置以下内容，然后运行 `jinx doctor`：
 
 | 位置 | 内容 |
 | :--- | :--- |
 | `.agent/` | 运行时（`jinx.py` 和 `src/jinx/`）以及 JINX 许可协议文本（`LICENSE.md` 及其译本），JINX 的运行状态、轮次文件与教训会在工作过程中出现在这里 |
-| `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` | JINX 规则，每个编辑器一个指令文件（Claude Code 读取 `CLAUDE.md`，Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取 `AGENTS.md`，Gemini CLI 读取 `GEMINI.md`），位于 `<!-- JINX:BEGIN … -->` 与 `<!-- JINX:END -->` 之间，它们周围的文字仍归你所有 |
-| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）位于两个编辑器技能目录中，旧的内置辅助技能不再安装。Claude Code 读取第一个文件夹，Gemini CLI、Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取第二个 |
+| `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` | JINX 规则位于各宿主原生项目指令文件中：Claude Code 读取 `CLAUDE.md`；Codex CLI、OpenCode、Grok Build、Kimi Code CLI 与 Antigravity CLI 读取 `AGENTS.md`；Gemini CLI 与 Antigravity CLI 读取 `GEMINI.md`，位于 `<!-- JINX:BEGIN … -->` 与 `<!-- JINX:END -->` 之间，它们周围的文字仍归你所有 |
+| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）位于两个编辑器技能目录中，旧的内置辅助技能不再安装。Claude Code 读取第一个文件夹，Gemini CLI、Codex CLI、OpenCode、Grok Build、Kimi Code CLI 与 Antigravity CLI 读取第二个 |
 | `.gitignore` | 在使用 JINX 的项目中排除已安装的 JINX runtime、专属技能、仅由 JINX 创建的指令文件和运行状态，包含项目自有文本的指令文件仍可由 Git 跟踪，runtime 排除块与状态块分开管理，且不会写入 JINX 自身源码仓库 |
 
-**`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能，宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
+**`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能，宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build、Kimi Code CLI 与 Antigravity CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
 
 发布 wheel 还包含构建时生成的 `runtime-manifest.yaml`，其中记录完整的 Python/YAML 模块清单及每个文件的 SHA-256。安装或诊断前，安装器会将该清单与软件包中的实际字节逐项核对，缺失、多余或被修改的运行时模块会使 release kit 被判定为不完整，而不会静默地产生部分安装。
 
-`jinx doctor` 可随时运行：它会通过 `PATH`、`UV_INSTALL_DIR` 和标准用户安装目录查找 uv，检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.15 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。`doctor` 还会将每个已安装的 runtime 模块/资源以及全部三份许可证与当前 release kit 逐项核对：缺失或不安全的 runtime 路径会报告 `FAIL`，本地修改过的文件则会保留并报告警告。它还会将 `.gitignore` 中由 JINX 管理的两个区块与当前版本进行比较，如果区块过时，会发出提示但不会覆盖手动修改，并将新版本分别保存在 `.agent/gitignore.new` 或 `.agent/gitignore-runtime.new`。JINX 还会报告已被 Git 跟踪的 runtime 文件，因为 ignore 规则不会自动取消索引中已有的文件。如果已安装的 JINX 启动器目录不在 `PATH` 中，CLI 会将其加入子进程 `PATH`，并调用 `uv tool update-shell` 修复持久 shell 配置。由于子进程无法修改已运行的父进程环境，持久更新成功后会先显示警告，直到重启编辑器，如果 uv 无法持久保存修复，则 `doctor` 会报告 `FAIL`。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`，结束时也会给出同样的报告（`JINX is ready`）。
+`jinx doctor` 可随时运行：它会通过 `PATH`、`UV_INSTALL_DIR` 和标准用户安装目录查找 uv，检查 uv 0.13.15+、每个 `/jinx` 技能中绑定的 CPython 3.13.5 解释器、这些确切环境中的运行时依赖导入及最低版本、运行时模块加载，以及端到端的 `/jinx --peek` 启动。同时检查编辑器规则/技能、Git 和 `PATH` 中的受支持编辑器命令。`doctor` 还会将每个已安装的 runtime 模块/资源以及全部三份许可证与当前 release kit 逐项核对：缺失或不安全的 runtime 路径会报告 `FAIL`，本地修改过的文件则会保留并报告警告。它还会将 `.gitignore` 中由 JINX 管理的两个区块与当前版本进行比较，如果区块过时，会发出提示但不会覆盖手动修改，并将新版本分别保存在 `.agent/gitignore.new` 或 `.agent/gitignore-runtime.new`。JINX 还会报告已被 Git 跟踪的 runtime 文件，因为 ignore 规则不会自动取消索引中已有的文件。如果已安装的 JINX 启动器目录不在 `PATH` 中，CLI 会将其加入子进程 `PATH`，并调用 `uv tool update-shell` 修复持久 shell 配置。由于子进程无法修改已运行的父进程环境，持久更新成功后会先显示警告，直到重启编辑器，如果 uv 无法持久保存修复，则 `doctor` 会报告 `FAIL`。PATH 其他位置上正常的系统 Python 不会掩盖技能实际使用环境中的故障。`jinx install` 会更新由 JINX 管理的副本，并将人工修改过的文件保留在 runtime 旁边，命名为 `.new`，结束时也会给出同样的报告（`JINX is ready`）。
 同一项目中的并发 `jinx install` 和 `jinx doctor` 会通过 `.agent/.install.lock` 串行执行，避免 runtime、manifest 和技能文件更新互相覆盖。默认等待 180 秒，可通过 `JINX_INSTALL_LOCK_TIMEOUT_S` 调整，超时后命令会安全退出并提示重试。
 
-**更新。** 使用 `uv tool upgrade jinx --python 3.15` 更新全局 CLI，然后在需要更新已复制 runtime 或技能的项目中运行 `jinx install`。只有在确实需要最新 CPython 3.15 补丁版本时才运行 `uv python upgrade 3.15`，不要在每次 JINX 启动时运行它。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
+**更新。** 使用 `uv tool upgrade jinx --python 3.13.5` 更新全局 CLI，然后在需要更新已复制 runtime 或技能的项目中运行 `jinx install`。只有在确实需要最新 CPython 3.13.5 补丁版本时才运行 `uv python upgrade 3.13.5`，不要在每次 JINX 启动时运行它。安装之后被改动过的文件（被你改动，或被 JINX 改进自身源码时改动）不会被覆盖：新版本会以 `<文件名>.new` 的形式写在它旁边，`jinx install --force` 才会替换它。你编辑过的规则块或技能同样会被保留（新版本留在 `.agent/` 中，例如 `.agent/CLAUDE.md.new`）。JINX 运行进行期间，`jinx install` 会拒绝更新运行时（`--force` 可覆盖该拒绝）。
 
 **Windows。** 默认情况下，`jinx install` 会为两个编辑器技能组生成 PowerShell 命令。若 Claude Code 使用 Git Bash，请使用 `jinx install --claude-shell bash`，若 AGENTS.md 编辑器组使用 Git Bash，请使用 `jinx install --agents-shell bash`。
 
 **如果行不通**
-- *找不到 `uv` 或 `jinx`：* 重新安装前先检查 `UV_INSTALL_DIR`、`~/.local/bin/uv` 和旧版路径 `~/.cargo/bin/uv`（Windows 在这些目录中使用 `uv.exe`），如果 uv 位于 PATH 之外，请使用其绝对路径运行。JINX 也会搜索这些目录，并将它们加入子进程 PATH。如果 uv 不存在，请使用上面的官方安装程序安装。若全局 CLI 尚未安装，则执行 `uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`，否则需要时执行 `uv tool upgrade jinx --python 3.15`。随后运行 `uv tool update-shell`，并在项目目录运行 `uv tool run --python 3.15 jinx install`。如果编辑器尚未继承修复后的 PATH，请重启一次。无需系统 Python、`pip`、`venv` 或操作系统 Python 软件包。
+- *找不到 `uv` 或 `jinx`：* 重新安装前先检查 `UV_INSTALL_DIR`、`~/.local/bin/uv` 和旧版路径 `~/.cargo/bin/uv`（Windows 在这些目录中使用 `uv.exe`），如果 uv 位于 PATH 之外，请使用其绝对路径运行。JINX 也会搜索这些目录，并将它们加入子进程 PATH。如果 uv 不存在，请使用上面的官方安装程序安装。若全局 CLI 尚未安装，则执行 `uv tool install --managed-python --python 3.13.5 git+https://github.com/machinegpt/agent`，否则需要时执行 `uv tool upgrade jinx --python 3.13.5`。随后运行 `uv tool update-shell`，并在项目目录运行 `uv tool run --python 3.13.5 jinx install`。如果编辑器尚未继承修复后的 PATH，请重启一次。无需系统 Python、`pip`、`venv` 或操作系统 Python 软件包。
 - *`jinx` 已安装但 uv 工具目录不在 `PATH` 中（Windows 上常见）：* 执行 `uv tool update-shell`，重新打开编辑器终端，然后再次运行 `jinx install`。
-- *从源码克隆安装：* 执行 `git clone https://github.com/machinegpt/agent`、`cd agent`、`uv tool install --managed-python --python 3.15 .`、`uv tool update-shell`，然后运行 `uv tool run --python 3.15 jinx install /你的/项目路径`。不要从临时开发 `.venv` 安装 CLI。如需在克隆仓库中开发，再运行 `uv sync --managed-python --python 3.15` 创建开发环境。
+- *从源码克隆安装：* 执行 `git clone https://github.com/machinegpt/agent`、`cd agent`、`uv tool install --managed-python --python 3.13.5 .`、`uv tool update-shell`，然后运行 `uv tool run --python 3.13.5 jinx install /你的/项目路径`。不要从临时开发 `.venv` 安装 CLI。如需在克隆仓库中开发，再运行 `uv sync --managed-python --python 3.13.5` 创建开发环境。
 
-**或者让编辑器自动完成初始化。** 告诉它：*“使用自己的终端/CLI 检查 `uv --version`。如果 uv 不存在或低于 0.13.15，请使用该操作系统的官方安装程序安装/更新：macOS/Linux, `curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`，Windows PowerShell, `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`。只有在 `jinx` 不存在时才安装全局 CLI（`uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent`），如果已安装且需要更新，则运行 `uv tool upgrade jinx --python 3.15`。如果 uv tools 目录不在 PATH 中，则运行 `uv tool update-shell`。然后在项目目录运行 `uv tool run --python 3.15 jinx install`。该命令会复用已安装的 JINX，不依赖当前终端是否已刷新 PATH。PATH 可用后，才直接运行 `jinx install`。`jinx doctor` 仅用于诊断或验证修复。如果已运行的编辑器尚未继承修复后的 PATH，则重启一次。修复 doctor 报告的所有错误。不要使用系统 Python 或 pip。”* 编辑器通过自己的 CLI 完成安装，只有遇到真实的 shell 或网络权限阻止时才请求许可。
+**或者让编辑器自动完成初始化。** 告诉它：*“使用自己的终端/CLI 检查 `uv --version`。如果 uv 不存在或低于 0.13.15，请使用该操作系统的官方安装程序安装/更新：macOS/Linux, `curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh | sh`，Windows PowerShell, `powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://astral.sh/uv/install.ps1 | iex\"`。只有在 `jinx` 不存在时才安装全局 CLI（`uv tool install --managed-python --python 3.13.5 git+https://github.com/machinegpt/agent`），如果已安装且需要更新，则运行 `uv tool upgrade jinx --python 3.13.5`。如果 uv tools 目录不在 PATH 中，则运行 `uv tool update-shell`。然后在项目目录运行 `uv tool run --python 3.13.5 jinx install`。该命令会复用已安装的 JINX，不依赖当前终端是否已刷新 PATH。PATH 可用后，才直接运行 `jinx install`。`jinx doctor` 仅用于诊断或验证修复。如果已运行的编辑器尚未继承修复后的 PATH，则重启一次。修复 doctor 报告的所有错误。不要使用系统 Python 或 pip。”* 编辑器通过自己的 CLI 完成安装，只有遇到真实的 shell 或网络权限阻止时才请求许可。
 
 ---
 
@@ -1463,7 +1463,7 @@ JINX 不会自动运行目标项目的测试套件。与当前任务相关的功
 
 ## 8. 宿主集成与请求路由协议
 
-JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 支持 Claude Code、Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI。编辑器/宿主负责模型推理、凭据、原生工具和权限提示。JINX 提供基于本地文件 YAML IPC 的请求/响应契约，它本身不会调用 Anthropic 或其他模型提供方 API，也不会授予执行宿主工具的权限。
+JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 支持 Claude Code、Codex CLI、OpenCode、Gemini CLI、Grok Build、Kimi Code CLI 与 Antigravity CLI。编辑器/宿主负责模型推理、凭据、原生工具和权限提示。JINX 提供基于本地文件 YAML IPC 的请求/响应契约，它本身不会调用 Anthropic 或其他模型提供方 API，也不会授予执行宿主工具的权限。
 
 ### 路由职责
 
@@ -1500,7 +1500,7 @@ DIRECT 模式下，只有用户明确要求绕过 JINX 时，编辑器才使用�
 
 在多会话文件 IPC 模式下，父会话发送 `type: team` 请求，其中包含 `worker_command`、`workers`、`resume_sessions`、计划、队列状态、诊断信息、`max_concurrency` 和共享 IPC 目录。宿主仅启动/恢复请求数量的 worker，并并行处理其 `llm_generate` / `tool_calls` 循环。如果选择 `workspace_mode: worktree`，宿主必须为每个新 worker 创建唯一 worktree/分支，将 `JINX_PROJECT_ROOT` 指向对应 checkout，并将 `JINX_IPC_DIR` 指向相同的绝对共享 IPC 目录，恢复时必须使用存储的确切 worktree 路径，报告分支/commit，并在解锁依赖任务前集成已接受的 commit。直到最终验证完成前，不得删除 worktree。JINX 本身不会创建 worktree，也不会拦截宿主的文件写入，若宿主无法保证该生命周期，请使用 `workspace_mode: shared`。没有有效拆分计划时，继续使用常规 `llm_generate` 或 `tool_calls` 请求。
 
-操作事件以独立 YAML 文档形式保存在父会话有大小上限的 `swarm_events.yaml` 中。升级期间，旧 JSONL 文件仅保留为只读输入。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。GitHub Quality workflow 会运行 Ruff 和 Pyright、编译并导入 runtime、检查 CLI 入口和 prompt/protocol 契约，然后构建并检查 wheel/source distribution，并在干净的 CPython 3.15 环境中执行安装 smoke test。它是静态分析、协议和打包 smoke workflow，并非随发行包提供的 unit/integration 测试套件，测试目录会被有意排除在 source distribution 之外。具体任务的功能检查仍由编辑器宿主选择和执行，模型质量对比则需要真实编辑器和 provider。
+操作事件以独立 YAML 文档形式保存在父会话有大小上限的 `swarm_events.yaml` 中。升级期间，旧 JSONL 文件仅保留为只读输入。只有宿主在 provider 响应中提供可选 `usage` 元数据时，才会统计 token 和成本。GitHub Quality workflow 会运行 Ruff 和 Pyright、编译并导入 runtime、检查 CLI 入口和 prompt/protocol 契约，然后构建并检查 wheel/source distribution，并在干净的 CPython 3.13.5 环境中执行安装 smoke test。它是静态分析、协议和打包 smoke workflow，并非随发行包提供的 unit/integration 测试套件，测试目录会被有意排除在 source distribution 之外。具体任务的功能检查仍由编辑器宿主选择和执行，模型质量对比则需要真实编辑器和 provider。
 
 ### 搜索覆盖与证据来源
 

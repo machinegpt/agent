@@ -4,9 +4,9 @@
 
 """Installs JINX into a project and exposes ``jinx install``, ``jinx doctor`` and ``jinx knowledge``.
 
-    uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
+    uv tool install --managed-python --python 3.13.5 git+https://github.com/machinegpt/agent
     uv tool update-shell  # add the tool directory to the persistent shell PATH
-    uv tool run --python 3.15 jinx install  # first call, does not depend on shell PATH
+    uv tool run --python 3.13.5 jinx install  # first call, does not depend on shell PATH
 
 ``install`` puts the runtime into ``.agent/`` (``jinx.py`` and ``src/jinx/``, and with them the text of the license, ``LICENSE.md``
 and its translations: a copy of JINX does not go anywhere without it), the JINX rules into the instruction file of
@@ -14,7 +14,7 @@ every editor (``CLAUDE.md`` for Claude Code, ``AGENTS.md`` for Codex CLI, OpenCo
 for Gemini CLI and Antigravity CLI), the ``/jinx`` command into the skill folders the editors read (``.claude/skills/jinx/`` and ``.agents/skills/jinx/``), and the lines that
 keep JINX's runtime payload and local state out of git into ``.gitignore``. In other projects, the installed runtime, copied licenses and JINX-only
 skill folders and instruction files created solely by JINX are ignored. Mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
-``uv tool upgrade jinx --python 3.15``, then run ``jinx install`` in a project when its copied runtime or skills need updating.
+``uv tool upgrade jinx --python 3.13.5``, then run ``jinx install`` in a project when its copied runtime or skills need updating.
 A file changed since it was installed (by a person, or by JINX improving its own source) is left alone, and the new
 release is written beside it as ``<name>.new``. Never reinstall or run ``jinx install`` before every task/resume.
 
@@ -28,7 +28,6 @@ editors have no way to run a command for a skill, so theirs tells the model whic
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -42,71 +41,83 @@ import yaml
 
 from . import errors, prompts
 from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
-from .fileops import replace_file
+from .fileops import durable_atomic_write_bytes as _write
 from .locking import process_lock
 from .yamlutil import load_yaml_document
 
-PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
-AGENT_DIR = ".agent"
-MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
-RELEASE_RUNTIME_MANIFEST = "runtime-manifest.yaml"  # in jinx/_kit/: exact files and hashes shipped in this release
-# The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
-_RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
-_IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
-_RUNTIME_IGNORE = re.compile(r"# >>> JINX RUNTIME >>>.*?# <<< JINX RUNTIME <<<", re.S)
-_RUNTIME_IGNORE_KEY = ".gitignore.runtime"  # digest key in .agent/.installed.yaml, not a filesystem path
-_RUNTIME_IGNORE_NEW = "gitignore-runtime.new"
-_RUNTIME_TRACKED_PATHS = (
-    ".agent/jinx.py", ".agent/src/jinx",
-    ".agent/LICENSE.md", ".agent/LICENSE_RU.md", ".agent/LICENSE_ZH.md",
-    ".claude/skills/jinx", ".agents/skills/jinx",
-)
-# These files are a local editor runtime, not part of the application being edited. Keep this
-# separate from the normal JINX block so hand-edited project/runtime rules do not disable it.
-_RUNTIME_IGNORE_LINES = (
-    "# >>> JINX RUNTIME >>>",
-    "# The editor runtime is installed locally. Do not ship it with the application.",
-    "/.agent/jinx.py",
-    "/.agent/src/jinx/",
-    "/.agent/LICENSE.md",
-    "/.agent/LICENSE_RU.md",
-    "/.agent/LICENSE_ZH.md",
-    "/.claude/skills/jinx/",
-    "/.agents/skills/jinx/",
-    "# <<< JINX RUNTIME <<<",
-)
-_LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
-_VERSION = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
-_PYTHON_MIN = (3, 15)
-_UV_MIN = (0, 13, 15)
 
-# The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
-# AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md. Grok Build reads both files. Kimi Code CLI reads
-# AGENTS.md and no other of the three. Antigravity CLI reads both AGENTS.md and GEMINI.md; JINX uses the shared
-# always-on contract in AGENTS.md and the shared reusable skill in .agents/skills.
-INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
-                     ("AGENTS.md", "Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"),
-                     ("GEMINI.md", "Gemini CLI and Antigravity CLI"))
-# The skill that is `/jinx`, in the folder each group of editors reads. A skill is a SKILL.md that the model of the editor
-# loads by its name when the rules (or the person) tell it to. OpenCode reads both folders and takes the second, so does
-# Grok Build (its search tries `.agents` before `.claude`, and the first skill of a name is the one it keeps). Kimi Code CLI
-# and Antigravity CLI read `.agents/skills` (and Antigravity also reads additional Gemini-specific global paths).
-CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
-AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
-SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"))
-LEGACY_BUILTIN_SKILLS = frozenset(("find-skills", "jinx-config", "skill-creator", "skill-preparer"))
-# The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
-# Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
-_NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
-_EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")        # how the editors are started
-# The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
+
+
+# --------------------------------------------------------------------------- install_kit (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import yaml
+
+from . import prompts
+from .yamlutil import load_yaml_document
+
+PKG = Path(__file__).resolve().parent
+RELEASE_RUNTIME_MANIFEST = "runtime-manifest.yaml"
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
 _REQUIRED_RUNTIME_FILES = (
-    "__init__.py", "prompts.py", "errors.py", "cli.py", "config.py", "install.py",
-    "runner.py", "tools.py", "state.py", "split.py", "sessions.py",
-    "recovery.py", "package_data.py", "supervision.py", "config.yaml", "prompts.yaml",
+    "__init__.py",
+    "attention.py",
+    "barrier.py",
+    "cli.py",
+    "cognition.py",
+    "config.py",
+    "config.yaml",
+    "context.py",
+    "errors.py",
+    "export.py",
+    "fileops.py",
+    "identity.py",
+    "install.py",
+    "knowledge.py",
+    "learning.py",
+    "locking.py",
+    "mail.py",
+    "memory.py",
+    "package_data.py",
+    "pathutil.py",
+    "prompts.py",
+    "prompts.yaml",
+    "reasoning.py",
+    "recovery.py",
+    "runner.py",
+    "scope.py",
+    "scoped_learning.py",
+    "sessions.py",
+    "split.py",
+    "state.py",
+    "supervision.py",
+    "swarm_cleanup.py",
+    "swarm_metrics.py",
+    "task_profiles.py",
+    "team.py",
+    "timeutil.py",
+    "tools.py",
+    "vedic.py",
+    "wait.py",
+    "yamlutil.py",
 )
-
+_VERSION = re.compile(r"""__version__\s*=\s*[\"']([^\"']+)[\"']""")
 
 class InstallError(Exception):
     """Something the person has to fix. The message says what."""
@@ -158,22 +169,6 @@ def find_kit() -> Kit:
     return kit
 
 
-def _is_jinx_project(root: Path) -> bool:
-    """True for the JINX source repository, not an unrelated project named ``jinx``."""
-    try:
-        text = (root / "pyproject.toml").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    if not re.search(r"(?m)^\s*name\s*=\s*['\"]jinx['\"]\s*$", text):
-        return False
-    # The package name alone is not enough: a user may have an unrelated project
-    # with the same distribution name. These files identify the JINX source tree,
-    # including source archives without a configured Git remote.
-    return all((root / rel).is_file() for rel in (
-        ".agent/jinx.py", ".agent/src/jinx/install.py", "setup.py", "MANIFEST.in", "LICENSE.md",
-    ))
-
-
 def read_version(init: Path) -> Optional[str]:
     """The ``__version__`` that ``init`` (the ``__init__.py`` of a jinx package) declares. None where it cannot be read."""
     try:
@@ -183,184 +178,10 @@ def read_version(init: Path) -> Optional[str]:
     return m.group(1) if m else None
 
 
-# --------------------------------------------------------------------------- the /jinx skill
-def claude_skill(python: str, shell: str = "bash") -> str:
-    """Backward-compatible installer wrapper for the built-in Claude skill renderer."""
-    return prompts.claude_skill(python, shell)
-
-
-def agents_skill(python: str, shell: str = "bash") -> str:
-    """Backward-compatible installer wrapper for the built-in Agents skill renderer."""
-    return prompts.agents_skill(python, shell)
-
-
-def _python_command(executable: str, shell: str) -> str:
-    """Quote an interpreter path for the exact shell that executes an editor skill."""
-    executable = os.path.abspath(executable)
-    if shell == "powershell":
-        return "'" + executable.replace("'", "''") + "'"
-    if os.name == "nt":
-        drive, tail = os.path.splitdrive(executable)
-        if drive:
-            executable = "/%s%s" % (drive[0].lower(), tail.replace("\\", "/"))
-    return shlex.quote(executable)
-
-
-def skill_text(name: str, python: str, shell: str) -> str:
-    """The text this release writes to the skill file ``name``."""
-    command = _python_command(python, shell)
-    return claude_skill(command, shell) if name == CLAUDE_SKILL else agents_skill(command, shell)
-
-
-def _source_skill_text(name: str) -> str:
-    """The portable skill checked into the source repository, before `jinx install` pins Python."""
-    command = "uv run --managed-python --python 3.15 python"
-    return claude_skill(command) if name == CLAUDE_SKILL else agents_skill(command)
-
-
-def default_shell() -> str:
-    """The shell Claude Code runs the skill's command in: PowerShell on Windows (where it is there without Git Bash), else bash."""
-    return "powershell" if os.name == "nt" else "bash"
-
-
-_SKILL_COMMAND = re.compile(r"^\s*(?P<command>.+?)\s+\.agent/jinx\.py(?:\s|$)")
-PythonCommand = Tuple[str, ...]
-
-
-def _absolute_interpreter(executable: str, shell: str) -> Optional[str]:
-    """Normalize an installed skill's interpreter path and reject PATH lookups."""
-    if os.name == "nt" and shell == "bash":
-        match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
-        if match:
-            executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
-    if os.path.isabs(executable) or re.match(r"^[a-zA-Z]:[\\/]", executable):
-        return executable
-    return None
-
-
-def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
-    """Return the exact executable prefix and shell used by an installed /jinx skill.
-
-    Installed skills call their pinned interpreter directly. Skills in a source checkout
-    use ``uv run --managed-python --python 3.15 python``. Preserve that whole prefix so
-    doctor tests the same environment the editor will actually execute.
-    """
-    for line in text.splitlines():
-        if "allowed-tools:" in line:
-            continue
-        match = _SKILL_COMMAND.search(line)
-        if not match:
-            continue
-        command = match.group("command").strip()
-        if command.startswith("&"):
-            # PowerShell single-quoted strings escape apostrophes by doubling them.
-            executable_text = command[1:].strip()
-            if executable_text.startswith("'"):
-                chars: List[str] = []
-                index = 1
-                while index < len(executable_text):
-                    char = executable_text[index]
-                    if char == "'":
-                        if index + 1 < len(executable_text) and executable_text[index + 1] == "'":
-                            chars.append("'")
-                            index += 2
-                            continue
-                        if executable_text[index + 1:].strip():
-                            return None
-                        executable = _absolute_interpreter("".join(chars), "powershell")
-                        return ((executable,), "powershell") if executable else None
-                    chars.append(char)
-                    index += 1
-                return None
-            try:
-                words = shlex.split(executable_text, posix=False)
-            except ValueError:
-                return None
-            if (len(words) >= 2 and Path(words[0]).name.lower() == "uv"
-                    and words[1] == "run" and "--managed-python" in words
-                    and "--python" in words and words[-1] == "python"):
-                try:
-                    requested = words[words.index("--python") + 1]
-                except (ValueError, IndexError):
-                    return None
-                return (tuple(words), "powershell") if requested == "3.15" else None
-            if len(words) != 1:
-                return None
-            executable = _absolute_interpreter(words[0], "powershell")
-            return ((executable,), "powershell") if executable else None
-
-        try:
-            words = shlex.split(command, posix=True)
-        except ValueError:
-            return None
-        if not words:
-            return None
-
-        # A checked-in source skill is intentionally portable: uv selects the exact
-        # managed CPython version from the command itself. Do not mistake `uv` for Python.
-        if Path(words[0]).name.lower() == "uv" and len(words) >= 2 and words[1] == "run":
-            if "--managed-python" not in words or "--python" not in words:
-                return None
-            try:
-                python_index = words.index("--python")
-                requested = words[python_index + 1]
-            except (ValueError, IndexError):
-                return None
-            if requested != "3.15" or words[-1] != "python":
-                return None
-            shell = "bash"
-            if "--host-shell" in words:
-                shell_index = words.index("--host-shell")
-                if shell_index + 1 >= len(words):
-                    return None
-                shell = words[shell_index + 1]
-                if shell not in ("bash", "powershell"):
-                    return None
-            return tuple(words), shell
-
-        executable = words[0]
-        # Installed skills pin an absolute interpreter path. A bare `python` would
-        # silently depend on PATH and could differ from the environment JINX owns.
-        executable = _absolute_interpreter(executable, "bash")
-        return ((executable,), "bash") if executable else None
-    return None
-
-
-def _skill_python(text: str) -> Optional[PythonCommand]:
-    parsed = _skill_command(text)
-    return parsed[0] if parsed else None
-
-
-def _skill_shell(text: str) -> str:
-    """The shell encoded by the command body or Claude frontmatter."""
-    if re.search(r"^shell:\s*powershell\s*$", text, re.M):
-        return "powershell"
-    parsed = _skill_command(text)
-    return parsed[1] if parsed else default_shell()
-
-
-def _chosen_shell(root: Path) -> str:
-    """The shell the Claude Code skill is written for, so it is not re-detected on every update."""
-    try:
-        return _skill_shell((root / CLAUDE_SKILL).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return default_shell()
-
-
-
-
-# --------------------------------------------------------------------------- files
+# --------------------------------------------------------------------------- release inventory
 def digest(data: bytes) -> str:
     """Line endings do not count: a checkout that converts them (``core.autocrlf``) has not changed a file."""
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
-
-
-def _write(path: Path, data: bytes) -> None:
-    """Writes ``data`` to ``path`` whole or not at all: into a temporary file beside it, which then takes its place."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".jinx-tmp")
-    tmp.write_bytes(data)
-    replace_file(tmp, path)
 
 
 def _runtime_package_paths(package: Path) -> Dict[str, Path]:
@@ -486,6 +307,241 @@ def runtime_files(kit: Kit) -> Dict[str, bytes]:
     return files
 
 
+AGENT_DIR = ".agent"
+MANIFEST = ".installed.yaml"                        # under .agent/: what an install wrote, to tell a changed file from an untouched one
+# The text a project gets in its instruction files / .gitignore is the text between these markers in the repository's own files.
+_RULES = re.compile(r"<!--\s*JINX:BEGIN\b.*?-->.*?<!--\s*JINX:END\s*-->", re.S)
+_IGNORE = re.compile(r"# >>> JINX >>>.*?# <<< JINX <<<", re.S)
+_RUNTIME_IGNORE = re.compile(r"# >>> JINX RUNTIME >>>.*?# <<< JINX RUNTIME <<<", re.S)
+_RUNTIME_IGNORE_KEY = ".gitignore.runtime"  # digest key in .agent/.installed.yaml, not a filesystem path
+_RUNTIME_IGNORE_NEW = "gitignore-runtime.new"
+_RUNTIME_TRACKED_PATHS = (
+    ".agent/jinx.py", ".agent/src/jinx",
+    ".agent/LICENSE.md", ".agent/LICENSE_RU.md", ".agent/LICENSE_ZH.md",
+    ".claude/skills/jinx", ".agents/skills/jinx",
+)
+# These files are a local editor runtime, not part of the application being edited. Keep this
+# separate from the normal JINX block so hand-edited project/runtime rules do not disable it.
+_RUNTIME_IGNORE_LINES = (
+    "# >>> JINX RUNTIME >>>",
+    "# The editor runtime is installed locally. Do not ship it with the application.",
+    "/.agent/jinx.py",
+    "/.agent/src/jinx/",
+    "/.agent/LICENSE.md",
+    "/.agent/LICENSE_RU.md",
+    "/.agent/LICENSE_ZH.md",
+    "/.claude/skills/jinx/",
+    "/.agents/skills/jinx/",
+    "# <<< JINX RUNTIME <<<",
+)
+_LEGACY_RULES = re.compile(r"route absolutely every single user message")     # the rules of a copy made without `jinx install`
+_PYTHON_MIN = (3, 13, 5)
+_UV_MIN = (0, 13, 15)
+
+# The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
+# AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md. Grok Build reads both files. Kimi Code CLI reads
+# AGENTS.md and no other of the three. Antigravity CLI reads both AGENTS.md and GEMINI.md; JINX uses the shared
+# always-on contract in AGENTS.md and the shared reusable skill in .agents/skills.
+INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
+                     ("AGENTS.md", "Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"),
+                     ("GEMINI.md", "Gemini CLI and Antigravity CLI"))
+# The skill that is `/jinx`, in the folder each group of editors reads. A skill is a SKILL.md that the model of the editor
+# loads by its name when the rules (or the person) tell it to. OpenCode reads both folders and takes the second, so does
+# Grok Build (its search tries `.agents` before `.claude`, and the first skill of a name is the one it keeps). Kimi Code CLI
+# and Antigravity CLI read `.agents/skills` (and Antigravity also reads additional Gemini-specific global paths).
+CLAUDE_SKILL = ".claude/skills/jinx/SKILL.md"
+AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
+SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"))
+LEGACY_BUILTIN_SKILLS = frozenset(("find-skills", "jinx-config", "skill-creator", "skill-preparer"))
+# The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
+# Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
+_NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
+_EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")        # how the editors are started
+# The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
+
+
+def _is_jinx_project(root: Path) -> bool:
+    """True for the JINX source repository, not an unrelated project named ``jinx``."""
+    try:
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not re.search(r"(?m)^\s*name\s*=\s*['\"]jinx['\"]\s*$", text):
+        return False
+    # The package name alone is not enough: a user may have an unrelated project
+    # with the same distribution name. These files identify the JINX source tree,
+    # including source archives without a configured Git remote.
+    return all((root / rel).is_file() for rel in (
+        ".agent/jinx.py", ".agent/src/jinx/install.py", "setup.py", "MANIFEST.in", "LICENSE.md",
+    ))
+
+
+def claude_skill(python: str, shell: str = "bash") -> str:
+    """Backward-compatible installer wrapper for the built-in Claude skill renderer."""
+    return prompts.claude_skill(python, shell)
+
+
+def agents_skill(python: str, shell: str = "bash") -> str:
+    """Backward-compatible installer wrapper for the built-in Agents skill renderer."""
+    return prompts.agents_skill(python, shell)
+
+
+def _python_command(executable: str, shell: str) -> str:
+    """Quote an interpreter path for the exact shell that executes an editor skill."""
+    executable = os.path.abspath(executable)
+    if shell == "powershell":
+        return "'" + executable.replace("'", "''") + "'"
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(executable)
+        if drive:
+            executable = "/%s%s" % (drive[0].lower(), tail.replace("\\", "/"))
+    return shlex.quote(executable)
+
+
+def skill_text(name: str, python: str, shell: str) -> str:
+    """The text this release writes to the skill file ``name``."""
+    command = _python_command(python, shell)
+    return claude_skill(command, shell) if name == CLAUDE_SKILL else agents_skill(command, shell)
+
+
+def _source_skill_text(name: str) -> str:
+    """The portable skill checked into the source repository, before `jinx install` pins Python."""
+    command = "uv run --managed-python --python 3.13.5 python"
+    return claude_skill(command) if name == CLAUDE_SKILL else agents_skill(command)
+
+
+def default_shell() -> str:
+    """The shell Claude Code runs the skill's command in: PowerShell on Windows (where it is there without Git Bash), else bash."""
+    return "powershell" if os.name == "nt" else "bash"
+
+
+_SKILL_COMMAND = re.compile(r"^\s*(?P<command>.+?)\s+\.agent/jinx\.py(?:\s|$)")
+PythonCommand = Tuple[str, ...]
+
+
+def _absolute_interpreter(executable: str, shell: str) -> Optional[str]:
+    """Normalize an installed skill's interpreter path and reject PATH lookups."""
+    if os.name == "nt" and shell == "bash":
+        match = re.match(r"^/([a-zA-Z])/(.*)$", executable)
+        if match:
+            executable = match.group(1).upper() + ":\\" + match.group(2).replace("/", "\\")
+    if os.path.isabs(executable) or re.match(r"^[a-zA-Z]:[\\/]", executable):
+        return executable
+    return None
+
+
+def _skill_command(text: str) -> Optional[Tuple[PythonCommand, str]]:
+    """Return the exact executable prefix and shell used by an installed /jinx skill.
+
+    Installed skills call their pinned interpreter directly. Skills in a source checkout
+    use ``uv run --managed-python --python 3.13.5 python``. Preserve that whole prefix so
+    doctor tests the same environment the editor will actually execute.
+    """
+    for line in text.splitlines():
+        if "allowed-tools:" in line:
+            continue
+        match = _SKILL_COMMAND.search(line)
+        if not match:
+            continue
+        command = match.group("command").strip()
+        if command.startswith("&"):
+            # PowerShell single-quoted strings escape apostrophes by doubling them.
+            executable_text = command[1:].strip()
+            if executable_text.startswith("'"):
+                chars: List[str] = []
+                index = 1
+                while index < len(executable_text):
+                    char = executable_text[index]
+                    if char == "'":
+                        if index + 1 < len(executable_text) and executable_text[index + 1] == "'":
+                            chars.append("'")
+                            index += 2
+                            continue
+                        if executable_text[index + 1:].strip():
+                            return None
+                        executable = _absolute_interpreter("".join(chars), "powershell")
+                        return ((executable,), "powershell") if executable else None
+                    chars.append(char)
+                    index += 1
+                return None
+            try:
+                words = shlex.split(executable_text, posix=False)
+            except ValueError:
+                return None
+            if (len(words) >= 2 and Path(words[0]).name.lower() == "uv"
+                    and words[1] == "run" and "--managed-python" in words
+                    and "--python" in words and words[-1] == "python"):
+                try:
+                    requested = words[words.index("--python") + 1]
+                except (ValueError, IndexError):
+                    return None
+                return (tuple(words), "powershell") if requested == "3.13.5" else None
+            if len(words) != 1:
+                return None
+            executable = _absolute_interpreter(words[0], "powershell")
+            return ((executable,), "powershell") if executable else None
+
+        try:
+            words = shlex.split(command, posix=True)
+        except ValueError:
+            return None
+        if not words:
+            return None
+
+        # A checked-in source skill is intentionally portable: uv selects the exact
+        # managed CPython version from the command itself. Do not mistake `uv` for Python.
+        if Path(words[0]).name.lower() == "uv" and len(words) >= 2 and words[1] == "run":
+            if "--managed-python" not in words or "--python" not in words:
+                return None
+            try:
+                python_index = words.index("--python")
+                requested = words[python_index + 1]
+            except (ValueError, IndexError):
+                return None
+            if requested != "3.13.5" or words[-1] != "python":
+                return None
+            shell = "bash"
+            if "--host-shell" in words:
+                shell_index = words.index("--host-shell")
+                if shell_index + 1 >= len(words):
+                    return None
+                shell = words[shell_index + 1]
+                if shell not in ("bash", "powershell"):
+                    return None
+            return tuple(words), shell
+
+        executable = words[0]
+        # Installed skills pin an absolute interpreter path. A bare `python` would
+        # silently depend on PATH and could differ from the environment JINX owns.
+        executable = _absolute_interpreter(executable, "bash")
+        return ((executable,), "bash") if executable else None
+    return None
+
+
+def _skill_python(text: str) -> Optional[PythonCommand]:
+    parsed = _skill_command(text)
+    return parsed[0] if parsed else None
+
+
+def _skill_shell(text: str) -> str:
+    """The shell encoded by the command body or Claude frontmatter."""
+    if re.search(r"^shell:\s*powershell\s*$", text, re.M):
+        return "powershell"
+    parsed = _skill_command(text)
+    return parsed[1] if parsed else default_shell()
+
+
+def _chosen_shell(root: Path) -> str:
+    """The shell the Claude Code skill is written for, so it is not re-detected on every update."""
+    try:
+        return _skill_shell((root / CLAUDE_SKILL).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return default_shell()
+
+
+
+
+# --------------------------------------------------------------------------- files
 def _save_manifest(agent: Path, version: str, files: Dict[str, str], blocks: Dict[str, str]) -> None:
     """Records what an install wrote, for the next one (see ``_load_manifest``)."""
     _write(agent / MANIFEST, (yaml.safe_dump({"jinx": version, "files": files, "blocks": blocks}, allow_unicode=True,
@@ -1162,7 +1218,7 @@ def _python_version(command: Sequence[str], cwd: Path) -> Optional[Tuple[int, in
 
 
 def _interpreters(cwd: Path, preferred: Sequence[PythonCommand] = (), *, include_fallback: bool = True) -> List[PythonCommand]:
-    """Find CPython 3.15+ commands. Include this CLI only before a skill is installed."""
+    """Find CPython 3.13.5+ commands. Include this CLI only before a skill is installed."""
     candidates = list(preferred)
     if include_fallback:
         candidates.append((os.path.abspath(sys.executable),))
@@ -1405,7 +1461,7 @@ def check(root: Path, kit: Optional[Kit] = None, kit_error: Optional[str] = None
     out.append(_runtime_gitignore_check(root, kit))
 
     if not targets:
-        out.append(("FAIL", _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1]),
+        out.append(("FAIL", _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1], micro=_PYTHON_MIN[2]),
                     _doctor("python.install")))
     for python in targets:
         version = _python_version(python, root)
@@ -1416,7 +1472,7 @@ def check(root: Path, kit: Optional[Kit] = None, kit_error: Optional[str] = None
         if version < _PYTHON_MIN:
             out.append(("FAIL", _doctor("python.available", python=_command_label(python),
                                          version=".".join(map(str, version))),
-                        _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1])))
+                        _doctor("python.minimum", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1], micro=_PYTHON_MIN[2])))
             continue
         out.append(("ok", _doctor("python.available", python=_command_label(python),
                                   version=".".join(map(str, version))), ""))
@@ -1498,11 +1554,11 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
             version = _python_version(runtime_command, root)
             if version is None:
                 out.append(("FAIL", _doctor("skill.python_missing.label", name=name, python=_command_label(runtime_command)),
-                            _doctor("skill.python_missing.hint", usable=usable or "no CPython 3.15+ found")))
+                            _doctor("skill.python_missing.hint", usable=usable or "no CPython 3.13.5+ found")))
             elif version < _PYTHON_MIN:
                 out.append(("FAIL", _doctor("skill.python_old.label", name=name,
                                              version=".".join(map(str, version))),
-                            _doctor("skill.python_old.hint", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1])))
+                            _doctor("skill.python_old.hint", major=_PYTHON_MIN[0], minor=_PYTHON_MIN[1], micro=_PYTHON_MIN[2])))
             else:
                 expected = skill_text(name, runtime_command[0], shell) if len(runtime_command) == 1 else _source_skill_text(name)
                 if text != expected:

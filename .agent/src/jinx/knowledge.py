@@ -20,8 +20,9 @@ This module adds that third layer without replacing either:
   predicates),
 * revision and retraction never delete history: they supersede/retract a record
   and mark its dependants stale so the next reader knows what needs review,
-* search uses field-weighted BM25, corpus-derived term rarity, cautious word-form
-  matching, context/type/status filters, recency, confidence and relation expansion.
+* search ranking lives in a separate pure retrieval module and uses field-weighted
+  BM25, corpus-derived term rarity, cautious word-form matching, context/type/status
+  filters, recency, confidence and relation expansion.
   It does not discard words through language-specific stopword lists,
 * the store is one project-level YAML file guarded by an OS file lock and an
   atomic replace, so every session sees the same knowledge.
@@ -34,72 +35,55 @@ rejected without losing the store.
 
 from __future__ import annotations
 
-
 from . import errors, prompts
 import contextlib
-import hashlib
 import io
 import logging
 import math
 import os
-import re
 import sys
-import unicodedata
-from collections import Counter
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
 from .yamlutil import load_yaml_document
-from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import prompts
 from .locking import process_lock
-from .timeutil import format_utc_iso, utc_now_iso
+from .timeutil import utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
 from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point
+
+
 from .config import (
     MAX_BATCH_OPS, MAX_OPERATIONS_BYTES, MAX_YAML_DOCUMENT_BYTES,
     KNOWLEDGE_STORE_PATH as STORE_PATH, KNOWLEDGE_ENABLED as ENABLED,
     KNOWLEDGE_MAX_RECORDS as MAX_RECORDS, KNOWLEDGE_MAX_HISTORY as MAX_HISTORY,
     KNOWLEDGE_MAX_RELATIONS as MAX_RELATIONS, KNOWLEDGE_MAX_TAGS as MAX_TAGS,
     KNOWLEDGE_INJECT_LIMIT as INJECT_LIMIT, KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
-    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT, KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
-    KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
-    KNOWLEDGE_TOKEN_MATCH_LIMIT, KNOWLEDGE_SLUG_MAX_CHARS, KNOWLEDGE_CHAR_NGRAM_SIZE,
-    DEFAULT_FILE_LOCK_TIMEOUT_S,
-    KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
-    KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
-    KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
-    KNOWLEDGE_FIELD_WEIGHTS as _FIELD_WEIGHTS, KNOWLEDGE_PROJECT,
+    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT,
+    DEFAULT_FILE_LOCK_TIMEOUT_S, KNOWLEDGE_PROJECT,
 )
-
-SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
-logger = logging.getLogger("jinx.knowledge")
-
-# The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
-# one memory a project shares across sessions, not a per-run file. Engine settings
-# are code-owned in ``config.py``, aliases above preserve this module's public API.
-
-VALID_STATUSES: Tuple[str, ...] = (
-    "active", "disputed", "superseded", "retracted", "archived",
-)
-DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
-SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
-STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
-# Search deliberately has no language-specific stopword list. Every query token
-# is retained, corpus statistics decide how informative it is.
+# --------------------------------------------------------------------------- knowledge_text (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 
-def _clip(value: Any, limit: int) -> str:
-    text = " ".join(("" if value is None else str(value)).split())
-    if limit > 0 and len(text) > limit:
-        return text[: limit - 1].rstrip() + "…"
-    return text
+
+
+
+
+
+
+
+import re
+import unicodedata
+from datetime import datetime, timezone
+from typing import Any, List
+
+from .config import KNOWLEDGE_SLUG_MAX_CHARS
 
 
 def _norm(value: Any) -> str:
@@ -129,6 +113,58 @@ def _content_tokens(text: Any) -> List[str]:
     return _tokens(text)
 
 
+def _age_days(value: Any) -> float:
+    try:
+        text = str(value or "").replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds() / 86400.0)
+    except (TypeError, ValueError):
+        return 3650.0
+
+# --------------------------------------------------------------------------- knowledge_models (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
+import hashlib
+import math
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from . import errors, prompts
+from .config import KNOWLEDGE_MAX_RELATIONS as MAX_RELATIONS, KNOWLEDGE_MAX_TAGS as MAX_TAGS
+
+from .timeutil import format_utc_iso, utc_now_iso
+
+VALID_STATUSES: Tuple[str, ...] = (
+    "active", "disputed", "superseded", "retracted", "archived",
+)
+DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
+SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
+STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
+# Search deliberately has no language-specific stopword list. Every query token
+# is retained, corpus statistics decide how informative it is.
+
+def _clip(value: Any, limit: int) -> str:
+    text = " ".join(("" if value is None else str(value)).split())
+    if limit > 0 and len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
 def _iso_or_now(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
@@ -141,38 +177,15 @@ def _iso_or_now(value: Any) -> str:
     except (TypeError, ValueError):
         return utc_now_iso("microseconds")
 
-
-def _age_days(value: Any) -> float:
-    try:
-        text = str(value or "").replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return max(0.0, (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds() / 86400.0)
-    except (TypeError, ValueError):
-        return 3650.0
-
-
-def default_project() -> str:
-    """Name records for the active project, never for the global CLI environment."""
-    if KNOWLEDGE_PROJECT:
-        return KNOWLEDGE_PROJECT
-    project_agent = _project_agent_dir()
-    return project_agent.parent.name if project_agent else "project"
-
-
 class KnowledgeError(RuntimeError):
     """A store problem the caller should report rather than silently accept."""
-
 
 class KnowledgeBusy(KnowledgeError):
     """Another session held the store lock for the whole timeout."""
 
-
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
-
 
 class Relation(BaseModel):
     """One directed edge from a record to another id (or an external entity)."""
@@ -200,7 +213,6 @@ class Relation(BaseModel):
     def _valid_note(cls, value: Any) -> str:
         return _clip(value, 240)
 
-
 class Provenance(BaseModel):
     """Where a record came from and who last touched it."""
 
@@ -225,7 +237,6 @@ class Provenance(BaseModel):
     @classmethod
     def _timestamp(cls, value: Any) -> str:
         return _iso_or_now(value)
-
 
 class KnowledgeState(BaseModel):
     """Lifecycle and trust of a record. A record is never silently overwritten."""
@@ -298,7 +309,6 @@ class KnowledgeState(BaseModel):
     @classmethod
     def _stale_reason(cls, value: Any) -> str:
         return _clip(value, 300)
-
 
 class KnowledgeRecord(BaseModel):
     """One durable piece of project knowledge.
@@ -490,7 +500,6 @@ class KnowledgeRecord(BaseModel):
         parts = [part for part in (self.subject, self.relation, self.object) if part]
         return " ".join(parts) if parts else (self.body or self.id)
 
-
 class StoreData(BaseModel):
     schema_version: int = 1
     records: List[KnowledgeRecord] = Field(default_factory=list)
@@ -512,11 +521,9 @@ class StoreData(BaseModel):
             raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version_value'] % value)
         return version
 
-
 def _clean_id(value: Any) -> str:
     text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(value or "").strip()).strip("_")
     return text[:120] or ""
-
 
 def _make_id(record: KnowledgeRecord) -> str:
     material = "|".join((
@@ -530,255 +537,41 @@ def _make_id(record: KnowledgeRecord) -> str:
         material += "|" + record.body
     return "k_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
 
-
-def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalise context the same way create and identity-probe must.
-
-    Flat ``project`` / ``component`` / ``scope`` on the op payload are folded
-    into ``context`` before the default project is applied. Both ``_new_record``
-    and the upsert identity probe call this so a fact hashed at lookup time is
-    the same fact hashed at insert time, otherwise a second upsert without an
-    explicit id creates a twin instead of merging.
-    """
-    value = dict(payload)
-    context = value.get("context")
-    if not isinstance(context, dict):
-        context = {}
-    else:
-        context = dict(context)
-    for key in ("project", "component", "scope"):
-        if key in value and not context.get(key):
-            context[key] = value.pop(key)
-        elif key in value and context.get(key):
-            value.pop(key, None)
-    if not context.get("project"):
-        context["project"] = default_project()
-    value["context"] = context
-    return value
+# --------------------------------------------------------------------------- knowledge_search (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
 
 
-# ---------------------------------------------------------------------------
-# Loading and saving
-# ---------------------------------------------------------------------------
 
 
-def _unwritable_empty_store() -> StoreData:
-    """Return an empty read fallback that cannot later be saved over corrupt data."""
-    data = StoreData()
-    setattr(data, "_load_skipped", 1)
-    return data
 
 
-def _load(path: Path, *, strict: bool = False) -> StoreData:
-    """Read the store. Malformed or unsupported data is never silently rewritten."""
-    try:
-        if is_link_or_reparse_point(path):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
-        if not path.exists():
-            return StoreData()
-        if not path.is_file():
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
-        raw = load_yaml_document(read_bytes(path, MAX_YAML_DOCUMENT_BYTES),
-                                 max_bytes=MAX_YAML_DOCUMENT_BYTES)
-    except FileNotFoundError:
-        return StoreData()
-    except (OSError, yaml.YAMLError, ValueError) as e:
-        if strict:
-            raise KnowledgeError(prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)) from e
-        logger.error(prompts.KNOWLEDGE_LOG_READ_FAILED, path, e)
-        return _unwritable_empty_store()
-    if raw is None:
-        return StoreData()
-    if not isinstance(raw, dict):
-        message = prompts.KNOWLEDGE_STORE_NOT_MAPPING.format(path=path)
-        if strict:
-            raise KnowledgeError(message)
-        logger.error(message)
-        return _unwritable_empty_store()
-
-    # Only schema 1 is understood by this runtime. In particular, do not load a
-    # future schema as if it were current and then overwrite fields we do not know.
-    schema_raw = raw.get("schema_version", raw.get("schema", 1))
-    try:
-        if isinstance(schema_raw, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_schema_version'])
-        schema_version = int(schema_raw)
-        if isinstance(schema_raw, float) and not schema_raw.is_integer():
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_schema_version'])
-        if "schema" in raw and "schema_version" in raw:
-            alias_raw = raw.get("schema")
-            if isinstance(alias_raw, bool):
-                raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_legacy_schema_version'])
-            alias_version = int(alias_raw)
-            if isinstance(alias_raw, float) and not alias_raw.is_integer():
-                raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_legacy_schema_version'])
-            if alias_version != schema_version:
-                raise ValueError(errors.ERROR_MESSAGES['knowledge.conflicting_schema_and_schema_version_values'])
-        if schema_version != 1:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_schema_version_value'] % schema_raw)
-    except (TypeError, ValueError, OverflowError) as e:
-        message = prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)
-        if strict:
-            raise KnowledgeError(message) from e
-        logger.error(message)
-        return _unwritable_empty_store()
-
-    records_raw = raw.get("records", [])
-    if records_raw is None:
-        records_raw = []
-    if not isinstance(records_raw, list):
-        message = prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=1)
-        if strict:
-            raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.records_must_be_list"].format(message=message))
-        logger.error(message)
-        return _unwritable_empty_store()
-
-    records: List[KnowledgeRecord] = []
-    by_id: Dict[str, KnowledgeRecord] = {}
-    # Schema 1 has a closed top-level and record shape. Pydantic intentionally
-    # ignores extra fields in several models for normal input compatibility,
-    # the durable store must nevertheless refuse a later rewrite that would
-    # erase fields this runtime does not understand.
-    root_fields = {"schema", "schema_version", "records", "history", "updated_at"}
-    skipped = len(set(raw) - root_fields)
-    record_fields = set(KnowledgeRecord.model_fields) | {
-        "status", "confidence", "confirmations", "created_by", "session",
-        "source", "evidence", "created_at", "updated_at", "project",
-        "component", "scope",
-    }
-    state_fields = set(KnowledgeState.model_fields)
-    provenance_fields = set(Provenance.model_fields)
-    relation_fields = set(Relation.model_fields)
-    for item in records_raw:
-        if isinstance(item, dict):
-            extra = set(item) - record_fields
-            nested_state = item.get("state")
-            nested_provenance = item.get("provenance")
-            nested_context = item.get("context")
-            if isinstance(nested_state, dict):
-                extra.update("state." + str(key) for key in set(nested_state) - state_fields)
-            elif "state" in item and nested_state is not None and not isinstance(nested_state, str):
-                extra.add("state")
-            if "context" in item and nested_context is not None and not isinstance(nested_context, dict):
-                extra.add("context")
-            if isinstance(nested_provenance, dict):
-                extra.update("provenance." + str(key) for key in set(nested_provenance) - provenance_fields)
-            elif "provenance" in item and nested_provenance is not None:
-                extra.add("provenance")
-            nested_relations = item.get("relations")
-            if isinstance(nested_relations, dict):
-                nested_relations = [nested_relations]
-            if isinstance(nested_relations, list):
-                for edge in nested_relations:
-                    if isinstance(edge, dict):
-                        extra.update("relations." + str(key) for key in set(edge) - relation_fields)
-            if extra:
-                skipped += 1
-                logger.warning(
-                    errors.LOG_MESSAGES['knowledge.unsupported_record_fields'],
-                    path, ', '.join(sorted(str(key) for key in extra)),
-                )
-        try:
-            record = KnowledgeRecord.model_validate(item)
-        except Exception as e:
-            skipped += 1
-            logger.warning(prompts.KNOWLEDGE_LOG_INVALID_RECORD, path, e)
-            continue
-        if record.id in by_id:
-            # A duplicate key is unsafe for a write: the mapping would discard a
-            # durable fact before the next atomic save.
-            skipped += 1
-            logger.warning(prompts.KNOWLEDGE_LOG_DUPLICATE_ID, record.id, path)
-            continue
-        by_id[record.id] = record
-    records = list(by_id.values())
-
-    history_raw = raw.get("history", [])
-    history_skipped = 0
-    if history_raw is None:
-        history_raw = []
-    if not isinstance(history_raw, list):
-        history_skipped = 1
-        history: List[Dict[str, Any]] = []
-    else:
-        history = []
-        for entry in history_raw:
-            if isinstance(entry, dict):
-                history.append(entry)
-            else:
-                history_skipped += 1
-
-    skipped += history_skipped
-    # A partially parsed store is read-only. This includes malformed history: it
-    # is part of the provenance/audit trail and must not disappear on a later write.
-    if skipped and strict:
-        raise KnowledgeError(
-            prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=skipped)
-        )
-    if skipped:
-        logger.error(prompts.KNOWLEDGE_LOG_INVALID_SKIPPED, path, skipped)
-
-    data = StoreData(
-        schema_version=schema_version,
-        records=records,
-        history=history[-MAX_HISTORY:],
-        updated_at=_iso_or_now(raw.get("updated_at")),
-    )
-    setattr(data, "_load_skipped", skipped)
-    return data
 
 
-def _save(path: Path, data: StoreData) -> None:
-    if not isinstance(data, StoreData):
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unvalidated_knowledge_store'])
-    if getattr(data, "_load_skipped", 0):
-        raise KnowledgeError(prompts.KNOWLEDGE_WRITE_INVALID_RECORDS)
-    try:
-        # Pydantic models are mutable. Revalidate at the persistence boundary so
-        # post-construction mutations cannot serialize invalid values.
-        data = StoreData.model_validate(data.model_dump(mode="python"))
-    except Exception as exc:
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_invalid_knowledge_data'].format(error=exc)) from exc
-    if type(data.schema_version) is not int or data.schema_version != 1:
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_store_schema'])
-    record_ids = [record.id for record in data.records]
-    if len(record_ids) != len(set(record_ids)):
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_duplicate_knowledge_record_ids'])
-    if any(record.schema_version != 1 for record in data.records):
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_record_schema'])
-    if len(data.records) > MAX_RECORDS:
-        # Keep the records a reader is most likely to need: live knowledge first,
-        # then the most recently touched. Archived/retracted history is valuable
-        # but must not push out the active picture.
-        live = [r for r in data.records if r.state.status in DEFAULT_STATUSES]
-        rest = [r for r in data.records if r.state.status not in DEFAULT_STATUSES]
-        live.sort(key=lambda r: _age_days(r.provenance.updated_at))
-        rest.sort(key=lambda r: _age_days(r.provenance.updated_at))
-        data.records = (live + rest)[:MAX_RECORDS]
-    data.history = data.history[-MAX_HISTORY:]
-    data.updated_at = utc_now_iso("microseconds")
-    document = data.model_dump(mode="python")
-    # Match state.atomic_write_yaml's serializer exactly, then enforce the same
-    # byte ceiling that _load applies before replacing the existing valid store.
-    stream = io.StringIO()
-    yaml.safe_dump(
-        document, stream, allow_unicode=True, default_flow_style=False,
-        sort_keys=False, width=sys.maxsize,
-    )
-    serialized = stream.getvalue()
-    if serialized and not serialized.endswith("\n"):
-        serialized += "\n"
-    if len(serialized.encode("utf-8")) > MAX_YAML_DOCUMENT_BYTES:
-        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
-            size=len(serialized.encode("utf-8")), limit=MAX_YAML_DOCUMENT_BYTES,
-        ))
-    atomic_write_yaml(path, document)
+
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import prompts
+from .config import (
+    KNOWLEDGE_CHAR_NGRAM_SIZE, KNOWLEDGE_TOKEN_MATCH_LIMIT,
+    KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
+    KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
+    KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
+    KNOWLEDGE_FIELD_WEIGHTS as _FIELD_WEIGHTS,
+    KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
+    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT,
+    KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
+    KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
+)
 
 
-# ---------------------------------------------------------------------------
-# Search
-# ---------------------------------------------------------------------------
+SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
+DEFAULT_STATUSES = ("active", "disputed")
 
 
 @dataclass
@@ -788,7 +581,6 @@ class Hit:
     record: KnowledgeRecord
     score: float = 0.0
     reasons: List[str] = field(default_factory=list)
-
 
 
 @dataclass
@@ -1089,6 +881,7 @@ def _lexical_score(
         reasons.append("home-project")
     return score, reasons, lexical_match
 
+
 def _passes_filters(
     record: KnowledgeRecord, *, project: str, component: str,
     types: Optional[Sequence[str]], statuses: Sequence[str], tags: Sequence[str],
@@ -1108,10 +901,8 @@ def _passes_filters(
     return True
 
 
-
-
-def search(
-    self: "KnowledgeStore",
+def search_records(
+    all_records: Sequence[Any],
     query: str = "",
     *,
     project: str = "",
@@ -1129,11 +920,11 @@ def search(
     can match through conservative character overlap, while exact field matches
     remain strongest. Relation expansion is kept as a separate second stage.
     """
-    data = _load(self.path)
+    records_list = list(all_records)
     wanted_statuses = tuple(statuses) if statuses else DEFAULT_STATUSES
-    records = {r.id: r for r in data.records}
+    records = {r.id: r for r in records_list}
     candidates = [
-        r for r in data.records
+        r for r in records_list
         if _passes_filters(
             r, project=project, component=component,
             types=types, statuses=wanted_statuses, tags=tags or (),
@@ -1146,7 +937,7 @@ def search(
 
     # One reverse index per search keeps incoming graph expansion linear in edges.
     incoming: Dict[str, List[Tuple[str, KnowledgeRecord]]] = {}
-    for other in data.records:
+    for other in records_list:
         for edge in other.relations:
             if edge.target in records:
                 incoming.setdefault(edge.target, []).append((edge.predicate, other))
@@ -1223,7 +1014,7 @@ def search(
     return ranked
 
 
-def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_CHARS) -> Dict[str, Any]:
+def render_hits( hits: Sequence[Hit], *, budget: int = BUDGET_CHARS) -> Dict[str, Any]:
     """Render ranked hits into one bounded prompt block.
 
     Returns the text, the ids actually shown (for credit/telemetry) and how many
@@ -1282,6 +1073,294 @@ def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_
     }
 
 
+SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
+logger = logging.getLogger("jinx.knowledge")
+
+# The store deliberately lives outside ``.agent/ipc/sessions/<sid>/``: it is the
+# one memory a project shares across sessions, not a per-run file. Engine settings
+# are code-owned in ``config.py``, aliases above preserve this module's public API.
+
+
+
+
+
+
+
+def default_project() -> str:
+    """Name records for the active project, never for the global CLI environment."""
+    if KNOWLEDGE_PROJECT:
+        return KNOWLEDGE_PROJECT
+    project_agent = _project_agent_dir()
+    return project_agent.parent.name if project_agent else "project"
+
+def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise context the same way create and identity-probe must.
+
+    Flat ``project`` / ``component`` / ``scope`` on the op payload are folded
+    into ``context`` before the default project is applied. Both ``_new_record``
+    and the upsert identity probe call this so a fact hashed at lookup time is
+    the same fact hashed at insert time, otherwise a second upsert without an
+    explicit id creates a twin instead of merging.
+    """
+    value = dict(payload)
+    context = value.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    else:
+        context = dict(context)
+    for key in ("project", "component", "scope"):
+        if key in value and not context.get(key):
+            context[key] = value.pop(key)
+        elif key in value and context.get(key):
+            value.pop(key, None)
+    if not context.get("project"):
+        context["project"] = default_project()
+    value["context"] = context
+    return value
+
+# ---------------------------------------------------------------------------
+# Loading and saving
+# ---------------------------------------------------------------------------
+
+def _unwritable_empty_store() -> StoreData:
+    """Return an empty read fallback that cannot later be saved over corrupt data."""
+    data = StoreData()
+    setattr(data, "_load_skipped", 1)
+    return data
+
+def _load(path: Path, *, strict: bool = False) -> StoreData:
+    """Read the store. Malformed or unsupported data is never silently rewritten."""
+    try:
+        if is_link_or_reparse_point(path):
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
+        if not path.exists():
+            return StoreData()
+        if not path.is_file():
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.knowledge_store_must_be_a_regular_non_symlink_file'])
+        raw = load_yaml_document(read_bytes(path, MAX_YAML_DOCUMENT_BYTES),
+                                 max_bytes=MAX_YAML_DOCUMENT_BYTES)
+    except FileNotFoundError:
+        return StoreData()
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        if strict:
+            raise KnowledgeError(prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)) from e
+        logger.error(prompts.KNOWLEDGE_LOG_READ_FAILED, path, e)
+        return _unwritable_empty_store()
+    if raw is None:
+        return StoreData()
+    if not isinstance(raw, dict):
+        message = prompts.KNOWLEDGE_STORE_NOT_MAPPING.format(path=path)
+        if strict:
+            raise KnowledgeError(message)
+        logger.error(message)
+        return _unwritable_empty_store()
+
+    # Only schema 1 is understood by this runtime. In particular, do not load a
+    # future schema as if it were current and then overwrite fields we do not know.
+    schema_raw = raw.get("schema_version", raw.get("schema", 1))
+    try:
+        if isinstance(schema_raw, bool):
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_schema_version'])
+        schema_version = int(schema_raw)
+        if isinstance(schema_raw, float) and not schema_raw.is_integer():
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_schema_version'])
+        if "schema" in raw and "schema_version" in raw:
+            alias_raw = raw.get("schema")
+            if isinstance(alias_raw, bool):
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.boolean_legacy_schema_version'])
+            alias_version = int(alias_raw)
+            if isinstance(alias_raw, float) and not alias_raw.is_integer():
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_legacy_schema_version'])
+            if alias_version != schema_version:
+                raise ValueError(errors.ERROR_MESSAGES['knowledge.conflicting_schema_and_schema_version_values'])
+        if schema_version != 1:
+            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_schema_version_value'] % schema_raw)
+    except (TypeError, ValueError, OverflowError) as e:
+        message = prompts.KNOWLEDGE_STORE_READ_FAILED.format(path=path, error=e)
+        if strict:
+            raise KnowledgeError(message) from e
+        logger.error(message)
+        return _unwritable_empty_store()
+
+    records_raw = raw.get("records", [])
+    if records_raw is None:
+        records_raw = []
+    if not isinstance(records_raw, list):
+        message = prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=1)
+        if strict:
+            raise KnowledgeError(errors.ERROR_MESSAGES["knowledge.records_must_be_list"].format(message=message))
+        logger.error(message)
+        return _unwritable_empty_store()
+
+    records: List[KnowledgeRecord] = []
+    by_id: Dict[str, KnowledgeRecord] = {}
+    # Schema 1 has a closed top-level and record shape. Pydantic intentionally
+    # ignores extra fields in several models for normal input compatibility,
+    # the durable store must nevertheless refuse a later rewrite that would
+    # erase fields this runtime does not understand.
+    root_fields = {"schema", "schema_version", "records", "history", "updated_at"}
+    skipped = len(set(raw) - root_fields)
+    record_fields = set(KnowledgeRecord.model_fields) | {
+        "status", "confidence", "confirmations", "created_by", "session",
+        "source", "evidence", "created_at", "updated_at", "project",
+        "component", "scope",
+    }
+    state_fields = set(KnowledgeState.model_fields)
+    provenance_fields = set(Provenance.model_fields)
+    relation_fields = set(Relation.model_fields)
+    for item in records_raw:
+        if isinstance(item, dict):
+            extra = set(item) - record_fields
+            nested_state = item.get("state")
+            nested_provenance = item.get("provenance")
+            nested_context = item.get("context")
+            if isinstance(nested_state, dict):
+                extra.update("state." + str(key) for key in set(nested_state) - state_fields)
+            elif "state" in item and nested_state is not None and not isinstance(nested_state, str):
+                extra.add("state")
+            if "context" in item and nested_context is not None and not isinstance(nested_context, dict):
+                extra.add("context")
+            if isinstance(nested_provenance, dict):
+                extra.update("provenance." + str(key) for key in set(nested_provenance) - provenance_fields)
+            elif "provenance" in item and nested_provenance is not None:
+                extra.add("provenance")
+            nested_relations = item.get("relations")
+            if isinstance(nested_relations, dict):
+                nested_relations = [nested_relations]
+            if isinstance(nested_relations, list):
+                for edge in nested_relations:
+                    if isinstance(edge, dict):
+                        extra.update("relations." + str(key) for key in set(edge) - relation_fields)
+            if extra:
+                skipped += 1
+                logger.warning(
+                    errors.LOG_MESSAGES['knowledge.unsupported_record_fields'],
+                    path, ', '.join(sorted(str(key) for key in extra)),
+                )
+        try:
+            record = KnowledgeRecord.model_validate(item)
+        except Exception as e:
+            skipped += 1
+            logger.warning(prompts.KNOWLEDGE_LOG_INVALID_RECORD, path, e)
+            continue
+        if record.id in by_id:
+            # A duplicate key is unsafe for a write: the mapping would discard a
+            # durable fact before the next atomic save.
+            skipped += 1
+            logger.warning(prompts.KNOWLEDGE_LOG_DUPLICATE_ID, record.id, path)
+            continue
+        by_id[record.id] = record
+    records = list(by_id.values())
+
+    history_raw = raw.get("history", [])
+    history_skipped = 0
+    if history_raw is None:
+        history_raw = []
+    if not isinstance(history_raw, list):
+        history_skipped = 1
+        history: List[Dict[str, Any]] = []
+    else:
+        history = []
+        for entry in history_raw:
+            if isinstance(entry, dict):
+                history.append(entry)
+            else:
+                history_skipped += 1
+
+    skipped += history_skipped
+    # A partially parsed store is read-only. This includes malformed history: it
+    # is part of the provenance/audit trail and must not disappear on a later write.
+    if skipped and strict:
+        raise KnowledgeError(
+            prompts.KNOWLEDGE_STORE_INVALID_RECORDS.format(path=path, count=skipped)
+        )
+    if skipped:
+        logger.error(prompts.KNOWLEDGE_LOG_INVALID_SKIPPED, path, skipped)
+
+    data = StoreData(
+        schema_version=schema_version,
+        records=records,
+        history=history[-MAX_HISTORY:],
+        updated_at=_iso_or_now(raw.get("updated_at")),
+    )
+    setattr(data, "_load_skipped", skipped)
+    return data
+
+def _save(path: Path, data: StoreData) -> None:
+    if not isinstance(data, StoreData):
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unvalidated_knowledge_store'])
+    if getattr(data, "_load_skipped", 0):
+        raise KnowledgeError(prompts.KNOWLEDGE_WRITE_INVALID_RECORDS)
+    try:
+        # Pydantic models are mutable. Revalidate at the persistence boundary so
+        # post-construction mutations cannot serialize invalid values.
+        data = StoreData.model_validate(data.model_dump(mode="python"))
+    except Exception as exc:
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_invalid_knowledge_data'].format(error=exc)) from exc
+    if type(data.schema_version) is not int or data.schema_version != 1:
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_store_schema'])
+    record_ids = [record.id for record in data.records]
+    if len(record_ids) != len(set(record_ids)):
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_duplicate_knowledge_record_ids'])
+    if any(record.schema_version != 1 for record in data.records):
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unsupported_knowledge_record_schema'])
+    if len(data.records) > MAX_RECORDS:
+        # Keep the records a reader is most likely to need: live knowledge first,
+        # then the most recently touched. Archived/retracted history is valuable
+        # but must not push out the active picture.
+        live = [r for r in data.records if r.state.status in DEFAULT_STATUSES]
+        rest = [r for r in data.records if r.state.status not in DEFAULT_STATUSES]
+        live.sort(key=lambda r: _age_days(r.provenance.updated_at))
+        rest.sort(key=lambda r: _age_days(r.provenance.updated_at))
+        data.records = (live + rest)[:MAX_RECORDS]
+    data.history = data.history[-MAX_HISTORY:]
+    data.updated_at = utc_now_iso("microseconds")
+    document = data.model_dump(mode="python")
+    # Match state.atomic_write_yaml's serializer exactly, then enforce the same
+    # byte ceiling that _load applies before replacing the existing valid store.
+    stream = io.StringIO()
+    yaml.safe_dump(
+        document, stream, allow_unicode=True, default_flow_style=False,
+        sort_keys=False, width=sys.maxsize,
+    )
+    serialized = stream.getvalue()
+    if serialized and not serialized.endswith("\n"):
+        serialized += "\n"
+    if len(serialized.encode("utf-8")) > MAX_YAML_DOCUMENT_BYTES:
+        raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
+            size=len(serialized.encode("utf-8")), limit=MAX_YAML_DOCUMENT_BYTES,
+        ))
+    atomic_write_yaml(path, document)
+
+# ---------------------------------------------------------------------------
+# Search
+# ---------------------------------------------------------------------------
+
+def search(
+    self: "KnowledgeStore",
+    query: str = "",
+    *,
+    project: str = "",
+    component: str = "",
+    types: Optional[Sequence[str]] = None,
+    statuses: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    limit: int = SEARCH_LIMIT,
+    expand: bool = True,
+    prefer_project: str = "",
+) -> List[Hit]:
+    """Load the store and delegate retrieval to the independent ranking layer."""
+    data = _load(self.path)
+    return search_records(
+        data.records, query, project=project, component=component, types=types,
+        statuses=statuses, tags=tags, limit=limit, expand=expand,
+        prefer_project=prefer_project,
+    )
+
+def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_CHARS) -> Dict[str, Any]:
+    """Render search results through the independent bounded-output layer."""
+    return render_hits(hits, budget=budget)
+
 def render_for_task(
     store: "KnowledgeStore",
     task: str,
@@ -1305,11 +1384,9 @@ def render_for_task(
     rendered["slugs"] = [hit.record.id for hit in hits]
     return rendered
 
-
 # ---------------------------------------------------------------------------
 # Mutations
 # ---------------------------------------------------------------------------
-
 
 def _find(data: StoreData, record_id: str) -> Optional[KnowledgeRecord]:
     clean = _clean_id(record_id)
@@ -1317,7 +1394,6 @@ def _find(data: StoreData, record_id: str) -> Optional[KnowledgeRecord]:
         if record.id == clean:
             return record
     return None
-
 
 def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: str = "") -> None:
     edge = Relation(predicate=predicate, target=target, note=note)
@@ -1327,7 +1403,6 @@ def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: st
     if len(record.relations) >= MAX_RELATIONS:
         record.relations = record.relations[-(MAX_RELATIONS - 1):]
     record.relations.append(edge)
-
 
 def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> None:
     """Keep a record stale when a newly attached/copied dependency is stale.
@@ -1355,7 +1430,6 @@ def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> N
         record.state.stale_reason = _clip(reason, 300)
         return
 
-
 def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
     for key in ("project", "component"):
         av = _norm(a.context.get(key))
@@ -1363,7 +1437,6 @@ def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
         if av and bv and av != bv:
             return False
     return True
-
 
 def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord]:
     """Possible contradictions: same type/subject/relation, different object, same context."""
@@ -1389,7 +1462,6 @@ def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord
             continue
         found.append(other)
     return found
-
 
 def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
     """Mark records that depend on ``root_id`` stale, transitively (bounded depth)."""
@@ -1418,14 +1490,12 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
             queue.append((dependent.id, depth + 1))
     return stale
 
-
 def _history(data: StoreData, op: str, record_id: str, actor: str, session: str, **extra: Any) -> None:
     entry: Dict[str, Any] = {
         "at": utc_now_iso("microseconds"), "op": op, "id": record_id, "by": actor, "session": session,
     }
     entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
     data.history.append(entry)
-
 
 class KnowledgeStore:
     """A handle to one project-level knowledge file."""
@@ -1859,13 +1929,11 @@ class KnowledgeStore:
             "enabled": ENABLED,
         }
 
-
 # ---------------------------------------------------------------------------
 # Module-level convenience (the runtime uses these)
 # ---------------------------------------------------------------------------
 
 _DEFAULT: Optional[KnowledgeStore] = None
-
 
 def _project_agent_dir() -> Optional[Path]:
     """Find the nearest installed project's `.agent` directory from the current working directory."""
@@ -1893,7 +1961,6 @@ def _project_agent_dir() -> Optional[Path]:
         return AGENT_DIR
     return None
 
-
 def _default_store_path() -> Path:
     """Resolve the store inside the active project, not inside the global uv tool environment."""
     project_agent = _project_agent_dir()
@@ -1909,7 +1976,6 @@ def _default_store_path() -> Path:
         raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.no_installed_jinx_project_was_found_from_the_current_direc'])
     return project_agent / "knowledge" / "store.yaml"
 
-
 def default_store(session: Optional[str] = None) -> KnowledgeStore:
     global _DEFAULT
     if _DEFAULT is None:
@@ -1920,23 +1986,18 @@ def default_store(session: Optional[str] = None) -> KnowledgeStore:
             _DEFAULT.actor = session
     return _DEFAULT
 
-
 def apply_ops(ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str, Any]:
     return default_store().apply_ops(ops, diagnostics=diagnostics)
-
 
 def render_for_run(task: str, **kwargs: Any) -> Dict[str, Any]:
     return render_for_task(default_store(), task, **kwargs)
 
-
 def stats() -> Dict[str, Any]:
     return default_store().stats()
-
 
 # ---------------------------------------------------------------------------
 # CLI: jinx knowledge ...
 # ---------------------------------------------------------------------------
-
 
 def _read_ops(path: str) -> Any:
     if path in ("-", ""):
@@ -1967,10 +2028,8 @@ def _read_ops(path: str) -> Any:
         return data
     raise KnowledgeError(prompts.KNOWLEDGE_FILE_YAML_REQUIRED)
 
-
 def _print_yaml(value: Any) -> None:
     print(yaml.safe_dump(value, allow_unicode=True, sort_keys=True, default_flow_style=False), end="")
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point for the ``jinx knowledge`` command."""
@@ -2066,7 +2125,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(prompts.KNOWLEDGE_CLI_ERROR.format(error=e), file=sys.stderr)
         return 1
     return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

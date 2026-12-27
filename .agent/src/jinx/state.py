@@ -4,31 +4,59 @@
 
 """State management and file-system serialization layer for JINX."""
 
-import hashlib
-import json
 import logging
 import os
 import re
 from pathlib import Path
 import sys
-from datetime import date, datetime
-from urllib.parse import urlsplit
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 import yaml
 
 from .yamlutil import load_yaml_document
 from .fileops import durable_atomic_write_bytes, replace_file, staging_path
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from . import errors, prompts
+
+
+
+
+
+
+
+
 from .config import (
     AGENT_DIR, FACTS_CAP, TEXT_ITEM_CHARS,
     STATE_REASON_MAX_FIELDS as REASON_MAX_FIELDS,
     STATE_REASON_INPUT_CHARS as REASON_INPUT_CHARS,
-    STATE_MAX_TASK_PHASES,
 )
 
-logger = logging.getLogger("jinx.state")
+
+
+
+
+# --------------------------------------------------------------------------- state_models (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+
+import re
+from datetime import date, datetime
+from urllib.parse import urlsplit
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+
+from . import errors
+from .config import STATE_MAX_TASK_PHASES
 
 
 def _safe_approach_text(value: Any, default: str = "unspecified") -> str:
@@ -40,54 +68,6 @@ def _safe_approach_text(value: Any, default: str = "unspecified") -> str:
     if not text:
         return default
     return text[:80]
-
-
-def _resolve_jinx_path() -> Path:
-    """Resolves the JINX.yaml path dynamically."""
-    env_path = os.environ.get("JINX_PATH")
-    if env_path:
-        return Path(env_path).resolve()
-
-    dev_jinx_path = AGENT_DIR / "JINX.yaml"
-    if dev_jinx_path.exists() and dev_jinx_path.is_file():
-        return dev_jinx_path
-
-    curr = Path.cwd().resolve()
-    for parent in [curr] + list(curr.parents):
-        candidate = parent / ".agent" / "JINX.yaml"
-        if candidate.exists() and candidate.is_file():
-            return candidate
-
-    return Path.cwd() / ".agent" / "JINX.yaml"
-
-
-
-def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
-    """Atomically writes data to a YAML file via a temporary staging file.
-
-    Used for state, knowledge, and lesson documents.
-    The runner keeps its specialized Dumper for model-facing IPC formatting, but
-    shares the same low-level Windows-safe replace operation through ``fileops``.
-
-    The write goes to ``<path>.tmp`` and is then atomically replaced into place,
-    so a reader never observes a half-written document.
-    """
-    try:
-        import io
-        # safe_dump, like the runner's own dumper: the plain ``yaml.dump`` writes a tuple or a set the model's
-        # protocol update carried in as ``!!python/tuple`` & co., which ``safe_load`` refuses.
-        buf = io.StringIO()
-        yaml.safe_dump(
-            data, buf, allow_unicode=True,
-            default_flow_style=False, sort_keys=False, width=width,
-        )
-        clean_yaml = buf.getvalue()
-        if clean_yaml and not clean_yaml.endswith('\n'):
-            clean_yaml += '\n'
-        durable_atomic_write_bytes(path, clean_yaml.encode("utf-8"), keep_backup=True)
-    except Exception as e:
-        logger.error(errors.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
-        raise OSError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
 
 
 class GraphNode(BaseModel):
@@ -966,6 +946,120 @@ class TaskPreflight(BaseModel):
         return self
 
 
+class StateBlock(BaseModel):
+    """The structured state data preserved across agent cognitive rounds."""
+    task: Optional[str] = None
+    # Ordered, bounded work plan for a single agent. Swarm work uses the shared
+    # protocol.split DAG instead, so one task is never represented in two queues.
+    preflight: Optional[TaskPreflight] = None
+    quality_review: Optional[QualityReview] = None
+    phases: List[TaskPhase] = Field(
+        default_factory=list, min_length=2, max_length=STATE_MAX_TASK_PHASES
+    )
+    facts: List[str] = Field(default_factory=list)
+    scores: List[ScoreEntry] = Field(default_factory=list)
+    debt: List[str] = Field(default_factory=list)
+    open: List[str] = Field(default_factory=list)
+    # Durable, cross-run rules. Unlike facts/debt/open these are ADDITIVE and are
+    # written to a separate ledger, so a new session does not erase them.
+    lessons: List[Any] = Field(default_factory=list)
+    exit_ready: bool = False
+    deadlock: bool = False
+
+    @field_validator("exit_ready", "deadlock", mode="before")
+    @classmethod
+    def strict_control_flag(cls, value: Any) -> Any:
+        """Reject quoted or numeric flags instead of coercing them to True.
+
+        Pydantic's bool coercion accepts ``"yes"``, ``"on"`` and ``1``, so a typo
+        in a hand-written terminal block could mark a run ready to exit while the
+        rest of the block looked valid. These two flags alone decide termination,
+        an ambiguous value must invalidate the whole block and surface a diagnostic.
+        """
+        if value is None or isinstance(value, bool):
+            return value
+        raise ValueError(
+            errors.ERROR_MESSAGES["state.control_flag_must_be_bool"]
+        )
+
+    @model_validator(mode="after")
+    def validate_phase_graph(self) -> "StateBlock":
+        phases = self.phases
+        if not phases:
+            return self
+        by_id = {phase.id: phase for phase in phases}
+        if len(by_id) != len(phases):
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_ids_duplicate"])
+        dependents: Dict[str, List[str]] = {phase.id: [] for phase in phases}
+        indegree = {phase.id: len(phase.depends_on) for phase in phases}
+        for phase in phases:
+            for dependency in phase.depends_on:
+                if dependency not in by_id:
+                    raise ValueError(
+                        errors.ERROR_MESSAGES["state.phase_dependency_missing"].format(
+                            phase_id=phase.id, dependency=dependency
+                        )
+                    )
+                if dependency == phase.id:
+                    raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_self"].format(phase_id=phase.id))
+                dependents[dependency].append(phase.id)
+        ready = [phase.id for phase in phases if indegree[phase.id] == 0]
+        visited = 0
+        while ready:
+            current = ready.pop()
+            visited += 1
+            for child in dependents[current]:
+                indegree[child] -= 1
+                if indegree[child] == 0:
+                    ready.append(child)
+        if visited != len(phases):
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_cycle"])
+
+        active = [phase for phase in phases if phase.status == "in_progress"]
+        if len(active) > 1:
+            raise ValueError(errors.ERROR_MESSAGES["state.phase_concurrent_active"])
+        for phase in phases:
+            dependency_states = [by_id[dep].status for dep in phase.depends_on]
+            if phase.status in ("in_progress", "completed") and any(
+                status != "completed" for status in dependency_states
+            ):
+                raise ValueError(
+                    errors.ERROR_MESSAGES["state.phase_dependency_incomplete"].format(
+                        phase_id=phase.id
+                    )
+                )
+            if phase.status in ("completed", "blocked", "cancelled") and not phase.evidence:
+                raise ValueError(
+                    errors.ERROR_MESSAGES["state.phase_evidence_required"].format(
+                        status=phase.status, phase_id=phase.id
+                    )
+                )
+        return self
+
+# --------------------------------------------------------------------------- state_validation (inlined)
+# Copyright 2026 JINX Enterprise Team. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-JINX-EULA
+# See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
+
+
+
+
+
+
+
+
+
+import hashlib
+import json
+from urllib.parse import urlsplit
+from typing import Any, Dict, List, Optional
+
+from . import errors
+
+
+
+
+
 def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> None:
     """Keep the research/design lifecycle monotonic and explicitly reopenable."""
     if existing is None:
@@ -1070,379 +1164,6 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
             raise ValueError(
                 errors.ERROR_MESSAGES['state.validation.ready_must_confirm_the_persisted_design_unchanged_update_design_first_value'].format(value=', '.join(changed))
             )
-
-
-class StateBlock(BaseModel):
-    """The structured state data preserved across agent cognitive rounds."""
-    task: Optional[str] = None
-    # Ordered, bounded work plan for a single agent. Swarm work uses the shared
-    # protocol.split DAG instead, so one task is never represented in two queues.
-    preflight: Optional[TaskPreflight] = None
-    quality_review: Optional[QualityReview] = None
-    phases: List[TaskPhase] = Field(
-        default_factory=list, min_length=2, max_length=STATE_MAX_TASK_PHASES
-    )
-    facts: List[str] = Field(default_factory=list)
-    scores: List[ScoreEntry] = Field(default_factory=list)
-    debt: List[str] = Field(default_factory=list)
-    open: List[str] = Field(default_factory=list)
-    # Durable, cross-run rules. Unlike facts/debt/open these are ADDITIVE and are
-    # written to a separate ledger, so a new session does not erase them.
-    lessons: List[Any] = Field(default_factory=list)
-    exit_ready: bool = False
-    deadlock: bool = False
-
-    @field_validator("exit_ready", "deadlock", mode="before")
-    @classmethod
-    def strict_control_flag(cls, value: Any) -> Any:
-        """Reject quoted or numeric flags instead of coercing them to True.
-
-        Pydantic's bool coercion accepts ``"yes"``, ``"on"`` and ``1``, so a typo
-        in a hand-written terminal block could mark a run ready to exit while the
-        rest of the block looked valid. These two flags alone decide termination,
-        an ambiguous value must invalidate the whole block and surface a diagnostic.
-        """
-        if value is None or isinstance(value, bool):
-            return value
-        raise ValueError(
-            errors.ERROR_MESSAGES["state.control_flag_must_be_bool"]
-        )
-
-    @model_validator(mode="after")
-    def validate_phase_graph(self) -> "StateBlock":
-        phases = self.phases
-        if not phases:
-            return self
-        by_id = {phase.id: phase for phase in phases}
-        if len(by_id) != len(phases):
-            raise ValueError(errors.ERROR_MESSAGES["state.phase_ids_duplicate"])
-        dependents: Dict[str, List[str]] = {phase.id: [] for phase in phases}
-        indegree = {phase.id: len(phase.depends_on) for phase in phases}
-        for phase in phases:
-            for dependency in phase.depends_on:
-                if dependency not in by_id:
-                    raise ValueError(
-                        errors.ERROR_MESSAGES["state.phase_dependency_missing"].format(
-                            phase_id=phase.id, dependency=dependency
-                        )
-                    )
-                if dependency == phase.id:
-                    raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_self"].format(phase_id=phase.id))
-                dependents[dependency].append(phase.id)
-        ready = [phase.id for phase in phases if indegree[phase.id] == 0]
-        visited = 0
-        while ready:
-            current = ready.pop()
-            visited += 1
-            for child in dependents[current]:
-                indegree[child] -= 1
-                if indegree[child] == 0:
-                    ready.append(child)
-        if visited != len(phases):
-            raise ValueError(errors.ERROR_MESSAGES["state.phase_dependency_cycle"])
-
-        active = [phase for phase in phases if phase.status == "in_progress"]
-        if len(active) > 1:
-            raise ValueError(errors.ERROR_MESSAGES["state.phase_concurrent_active"])
-        for phase in phases:
-            dependency_states = [by_id[dep].status for dep in phase.depends_on]
-            if phase.status in ("in_progress", "completed") and any(
-                status != "completed" for status in dependency_states
-            ):
-                raise ValueError(
-                    errors.ERROR_MESSAGES["state.phase_dependency_incomplete"].format(
-                        phase_id=phase.id
-                    )
-                )
-            if phase.status in ("completed", "blocked", "cancelled") and not phase.evidence:
-                raise ValueError(
-                    errors.ERROR_MESSAGES["state.phase_evidence_required"].format(
-                        status=phase.status, phase_id=phase.id
-                    )
-                )
-        return self
-
-
-class StateManager:
-    """State management service with atomic disk persistence."""
-
-    @classmethod
-    def load_state(cls) -> Dict[str, Any]:
-        """Loads and parses the master JINX.yaml configuration state."""
-        jinx_path = _resolve_jinx_path()
-        if not jinx_path.exists():
-            return {}
-        try:
-            with open(jinx_path, "r", encoding="utf-8") as f:
-                data = load_yaml_document(f, allow_flow=True)
-                return data if isinstance(data, dict) else {}
-        except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
-            logger.error(errors.LOG_MESSAGES['state.read_jinx_yaml_at'], jinx_path, e)
-            return {}
-
-    @classmethod
-    def persist_state(cls, data: Dict[str, Any]) -> None:
-        """Persists the master state to JINX.yaml atomically."""
-        atomic_write_yaml(_resolve_jinx_path(), data)
-
-
-def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
-    """Normalizes a single score entry to the full ScoreEntry format.
-
-    Handles both:
-    - Full format:    {round, approach, requirements: {name: bool}, pass_count, all_pass}
-    - Simplified:     {round, verdict: "pass"|"fail", detail: <string>}
-    """
-    if not isinstance(entry, dict):
-        return entry
-    entry = dict(entry)
-    # Already in full format with requirements. Keep pass_count/all_pass truthful
-    # before validation: an entry that claims all requirements passed while one of
-    # them is false used to be stored verbatim, leaving contradictory state on disk
-    # even though ``check_exit`` would refuse to terminate on it. Recomputing the
-    # count and forcing ``all_pass`` down for a failed requirement makes the stored
-    # entry match the requirement map without ever upgrading a ``False`` to a pass
-    # (a model may still mark the round failed for work outside the named map).
-    if entry.get("requirements") and isinstance(entry["requirements"], dict):
-        requirements = entry["requirements"]
-        passed = sum(value is True for value in requirements.values())
-        entry["pass_count"] = passed
-        if passed != len(requirements):
-            entry["all_pass"] = False
-        return entry
-
-    # Simplified verdict format
-    verdict = entry.get("verdict")
-    if verdict is not None:
-        is_pass = str(entry.get("verdict") or "").strip().casefold() in (
-            "pass", "passed", "ok", "true", "1",
-        )
-        detail_value = entry.get("detail")
-        approach_value = entry.get("approach")
-        normalized = {
-            "round": entry.get("round", 0),
-            "approach": _safe_approach_text(detail_value if detail_value is not None else approach_value),
-            "requirements": {"task_complete": is_pass},
-            "pass_count": 1 if is_pass else 0,
-            "all_pass": is_pass,
-        }
-        if entry.get("prior_failure"):
-            normalized["prior_failure"] = entry["prior_failure"]
-        if entry.get("approach_graph"):
-            normalized["approach_graph"] = entry["approach_graph"]
-        for field in ("hypothesis", "prediction_check", "cause", "plan"):
-            value = entry.get(field)
-            if value is not None and str(value).strip():
-                normalized[field] = value
-        return normalized
-
-    return entry
-
-
-def _normalize_state_update(update: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalizes the entire state update block before validation.
-
-    Ensures all score entries are in the full ScoreEntry format so
-    pydantic model_validate does not reject them.
-
-    None-valued fields are ignored intentionally so partial updates can
-    preserve existing state while still allowing explicit boolean flags like
-    ``deadlock`` or ``exit_ready`` to be applied.
-    """
-    clean_update = {k: v for k, v in update.items() if v is not None}
-    if "scores" in clean_update and isinstance(clean_update["scores"], list):
-        clean_update["scores"] = [_normalize_score_entry(e) for e in clean_update["scores"]]
-    return clean_update
-
-
-def merge_scores(
-    existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
-) -> List[Dict[str, Any]]:
-    """Merge score entries by round number instead of replacing the whole list.
-
-    The model is asked to re-send its full score history, but it is no longer
-    required to: any entry whose ``round`` already exists replaces that stored
-    entry, and rounds missing from ``incoming`` are preserved. That makes a
-    delta-only reply safe and removes the silent-data-loss mode where omitting a
-    round permanently deleted it from disk.
-
-    Abridged entries in the incoming model echo are read-only and never promoted
-    into stored history. Entries lacking an integer ``round`` are keyed
-    positionally so they survive round-trips without colliding with numbered
-    entries. Unnumbered entries are emitted BEFORE the numbered history:
-    ``check_exit`` reads ``scores[-1]`` as the current round, so a legacy entry
-    sitting last would be mistaken for it.
-    """
-    merged: Dict[Any, Dict[str, Any]] = {}
-    anon = 0
-    for is_incoming, entries in ((False, existing or []), (True, incoming or [])):
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            if is_incoming and entry.get("abridged"):
-                continue
-            rnd = entry.get("round")
-            if isinstance(rnd, int) and not isinstance(rnd, bool):
-                key: Any = rnd
-            else:
-                key = ("anon", anon)
-                anon += 1
-            entry = dict(entry)
-            entry.pop("abridged", None)
-            merged[key] = entry
-
-    numbered = sorted((k, v) for k, v in merged.items() if isinstance(k, int))
-    unnumbered = [v for k, v in merged.items() if not isinstance(k, int)]
-    return unnumbered + [v for _, v in numbered]
-
-
-def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int] = None) -> List[str]:
-    """Deduplicate a prose list, preserving order, then apply an optional cap.
-
-    ``facts``, ``debt`` and ``open`` are curated working memory: the model sends
-    the list it wants to keep, so they are replaced rather than accumulated,
-    otherwise a wrong belief could never be retracted. What this fixes is the
-    growth problem, not the ownership problem: near-duplicate entries collapse to
-    one, and ``facts`` (re-sent every round, so the dominant per-round cost in a
-    long task) is capped, oldest dropped first.
-
-    Duplicate detection ignores case, punctuation and whitespace, so
-    "Doesn't work." and "doesnt work" collapse into a single entry.
-    """
-    out: List[str] = []
-    seen = set()
-    for raw in items or []:
-        if not isinstance(raw, str):
-            raw = str(raw)
-        text = raw.strip()
-        if not text:
-            continue
-        norm = _normalize_fact(text)
-        if norm in seen:
-            continue
-        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
-        if limit > 0 and len(text) > limit:
-            cut = len(text) - limit
-            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
-        seen.add(norm)
-        out.append(text)
-    if cap and len(out) > cap:
-        logger.debug(errors.LOG_MESSAGES['state.text_list_cap_d'], cap, len(out) - cap)
-        out = out[-cap:]
-    return out
-
-
-def _normalize_fact(text: str) -> str:
-    """Normalizes a fact for near-duplicate detection.
-
-    Case, punctuation and whitespace are ignored, so "Doesn't work." and
-    "doesnt work" collapse to one entry.
-    """
-    lowered = text.lower()
-    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
-    return " ".join(stripped.split())
-
-
-def read_jinx() -> Dict[str, Any]:
-    """Reads and parses the JINX state manifest file."""
-    return StateManager.load_state()
-
-
-def write_jinx(data: Dict[str, Any]) -> None:
-    """Serializes the configuration dictionary to JINX.yaml on disk.
-
-    Raises OSError if persistence fails.
-    """
-    StateManager.persist_state(data)
-
-
-# A rejection reason names at most this many failing fields and quotes at most
-# this many characters of each received value, so one bad block cannot make the
-# diagnostic larger than the state it is about.
-def _error_path(loc: Any, prefix: str = "") -> str:
-    """Renders a pydantic location the way the model wrote it: state.scores[0].all_pass."""
-    path = prefix
-    for part in loc or ():
-        if isinstance(part, int):
-            path += "[%d]" % part
-        else:
-            path += ("." if path else "") + str(part)
-    return path or "state"
-
-
-def _describe_validation_error(exc: Exception, prefix: str = "") -> str:
-    """Names the failing fields of a rejected block, for the model.
-
-    ``str(exc)`` of a pydantic error is a multi-line report whose first line is
-    only a count ("2 validation errors for StateBlock"). Reporting that line told
-    the model its block was wrong but never where, so the next attempt could only
-    guess. This names up to ``REASON_MAX_FIELDS`` fields with what was wrong and a
-    clipped quote of what was received. Anything that is not a pydantic error
-    falls back to the exception's first line.
-    """
-    try:
-        errors = exc.errors()  # type: ignore[attr-defined]
-    except Exception:
-        errors = []
-    if not errors:
-        lines = str(exc).strip().splitlines()
-        return (lines[0] if lines else prompts.STATE_REASON_UNKNOWN)[:200]
-
-    parts: List[str] = []
-    for err in errors[:REASON_MAX_FIELDS]:
-        got = repr(err.get("input"))
-        if len(got) > REASON_INPUT_CHARS:
-            got = got[:REASON_INPUT_CHARS] + "..."
-        parts.append(
-            prompts.STATE_FIELD_ERROR
-            % (_error_path(err.get("loc"), prefix), err.get("msg") or "invalid", got)
-        )
-    if len(errors) > REASON_MAX_FIELDS:
-        parts.append(prompts.STATE_FIELD_ERRORS_MORE % (len(errors) - REASON_MAX_FIELDS))
-    return ", ".join(parts)
-
-
-# Keys the runner keeps inside ``protocol.loop`` next to the model's own ``min``.
-# ``agent_set`` marks a ``min`` that came from the model, not from a person, and
-# ``config_min`` remembers the configured value that sizing replaced. They are
-# written only by ``_apply_protocol``. A block that names them is not believed.
-AGENT_SET_KEY: str = "agent_set"
-CONFIG_MIN_KEY: str = "config_min"
-
-
-def is_count(value: Any) -> bool:
-    """True for a plain integer. ``bool`` is an ``int`` in Python and is not a count."""
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
-    """Merge protocol settings while keeping the round floor user/runtime-owned.
-
-    Model-authored ``protocol.loop.min`` used to ratchet the runner's minimum
-    cycles upward and distract the agent from the task. The key is ignored from
-    agent updates, and legacy configured values are ignored by the runner. The
-    CLI keeps accepting ``--min`` only as a compatibility option. It has no effect.
-    """
-    protocol = jinx.get("protocol")
-    if not isinstance(protocol, dict):
-        protocol = {}
-        jinx["protocol"] = protocol
-    for key, value in update.items():
-        if key != "loop":
-            protocol[key] = value
-            continue
-        if not isinstance(value, dict):
-            continue
-        loop = protocol.get("loop")
-        if not isinstance(loop, dict):
-            loop = {}
-            protocol["loop"] = loop
-        # Ignore both internal marker keys and the model-controlled minimum.
-        other = {
-            key: item for key, item in value.items()
-            if key not in (AGENT_SET_KEY, CONFIG_MIN_KEY, "min")
-        }
-        loop.update(other)
 
 
 def _validate_phase_progression(existing: Any, proposed: List[TaskPhase]) -> None:
@@ -1867,7 +1588,6 @@ def _validate_v3_evidence(
                 raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_preflight_milestones_must_exactly_match_its_assigned_milestone_scope'])
 
 
-
 def _quality_score_passes(entry: Any) -> bool:
     """Return true only for a structurally complete, literal passing score."""
     if not isinstance(entry, dict):
@@ -1930,6 +1650,7 @@ def _validate_quality_review_progression(
         raise ValueError(errors.ERROR_MESSAGES["state.quality_review_basis_round_mismatch"].format(
             expected=expected_basis,
         ))
+
 
 def _validate_quality_review_evidence(
     review: QualityReview, merged_scores: List[Dict[str, Any]], preflight: TaskPreflight,
@@ -1994,6 +1715,330 @@ def _validate_quality_review_evidence(
             raise ValueError(errors.ERROR_MESSAGES["state.quality_review_code_requires_verified_shell_evidence"])
 
 
+logger = logging.getLogger("jinx.state")
+
+def _resolve_jinx_path() -> Path:
+    """Resolves the JINX.yaml path dynamically."""
+    env_path = os.environ.get("JINX_PATH")
+    if env_path:
+        return Path(env_path).resolve()
+
+    dev_jinx_path = AGENT_DIR / "JINX.yaml"
+    if dev_jinx_path.exists() and dev_jinx_path.is_file():
+        return dev_jinx_path
+
+    curr = Path.cwd().resolve()
+    for parent in [curr] + list(curr.parents):
+        candidate = parent / ".agent" / "JINX.yaml"
+        if candidate.exists() and candidate.is_file():
+            return candidate
+
+    return Path.cwd() / ".agent" / "JINX.yaml"
+
+def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
+    """Atomically writes data to a YAML file via a temporary staging file.
+
+    Used for state, knowledge, and lesson documents.
+    The runner keeps its specialized Dumper for model-facing IPC formatting, but
+    shares the same low-level Windows-safe replace operation through ``fileops``.
+
+    The write goes to ``<path>.tmp`` and is then atomically replaced into place,
+    so a reader never observes a half-written document.
+    """
+    try:
+        import io
+        # safe_dump, like the runner's own dumper: the plain ``yaml.dump`` writes a tuple or a set the model's
+        # protocol update carried in as ``!!python/tuple`` & co., which ``safe_load`` refuses.
+        buf = io.StringIO()
+        yaml.safe_dump(
+            data, buf, allow_unicode=True,
+            default_flow_style=False, sort_keys=False, width=width,
+        )
+        clean_yaml = buf.getvalue()
+        if clean_yaml and not clean_yaml.endswith('\n'):
+            clean_yaml += '\n'
+        durable_atomic_write_bytes(path, clean_yaml.encode("utf-8"), keep_backup=True)
+    except Exception as e:
+        logger.error(errors.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
+        raise OSError(prompts.RUNNER_ATOMIC_WRITE_FAILED.format(name=path.name, error=e)) from e
+
+
+class StateManager:
+    """State management service with atomic disk persistence."""
+
+    @classmethod
+    def load_state(cls) -> Dict[str, Any]:
+        """Loads and parses the master JINX.yaml configuration state."""
+        jinx_path = _resolve_jinx_path()
+        if not jinx_path.exists():
+            return {}
+        try:
+            with open(jinx_path, "r", encoding="utf-8") as f:
+                data = load_yaml_document(f, allow_flow=True)
+                return data if isinstance(data, dict) else {}
+        except (yaml.YAMLError, OSError, ValueError) as e:      # ValueError: not UTF-8, or a date that cannot exist
+            logger.error(errors.LOG_MESSAGES['state.read_jinx_yaml_at'], jinx_path, e)
+            return {}
+
+    @classmethod
+    def persist_state(cls, data: Dict[str, Any]) -> None:
+        """Persists the master state to JINX.yaml atomically."""
+        atomic_write_yaml(_resolve_jinx_path(), data)
+
+def _normalize_score_entry(entry: Any) -> Dict[str, Any]:
+    """Normalizes a single score entry to the full ScoreEntry format.
+
+    Handles both:
+    - Full format:    {round, approach, requirements: {name: bool}, pass_count, all_pass}
+    - Simplified:     {round, verdict: "pass"|"fail", detail: <string>}
+    """
+    if not isinstance(entry, dict):
+        return entry
+    entry = dict(entry)
+    # Already in full format with requirements. Keep pass_count/all_pass truthful
+    # before validation: an entry that claims all requirements passed while one of
+    # them is false used to be stored verbatim, leaving contradictory state on disk
+    # even though ``check_exit`` would refuse to terminate on it. Recomputing the
+    # count and forcing ``all_pass`` down for a failed requirement makes the stored
+    # entry match the requirement map without ever upgrading a ``False`` to a pass
+    # (a model may still mark the round failed for work outside the named map).
+    if entry.get("requirements") and isinstance(entry["requirements"], dict):
+        requirements = entry["requirements"]
+        passed = sum(value is True for value in requirements.values())
+        entry["pass_count"] = passed
+        if passed != len(requirements):
+            entry["all_pass"] = False
+        return entry
+
+    # Simplified verdict format
+    verdict = entry.get("verdict")
+    if verdict is not None:
+        is_pass = str(entry.get("verdict") or "").strip().casefold() in (
+            "pass", "passed", "ok", "true", "1",
+        )
+        detail_value = entry.get("detail")
+        approach_value = entry.get("approach")
+        normalized = {
+            "round": entry.get("round", 0),
+            "approach": _safe_approach_text(detail_value if detail_value is not None else approach_value),
+            "requirements": {"task_complete": is_pass},
+            "pass_count": 1 if is_pass else 0,
+            "all_pass": is_pass,
+        }
+        if entry.get("prior_failure"):
+            normalized["prior_failure"] = entry["prior_failure"]
+        if entry.get("approach_graph"):
+            normalized["approach_graph"] = entry["approach_graph"]
+        for field in ("hypothesis", "prediction_check", "cause", "plan"):
+            value = entry.get(field)
+            if value is not None and str(value).strip():
+                normalized[field] = value
+        return normalized
+
+    return entry
+
+def _normalize_state_update(update: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalizes the entire state update block before validation.
+
+    Ensures all score entries are in the full ScoreEntry format so
+    pydantic model_validate does not reject them.
+
+    None-valued fields are ignored intentionally so partial updates can
+    preserve existing state while still allowing explicit boolean flags like
+    ``deadlock`` or ``exit_ready`` to be applied.
+    """
+    clean_update = {k: v for k, v in update.items() if v is not None}
+    if "scores" in clean_update and isinstance(clean_update["scores"], list):
+        clean_update["scores"] = [_normalize_score_entry(e) for e in clean_update["scores"]]
+    return clean_update
+
+def merge_scores(
+    existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Merge score entries by round number instead of replacing the whole list.
+
+    The model is asked to re-send its full score history, but it is no longer
+    required to: any entry whose ``round`` already exists replaces that stored
+    entry, and rounds missing from ``incoming`` are preserved. That makes a
+    delta-only reply safe and removes the silent-data-loss mode where omitting a
+    round permanently deleted it from disk.
+
+    Abridged entries in the incoming model echo are read-only and never promoted
+    into stored history. Entries lacking an integer ``round`` are keyed
+    positionally so they survive round-trips without colliding with numbered
+    entries. Unnumbered entries are emitted BEFORE the numbered history:
+    ``check_exit`` reads ``scores[-1]`` as the current round, so a legacy entry
+    sitting last would be mistaken for it.
+    """
+    merged: Dict[Any, Dict[str, Any]] = {}
+    anon = 0
+    for is_incoming, entries in ((False, existing or []), (True, incoming or [])):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if is_incoming and entry.get("abridged"):
+                continue
+            rnd = entry.get("round")
+            if isinstance(rnd, int) and not isinstance(rnd, bool):
+                key: Any = rnd
+            else:
+                key = ("anon", anon)
+                anon += 1
+            entry = dict(entry)
+            entry.pop("abridged", None)
+            merged[key] = entry
+
+    numbered = sorted((k, v) for k, v in merged.items() if isinstance(k, int))
+    unnumbered = [v for k, v in merged.items() if not isinstance(k, int)]
+    return unnumbered + [v for _, v in numbered]
+
+def normalize_text_list(items: List[str], cap: int = 0, item_chars: Optional[int] = None) -> List[str]:
+    """Deduplicate a prose list, preserving order, then apply an optional cap.
+
+    ``facts``, ``debt`` and ``open`` are curated working memory: the model sends
+    the list it wants to keep, so they are replaced rather than accumulated,
+    otherwise a wrong belief could never be retracted. What this fixes is the
+    growth problem, not the ownership problem: near-duplicate entries collapse to
+    one, and ``facts`` (re-sent every round, so the dominant per-round cost in a
+    long task) is capped, oldest dropped first.
+
+    Duplicate detection ignores case, punctuation and whitespace, so
+    "Doesn't work." and "doesnt work" collapse into a single entry.
+    """
+    out: List[str] = []
+    seen = set()
+    for raw in items or []:
+        if not isinstance(raw, str):
+            raw = str(raw)
+        text = raw.strip()
+        if not text:
+            continue
+        norm = _normalize_fact(text)
+        if norm in seen:
+            continue
+        limit = TEXT_ITEM_CHARS if item_chars is None else item_chars
+        if limit > 0 and len(text) > limit:
+            cut = len(text) - limit
+            text = text[:limit] + prompts.TEXT_ITEM_TRUNCATED % cut
+        seen.add(norm)
+        out.append(text)
+    if cap and len(out) > cap:
+        logger.debug(errors.LOG_MESSAGES['state.text_list_cap_d'], cap, len(out) - cap)
+        out = out[-cap:]
+    return out
+
+def _normalize_fact(text: str) -> str:
+    """Normalizes a fact for near-duplicate detection.
+
+    Case, punctuation and whitespace are ignored, so "Doesn't work." and
+    "doesnt work" collapse to one entry.
+    """
+    lowered = text.lower()
+    stripped = "".join(ch for ch in lowered if ch.isalnum() or ch.isspace())
+    return " ".join(stripped.split())
+
+def read_jinx() -> Dict[str, Any]:
+    """Reads and parses the JINX state manifest file."""
+    return StateManager.load_state()
+
+def write_jinx(data: Dict[str, Any]) -> None:
+    """Serializes the configuration dictionary to JINX.yaml on disk.
+
+    Raises OSError if persistence fails.
+    """
+    StateManager.persist_state(data)
+
+# A rejection reason names at most this many failing fields and quotes at most
+# this many characters of each received value, so one bad block cannot make the
+# diagnostic larger than the state it is about.
+def _error_path(loc: Any, prefix: str = "") -> str:
+    """Renders a pydantic location the way the model wrote it: state.scores[0].all_pass."""
+    path = prefix
+    for part in loc or ():
+        if isinstance(part, int):
+            path += "[%d]" % part
+        else:
+            path += ("." if path else "") + str(part)
+    return path or "state"
+
+def _describe_validation_error(exc: Exception, prefix: str = "") -> str:
+    """Names the failing fields of a rejected block, for the model.
+
+    ``str(exc)`` of a pydantic error is a multi-line report whose first line is
+    only a count ("2 validation errors for StateBlock"). Reporting that line told
+    the model its block was wrong but never where, so the next attempt could only
+    guess. This names up to ``REASON_MAX_FIELDS`` fields with what was wrong and a
+    clipped quote of what was received. Anything that is not a pydantic error
+    falls back to the exception's first line.
+    """
+    try:
+        errors = exc.errors()  # type: ignore[attr-defined]
+    except Exception:
+        errors = []
+    if not errors:
+        lines = str(exc).strip().splitlines()
+        return (lines[0] if lines else prompts.STATE_REASON_UNKNOWN)[:200]
+
+    parts: List[str] = []
+    for err in errors[:REASON_MAX_FIELDS]:
+        got = repr(err.get("input"))
+        if len(got) > REASON_INPUT_CHARS:
+            got = got[:REASON_INPUT_CHARS] + "..."
+        parts.append(
+            prompts.STATE_FIELD_ERROR
+            % (_error_path(err.get("loc"), prefix), err.get("msg") or "invalid", got)
+        )
+    if len(errors) > REASON_MAX_FIELDS:
+        parts.append(prompts.STATE_FIELD_ERRORS_MORE % (len(errors) - REASON_MAX_FIELDS))
+    return ", ".join(parts)
+
+# Keys the runner keeps inside ``protocol.loop`` next to the model's own ``min``.
+# ``agent_set`` marks a ``min`` that came from the model, not from a person, and
+# ``config_min`` remembers the configured value that sizing replaced. They are
+# written only by ``_apply_protocol``. A block that names them is not believed.
+AGENT_SET_KEY: str = "agent_set"
+CONFIG_MIN_KEY: str = "config_min"
+
+def is_count(value: Any) -> bool:
+    """True for a plain integer. ``bool`` is an ``int`` in Python and is not a count."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+def _apply_protocol(jinx: Dict[str, Any], update: Dict[str, Any]) -> None:
+    """Merge protocol settings while keeping the round floor user/runtime-owned.
+
+    Model-authored ``protocol.loop.min`` used to ratchet the runner's minimum
+    cycles upward and distract the agent from the task. The key is ignored from
+    agent updates, and legacy configured values are ignored by the runner. The
+    CLI keeps accepting ``--min`` only as a compatibility option. It has no effect.
+    """
+    protocol = jinx.get("protocol")
+    if not isinstance(protocol, dict):
+        protocol = {}
+        jinx["protocol"] = protocol
+    for key, value in update.items():
+        if key != "loop":
+            protocol[key] = value
+            continue
+        if not isinstance(value, dict):
+            continue
+        loop = protocol.get("loop")
+        if not isinstance(loop, dict):
+            loop = {}
+            protocol["loop"] = loop
+        # Ignore both internal marker keys and the model-controlled minimum.
+        other = {
+            key: item for key, item in value.items()
+            if key not in (AGENT_SET_KEY, CONFIG_MIN_KEY, "min")
+        }
+        loop.update(other)
+
+
+
+
+
+
+
+
 def _attach_runtime_score_links(
     update: Dict[str, Any], existing_state: Dict[str, Any], execution_round: int,
 ) -> Dict[str, Any]:
@@ -2041,7 +2086,6 @@ def _attach_runtime_score_links(
             review["basis_round"] = max(entry["round"] for entry in prior_passing)
         normalized["quality_review"] = review
     return normalized
-
 
 def merge_state(
     jinx: Dict[str, Any], update: Dict[str, Any],

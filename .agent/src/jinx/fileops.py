@@ -121,11 +121,11 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
                 os.fsync(destination.fileno())
             replace_file(backup_temp, backup)
             backup_temp = None
-            _fsync_directory(target.parent)
+            fsync_directory(target.parent)
 
         replace_file(temp, target)
         temp = None
-        _fsync_directory(target.parent)
+        fsync_directory(target.parent)
     finally:
         for candidate in (temp, backup_temp):
             if candidate is not None:
@@ -135,21 +135,30 @@ def durable_atomic_write_bytes(path: PathLike, data: bytes, *, keep_backup: bool
                     pass
 
 
-def _fsync_directory(path: Path) -> None:
-    """Best-effort directory fsync after an atomic rename (unsupported on Windows)."""
+def fsync_directory(path: PathLike) -> Optional[OSError]:
+    """Sync a directory entry where supported, returning rather than raising OS errors.
+
+    File contents are fsync'd before this helper is called. Some platforms and
+    filesystems cannot fsync directory handles, so callers choose whether that
+    durability limitation is silent or should be recorded in their own receipt.
+    """
     if os.name == "nt":
-        return
-    descriptor = None
+        return None
+    descriptor: Optional[int] = None
+    failure: Optional[OSError] = None
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         os.fsync(descriptor)
-    except OSError:
-        # File contents are fsync'd regardless, some filesystems do not expose
-        # directory fsync, so keep the cross-platform write path usable.
-        pass
+    except OSError as exc:
+        failure = exc
     finally:
         if descriptor is not None:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                if failure is None:
+                    failure = exc
+    return failure
 
 
 def read_text(path: PathLike, encoding: str = "utf-8", errors: str = "strict") -> str:
