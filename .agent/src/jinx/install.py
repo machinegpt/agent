@@ -41,7 +41,12 @@ import yaml
 
 from . import errors, prompts
 from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
-from .fileops import durable_atomic_write_bytes as _write
+from .fileops import (
+    durable_atomic_write_bytes as _write,
+    fsync_directory,
+    replace_file,
+    staging_path,
+)
 from .locking import process_lock
 from .yamlutil import load_yaml_document
 
@@ -121,6 +126,37 @@ _VERSION = re.compile(r"""__version__\s*=\s*[\"']([^\"']+)[\"']""")
 
 class InstallError(Exception):
     """Something the person has to fix. The message says what."""
+
+
+def _replace_install_symlink(path: Path, data: bytes) -> None:
+    """Replace a symlink directory entry without writing through to its target.
+
+    The general durable writer deliberately refuses symlinks. During an install,
+    however, ``--force`` means replacing the installed entry itself, which is
+    the behavior of the previous temp-file-plus-replace implementation.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = staging_path(path)
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        replace_file(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_install_file(path: Path, data: bytes) -> None:
+    """Write an install candidate without ever following an existing symlink."""
+    if path.is_symlink():
+        _replace_install_symlink(path, data)
+    else:
+        _write(path, data)
 
 
 class Kit:
@@ -691,14 +727,14 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
         # release copy is written beside it without following the link.
         if target.is_symlink():
             if force:
-                _write(target, data)
+                _write_install_file(target, data)
                 leftover.unlink(missing_ok=True)
                 record[rel] = want
                 done.append(("updated", rel))
             else:
                 if not _real_inside(agent, str(Path(rel).with_name(Path(rel).name + ".new"))):
                     raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
-                _write(leftover, data)
+                _write_install_file(leftover, data)
                 if rel in known:
                     record[rel] = known[rel]
                 done.append(("kept", rel))
@@ -717,7 +753,7 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
             record[rel] = want
             done.append(("same" if have == want else "updated", rel))
         else:
-            _write(leftover, data)
+            _write_install_file(leftover, data)
             if rel in known:
                 record[rel] = known[rel]
             done.append(("kept", rel))

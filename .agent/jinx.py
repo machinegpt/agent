@@ -11,6 +11,8 @@ Designed to be executed when the repository is dropped into a project as a `.age
 
 An editor calls it as its own command, `/jinx` (the skill that `jinx install` sets up for it).
 """
+
+from __future__ import annotations
 import platform
 import sys
 from pathlib import Path

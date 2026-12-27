@@ -46,28 +46,28 @@ jobs:
         run: uv sync --python ${{ matrix.python }} --group dev
 
       - name: Check undefined names and high-signal lint errors
-        run: uv run ruff check --output-format=github .agent/src/jinx .agent/jinx.py setup.py
+        run: uv run --python ${{ matrix.python }} ruff check --output-format=github .agent/src/jinx .agent/jinx.py setup.py
 
       - name: Check Python types
-        run: uv run pyright --level error .agent/src/jinx
+        run: uv run --python ${{ matrix.python }} pyright --level error .agent/src/jinx
 
       - name: Compile every runtime module
-        run: uv run python -m compileall -q .agent/src/jinx .agent/jinx.py setup.py
+        run: uv run --python ${{ matrix.python }} python -m compileall -q .agent/src/jinx .agent/jinx.py setup.py
 
       - name: Import every package module
         run: |
-          uv run python -c "import importlib, pkgutil, jinx; [importlib.import_module(f'jinx.{item.name}') for item in pkgutil.iter_modules(jinx.__path__)]"
+          uv run --python ${{ matrix.python }} python -c "import importlib, pkgutil, jinx; [importlib.import_module(f'jinx.{item.name}') for item in pkgutil.iter_modules(jinx.__path__)]"
 
       - name: Validate both command-line entry points
         run: |
-          uv run jinx --help
-          uv run jinx-cli --help
+          uv run --python ${{ matrix.python }} jinx --help
+          uv run --python ${{ matrix.python }} jinx-cli --help
 
       - name: Validate mandatory prompt overlays on every work pass
         # This step uses a POSIX here-document. PowerShell parses `<<` as redirection.
         shell: bash
         run: |
-          uv run python - <<'PY'
+          uv run --python ${{ matrix.python }} python - <<'PY'
           import re
           from pathlib import Path
 

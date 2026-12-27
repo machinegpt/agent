@@ -4,9 +4,10 @@
 
 """Runtime command dispatch and delegation for JINX.
 
-Argument definitions live in :mod:`jinx.cli_parser`; this module translates
-parsed invocations into domain operations while preserving the public CLI
-entry point and its compatibility imports.
+This module owns the runtime argument definitions, parser construction and
+command dispatch. It preserves the public CLI entry point while delegating
+domain operations to their owning modules. The editor-text adapter lives in
+the direct launcher at ``.agent/jinx.py``.
 """
 
 import contextlib
@@ -22,7 +23,7 @@ from . import errors
 
 from . import export, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
-# --------------------------------------------------------------------------- cli_parser (inlined)
+# --------------------------------------------------------------------------- Runtime CLI parser
 # Copyright 2026 JINX Enterprise Team. All Rights Reserved.
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
