@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.8--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.9--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -93,11 +93,11 @@ jinx doctor
 | 位置 | 内容 |
 | :--- | :--- |
 | `.agent/` | 运行时（`jinx.py` 和 `src/jinx/`）以及 JINX 许可协议文本（`LICENSE.md` 及其译本），JINX 的运行状态、轮次文件与教训会在工作过程中出现在这里 |
-| `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` | JINX 规则，每个编辑器一个指令文件（Claude Code 读取 `CLAUDE.md`，Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取 `AGENTS.md`，Gemini CLI 读取 `GEMINI.md`），位于 `<!-- JINX:BEGIN … -->` 与 `<!-- JINX:END -->` 之间，它们周围的文字仍归你所有 |
-| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）位于两个编辑器技能目录中，旧的内置辅助技能不再安装。Claude Code 读取第一个文件夹，Gemini CLI、Codex CLI、OpenCode、Grok Build 与 Kimi Code CLI 读取第二个 |
+| `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` | JINX 规则位于各宿主原生项目指令文件中：Claude Code 读取 `CLAUDE.md`；Codex CLI、OpenCode、Grok Build、Kimi Code CLI 与 Antigravity CLI 读取 `AGENTS.md`；Gemini CLI 与 Antigravity CLI 读取 `GEMINI.md`，位于 `<!-- JINX:BEGIN … -->` 与 `<!-- JINX:END -->` 之间，它们周围的文字仍归你所有 |
+| `.claude/skills/`、`.agents/skills/` | 命令 `/jinx`（`jinx/` 技能）位于两个编辑器技能目录中，旧的内置辅助技能不再安装。Claude Code 读取第一个文件夹，Gemini CLI、Codex CLI、OpenCode、Grok Build、Kimi Code CLI 与 Antigravity CLI 读取第二个 |
 | `.gitignore` | 在使用 JINX 的项目中排除已安装的 JINX runtime、专属技能、仅由 JINX 创建的指令文件和运行状态，包含项目自有文本的指令文件仍可由 Git 跟踪，runtime 排除块与状态块分开管理，且不会写入 JINX 自身源码仓库 |
 
-**`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能，宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
+**`/jinx` 是什么。** `/jinx` 是启动 FULL runtime 会话的编辑器命令/技能，宿主可按路由规则自动选择它，用户也可显式调用以强制使用 FULL。它会原样传递请求并返回 JINX 输出。在 Claude Code 中，技能会直接启动运行时，因此模型无需编写 shell 命令，消息也无需 shell 转义：引号、`$`、反引号以及任何语言的文本都会原样传递。Codex CLI、OpenCode、Gemini CLI、Grok Build、Kimi Code CLI 与 Antigravity CLI 会按照技能指令通过 bash 或 PowerShell 执行相应命令。DIRECT 例外会完全绕过 `/jinx`，不会创建 JINX 会话或 IPC 状态。
 
 发布 wheel 还包含构建时生成的 `runtime-manifest.yaml`，其中记录完整的 Python/YAML 模块清单及每个文件的 SHA-256。安装或诊断前，安装器会将该清单与软件包中的实际字节逐项核对，缺失、多余或被修改的运行时模块会使 release kit 被判定为不完整，而不会静默地产生部分安装。
 
@@ -1463,7 +1463,7 @@ JINX 不会自动运行目标项目的测试套件。与当前任务相关的功
 
 ## 8. 宿主集成与请求路由协议
 
-JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 支持 Claude Code、Codex CLI、OpenCode、Gemini CLI、Grok Build 和 Kimi Code CLI。编辑器/宿主负责模型推理、凭据、原生工具和权限提示。JINX 提供基于本地文件 YAML IPC 的请求/响应契约，它本身不会调用 Anthropic 或其他模型提供方 API，也不会授予执行宿主工具的权限。
+JINX 是本地运行时，而不是模型提供方或编辑器。`jinx install` 支持 Claude Code、Codex CLI、OpenCode、Gemini CLI、Grok Build、Kimi Code CLI 与 Antigravity CLI。编辑器/宿主负责模型推理、凭据、原生工具和权限提示。JINX 提供基于本地文件 YAML IPC 的请求/响应契约，它本身不会调用 Anthropic 或其他模型提供方 API，也不会授予执行宿主工具的权限。
 
 ### 路由职责
 

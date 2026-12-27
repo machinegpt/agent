@@ -914,6 +914,19 @@ jobs:
           }
           if 'supervision.py' not in source_runtime:
               raise SystemExit('source runtime is missing the required supervision.py module')
+          if 'editor_args.py' not in source_runtime:
+              raise SystemExit('source runtime is missing the required editor_args.py adapter')
+          if 'yamlcore.py' not in source_runtime:
+              raise SystemExit('source runtime is missing the shared YAML validation core')
+          for required in (
+              'config_defaults.py', 'prompt_document.py', 'error_catalog.py',
+              'session_observation.py', 'session_split.py', 'process_identity.py',
+              'supervision_snapshots.py', 'supervision_daemon.py',
+              'reasoning_probe.py', 'reasoning_metrics.py',
+              'runner_host.py', 'state_validation.py',
+          ):
+              if required not in source_runtime:
+                  raise SystemExit(f'source runtime is missing required module: {required}')
           runtime_files = {f'jinx/{name}' for name in source_runtime}
           kit_files = {
               'jinx/_kit/jinx.py', 'jinx/_kit/gitignore',

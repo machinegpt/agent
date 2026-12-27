@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .config import AGENT_DIR
-from .fileops import read_bytes
+from .fileops import fsync_directory, read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
 from .tools import host_result_succeeded as _host_result_reports_success
@@ -56,22 +56,14 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _fsync_directory(path: Path) -> None:
-    """Persist directory-entry changes where the platform exposes directory fsync."""
-    if os.name == "nt":
-        return
-    descriptor: Optional[int] = None
-    try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        os.fsync(descriptor)
-    except OSError:
-        # Some filesystems do not support directory fsync. File contents are
-        # still fsync'd. The limitation is reflected by the host's durability
-        # receipt rather than turning a portable local vault into a deadlock.
-        logger.debug(errors.LOG_MESSAGES["recovery.directory_fsync_unavailable"], path, exc_info=True)
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
+def _record_directory_fsync(path: Path) -> None:
+    """Record unsupported directory fsync without making recovery unavailable."""
+    failure = fsync_directory(path)
+    if failure is not None:
+        logger.debug(
+            errors.LOG_MESSAGES["recovery.directory_fsync_unavailable"], path,
+            exc_info=(type(failure), failure, failure.__traceback__),
+        )
 
 
 def _canonical_storage_path(path: Path) -> Path:
@@ -133,7 +125,7 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
-        _fsync_directory(path.parent)
+        _record_directory_fsync(path.parent)
     except Exception:
         if descriptor is not None:
             os.close(descriptor)
@@ -275,7 +267,7 @@ class RecoveryStore:
                 stream.write(line)
                 stream.flush()
                 os.fsync(stream.fileno())
-            _fsync_directory(self.directory)
+            _record_directory_fsync(self.directory)
             return entry
 
     def events(self) -> List[Dict[str, Any]]:

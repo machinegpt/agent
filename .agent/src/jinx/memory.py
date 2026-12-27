@@ -49,7 +49,13 @@ def _timestamp(value: Any) -> Optional[float]:
             stamp = parsed.astimezone(timezone.utc).timestamp()
     except (TypeError, ValueError, OverflowError):
         return None
-    return stamp if math.isfinite(stamp) else None
+    if not math.isfinite(stamp):
+        return None
+    try:
+        datetime.fromtimestamp(stamp, timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return stamp
 
 
 def _iso(ts: Optional[float]) -> Optional[str]:

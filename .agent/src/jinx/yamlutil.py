@@ -11,9 +11,10 @@ or sequences that make documents look like a different serialization format.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Type
+from typing import Any, NoReturn, Optional, Type
 
-from . import errors, prompts
+from . import errors
+from .yamlcore import duplicate_mapping_key, validate_collection_graph
 from .config import (
     MAX_YAML_COLLECTIONS,
     MAX_YAML_DEPTH,
@@ -30,19 +31,13 @@ def reject_duplicate_mapping_keys(loader: yaml.Loader, node: yaml.MappingNode) -
     Kept separate from the loader class so the same validation also protects the
     optional LibYAML-backed mail loader without giving up its faster parser.
     """
-    seen = set()
-    for key_node, _ in node.value:
-        key = loader.construct_object(key_node, deep=True)
-        try:
-            duplicate = key in seen
-        except TypeError:
-            continue  # The parent loader will raise its usual unhashable-key error.
-        if duplicate:
-            raise yaml.constructor.ConstructorError(
-                None, None, errors.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key),
-                key_node.start_mark,
-            )
-        seen.add(key)
+    duplicate = duplicate_mapping_key(loader, node)
+    if duplicate is not None:
+        key, key_node = duplicate
+        raise yaml.constructor.ConstructorError(
+            None, None, errors.ERROR_MESSAGES['yaml.duplicate_key'].format(key=key),
+            key_node.start_mark,
+        )
 
 
 class StrictSafeLoader(yaml.SafeLoader):
@@ -80,61 +75,17 @@ def _reject_nonempty_flow_collections(raw: str, *, reject_flow: bool = True) -> 
 
 
 def _reject_recursive_aliases(value: Any) -> None:
-    """Reject cyclic aliases and graphs whose *longest path* is too deep.
-
-    YAML aliases can make a collection reachable at several depths. A simple
-    ``complete`` set that skips a previously visited object misses a deeper
-    second path. Compute each shared node's height once (iterative post-order),
-    then enforce the depth limit using the longest descendant path.
-    """
-    active: set[int] = set()
-    heights: dict[int, int] = {}
-    stack: list[tuple[Any, bool]] = [(value, False)]
-    visited = 0
-    collections = (dict, list, tuple, set, frozenset)
-    while stack:
-        current, leaving = stack.pop()
-        if not isinstance(current, collections):
-            continue
-        identity = id(current)
-        if leaving:
-            active.discard(identity)
-            if isinstance(current, dict):
-                children = [part for pair in current.items() for part in pair]
-            else:
-                children = list(current)
-            child_heights = [heights[id(child)] for child in children
-                             if isinstance(child, collections)]
-            height = 1 + max(child_heights) if child_heights else 0
-            if height > MAX_YAML_DEPTH:
-                raise yaml.YAMLError(
-                    errors.ERROR_MESSAGES['yaml.nesting_limit'].format(limit=MAX_YAML_DEPTH)
-                )
-            heights[identity] = height
-            continue
-        if identity in active:
+    """Reject cycles and collection graphs deeper/larger than runtime limits."""
+    def fail(kind: str, limit: int | None) -> NoReturn:
+        if kind == "recursive_alias":
             raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.recursive_alias'])
-        if identity in heights:
-            continue
-        visited += 1
-        if visited > MAX_YAML_COLLECTIONS:
-            raise yaml.YAMLError(
-                errors.ERROR_MESSAGES['yaml.collection_limit'].format(limit=MAX_YAML_COLLECTIONS)
-            )
-        active.add(identity)
-        stack.append((current, True))
-        if isinstance(current, dict):
-            children = [part for pair in current.items() for part in pair]
-        else:
-            children = list(current)
-        for child in reversed(children):
-            if not isinstance(child, collections):
-                continue
-            child_id = id(child)
-            if child_id in active:
-                raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.recursive_alias'])
-            if child_id not in heights:
-                stack.append((child, False))
+        if kind == "nesting_limit":
+            raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.nesting_limit'].format(limit=limit))
+        raise yaml.YAMLError(errors.ERROR_MESSAGES['yaml.collection_limit'].format(limit=limit))
+
+    validate_collection_graph(
+        value, max_nodes=MAX_YAML_COLLECTIONS, max_depth=MAX_YAML_DEPTH, on_failure=fail,
+    )
 
 
 def load_yaml_document(

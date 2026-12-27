@@ -45,5 +45,8 @@ def utc_timestamp_iso(timestamp: float, timespec: str = "auto") -> str:
         raise ValueError(errors.ERROR_MESSAGES['timeutil.timestamp_must_be_a_finite_number']) from exc
     if not math.isfinite(stamp):
         raise ValueError(errors.ERROR_MESSAGES['timeutil.timestamp_must_be_a_finite_number'])
-    value = datetime.fromtimestamp(stamp, timezone.utc)
+    try:
+        value = datetime.fromtimestamp(stamp, timezone.utc)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise ValueError(errors.ERROR_MESSAGES['timeutil.timestamp_out_of_range']) from exc
     return format_utc_iso(value, timespec=timespec)

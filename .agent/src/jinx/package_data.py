@@ -12,7 +12,7 @@ on the prompt catalog and is available during prompt self-validation.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 import yaml
 
@@ -29,74 +29,39 @@ def _message(message_key: str, **values: Any) -> str:
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys instead of overwriting them."""
+    """Safe YAML loader that rejects duplicate mapping keys."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         if not isinstance(node, yaml.MappingNode):
             raise PackageDataError(_message("package_data.root_mapping_required"))
-        seen = set()
-        for key_node, _value_node in node.value:
-            key = self.construct_object(key_node, deep=True)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                continue
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    None,
-                    None,
-                    _message("package_data.duplicate_yaml_key", key=key),
-                    key_node.start_mark,
-                )
-            seen.add(key)
+        from .yamlcore import duplicate_mapping_key
+
+        duplicate = duplicate_mapping_key(self, node)
+        if duplicate is not None:
+            key, key_node = duplicate
+            raise yaml.constructor.ConstructorError(
+                None, None, _message("package_data.duplicate_yaml_key", key=key),
+                key_node.start_mark,
+            )
         return super().construct_mapping(node, deep=deep)
 
 
 def _reject_recursive_aliases(
     value: Any, *, source: str, max_nodes: int, max_depth: int,
 ) -> None:
-    """Reject cyclic YAML aliases while allowing ordinary shared aliases.
+    """Reject cyclic or over-deep aliases in built-in and task-local data."""
+    from .yamlcore import validate_collection_graph
 
-    PyYAML's safe loader intentionally supports recursive aliases. They are
-    valid YAML, but cyclic configuration/prompt data is not a useful runtime
-    representation and can trigger unbounded recursion in later consumers.
-    The iterative walk also applies a conservative structural depth/node cap.
-    """
-    active: set[int] = set()
-    complete: set[int] = set()
-    stack: list[tuple[Any, bool, int]] = [(value, False, 0)]
-    visited_nodes = 0
-
-    while stack:
-        current, leaving, depth = stack.pop()
-        if not isinstance(current, (dict, list, tuple, set, frozenset)):
-            continue
-        identity = id(current)
-        if leaving:
-            active.discard(identity)
-            complete.add(identity)
-            continue
-        if identity in active:
+    def fail(kind: str, limit: int | None) -> NoReturn:
+        if kind == "recursive_alias":
             raise PackageDataError(_message("package_data.recursive_alias", source=source))
-        if identity in complete:
-            continue
-        if depth > max_depth:
+        if kind == "nesting_limit":
             raise PackageDataError(_message("package_data.nesting_limit", source=source))
-        visited_nodes += 1
-        if visited_nodes > max_nodes:
-            raise PackageDataError(_message("package_data.collection_limit", source=source))
-        active.add(identity)
-        stack.append((current, True, depth))
-        if isinstance(current, dict):
-            children = []
-            for key, item in current.items():
-                children.append(key)
-                children.append(item)
-        else:
-            children = list(current)
-        for child in reversed(children):
-            if isinstance(child, (dict, list, tuple, set, frozenset)):
-                stack.append((child, False, depth + 1))
+        raise PackageDataError(_message("package_data.collection_limit", source=source))
+
+    validate_collection_graph(
+        value, max_nodes=max_nodes, max_depth=max_depth, on_failure=fail,
+    )
 
 
 def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:

@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.8--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.9--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -93,11 +93,11 @@ Shell внутри контейнера, `docker exec`, терминал, tmux �
 | Где | Что |
 | :--- | :--- |
 | `.agent/` | среда выполнения (`jinx.py` и `src/jinx/`) и текст лицензии JINX (`LICENSE.md` и её переводы), состояние запусков, файлы раундов и уроки JINX появляются здесь по мере работы |
-| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | правила JINX, по одному файлу инструкций на редактор (Claude Code читает `CLAUDE.md`, Codex CLI, OpenCode, Grok Build и Kimi Code CLI, `AGENTS.md`, Gemini CLI, `GEMINI.md`), между `<!-- JINX:BEGIN … -->` и `<!-- JINX:END -->`, текст вокруг них остаётся вашим |
-| `.claude/skills/`, `.agents/skills/` | команда `/jinx` (навык `jinx/`) в обеих папках редакторов, старые вспомогательные навыки больше не устанавливаются. Claude Code читает первую папку. Gemini CLI, Codex CLI, OpenCode, Grok Build и Kimi Code CLI, вторую |
+| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | правила JINX в нативных файлах инструкций хостов: Claude Code читает `CLAUDE.md`; Codex CLI, OpenCode, Grok Build, Kimi Code CLI и Antigravity CLI читают `AGENTS.md`; Gemini CLI и Antigravity CLI читают `GEMINI.md`, между `<!-- JINX:BEGIN … -->` и `<!-- JINX:END -->`, текст вокруг них остаётся вашим |
+| `.claude/skills/`, `.agents/skills/` | команда `/jinx` (навык `jinx/`) в обеих папках редакторов, старые вспомогательные навыки больше не устанавливаются. Claude Code читает первую папку. Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI и Antigravity CLI, вторую |
 | `.gitignore` | управляемые блоки: в сторонних проектах они исключают установленный runtime JINX, его отдельные навыки, созданные только JINX файлы инструкций и состояние запусков из git, файлы инструкций с текстом проекта остаются видимыми Git, а блок runtime не добавляется в собственный репозиторий JINX |
 
-**Что такое `/jinx`.** Это команда/навык редактора, запускающая FULL-сессию runtime. Хост может выбрать её автоматически по правилам маршрутизации, а пользователь может вызвать её явно, чтобы принудительно включить FULL. Команда передаёт запрос без изменений и возвращает вывод JINX. В Claude Code навык запускает runtime напрямую, поэтому модели не нужно писать команду оболочки, а сообщение не требует shell-экранирования: кавычки, `$`, обратные кавычки и текст на любом языке передаются как есть. Codex CLI, OpenCode, Gemini CLI, Grok Build и Kimi Code CLI используют инструкции навыка, чтобы запустить нужную команду через bash или PowerShell. Исключения DIRECT полностью обходят `/jinx` и не создают состояние сессий или IPC JINX.
+**Что такое `/jinx`.** Это команда/навык редактора, запускающая FULL-сессию runtime. Хост может выбрать её автоматически по правилам маршрутизации, а пользователь может вызвать её явно, чтобы принудительно включить FULL. Команда передаёт запрос без изменений и возвращает вывод JINX. В Claude Code навык запускает runtime напрямую, поэтому модели не нужно писать команду оболочки, а сообщение не требует shell-экранирования: кавычки, `$`, обратные кавычки и текст на любом языке передаются как есть. Codex CLI, OpenCode, Gemini CLI, Grok Build, Kimi Code CLI и Antigravity CLI используют инструкции навыка, чтобы запустить нужную команду через bash или PowerShell. Исключения DIRECT полностью обходят `/jinx` и не создают состояние сессий или IPC JINX.
 
 В release wheel также входит автоматически сформированный при сборке `runtime-manifest.yaml` с полным перечнем Python/YAML-модулей и SHA-256 каждого файла. Перед установкой или диагностикой установщик сверяет этот перечень с фактическим содержимым пакета: отсутствующий, лишний или изменённый модуль делает release kit неполным, поэтому частичная установка не будет молча считаться успешной.
 
@@ -1485,7 +1485,7 @@ JINX не поставляет и не запускает автоматичес
 
 ## 8. Интеграция с хостом и протокол маршрутизации запросов
 
-JINX: локальная среда выполнения, а не провайдер модели или редактор. `jinx install` поддерживает Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build и Kimi Code CLI. Редактор/хост отвечает за вызов модели, учётные данные, нативные инструменты и запросы разрешений. JINX предоставляет локальный контракт обмена запросами и ответами через файловый YAML IPC. Он сам не вызывает Anthropic или API другого провайдера модели и не выдаёт разрешения на запуск инструментов хоста.
+JINX: локальная среда выполнения, а не провайдер модели или редактор. `jinx install` поддерживает Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build, Kimi Code CLI и Antigravity CLI. Редактор/хост отвечает за вызов модели, учётные данные, нативные инструменты и запросы разрешений. JINX предоставляет локальный контракт обмена запросами и ответами через файловый YAML IPC. Он сам не вызывает Anthropic или API другого провайдера модели и не выдаёт разрешения на запуск инструментов хоста.
 
 ### Ответственность за маршрутизацию
 

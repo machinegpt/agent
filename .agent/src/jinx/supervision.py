@@ -35,6 +35,9 @@ from .config import (
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
+from .process_identity import (
+    _DarwinProcBSDInfo, _darwin_process_birth_token, _process_state, process_birth_token,
+)
 from .yamlutil import load_yaml_document
 
 logger = logging.getLogger("jinx.supervision")
@@ -43,60 +46,8 @@ _MAX_STATE_BYTES = 2 * 1024 * 1024
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
 
 
-class _DarwinProcBSDInfo(ctypes.Structure):
-    """Stable public ``proc_bsdinfo`` prefix/layout from macOS ``sys/proc_info.h``."""
-
-    _fields_ = [
-        ("pbi_flags", ctypes.c_uint32),
-        ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32),
-        ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32),
-        ("pbi_uid", ctypes.c_uint32),
-        ("pbi_gid", ctypes.c_uint32),
-        ("pbi_ruid", ctypes.c_uint32),
-        ("pbi_rgid", ctypes.c_uint32),
-        ("pbi_svuid", ctypes.c_uint32),
-        ("pbi_svgid", ctypes.c_uint32),
-        ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16),
-        ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32),
-        ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32),
-        ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32),
-        ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64),
-        ("pbi_start_tvusec", ctypes.c_uint64),
-    ]
 
 
-def _darwin_process_birth_token(pid: int) -> Optional[str]:
-    """Read the kernel process start timestamp through macOS libproc.
-
-    ``ps lstart`` has only one-second resolution and is not sufficient for a
-    PID-reuse fence. ``proc_pidinfo(PROC_PIDTBSDINFO)`` exposes the kernel's
-    seconds-plus-microseconds process start timestamp instead.
-    """
-    try:
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-        proc_pidinfo = libproc.proc_pidinfo
-        proc_pidinfo.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
-        ]
-        proc_pidinfo.restype = ctypes.c_int
-        info = _DarwinProcBSDInfo()
-        expected_size = ctypes.sizeof(info)
-        written = proc_pidinfo(
-            pid, 3, 0, ctypes.byref(info), expected_size,  # PROC_PIDTBSDINFO
-        )
-        if (written != expected_size or info.pbi_pid != pid
-                or info.pbi_start_tvsec <= 0 or not 0 <= info.pbi_start_tvusec < 1_000_000):
-            return None
-        return f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
-    except (AttributeError, OSError, TypeError, ValueError, OverflowError):
-        return None
 
 
 class SupervisorError(RuntimeError):
@@ -164,86 +115,8 @@ def control_path(office: mail.Office, sid: str) -> Path:
     return path
 
 
-def process_birth_token(pid: int) -> Optional[str]:
-    """Return a PID-reuse-resistant process identity where the OS exposes one."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return None
-    if os.name == "posix" and Path("/proc").is_dir():
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-            close = stat_text.rfind(")")
-            if close < 0:
-                return None
-            fields = stat_text[close + 1:].strip().split()
-            start_ticks = fields[19]  # proc stat field 22, after pid/comm (fields 1-2)
-            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-            return f"linux:{boot_id}:{start_ticks}"
-        except (OSError, IndexError, UnicodeError):
-            return None
-    if sys.platform == "darwin":
-        return _darwin_process_birth_token(pid)
-    if os.name == "nt":
-        try:
-            from ctypes import wintypes
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
-                                                 ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
-                                                 ctypes.POINTER(wintypes.FILETIME)]
-            kernel32.GetProcessTimes.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                return None
-            try:
-                creation = wintypes.FILETIME()
-                exit_time = wintypes.FILETIME()
-                kernel = wintypes.FILETIME()
-                user = wintypes.FILETIME()
-                if not kernel32.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time),
-                                                ctypes.byref(kernel), ctypes.byref(user)):
-                    return None
-                created = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-                return f"windows:{created}"
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return None
-    return None
 
 
-def _process_state(pid: Any, birth: Any) -> str:
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return "unknown"
-    current = process_birth_token(pid)
-    if current is None:
-        try:
-            os.kill(pid, 0)
-            return "unknown"
-        except ProcessLookupError:
-            return "gone"
-        except PermissionError:
-            return "unknown"
-        except OSError:
-            return "unknown"
-    if not isinstance(birth, str) or not birth:
-        return "unknown"
-    if current != birth:
-        return "reused"
-    if os.name == "posix" and Path("/proc").is_dir():
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-            close = stat_text.rfind(")")
-            fields = stat_text[close + 1:].strip().split() if close >= 0 else []
-            if fields and fields[0] in ("Z", "X"):
-                # A zombie has exited and cannot execute or write, even if the
-                # parent process has not yet reaped its PID.
-                return "gone"
-        except (OSError, IndexError, UnicodeError):
-            return "gone"
-    return "same"
 
 
 def _session_control(office: mail.Office, sid: str) -> Dict[str, Any]:
@@ -287,136 +160,31 @@ def _append_event(
 
 
 def _snapshot_paths(office: mail.Office, parent_sid: str) -> Tuple[Path, Path]:
-    directory = _supervision_dir(office, parent_sid)
-    return directory, directory / "queue-snapshot.latest.yaml"
+    from .supervision_snapshots import _snapshot_paths as implementation
 
+    return implementation(office, parent_sid)
 
 def _verified_snapshot_payload(directory: Path, parent_sid: str, filename: str) -> Optional[Tuple[str, str]]:
-    """Read one filename-bound snapshot only after its adjacent digest record verifies."""
-    if (not isinstance(filename, str) or Path(filename).name != filename
-            or not filename.startswith("queue-snapshot-") or not filename.endswith(".yaml")):
-        return None
-    snapshot = directory / filename
-    metadata_path = directory / (filename + ".meta.yaml")
-    if not _safe_path(snapshot) or not _safe_path(metadata_path):
-        return None
-    metadata = _read_yaml(metadata_path, _MAX_CONTROL_BYTES)
-    if metadata.get("version") != 2 or metadata.get("parent") != parent_sid:
-        return None
-    try:
-        payload = read_bytes(snapshot, split.MAX_QUEUE_BYTES).decode("utf-8")
-    except (OSError, UnicodeError, ValueError):
-        return None
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    if not isinstance(metadata.get("sha256"), str) or digest != metadata.get("sha256"):
-        return None
-    return payload, digest
+    from .supervision_snapshots import _verified_snapshot_payload as implementation
 
+    return implementation(directory, parent_sid, filename)
 
 def persist_queue_snapshot(office: mail.Office, parent_sid: str, payload: str) -> Dict[str, Any]:
-    """Persist an immutable, digest-bound queue generation before moving the latest pointer.
+    from .supervision_snapshots import persist_queue_snapshot as implementation
 
-    The previous pointer remains valid if the process crashes before the new pointer
-    is atomically published. This avoids destroying the only known-good snapshot
-    while replacing it.
-    """
-    if not isinstance(payload, str) or len(payload.encode("utf-8")) > split.MAX_QUEUE_BYTES:
-        raise SupervisorError(errors.ERROR_MESSAGES["supervision.snapshot_invalid_or_too_large"])
-    directory, latest_path = _snapshot_paths(office, parent_sid)
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    filename = f"queue-snapshot-{time.time_ns()}-{digest[:16]}.yaml"
-    snapshot = directory / filename
-    metadata_path = directory / (filename + ".meta.yaml")
-    if not _safe_path(snapshot) or not _safe_path(metadata_path) or not _safe_path(latest_path):
-        raise SupervisorError(errors.ERROR_MESSAGES["supervision.unsafe_control_path"])
-    mail.atomic_write(snapshot, payload, fsync=True)
-    mail.atomic_write(metadata_path, mail.dump_yaml({
-        "version": 2, "parent": _sid(parent_sid), "filename": filename,
-        "sha256": digest, "updated_at": time.time(),
-    }), fsync=True)
-    mail.atomic_write(latest_path, mail.dump_yaml({
-        "version": 2, "parent": _sid(parent_sid), "filename": filename,
-        "sha256": digest, "updated_at": time.time(),
-    }), fsync=True)
-
-    # Retain a few immutable generations so a later disk-level corruption of the
-    # newest file does not erase every recovery point. Cleanup is best-effort.
-    try:
-        snapshots = sorted(
-            (entry for entry in directory.glob("queue-snapshot-*.yaml")
-             if not entry.name.endswith(".meta.yaml") and _safe_path(entry)),
-            key=lambda entry: entry.stat().st_mtime,
-            reverse=True,
-        )
-        for obsolete in snapshots[4:]:
-            meta = directory / (obsolete.name + ".meta.yaml")
-            if not is_link_or_reparse_point(obsolete) and (not meta.exists() or not is_link_or_reparse_point(meta)):
-                obsolete.unlink(missing_ok=True)
-                meta.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return {"sha256": digest, "filename": filename}
-
+    return implementation(office, parent_sid, payload)
 
 def restore_last_good_queue(office: mail.Office, parent_sid: str) -> Dict[str, Any]:
-    """Restore the newest digest-verified, schema-valid snapshot without guessing."""
-    parent_sid = _sid(parent_sid)
-    directory, latest_path = _snapshot_paths(office, parent_sid)
-    pointer = _read_yaml(latest_path, _MAX_CONTROL_BYTES)
-    candidates: List[str] = []
-    if pointer.get("version") == 2 and pointer.get("parent") == parent_sid:
-        filename = pointer.get("filename")
-        if isinstance(filename, str):
-            candidates.append(filename)
-    # If the pointer or its target was corrupted, search retained immutable
-    # generations from newest to oldest and accept only adjacent digest records.
-    try:
-        older = sorted(
-            (entry for entry in directory.glob("queue-snapshot-*.yaml")
-             if not entry.name.endswith(".meta.yaml") and _safe_path(entry)),
-            key=lambda entry: entry.stat().st_mtime,
-            reverse=True,
-        )
-        candidates.extend(entry.name for entry in older if entry.name not in candidates)
-    except OSError:
-        pass
+    from .supervision_snapshots import restore_last_good_queue as implementation
 
-    last_status = "no_verified_snapshot"
-    for filename in candidates:
-        verified = _verified_snapshot_payload(directory, parent_sid, filename)
-        if verified is None:
-            last_status = "snapshot_digest_or_metadata_invalid"
-            continue
-        payload, digest = verified
-        try:
-            restored = load_yaml_document(payload.encode("utf-8"), max_bytes=split.MAX_QUEUE_BYTES)
-            if not isinstance(restored, dict) or restored.get("parent") != parent_sid:
-                last_status = "snapshot_schema_invalid"
-                continue
-            contract = restored.get("parent_preflight_contract", {})
-            restored["parent_preflight_contract"] = split._validate_preflight_contract(contract)
-            split._validate_queue_state(
-                restored, parent_sid,
-                split._legacy_write_scope_markers(split._queue_path(office, parent_sid), restored.get("plan")),
-            )
-            normalized = mail.dump_yaml(restored)
-            if len(normalized.encode("utf-8")) > split.MAX_QUEUE_BYTES:
-                last_status = "snapshot_too_large"
-                continue
-        except (OSError, ValueError, TypeError, yaml.YAMLError, split.SplitError, RecursionError):
-            last_status = "snapshot_schema_invalid"
-            continue
-        target = split._queue_path(office, parent_sid)
-        if not _safe_path(target):
-            return {"status": "queue_target_unsafe"}
-        mail.atomic_write(target, normalized, office.fsync)
-        # Repair the pointer to the generation actually restored.
-        mail.atomic_write(latest_path, mail.dump_yaml({
-            "version": 2, "parent": parent_sid, "filename": filename,
-            "sha256": digest, "updated_at": time.time(),
-        }), fsync=True)
-        return {"status": "restored", "sha256": digest, "filename": filename}
-    return {"status": last_status}
+    return implementation(office, parent_sid)
+
+
+
+
+
+
+
 
 def _file_age(path: Path, now: float) -> Optional[float]:
     try:
@@ -1169,180 +937,10 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
         return actions
 
 
-def _daemon_status_path(office: mail.Office, parent_sid: str) -> Path:
-    return _supervision_dir(office, parent_sid) / "daemon.yaml"
 
 
-def ensure_watchdog_daemon(office: mail.Office, parent_sid: str, *, known_active: bool = False) -> Dict[str, Any]:
-    """Start one detached watchdog per active swarm, duplicate callers are harmless."""
-    parent_sid = _sid(parent_sid)
-    if not known_active:
-        try:
-            queue = split.read_plan(office, parent_sid)
-        except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
-            return {"status": "queue_unavailable"}
-        if queue.get("status") != "active":
-            return {"status": "not_active"}
-
-    directory = _supervision_dir(office, parent_sid)
-    status_path = _daemon_status_path(office, parent_sid)
-    launch_lock = directory / ".daemon-launch.lock"
-    with process_lock(launch_lock, timeout=0.0) as held:
-        if not held:
-            return {"status": "launch_in_progress"}
-        record = _read_yaml(status_path, _MAX_CONTROL_BYTES)
-        pid = record.get("pid")
-        birth = record.get("process_birth")
-        process_state = _process_state(pid, birth)
-        if record.get("state") in ("starting", "running"):
-            if process_state in ("same", "unknown"):
-                # Unknown is deliberately conservative: never duplicate a daemon
-                # merely because this host cannot inspect another process.
-                return {"status": "already_running", "pid": pid}
-
-        command = [
-            sys.executable, "-m", "jinx.cli", "--supervise", "--parent", parent_sid,
-            "--session", parent_sid, "--supervise-action", "watch",
-        ]
-        environment = os.environ.copy()
-        import_paths = [entry for entry in sys.path if isinstance(entry, str) and entry]
-        inherited = environment.get("PYTHONPATH", "")
-        if inherited:
-            import_paths.append(inherited)
-        environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(import_paths))
-        environment["JINX_IPC_DIR"] = str(office.root.resolve())
-        environment.setdefault("JINX_PROJECT_ROOT", str(AGENT_DIR.parent.resolve()))
-        kwargs: Dict[str, Any] = {
-            "cwd": str(AGENT_DIR.parent), "env": environment,
-            "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL, "close_fds": True,
-        }
-        if os.name == "posix":
-            kwargs["start_new_session"] = True
-        elif os.name == "nt":
-            kwargs["creationflags"] = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            )
-        try:
-            child = subprocess.Popen(command, **kwargs)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            logger.error(errors.LOG_MESSAGES["runner.supervisor_daemon_start_failed"], exc)
-            return {"status": "start_failed", "error": str(exc)[:500]}
-        birth_token = None
-        for _ in range(10):
-            birth_token = process_birth_token(child.pid)
-            if birth_token:
-                break
-            time.sleep(0.02)
-        mail.atomic_write(status_path, mail.dump_yaml({
-            "version": 1, "parent": parent_sid, "state": "starting",
-            "pid": child.pid, "process_birth": birth_token,
-            "started_at": time.time(), "heartbeat_at": time.time(),
-        }), fsync=True)
-        return {"status": "started", "pid": child.pid}
 
 
-def run_watchdog_daemon(office: mail.Office, parent_sid: str) -> int:
-    """Run autonomous out-of-band supervision independently of every model worker."""
-    parent_sid = _sid(parent_sid)
-    if not _authorized_actor(office, parent_sid, parent_sid):
-        logger.error(prompts.SUPERVISOR_COMMAND_DENIED)
-        return 2
-    directory = _supervision_dir(office, parent_sid)
-    owner_lock = directory / ".daemon-owner.lock"
-    status_path = _daemon_status_path(office, parent_sid)
-    with process_lock(owner_lock, timeout=0.0) as held:
-        if not held:
-            return 0
-        pid = os.getpid()
-        birth = process_birth_token(pid)
-        if not birth:
-            # The service may still inspect and publish evidence, but it cannot
-            # claim a stable owner identity on a host without process tokens.
-            logger.error(errors.LOG_MESSAGES["supervision.daemon_unexpected_exit"], "process identity unavailable")
-            return 1
-        mail.atomic_write(status_path, mail.dump_yaml({
-            "version": 1, "parent": parent_sid, "state": "running",
-            "pid": pid, "process_birth": birth,
-            "started_at": time.time(), "heartbeat_at": time.time(),
-        }), fsync=True)
-        terminal_since: Optional[float] = None
-        try:
-            while True:
-                # Final swarm cleanup intentionally removes the durable queue
-                # and root IPC session directory. Do not restore a last-good
-                # snapshot after that point: the daemon belongs to that root.
-                parent_directory = office._session_dir(parent_sid)
-                parent_card = office.card(parent_sid)
-                queue_path = split._queue_path(office, parent_sid)
-                if (parent_directory is None
-                        or (isinstance(parent_card, dict)
-                            and parent_card.get("state") == "done"
-                            and not queue_path.exists())):
-                    mail.atomic_write(status_path, mail.dump_yaml({
-                        "version": 1, "parent": parent_sid, "state": "stopped",
-                        "pid": pid, "process_birth": birth, "stopped_at": time.time(),
-                        "reason": "root_queue_removed",
-                    }), fsync=True)
-                    return 0
-                try:
-                    state = split.read_plan(office, parent_sid)
-                except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
-                    restored = restore_last_good_queue(office, parent_sid)
-                    if restored.get("status") == "restored":
-                        state = split.read_plan(office, parent_sid)
-                    else:
-                        _append_event(office, parent_sid, {
-                            "at": time.time(), "kind": "daemon_queue_unavailable",
-                            "restore_status": restored.get("status"),
-                        })
-                        state = {}
-                actions: List[Dict[str, Any]] = []
-                if state:
-                    actions = watchdog_tick(office, parent_sid, parent_sid)
-                    # Re-read after the watchdog: it may have repaired the queue or
-                    # changed task states. A late recovery append restarts the grace.
-                    try:
-                        state = split.read_plan(office, parent_sid)
-                    except (OSError, ValueError, TypeError, mail.MailError, split.SplitError):
-                        state = {}
-                queue_status = state.get("status") if state else "unavailable"
-                no_running = not any(
-                    isinstance(item, dict) and item.get("status") == "running"
-                    for item in (state.get("tasks") or {}).values()
-                ) if state else False
-                if queue_status in _TERMINAL and no_running:
-                    terminal_since = terminal_since or time.time()
-                    if time.time() - terminal_since >= TEAM_SUPERVISOR_TERMINAL_GRACE_S:
-                        break
-                else:
-                    terminal_since = None
-                mail.atomic_write(status_path, mail.dump_yaml({
-                    "version": 1, "parent": parent_sid, "state": "running",
-                    "pid": pid, "process_birth": birth,
-                    "started_at": float(_read_yaml(status_path, _MAX_CONTROL_BYTES).get("started_at") or time.time()),
-                    "heartbeat_at": time.time(), "queue_status": queue_status,
-                    "last_actions": actions[-16:],
-                }), fsync=False)
-                time.sleep(max(1.0, float(TEAM_SUPERVISOR_POLL_S)))
-            mail.atomic_write(status_path, mail.dump_yaml({
-                "version": 1, "parent": parent_sid, "state": "stopped",
-                "pid": pid, "process_birth": birth, "stopped_at": time.time(),
-                "reason": "queue_terminal",
-            }), fsync=True)
-            return 0
-        except BaseException as exc:
-            try:
-                mail.atomic_write(status_path, mail.dump_yaml({
-                    "version": 1, "parent": parent_sid, "state": "failed",
-                    "pid": pid, "process_birth": birth, "failed_at": time.time(),
-                    "error_type": type(exc).__name__,
-                }), fsync=True)
-            except Exception:
-                pass
-            logger.exception(errors.LOG_MESSAGES["supervision.daemon_unexpected_exit"], type(exc).__name__)
-            return 1
 
 
 def guard_session(office: mail.Office, sid: str, parent_sid: str = "",
@@ -1417,3 +1015,9 @@ def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str]
         return 1
     _print_command_result(result)
     return 0
+
+
+# Detached watchdog lifecycle is separated from supervision policy.
+from .supervision_daemon import (
+    _daemon_status_path, ensure_watchdog_daemon, run_watchdog_daemon,
+)

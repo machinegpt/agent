@@ -20,8 +20,9 @@ This module adds that third layer without replacing either:
   predicates),
 * revision and retraction never delete history: they supersede/retract a record
   and mark its dependants stale so the next reader knows what needs review,
-* search uses field-weighted BM25, corpus-derived term rarity, cautious word-form
-  matching, context/type/status filters, recency, confidence and relation expansion.
+* search ranking lives in a separate pure retrieval module and uses field-weighted
+  BM25, corpus-derived term rarity, cautious word-form matching, context/type/status
+  filters, recency, confidence and relation expansion.
   It does not discard words through language-specific stopword lists,
 * the store is one project-level YAML file guarded by an OS file lock and an
   atomic replace, so every session sees the same knowledge.
@@ -34,48 +35,35 @@ rejected without losing the store.
 
 from __future__ import annotations
 
-
 from . import errors, prompts
 import contextlib
-import hashlib
 import io
 import logging
 import math
 import os
-import re
 import sys
-import unicodedata
-from collections import Counter
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
 from .yamlutil import load_yaml_document
-from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import prompts
 from .locking import process_lock
-from .timeutil import format_utc_iso, utc_now_iso
+from .timeutil import utc_now_iso
 from .state import AGENT_DIR, atomic_write_yaml
 from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point
+from .knowledge_text import _age_days, _norm, _slug
+from .knowledge_search import Hit, search_records, render_hits
 from .config import (
     MAX_BATCH_OPS, MAX_OPERATIONS_BYTES, MAX_YAML_DOCUMENT_BYTES,
     KNOWLEDGE_STORE_PATH as STORE_PATH, KNOWLEDGE_ENABLED as ENABLED,
     KNOWLEDGE_MAX_RECORDS as MAX_RECORDS, KNOWLEDGE_MAX_HISTORY as MAX_HISTORY,
     KNOWLEDGE_MAX_RELATIONS as MAX_RELATIONS, KNOWLEDGE_MAX_TAGS as MAX_TAGS,
     KNOWLEDGE_INJECT_LIMIT as INJECT_LIMIT, KNOWLEDGE_BUDGET_CHARS as BUDGET_CHARS,
-    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT, KNOWLEDGE_GRAPH_DEPTH as GRAPH_DEPTH,
-    KNOWLEDGE_RECORD_LINE_CHARS as RECORD_LINE_CHARS,
-    KNOWLEDGE_TOKEN_MATCH_LIMIT, KNOWLEDGE_SLUG_MAX_CHARS, KNOWLEDGE_CHAR_NGRAM_SIZE,
-    DEFAULT_FILE_LOCK_TIMEOUT_S,
-    KNOWLEDGE_BM25_K1 as _BM25_K1, KNOWLEDGE_BM25_B as _BM25_B,
-    KNOWLEDGE_PREDICATE_WEIGHTS as PREDICATE_WEIGHT,
-    KNOWLEDGE_STATUS_BOOSTS as STATUS_BOOST,
-    KNOWLEDGE_FIELD_WEIGHTS as _FIELD_WEIGHTS, KNOWLEDGE_PROJECT,
+    KNOWLEDGE_SEARCH_LIMIT as SEARCH_LIMIT,
+    DEFAULT_FILE_LOCK_TIMEOUT_S, KNOWLEDGE_PROJECT,
 )
 
 SHARED_KNOWLEDGE_HEADER = prompts.SHARED_KNOWLEDGE_HEADER
@@ -85,73 +73,11 @@ logger = logging.getLogger("jinx.knowledge")
 # one memory a project shares across sessions, not a per-run file. Engine settings
 # are code-owned in ``config.py``, aliases above preserve this module's public API.
 
-VALID_STATUSES: Tuple[str, ...] = (
-    "active", "disputed", "superseded", "retracted", "archived",
+from .knowledge_models import (
+    DEFAULT_STATUSES, STALE_PREDICATES, SYMMETRIC_PREDICATES, VALID_STATUSES,
+    KnowledgeBusy, KnowledgeError, KnowledgeRecord, KnowledgeState, Provenance,
+    Relation, StoreData, _clean_id, _clip, _iso_or_now, _make_id,
 )
-DEFAULT_STATUSES: Tuple[str, ...] = ("active", "disputed")
-SYMMETRIC_PREDICATES = frozenset(("contradicts", "related_to", "confirms"))
-STALE_PREDICATES = frozenset(("depends_on", "derived_from", "refines", "used_in"))
-# Search deliberately has no language-specific stopword list. Every query token
-# is retained, corpus statistics decide how informative it is.
-
-
-def _clip(value: Any, limit: int) -> str:
-    text = " ".join(("" if value is None else str(value)).split())
-    if limit > 0 and len(text) > limit:
-        return text[: limit - 1].rstrip() + "…"
-    return text
-
-
-def _norm(value: Any) -> str:
-    """Case/punctuation/whitespace-insensitive text for matching and duplicate checks."""
-    lowered = str(value or "").casefold()
-    stripped = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in lowered)
-    return " ".join(stripped.split())
-
-
-def _slug(value: Any, limit: int = KNOWLEDGE_SLUG_MAX_CHARS) -> str:
-    text = _norm(value).replace(" ", "_")
-    text = re.sub(r"[^0-9a-zа-яё_]+", "_", text, flags=re.IGNORECASE).strip("_")
-    return text[:limit] or ""
-
-
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-
-
-def _tokens(text: Any) -> List[str]:
-    """Unicode-normalized words. No language-dependent words are discarded."""
-    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
-    return _TOKEN_RE.findall(normalized)
-
-
-def _content_tokens(text: Any) -> List[str]:
-    """Compatibility name retained for callers. Returns every token."""
-    return _tokens(text)
-
-
-def _iso_or_now(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return utc_now_iso("microseconds")
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return format_utc_iso(parsed, timespec="microseconds")
-    except (TypeError, ValueError):
-        return utc_now_iso("microseconds")
-
-
-def _age_days(value: Any) -> float:
-    try:
-        text = str(value or "").replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return max(0.0, (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds() / 86400.0)
-    except (TypeError, ValueError):
-        return 3650.0
-
 
 def default_project() -> str:
     """Name records for the active project, never for the global CLI environment."""
@@ -159,377 +85,6 @@ def default_project() -> str:
         return KNOWLEDGE_PROJECT
     project_agent = _project_agent_dir()
     return project_agent.parent.name if project_agent else "project"
-
-
-class KnowledgeError(RuntimeError):
-    """A store problem the caller should report rather than silently accept."""
-
-
-class KnowledgeBusy(KnowledgeError):
-    """Another session held the store lock for the whole timeout."""
-
-
-# ---------------------------------------------------------------------------
-# Schema
-# ---------------------------------------------------------------------------
-
-
-class Relation(BaseModel):
-    """One directed edge from a record to another id (or an external entity)."""
-
-    predicate: str = "related_to"
-    target: str
-    note: str = ""
-
-    @field_validator("predicate", mode="before")
-    @classmethod
-    def _valid_predicate(cls, value: Any) -> str:
-        slug = _slug(value, 32) or "related_to"
-        return slug
-
-    @field_validator("target", mode="before")
-    @classmethod
-    def _valid_target(cls, value: Any) -> str:
-        text = _clip(value, 120)
-        if not text:
-            raise ValueError(prompts.KNOWLEDGE_RELATION_TARGET_EMPTY)
-        return text
-
-    @field_validator("note", mode="before")
-    @classmethod
-    def _valid_note(cls, value: Any) -> str:
-        return _clip(value, 240)
-
-
-class Provenance(BaseModel):
-    """Where a record came from and who last touched it."""
-
-    created_by: str = "jinx"
-    session: str = ""
-    source: str = ""
-    evidence: str = ""
-    created_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
-    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
-
-    @field_validator("created_by", "session", "source", mode="before")
-    @classmethod
-    def _short_text(cls, value: Any) -> str:
-        return _clip(value, 160)
-
-    @field_validator("evidence", mode="before")
-    @classmethod
-    def _evidence(cls, value: Any) -> str:
-        return _clip(value, 600)
-
-    @field_validator("created_at", "updated_at", mode="before")
-    @classmethod
-    def _timestamp(cls, value: Any) -> str:
-        return _iso_or_now(value)
-
-
-class KnowledgeState(BaseModel):
-    """Lifecycle and trust of a record. A record is never silently overwritten."""
-
-    status: str = "active"
-    confidence: float = 0.6
-    confirmations: int = 0
-    validators: List[str] = Field(default_factory=list)
-    stale: bool = False
-    stale_reason: str = ""
-
-    @field_validator("status", mode="before")
-    @classmethod
-    def _status(cls, value: Any) -> str:
-        name = str(value or "active").strip().lower()
-        if name not in VALID_STATUSES:
-            raise ValueError(prompts.KNOWLEDGE_STATUS_INVALID.format(statuses=", ".join(VALID_STATUSES)))
-        return name
-
-    @field_validator("stale", mode="before")
-    @classmethod
-    def _stale(cls, value: Any) -> bool:
-        if not isinstance(value, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.stale_must_be_a_boolean'])
-        return value
-
-    @field_validator("confidence", mode="before")
-    @classmethod
-    def _confidence(cls, value: Any) -> float:
-        if value is None or value == "":
-            return 0.6
-        if isinstance(value, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number']) from exc
-        if not math.isfinite(number):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.confidence_must_be_a_finite_number'])
-        return max(0.0, min(1.0, number))
-
-    @field_validator("confirmations", mode="before")
-    @classmethod
-    def _confirmations(cls, value: Any) -> int:
-        if value is None or value == "":
-            return 0
-        if isinstance(value, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer'])
-        try:
-            if isinstance(value, float) and not value.is_integer():
-                raise ValueError(errors.ERROR_MESSAGES['knowledge.fractional_confirmations'])
-            result = int(value)
-            if result < 0:
-                raise ValueError(errors.ERROR_MESSAGES['knowledge.negative_confirmations'])
-            return result
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.confirmations_must_be_a_non_negative_integer']) from exc
-
-    @field_validator("validators", mode="before")
-    @classmethod
-    def _validators(cls, value: Any) -> List[str]:
-        if value is None or value == "":
-            return []
-        items = sorted(value, key=lambda item: str(item)) if isinstance(value, set) else (
-            value if isinstance(value, (list, tuple)) else [value]
-        )
-        return list(dict.fromkeys(_clip(x, 160) for x in items if _clip(x, 160)))[:32]
-
-    @field_validator("stale_reason", mode="before")
-    @classmethod
-    def _stale_reason(cls, value: Any) -> str:
-        return _clip(value, 300)
-
-
-class KnowledgeRecord(BaseModel):
-    """One durable piece of project knowledge.
-
-    ``subject relation object`` is the compact triple (``database uses
-    PostgreSQL``), ``body`` carries longer prose when a triple is not enough.
-    ``context`` distinguishes otherwise identical statements in different
-    projects/components. ``provenance`` and ``state`` make trust explicit.
-    """
-
-    id: str = ""
-    type: str = "note"
-    subject: str = ""
-    relation: str = ""
-    object: str = ""
-    body: str = ""
-    context: Dict[str, str] = Field(default_factory=dict)
-    tags: List[str] = Field(default_factory=list)
-    provenance: Provenance = Field(default_factory=Provenance)
-    state: KnowledgeState = Field(default_factory=KnowledgeState)
-    relations: List[Relation] = Field(default_factory=list)
-    superseded_by: str = ""
-    revision_of: str = ""
-    schema_version: int = 1
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _record_schema_version(cls, value: Any) -> int:
-        if isinstance(value, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
-        try:
-            version = int(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version']) from exc
-        if isinstance(value, float) and not value.is_integer():
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version'])
-        if version != 1:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_record_schema_version_value'] % value)
-        return version
-
-    @model_validator(mode="before")
-    @classmethod
-    def _accept_flat_fields(cls, data: Any) -> Any:
-        """Accept the documented nested shape and a forgiving flat variant.
-
-        The model may write ``state: {status, confidence}`` (the documented
-        example) or put ``status``/``confidence`` at the top. It may nest
-        provenance or write ``source``/``evidence`` beside the record. Both are
-        the same operation. Rejecting one for shape alone would teach the model
-        the wrong lesson.
-        """
-        if not isinstance(data, dict):
-            return data
-        value = dict(data)
-
-        state = value.get("state")
-        flat_status = value.pop("status", None)
-        flat_confidence = value.pop("confidence", None)
-        flat_confirmations = value.pop("confirmations", None)
-        if isinstance(state, str):
-            state = {"status": state}
-        if not isinstance(state, dict):
-            state = {}
-        else:
-            state = dict(state)
-        if flat_status is not None:
-            state.setdefault("status", flat_status)
-        if flat_confidence is not None:
-            state.setdefault("confidence", flat_confidence)
-        if flat_confirmations is not None:
-            state.setdefault("confirmations", flat_confirmations)
-        if state:
-            value["state"] = state
-
-        provenance = value.get("provenance")
-        if not isinstance(provenance, dict):
-            provenance = {}
-        else:
-            provenance = dict(provenance)
-        for key in ("created_by", "session", "source", "evidence", "created_at", "updated_at"):
-            if key in value:
-                provenance.setdefault(key, value.pop(key))
-        if provenance:
-            value["provenance"] = provenance
-
-        context = value.get("context")
-        if not isinstance(context, dict):
-            context = {}
-        else:
-            context = dict(context)
-        for key in ("project", "component", "scope"):
-            if key in value and key not in context:
-                context[key] = value.pop(key)
-        if context:
-            value["context"] = context
-
-        tags = value.get("tags")
-        if isinstance(tags, str):
-            value["tags"] = [tags]
-        relations = value.get("relations")
-        if isinstance(relations, dict):
-            value["relations"] = [relations]
-        return value
-
-    @field_validator("type", mode="before")
-    @classmethod
-    def _type(cls, value: Any) -> str:
-        return _slug(value, 32) or "note"
-
-    @field_validator("subject", "object", mode="before")
-    @classmethod
-    def _subject_object(cls, value: Any) -> str:
-        return _clip(value, 200)
-
-    @field_validator("relation", mode="before")
-    @classmethod
-    def _relation(cls, value: Any) -> str:
-        return _slug(value, 40)
-
-    @field_validator("body", mode="before")
-    @classmethod
-    def _body(cls, value: Any) -> str:
-        return _clip(value, 2400)
-
-    @field_validator("context", mode="before")
-    @classmethod
-    def _context(cls, value: Any) -> Dict[str, str]:
-        if not isinstance(value, dict):
-            return {}
-        cleaned: Dict[str, str] = {}
-        for key, item in value.items():
-            name = _slug(key, 40)
-            if name and item not in (None, ""):
-                cleaned[name] = _clip(item, 160)
-        return cleaned
-
-    @field_validator("tags", mode="before")
-    @classmethod
-    def _tags(cls, value: Any) -> List[str]:
-        if value is None or value == "":
-            return []
-        items = sorted(value, key=lambda item: str(item)) if isinstance(value, set) else (
-            value if isinstance(value, (list, tuple)) else [value]
-        )
-        cleaned = [(_clip(x, 48)) for x in items if _clip(x, 48)]
-        return list(dict.fromkeys(cleaned))[:MAX_TAGS]
-
-    @field_validator("relations", mode="before")
-    @classmethod
-    def _relations(cls, value: Any) -> List[Any]:
-        if value is None or value == "":
-            return []
-        items = sorted(value, key=lambda item: repr(item)) if isinstance(value, set) else (
-            value if isinstance(value, (list, tuple)) else [value]
-        )
-        return list(items)[:MAX_RELATIONS]
-
-    @field_validator("superseded_by", "revision_of", mode="before")
-    @classmethod
-    def _reference(cls, value: Any) -> str:
-        return _clip(value, 120)
-
-    @model_validator(mode="after")
-    def _finish(self) -> "KnowledgeRecord":
-        if not self.id:
-            self.id = _make_id(self)
-        else:
-            self.id = _clean_id(self.id)
-            if not self.id:
-                self.id = _make_id(self)
-        if not (self.subject or self.body):
-            raise ValueError(prompts.KNOWLEDGE_RECORD_CONTENT_REQUIRED)
-        if self.subject and self.relation and not self.object:
-            raise ValueError(prompts.KNOWLEDGE_RELATION_OBJECT_REQUIRED)
-        # Deduplicate edges by (predicate, target). Keep the first note.
-        seen: set = set()
-        edges: List[Relation] = []
-        for edge in self.relations:
-            key = (edge.predicate, edge.target)
-            if key in seen:
-                continue
-            seen.add(key)
-            edges.append(edge)
-        self.relations = edges[:MAX_RELATIONS]
-        return self
-
-    @property
-    def statement(self) -> str:
-        parts = [part for part in (self.subject, self.relation, self.object) if part]
-        return " ".join(parts) if parts else (self.body or self.id)
-
-
-class StoreData(BaseModel):
-    schema_version: int = 1
-    records: List[KnowledgeRecord] = Field(default_factory=list)
-    history: List[Dict[str, Any]] = Field(default_factory=list)
-    updated_at: str = Field(default_factory=lambda: utc_now_iso("microseconds"))
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _store_schema_version(cls, value: Any) -> int:
-        if isinstance(value, bool):
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
-        try:
-            version = int(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version']) from exc
-        if isinstance(value, float) and not value.is_integer():
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version'])
-        if version != 1:
-            raise ValueError(errors.ERROR_MESSAGES['knowledge.unsupported_knowledge_store_schema_version_value'] % value)
-        return version
-
-
-def _clean_id(value: Any) -> str:
-    text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(value or "").strip()).strip("_")
-    return text[:120] or ""
-
-
-def _make_id(record: KnowledgeRecord) -> str:
-    material = "|".join((
-        record.type, record.subject, record.relation, record.object,
-        record.context.get("project", ""), record.context.get("component", ""),
-    ))
-    # A triple identifies the fact: a later upsert that only refines the body has
-    # to merge into it, not create a twin. A body-only note has no triple, so its
-    # body is the identity.
-    if not (record.subject or record.relation or record.object):
-        material += "|" + record.body
-    return "k_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
-
 
 def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Normalise context the same way create and identity-probe must.
@@ -556,19 +111,15 @@ def _fold_context(payload: Dict[str, Any]) -> Dict[str, Any]:
     value["context"] = context
     return value
 
-
-
 # ---------------------------------------------------------------------------
 # Loading and saving
 # ---------------------------------------------------------------------------
-
 
 def _unwritable_empty_store() -> StoreData:
     """Return an empty read fallback that cannot later be saved over corrupt data."""
     data = StoreData()
     setattr(data, "_load_skipped", 1)
     return data
-
 
 def _load(path: Path, *, strict: bool = False) -> StoreData:
     """Read the store. Malformed or unsupported data is never silently rewritten."""
@@ -728,7 +279,6 @@ def _load(path: Path, *, strict: bool = False) -> StoreData:
     setattr(data, "_load_skipped", skipped)
     return data
 
-
 def _save(path: Path, data: StoreData) -> None:
     if not isinstance(data, StoreData):
         raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.refusing_to_write_an_unvalidated_knowledge_store'])
@@ -775,340 +325,9 @@ def _save(path: Path, data: StoreData) -> None:
         ))
     atomic_write_yaml(path, document)
 
-
 # ---------------------------------------------------------------------------
 # Search
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class Hit:
-    """A ranked record plus the evidence for its rank (which fields matched)."""
-
-    record: KnowledgeRecord
-    score: float = 0.0
-    reasons: List[str] = field(default_factory=list)
-
-
-
-@dataclass
-class _SearchIndex:
-    """Small in-memory index built once for a search request."""
-
-    tokens: Dict[str, Dict[str, List[str]]]
-    counts: Dict[str, Dict[str, Counter]]
-    lengths: Dict[str, Dict[str, int]]
-    field_df: Dict[str, Counter]
-    global_df: Counter
-    average_lengths: Dict[str, float]
-    vocabulary: set
-    gram_index: Dict[str, set]
-    document_count: int
-
-
-def _field_text(record: KnowledgeRecord) -> Dict[str, str]:
-    return {
-        "id": record.id,
-        "subject": record.subject,
-        "object": record.object,
-        "relation": record.relation,
-        "tags": " ".join(record.tags),
-        "type": record.type,
-        "body": record.body,
-        "context": " ".join(f"{k} {v}" for k, v in record.context.items()),
-        "evidence": record.provenance.evidence,
-        "source": record.provenance.source,
-    }
-
-
-def _char_ngrams(token: str, size: int = KNOWLEDGE_CHAR_NGRAM_SIZE) -> set:
-    if len(token) < size:
-        return {token} if token else set()
-    return {token[i:i + size] for i in range(len(token) - size + 1)}
-
-
-def _build_search_index(records: Sequence[KnowledgeRecord]) -> _SearchIndex:
-    fields = [name for name, _ in _FIELD_WEIGHTS]
-    token_docs: Dict[str, Dict[str, List[str]]] = {}
-    count_docs: Dict[str, Dict[str, Counter]] = {}
-    length_docs: Dict[str, Dict[str, int]] = {}
-    field_df: Dict[str, Counter] = {name: Counter() for name in fields}
-    global_df: Counter = Counter()
-    vocabulary: set = set()
-    gram_index: Dict[str, set] = {}
-    total_lengths: Counter = Counter()
-
-    for record in records:
-        record_tokens: Dict[str, List[str]] = {}
-        record_counts: Dict[str, Counter] = {}
-        record_lengths: Dict[str, int] = {}
-        all_record_terms: set = set()
-        for name, value in _field_text(record).items():
-            terms = _tokens(value)
-            counts = Counter(terms)
-            record_tokens[name] = terms
-            record_counts[name] = counts
-            record_lengths[name] = len(terms)
-            total_lengths[name] += len(terms)
-            if counts:
-                field_df[name].update(counts.keys())
-                all_record_terms.update(counts.keys())
-                vocabulary.update(counts.keys())
-        token_docs[record.id] = record_tokens
-        count_docs[record.id] = record_counts
-        length_docs[record.id] = record_lengths
-        global_df.update(all_record_terms)
-
-    for token in vocabulary:
-        for gram in _char_ngrams(token):
-            gram_index.setdefault(gram, set()).add(token)
-
-    count = len(records)
-    averages = {
-        name: (total_lengths[name] / float(count)) if count else 1.0
-        for name in fields
-    }
-    return _SearchIndex(
-        tokens=token_docs,
-        counts=count_docs,
-        lengths=length_docs,
-        field_df=field_df,
-        global_df=global_df,
-        average_lengths=averages,
-        vocabulary=vocabulary,
-        gram_index=gram_index,
-        document_count=count,
-    )
-
-
-def _idf(document_frequency: int, document_count: int) -> float:
-    """Positive BM25 inverse-document-frequency, common words fade naturally."""
-    if document_count <= 0:
-        return 0.0
-    df = max(0, min(document_count, int(document_frequency)))
-    return math.log(1.0 + (document_count - df + 0.5) / (df + 0.5))
-
-
-def _token_similarity(left: str, right: str) -> float:
-    """Conservative word-form matching without language-specific stop/suffix lists."""
-    if left == right:
-        return 1.0
-    if min(len(left), len(right)) < 4:
-        return 0.0
-
-    # Inflections and many English plurals retain a stable word beginning.
-    shorter = left if len(left) <= len(right) else right
-    longer = right if shorter is left else left
-    if longer.startswith(shorter):
-        return 0.86
-
-    left_grams = _char_ngrams(left)
-    right_grams = _char_ngrams(right)
-    overlap = len(left_grams & right_grams)
-    dice = (2.0 * overlap) / float(len(left_grams) + len(right_grams))
-
-    prefix = 0
-    for a, b in zip(left, right):
-        if a != b:
-            break
-        prefix += 1
-    # Require both a meaningful shared beginning and substantial character
-    # overlap. This catches endings such as память/памяти but avoids loose matches.
-    if prefix >= 3 and dice >= 0.55:
-        return min(0.84, max(0.60, dice))
-    if len(left) >= 6 and len(right) >= 6 and dice >= 0.72:
-        return min(0.78, dice)
-    return 0.0
-
-
-def _best_token_matches(
-    query_token: str,
-    index: _SearchIndex,
-    limit: int = KNOWLEDGE_TOKEN_MATCH_LIMIT,
-) -> List[Tuple[str, float]]:
-    """Return exact and nearby word forms, with exact matches ranked first."""
-    if len(query_token) < 4 or not index.vocabulary:
-        return [(query_token, 1.0)] if query_token in index.vocabulary else []
-
-    candidates: set = set()
-    for gram in _char_ngrams(query_token):
-        candidates.update(index.gram_index.get(gram, ()))
-    if query_token in index.vocabulary:
-        candidates.add(query_token)
-    if not candidates:
-        return []
-
-    matches: List[Tuple[str, float, float]] = []
-    for candidate in candidates:
-        quality = _token_similarity(query_token, candidate)
-        if quality < 0.55:
-            continue
-        information = _idf(index.global_df.get(candidate, 0), index.document_count)
-        matches.append((candidate, quality, information))
-
-    # Keep several close forms: an exact form in one record must not prevent
-    # matching inflected forms used by other records.
-    matches.sort(key=lambda item: (-item[1], -item[2], item[0]))
-    return [(token, quality) for token, quality, _ in matches[:max(1, limit)]]
-
-
-def _resolve_query_tokens(
-    query_tokens: Sequence[str], index: _SearchIndex,
-) -> Dict[str, List[Tuple[str, float]]]:
-    return {token: _best_token_matches(token, index) for token in dict.fromkeys(query_tokens)}
-
-
-def _lexical_score(
-    record: KnowledgeRecord,
-    query_tokens: Sequence[str],
-    query_norm: str,
-    *,
-    index: _SearchIndex,
-    resolved_tokens: Dict[str, List[Tuple[str, float]]],
-    project: str = "",
-    component: str = "",
-    prefer_project: str = "",
-) -> Tuple[float, List[str], bool]:
-    """Field-weighted BM25 with corpus IDF and cautious word-form matching.
-
-    No words are removed. A term repeated in nearly every record contributes
-    little through IDF, while distinctive terms have a stronger influence.
-    """
-    score = 0.0
-    reasons: List[str] = []
-    matched_importance = 0.0
-    total_importance = 0.0
-    lexical_match = False
-    field_counts = index.counts.get(record.id, {})
-    field_lengths = index.lengths.get(record.id, {})
-    field_tokens = index.tokens.get(record.id, {})
-
-    for token in dict.fromkeys(query_tokens):
-        variants = resolved_tokens.get(token, [])
-        variant_importance = max(
-            (_idf(index.global_df.get(term, 0), index.document_count) * quality
-             for term, quality in variants),
-            default=0.0,
-        )
-        if variants:
-            total_importance += max(variant_importance, 0.05)
-
-        token_was_found = False
-        for field_name, field_weight in _FIELD_WEIGHTS:
-            best_contribution = 0.0
-            best_variant = ""
-            best_quality = 0.0
-            for matched_token, quality in variants:
-                tf = field_counts.get(field_name, Counter()).get(matched_token, 0)
-                if not tf:
-                    continue
-                df = index.field_df[field_name].get(matched_token, 0)
-                term_idf = _idf(df, index.document_count)
-                doc_len = field_lengths.get(field_name, 0)
-                avg_len = max(index.average_lengths.get(field_name, 1.0), 1.0)
-                denominator = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * doc_len / avg_len)
-                bm25 = (tf * (_BM25_K1 + 1.0)) / max(denominator, 1e-9)
-                contribution = field_weight * term_idf * bm25 * quality
-                if contribution > best_contribution:
-                    best_contribution = contribution
-                    best_variant = matched_token
-                    best_quality = quality
-            if best_variant:
-                score += best_contribution
-                reasons.append(("%s:%s" if best_quality == 1.0 else "%s~%s") % (field_name, token))
-                token_was_found = True
-                lexical_match = True
-
-        if token_was_found:
-            matched_importance += max(variant_importance, 0.05)
-
-    if total_importance:
-        score += 1.5 * (matched_importance / total_importance)
-
-    # Adjacent query terms preserve short relationships such as "not enabled"
-    # / "не использует". Negation is kept as ordinary searchable text, not a
-    # manually maintained special case.
-    phrase_fields = {"subject", "object", "relation", "tags", "body", "context"}
-    for left_query, right_query in zip(query_tokens, query_tokens[1:]):
-        left_variants = {term for term, _ in resolved_tokens.get(left_query, [])}
-        right_variants = {term for term, _ in resolved_tokens.get(right_query, [])}
-        if not left_variants or not right_variants:
-            continue
-        pair_found = False
-        for name, tokens in field_tokens.items():
-            if name not in phrase_fields:
-                continue
-            if any(tokens[i] in left_variants and tokens[i + 1] in right_variants
-                   for i in range(len(tokens) - 1)):
-                pair_found = True
-                break
-        if pair_found:
-            left_idf = max(
-                (_idf(index.global_df.get(term, 0), index.document_count) * quality
-                 for term, quality in resolved_tokens.get(left_query, [])),
-                default=0.05,
-            )
-            right_idf = max(
-                (_idf(index.global_df.get(term, 0), index.document_count) * quality
-                 for term, quality in resolved_tokens.get(right_query, [])),
-                default=0.05,
-            )
-            score += min(1.2, 0.45 * math.sqrt(max(left_idf, 0.05) * max(right_idf, 0.05)))
-            reasons.append("adjacent:%s %s" % (left_query, right_query))
-            lexical_match = True
-
-    if query_norm:
-        normalized_record_text = _norm(record.statement + " " + record.body)
-        if query_norm in normalized_record_text:
-            score += 2.0
-            reasons.append("phrase")
-            lexical_match = True
-
-    score += 2.0 * record.state.confidence
-    score += STATUS_BOOST.get(record.state.status, 0.0)
-    if record.state.stale:
-        score -= 3.0
-    score += max(0.0, 1.5 - _age_days(record.provenance.updated_at) / 120.0)
-
-    rec_project = _norm(record.context.get("project"))
-    rec_component = _norm(record.context.get("component"))
-    if project:
-        if rec_project == _norm(project):
-            score += 4.0
-            reasons.append("project")
-        elif rec_project:
-            score -= 1.0
-    if component:
-        if rec_component == _norm(component):
-            score += 3.0
-            reasons.append("component")
-        elif rec_component:
-            score -= 0.5
-    if prefer_project and rec_project == _norm(prefer_project):
-        score += 3.0
-        reasons.append("home-project")
-    return score, reasons, lexical_match
-
-def _passes_filters(
-    record: KnowledgeRecord, *, project: str, component: str,
-    types: Optional[Sequence[str]], statuses: Sequence[str], tags: Sequence[str],
-) -> bool:
-    if record.state.status not in statuses:
-        return False
-    if types and record.type not in {_slug(t, 32) for t in types}:
-        return False
-    if project and _norm(record.context.get("project")) not in ("", _norm(project)):
-        return False
-    if component and _norm(record.context.get("component")) not in ("", _norm(component)):
-        return False
-    if tags:
-        have = {_norm(t) for t in record.tags}
-        if not any(_norm(t) in have for t in tags):
-            return False
-    return True
-
-
-
 
 def search(
     self: "KnowledgeStore",
@@ -1123,164 +342,17 @@ def search(
     expand: bool = True,
     prefer_project: str = "",
 ) -> List[Hit]:
-    """Search with field-weighted BM25. No stopword lists or language tables.
-
-    Corpus IDF automatically downweights ubiquitous terms. Similar surface forms
-    can match through conservative character overlap, while exact field matches
-    remain strongest. Relation expansion is kept as a separate second stage.
-    """
+    """Load the store and delegate retrieval to the independent ranking layer."""
     data = _load(self.path)
-    wanted_statuses = tuple(statuses) if statuses else DEFAULT_STATUSES
-    records = {r.id: r for r in data.records}
-    candidates = [
-        r for r in data.records
-        if _passes_filters(
-            r, project=project, component=component,
-            types=types, statuses=wanted_statuses, tags=tags or (),
-        )
-    ]
-    query_tokens = _content_tokens(query)
-    query_norm = " ".join(_tokens(query))
-    search_index = _build_search_index(candidates)
-    resolved_tokens = _resolve_query_tokens(query_tokens, search_index)
-
-    # One reverse index per search keeps incoming graph expansion linear in edges.
-    incoming: Dict[str, List[Tuple[str, KnowledgeRecord]]] = {}
-    for other in data.records:
-        for edge in other.relations:
-            if edge.target in records:
-                incoming.setdefault(edge.target, []).append((edge.predicate, other))
-
-    def neighbors(record: KnowledgeRecord):
-        for edge in record.relations:
-            other_record = records.get(edge.target)
-            if other_record is not None:
-                yield edge.predicate, "out", other_record
-        for predicate, other_record in incoming.get(record.id, []):
-            yield predicate, "in", other_record
-
-    hits: Dict[str, Hit] = {}
-    for record in candidates:
-        if query_tokens or query_norm:
-            score, reasons, lexical_match = _lexical_score(
-                record,
-                query_tokens,
-                query_norm,
-                index=search_index,
-                resolved_tokens=resolved_tokens,
-                project=project,
-                component=component,
-                prefer_project=prefer_project,
-            )
-            # Context bonuses alone must not make an unrelated record a text hit.
-            if query_tokens and not lexical_match:
-                continue
-        else:
-            score = 2.0 * record.state.confidence + STATUS_BOOST.get(record.state.status, 0.0)
-            score += max(0.0, 1.5 - _age_days(record.provenance.updated_at) / 120.0)
-            reasons = ["recent"]
-            if _norm(record.context.get("project")) == _norm(prefer_project) and prefer_project:
-                score += 3.0
-                reasons.append("home-project")
-        hits[record.id] = Hit(record=record, score=score, reasons=list(dict.fromkeys(reasons)))
-
-    if expand and hits and GRAPH_DEPTH:
-        seeds = sorted(hits.values(), key=lambda h: (-h.score, h.record.id))[: max(limit * 2, 12)]
-        for seed in seeds:
-            best: Dict[str, float] = {seed.record.id: seed.score}
-            frontier: List[Tuple[KnowledgeRecord, int]] = [(seed.record, 1)]
-            while frontier:
-                current, depth = frontier.pop(0)
-                if depth > GRAPH_DEPTH:
-                    continue
-                for predicate, direction, other in neighbors(current):
-                    if not _passes_filters(
-                        other, project=project, component=component,
-                        types=types, statuses=wanted_statuses, tags=tags or (),
-                    ):
-                        continue
-                    decay = 0.35 if depth == 1 else 0.15
-                    weight = PREDICATE_WEIGHT.get(predicate, 0.5)
-                    proposed = seed.score * decay * weight
-                    if proposed <= best.get(other.id, 0.0) + 1e-9:
-                        continue
-                    best[other.id] = proposed
-                    existing = hits.get(other.id)
-                    reason = "via %s %s %s" % (direction, predicate, seed.record.id)
-                    if existing is None:
-                        hits[other.id] = Hit(record=other, score=proposed, reasons=[reason])
-                    else:
-                        existing.score += proposed * 0.5
-                        existing.reasons.append(reason)
-                    frontier.append((other, depth + 1))
-
-    ranked = sorted(
-        hits.values(),
-        key=lambda h: (-h.score, _age_days(h.record.provenance.updated_at), h.record.id),
-    )[: max(1, limit)]
-    for hit in ranked:
-        hit.reasons = list(dict.fromkeys(hit.reasons))
-    return ranked
-
+    return search_records(
+        data.records, query, project=project, component=component, types=types,
+        statuses=statuses, tags=tags, limit=limit, expand=expand,
+        prefer_project=prefer_project,
+    )
 
 def render(self: "KnowledgeStore", hits: Sequence[Hit], *, budget: int = BUDGET_CHARS) -> Dict[str, Any]:
-    """Render ranked hits into one bounded prompt block.
-
-    Returns the text, the ids actually shown (for credit/telemetry) and how many
-    were omitted by the budget. The caller can inject the result without
-    re-deriving any cost bound.
-    """
-    header = SHARED_KNOWLEDGE_HEADER
-    budget = max(len(header) + 2, int(budget))
-    lines: List[str] = []
-    applied: List[str] = []
-    used = len(header)
-    for hit in hits:
-        record = hit.record
-        # `!` = disputed OR stale: matches SHARED_KNOWLEDGE_HEADER so the model
-        # does not treat a stale dependency as a quiet dash.
-        marker = "!" if (record.state.status == "disputed" or record.state.stale) else "-"
-        meta = "[%s] conf=%.2f %s" % (record.type, record.state.confidence, record.state.status)
-        if record.state.stale:
-            meta += " STALE"
-        line = "%s %s | %s" % (marker, record.statement, meta)
-        where = " ".join(
-            "%s=%s" % (key, value) for key, value in sorted(record.context.items()) if value
-        )
-        if where:
-            line += " | " + where
-        if record.provenance.source:
-            line += " | src=" + record.provenance.source
-        line += " | id=" + record.id
-        via = next((reason[4:] for reason in hit.reasons if reason.startswith("via ")), "")
-        if via:
-            line += " | via=" + via
-        # Never truncate id=: confirm/link/revise/retract need the full handle.
-        # Trim the statement/meta head instead, the way tool-result caps keep a
-        # usable tail under JINX_HISTORY_RESULT_CHARS.
-        if len(line) > RECORD_LINE_CHARS:
-            id_suffix = " | id=" + record.id
-            via_suffix = (" | via=" + via) if via else ""
-            tail = id_suffix + via_suffix
-            head_budget = max(48, RECORD_LINE_CHARS - len(tail) - 1)
-            head = line[: max(0, len(line) - len(tail))]
-            if len(head) > head_budget:
-                head = head[:head_budget].rstrip() + "…"
-            line = head + tail
-        projected = used + 1 + len(line)
-        if projected > budget:
-            continue
-        lines.append(line)
-        applied.append(record.id)
-        used = projected
-    if not lines:
-        return {"text": "", "applied": [], "omitted": len(hits)}
-    return {
-        "text": header + "\n" + "\n".join(lines),
-        "applied": applied,
-        "omitted": max(0, len(hits) - len(applied)),
-    }
-
+    """Render search results through the independent bounded-output layer."""
+    return render_hits(hits, budget=budget)
 
 def render_for_task(
     store: "KnowledgeStore",
@@ -1305,11 +377,9 @@ def render_for_task(
     rendered["slugs"] = [hit.record.id for hit in hits]
     return rendered
 
-
 # ---------------------------------------------------------------------------
 # Mutations
 # ---------------------------------------------------------------------------
-
 
 def _find(data: StoreData, record_id: str) -> Optional[KnowledgeRecord]:
     clean = _clean_id(record_id)
@@ -1317,7 +387,6 @@ def _find(data: StoreData, record_id: str) -> Optional[KnowledgeRecord]:
         if record.id == clean:
             return record
     return None
-
 
 def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: str = "") -> None:
     edge = Relation(predicate=predicate, target=target, note=note)
@@ -1327,7 +396,6 @@ def _add_relation(record: KnowledgeRecord, predicate: str, target: str, note: st
     if len(record.relations) >= MAX_RELATIONS:
         record.relations = record.relations[-(MAX_RELATIONS - 1):]
     record.relations.append(edge)
-
 
 def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> None:
     """Keep a record stale when a newly attached/copied dependency is stale.
@@ -1355,7 +423,6 @@ def _refresh_dependency_staleness(data: StoreData, record: KnowledgeRecord) -> N
         record.state.stale_reason = _clip(reason, 300)
         return
 
-
 def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
     for key in ("project", "component"):
         av = _norm(a.context.get(key))
@@ -1363,7 +430,6 @@ def _same_context(a: KnowledgeRecord, b: KnowledgeRecord) -> bool:
         if av and bv and av != bv:
             return False
     return True
-
 
 def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord]:
     """Possible contradictions: same type/subject/relation, different object, same context."""
@@ -1389,7 +455,6 @@ def _conflicts(data: StoreData, record: KnowledgeRecord) -> List[KnowledgeRecord
             continue
         found.append(other)
     return found
-
 
 def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
     """Mark records that depend on ``root_id`` stale, transitively (bounded depth)."""
@@ -1418,14 +483,12 @@ def _mark_stale(data: StoreData, root_id: str, reason: str) -> List[str]:
             queue.append((dependent.id, depth + 1))
     return stale
 
-
 def _history(data: StoreData, op: str, record_id: str, actor: str, session: str, **extra: Any) -> None:
     entry: Dict[str, Any] = {
         "at": utc_now_iso("microseconds"), "op": op, "id": record_id, "by": actor, "session": session,
     }
     entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
     data.history.append(entry)
-
 
 class KnowledgeStore:
     """A handle to one project-level knowledge file."""
@@ -1859,13 +922,11 @@ class KnowledgeStore:
             "enabled": ENABLED,
         }
 
-
 # ---------------------------------------------------------------------------
 # Module-level convenience (the runtime uses these)
 # ---------------------------------------------------------------------------
 
 _DEFAULT: Optional[KnowledgeStore] = None
-
 
 def _project_agent_dir() -> Optional[Path]:
     """Find the nearest installed project's `.agent` directory from the current working directory."""
@@ -1893,7 +954,6 @@ def _project_agent_dir() -> Optional[Path]:
         return AGENT_DIR
     return None
 
-
 def _default_store_path() -> Path:
     """Resolve the store inside the active project, not inside the global uv tool environment."""
     project_agent = _project_agent_dir()
@@ -1909,7 +969,6 @@ def _default_store_path() -> Path:
         raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.no_installed_jinx_project_was_found_from_the_current_direc'])
     return project_agent / "knowledge" / "store.yaml"
 
-
 def default_store(session: Optional[str] = None) -> KnowledgeStore:
     global _DEFAULT
     if _DEFAULT is None:
@@ -1920,23 +979,18 @@ def default_store(session: Optional[str] = None) -> KnowledgeStore:
             _DEFAULT.actor = session
     return _DEFAULT
 
-
 def apply_ops(ops: Any, *, diagnostics: Optional[List[str]] = None) -> Dict[str, Any]:
     return default_store().apply_ops(ops, diagnostics=diagnostics)
-
 
 def render_for_run(task: str, **kwargs: Any) -> Dict[str, Any]:
     return render_for_task(default_store(), task, **kwargs)
 
-
 def stats() -> Dict[str, Any]:
     return default_store().stats()
-
 
 # ---------------------------------------------------------------------------
 # CLI: jinx knowledge ...
 # ---------------------------------------------------------------------------
-
 
 def _read_ops(path: str) -> Any:
     if path in ("-", ""):
@@ -1967,10 +1021,8 @@ def _read_ops(path: str) -> Any:
         return data
     raise KnowledgeError(prompts.KNOWLEDGE_FILE_YAML_REQUIRED)
 
-
 def _print_yaml(value: Any) -> None:
     print(yaml.safe_dump(value, allow_unicode=True, sort_keys=True, default_flow_style=False), end="")
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point for the ``jinx knowledge`` command."""
@@ -2066,7 +1118,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(prompts.KNOWLEDGE_CLI_ERROR.format(error=e), file=sys.stderr)
         return 1
     return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

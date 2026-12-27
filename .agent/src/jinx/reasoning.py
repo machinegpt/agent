@@ -73,6 +73,19 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .yamlutil import load_yaml_document
+from .reasoning_metrics import (
+    CAUSE_LABELS, HIT_WORDS, MISS_WORDS, PARTIAL_WORDS, SIMILARITY_THRESHOLD,
+    TEXT_SIMILARITY_THRESHOLD, HISTORY_REQUIREMENTS, HISTORY_ENTRIES_PER_REQUIREMENT,
+    _APPROACH_RESULT_NOISE, _approach_fingerprint, _approach_text, _edge_keys,
+    _failing_by_requirement, _graph_of, _key_set, _node_ids, _pass_count,
+    _requirement_history, _requirements, _same_attempt, approaches_similar,
+    cause_label, classify_prediction, cluster_count, prediction_stats, repeat_streak,
+)
+from .reasoning_probe import (
+    CITATION_PATTERN, PLAN_NEW_FILE_PHRASES, PLAN_PATH_SUFFIXES,
+    _citation_problems, _cited_symbol, _missing_paths, _plan_candidates,
+    _probe_roots, _read_lines, render_citation_note, render_plan_note,
+)
 from .config import (
     REASONING_COMPACT_KEEP_SCORES as COMPACT_KEEP_SCORES,
     REASONING_DEADLOCK_ABORT_CLUSTERS as DEADLOCK_ABORT_CLUSTERS,
@@ -92,55 +105,20 @@ from .config import (
 # Words a model may use for a prediction verdict. Matching looks at the first
 # token, so "missed - the guard runs before the write" reads as a miss instead of
 # being ignored for carrying a reason along with the verdict.
-HIT_WORDS = frozenset((
-    "hit", "hits", "confirmed", "correct", "true", "yes", "pass", "passed", "ok",
-))
-MISS_WORDS = frozenset((
-    "miss", "missed", "refuted", "wrong", "false", "no", "fail", "failed", "incorrect",
-))
-PARTIAL_WORDS = frozenset((
-    "partial", "partly", "partially", "mixed", "half", "inconclusive",
-))
 
 # The failure classes REASONING_PROTOCOL asks the model to classify with. Kept
 # here as well so a note can name the label it is complaining about.
-CAUSE_LABELS: Tuple[str, ...] = (
-    "wrong_target",
-    "wrong_mechanism",
-    "wrong_hypothesis",
-    "incomplete_test",
-    "env_issue",
-    "scope_misread",
-    "prompt_wording",
-    "unknown",
-)
 
 # Deadlock and similarity thresholds are shared with runner.py and live in
 # config.py so both implementations always use the same values.
-_APPROACH_RESULT_NOISE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b|0x[0-9a-fA-F]+"
-    r"|\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?"
-)
 
 # Bounded diagnostic and history budgets are loaded from config.py.
-PLAN_PATH_SUFFIXES = (
-    ".py", ".md", ".yaml", ".yml", ".toml", ".cfg", ".ini",
-    ".txt", ".sh", ".cmd", ".ps1", ".json",
-)
 # Phrases, not words. An earlier version excused any plan containing "add", which
 # also excused "add a note in missing.py" - the plan said it was going to add
 # something to the file, not that the file was going to appear. Each phrase below
 # takes a file as its object, which is the only way a path that does not exist is
 # the expected state rather than a false alarm.
-PLAN_NEW_FILE_PHRASES = (
-    "create ", "creating ", "add a new", "add the file", "add a file", "add a module",
-    "add the module", "new file", "new module", "new package", "introduce ",
-    "scaffold", "generate ", "from scratch", "placeholder", "stub out",
-    "empty file", "empty module", "does not exist", "doesn't exist", "not exist",
-    "not there", "no such file", "absent",
-)
 
-CITATION_PATTERN = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+)")
 
 # Score contradiction notes use this configured rolling history window. Exit
 # readiness is independent of score improvement: a newly verified result is not
@@ -154,176 +132,28 @@ def _val(entry: Any, key: str, default: Any = None) -> Any:
     return getattr(entry, key, default)
 
 
-def classify_prediction(value: Any) -> str:
-    """Maps a free-text verdict to 'hit', 'miss', 'partial', or '' when unusable."""
-    if value is None:
-        return ""
-    text = " ".join(str(value).lower().split())
-    if not text:
-        return ""
-    head = re.sub(r"[^a-z]", "", text.split(" ", 1)[0])
-    if head in HIT_WORDS or text in HIT_WORDS:
-        return "hit"
-    if head in MISS_WORDS or text in MISS_WORDS:
-        return "miss"
-    if head in PARTIAL_WORDS or text in PARTIAL_WORDS:
-        return "partial"
-    return ""
 
 
-def cause_label(value: Any) -> str:
-    """Normalizes a model-written cause to one of CAUSE_LABELS, or '' if unusable.
-
-    The label is read from free text, so "wrong_target - it is not the guard" and
-    "Wrong Target" both have to land on the same label. Separators collapse to
-    underscores rather than spaces, because the labels are themselves underscored
-    and a space-folded string can no longer be compared against them.
-    """
-    if value is None:
-        return ""
-    text = re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
-    if not text:
-        return ""
-    head = text.split("_", 1)[0]
-    if head in CAUSE_LABELS:
-        return head
-    for label in CAUSE_LABELS:
-        if label in text:
-            return label
-    return ""
 
 
-def _graph_of(entry: Any) -> Optional[Dict[str, Any]]:
-    """The entry's approach graph as a plain dict, or None when it has none."""
-    graph = _val(entry, "approach_graph")
-    if graph is None:
-        return None
-    if hasattr(graph, "model_dump"):
-        return graph.model_dump()
-    return graph if isinstance(graph, dict) else None
 
 
-def _node_ids(graph: Dict[str, Any]) -> Set[str]:
-    raw = graph.get("nodes")
-    if not isinstance(raw, list):
-        return set()
-    return {
-        str(n.get("id", "")).strip().lower()
-        for n in raw if isinstance(n, dict) and n.get("id")
-    }
 
 
-def _edge_keys(graph: Dict[str, Any]) -> Set[Tuple[str, str, str]]:
-    raw = graph.get("edges")
-    if not isinstance(raw, list):
-        return set()
-    return {
-        (
-            str(e.get("source", "")).strip().lower(),
-            str(e.get("relation", "")).strip().lower(),
-            str(e.get("target", "")).strip().lower(),
-        )
-        for e in raw if isinstance(e, dict) and e.get("source") and e.get("target")
-    }
 
 
-def approaches_similar(one: Any, other: Any) -> bool:
-    """Mirror runner strategy identity: graph similarity, then symmetric text similarity.
-
-    The runner imports this module through the prompt/reasoning path, so this
-    advisory implementation intentionally avoids importing runner. Probe tests
-    below keep both implementations aligned.
-    """
-    g1 = _graph_of(one)
-    g2 = _graph_of(other)
-    if g1 and g2:
-        nodes1, nodes2 = _node_ids(g1), _node_ids(g2)
-        edges1, edges2 = _edge_keys(g1), _edge_keys(g2)
-        if nodes1 or edges1 or nodes2 or edges2:
-            union_nodes = nodes1 | nodes2
-            union_edges = edges1 | edges2
-            node_sim = len(nodes1 & nodes2) / len(union_nodes) if union_nodes else None
-            edge_sim = len(edges1 & edges2) / len(union_edges) if union_edges else None
-            available = [value for value in (node_sim, edge_sim) if value is not None]
-            return bool(available) and (sum(available) / len(available)) >= SIMILARITY_THRESHOLD
-
-    left = _approach_text(one)
-    right = _approach_text(other)
-    if not left or not right:
-        return bool(left) and left == right
-    # SequenceMatcher is not symmetric, take the same conservative minimum
-    # as the runner so strategy clusters never depend on score-history order.
-    sequence = min(
-        difflib.SequenceMatcher(None, left, right, autojunk=False).ratio(),
-        difflib.SequenceMatcher(None, right, left, autojunk=False).ratio(),
-    )
-    left_tokens, right_tokens = set(left.split()), set(right.split())
-    union = left_tokens | right_tokens
-    jaccard = len(left_tokens & right_tokens) / len(union) if union else 0.0
-    overlap = len(left_tokens & right_tokens)
-    mutual_coverage = min(
-        overlap / len(left_tokens) if left_tokens else 0.0,
-        overlap / len(right_tokens) if right_tokens else 0.0,
-    )
-    return max(sequence, jaccard, mutual_coverage) >= TEXT_SIMILARITY_THRESHOLD
 
 
-def cluster_count(entries: List[Any]) -> int:
-    """How many structurally distinct approaches a list of entries represents."""
-    clusters: List[List[Any]] = []
-    for entry in entries or []:
-        for cluster in clusters:
-            if any(approaches_similar(entry, member) for member in cluster):
-                cluster.append(entry)
-                break
-        else:
-            clusters.append([entry])
-    return len(clusters)
 
 
-def _pass_count(entry: Any) -> int:
-    try:
-        return int(_val(entry, "pass_count", 0) or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
-def _requirements(entry: Any) -> Dict[str, Any]:
-    reqs = _val(entry, "requirements")
-    return reqs if isinstance(reqs, dict) else {}
 
 
-def _key_set(entry: Any) -> Set[str]:
-    return {str(k) for k in _requirements(entry)}
 
 
-def prediction_stats(scores: List[Any]) -> Dict[str, int]:
-    """Counts the checked predictions in a score history."""
-    hit = miss = partial = 0
-    for entry in scores or []:
-        verdict = classify_prediction(_val(entry, "prediction_check"))
-        if verdict == "hit":
-            hit += 1
-        elif verdict == "miss":
-            miss += 1
-        elif verdict == "partial":
-            partial += 1
-    return {
-        "hit": hit,
-        "miss": miss,
-        "partial": partial,
-        "checked": hit + miss + partial,
-    }
 
 
-def _requirement_history(scores: List[Any]) -> Dict[str, List[Tuple[Any, bool]]]:
-    """Per requirement, the (round, passed) observations in chronological order."""
-    hist: Dict[str, List[Tuple[Any, bool]]] = {}
-    for entry in scores or []:
-        rnd = _val(entry, "round", "?")
-        for req, passed in _requirements(entry).items():
-            hist.setdefault(str(req), []).append((rnd, bool(passed)))
-    return hist
 
 
 
@@ -451,29 +281,8 @@ def render_regression_note(scores: List[Any]) -> str:
     return text.note_regression(parts)
 
 
-def _failing_by_requirement(scores: List[Any]) -> Dict[str, List[Any]]:
-    reqs: Dict[str, List[Any]] = {}
-    for entry in scores or []:
-        for req, passed in _requirements(entry).items():
-            if not passed:
-                reqs.setdefault(str(req), []).append(entry)
-    return reqs
 
 
-def _approach_fingerprint(entry: Any) -> str:
-    """An approach sentence reduced to a bag of its content words.
-
-    Case and word order are dropped, because the question is whether two rounds
-    described the same attempt in different words, and a word-set answers that
-    without pretending to understand the sentence. One- and two-letter words are
-    dropped as noise, and that is the only filtering: a filler word like "then"
-    does distinguish two descriptions. That limit is stated rather than hidden,
-    because the note only ever fires on a disagreement, and a word of difference
-    can move a pair from agreement to disagreement.
-    """
-    words = [w for w in re.findall(r"[a-z]+", str(_val(entry, "approach", "") or "").lower())
-             if len(w) > 2]
-    return " ".join(sorted(set(words)))
 
 
 def render_attribution_note(scores: List[Any]) -> str:
@@ -508,60 +317,10 @@ def render_attribution_note(scores: List[Any]) -> str:
     return text.note_attribution(items)
 
 
-def _approach_text(entry: Any) -> str:
-    """Normalize the durable strategy description exactly as runner does."""
-    value = _val(entry, "approach", "")
-    text = value.casefold() if isinstance(value, str) else str(value or "").casefold()
-    text = _APPROACH_RESULT_NOISE.sub(" ", text)
-    text = re.sub(r"[^\w\u0400-\u04ff]+", " ", text, flags=re.UNICODE)
-    return " ".join(text.split())
 
 
-def _same_attempt(one: Any, other: Any) -> bool:
-    """Whether two entries describe the same attempt, for repetition purposes.
-
-    Wider than the deadlock check's notion in one deliberate way. ``_round_verdict``
-    counts *structurally different* approaches, so a model that retries one idea
-    forever is a single cluster and never trips it. This is the question that does
-    catch it. Two graphs are compared by the shared similarity rule, without graphs
-    the sentences are compared, exactly or as a bag of content words, so a retry
-    that only reorders or recases the same words is still the same attempt. An
-    entry that never named its approach ("unspecified" is the default the schema
-    fills in) is not evidence of anything and never matches.
-    """
-    if _graph_of(one) and _graph_of(other):
-        return approaches_similar(one, other)
-    first, second = _approach_text(one), _approach_text(other)
-    if first in ("", "unspecified") or second in ("", "unspecified"):
-        return False
-    return first == second or _approach_fingerprint(one) == _approach_fingerprint(other)
 
 
-def repeat_streak(scores: List[Any]) -> List[Any]:
-    """The trailing failing entries that restate one attempt without gaining anything.
-
-    Walks back from the latest entry while the entries before it describe the same
-    attempt and passed no fewer requirements than the latest one did, i.e. nothing
-    was gained between them and now. A pass ends the walk: a repeat is only a
-    problem while the requirements are failing. Fewer than two entries is not a
-    repeat, so the result is ``[]`` rather than a streak of one.
-    """
-    trail: List[Any] = []
-    for entry in reversed(list(scores or [])):
-        if _val(entry, "all_pass", False):
-            break
-        trail.append(entry)
-    trail.reverse()
-    if len(trail) < 2:
-        return []
-    latest = trail[-1]
-    streak = [latest]
-    for earlier in reversed(trail[:-1]):
-        if _same_attempt(earlier, latest) and _pass_count(earlier) >= _pass_count(latest):
-            streak.insert(0, earlier)
-        else:
-            break
-    return streak if len(streak) >= 2 else []
 
 
 def render_repeat_note(scores: List[Any]) -> str:
@@ -809,257 +568,20 @@ def scores_from_dump(state_dump: str) -> List[Any]:
     return scores if isinstance(scores, list) else []
 
 
-def _plan_candidates(text: Any) -> List[str]:
-    """Path-looking tokens from a plan sentence, capped and filtered.
-
-    The protocol asks for the file or function to be changed, so a plan usually
-    carries one path and often a bare identifier beside it. Only tokens that look
-    like paths are considered, and the ones that cannot be a path - a URL, a glob,
-    a traversal, an absolute path, a two-character bare name - are dropped rather
-    than checked, because a path reported missing when it was never a path is
-    worse than no path reported at all.
-    """
-    if not text:
-        return []
-    body = str(text)
-    # A URL is not a path this probe can check, and the part after "://" reads
-    # exactly like one, so URLs go before tokenizing rather than after. A glob
-    # goes too, and for the same reason with a second symptom: "*" is not in the
-    # character class below, so "src/**/*.py" would otherwise arrive as the two
-    # candidates "src" and ".py" and be reported as two missing files.
-    body = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S*", " ", body)
-    body = re.sub(r"[\w.\\/]*[*?][\w.\\/*?]*", " ", body)
-    roots = _probe_roots()
-    found: List[str] = []
-    seen: Set[str] = set()
-    for raw in re.findall(r"[A-Za-z0-9_./\\-]+", body):
-        # A leading dot is part of the name, not noise: ".agent/src/..." is a real
-        # path in this repo, and stripping it would report a file that is sitting
-        # right there as missing. Only a "./" prefix and trailing separators go.
-        token = raw.rstrip("./\\-")
-        if token[:2] in ("./", ".\\"):
-            token = token[2:].rstrip("./\\-")
-        if not token or token in seen or len(token) < 3:
-            continue
-        if ".." in token:
-            continue
-        if raw[0] in "/\\" or re.match(r"^[A-Za-z]:", raw):
-            continue
-
-        suffix = next((s for s in PLAN_PATH_SUFFIXES if token.lower().endswith(s)), "")
-        has_known_suffix = bool(suffix and len(token) > len(suffix))
-        has_path_separator = "/" in token or "\\" in token
-
-        if not has_known_suffix:
-            if not has_path_separator:
-                continue
-            first = re.split(r"[/\\]", token, maxsplit=1)[0]
-            if not first:
-                continue
-            if not any((root / first).is_dir() for root in roots):
-                continue
-
-        seen.add(token)
-        found.append(token)
-        if len(found) >= PLAN_MAX_PATHS:
-            break
-    return found
 
 
-def _probe_roots() -> List[Any]:
-    """Directories a repo-relative path is looked up under, best first.
-
-    The working directory because that is where a repo-relative path resolves, the
-    package root because the loop can be started from anywhere, the module's own
-    directory because a bare name in a plan or a fact - 'runner.py' - means the
-    module of ours with that name and nothing else resolves it, and the system
-    temp directory because a plan may legitimately name a scratch file. This is
-    where the probe stops: a path that exists somewhere else on the machine is
-    invisible to it, which is why the note says where it looked rather than
-    claiming the file does not exist.
-    """
-    roots: List[Any] = []
-    for candidate in (lambda: Path.cwd(),
-                      lambda: Path(__file__).resolve().parents[3],
-                      lambda: Path(__file__).resolve().parent,
-                      lambda: Path(tempfile.gettempdir())):
-        try:
-            root = candidate()
-        except Exception:
-            continue
-        if root and root not in roots:
-            roots.append(root)
-    return roots
 
 
-def _missing_paths(text: Any) -> List[str]:
-    """Plan-named paths absent from every probe root. Empty list on any failure."""
-    lowered = " ".join(str(text or "").lower().split())
-    if any(phrase in lowered for phrase in PLAN_NEW_FILE_PHRASES):
-        return []
-    try:
-        roots = _probe_roots()
-    except Exception:
-        return []
-    if not roots:
-        return []
-    missing: List[str] = []
-    for name in _plan_candidates(text):
-        try:
-            if any((root / name).exists() for root in roots):
-                continue
-        except Exception:
-            continue
-        missing.append(name)
-    return missing
 
 
-def _read_lines(path_text: str) -> Optional[List[str]]:
-    """Lines of a file named by the state, or None when no root holds it.
-
-    Reuses the plan probe's roots, so a fact and a plan are looked for in the same
-    places and the two notes cannot disagree about where the code lives.
-    Any failure is None: a citation that cannot be checked is not a stale
-    citation.
-    """
-    try:
-        for root in _probe_roots():
-            target = root / path_text
-            if not target.is_file():
-                continue
-            with target.open("r", encoding="utf-8", errors="replace") as handle:
-                return handle.read().splitlines()
-    except Exception:
-        return None
-    return None
 
 
-def _cited_symbol(prefix: str) -> str:
-    """The identifier a citation points at, from text like 'check_exit (runner.py'.
-
-    Empty when the citation is not preceded by a name, which is the common case
-    for a bare 'see runner.py:202' - there is no symbol to compare a line against,
-    so there is nothing to report beyond the file's length.
-    """
-    match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(?\s*$", prefix)
-    return match.group(1) if match else ""
 
 
-def _citation_problems(state: Dict[str, Any]) -> List[str]:
-    """Claims in the state's facts that the code no longer backs, in order.
-
-    Facts are the only place this loop stores what it knows, they are read in
-    every round, and they are written by the model from memory. A fact that
-    cites runner.py:202 is a falsifiable claim about a file, and it is the one
-    kind of claim in the state that can be checked without the model.
-
-    Bounded on both sides: at most CITATION_MAX_FILES files are opened and at most
-    CITATION_MAX_CITATIONS problems are reported, and the first file that cannot
-    be read ends the walk rather than producing a guess.
-    """
-    facts = state.get("facts")
-    if not isinstance(facts, list):
-        return []
-    text = _prompts()
-    if text is None:
-        return []
-    problems: List[str] = []
-    seen: Set[str] = set()
-    cache: Dict[str, Optional[List[str]]] = {}
-    spent: Set[str] = set()
-
-    def add(message: str) -> None:
-        if message not in seen:
-            seen.add(message)
-            problems.append(message)
-
-    for fact in facts:
-        if not isinstance(fact, str) or len(problems) >= CITATION_MAX_CITATIONS:
-            continue
-        for path_text, digits in CITATION_PATTERN.findall(fact):
-            if len(problems) >= CITATION_MAX_CITATIONS:
-                break
-            if ".." in path_text or path_text[0] in "/\\" or \
-                    re.match(r"^[A-Za-z]:", path_text):
-                # A citation that climbs out of the roots is not a citation this
-                # loop will follow, whatever the file behind it is. Same rule as
-                # the plan probe, so the two walks cannot disagree about it.
-                continue
-            if path_text in spent:
-                continue
-            if path_text not in cache:
-                if len(cache) >= CITATION_MAX_FILES:
-                    break
-                cache[path_text] = _read_lines(path_text)
-            lines = cache[path_text]
-            prefix = fact[:fact.index("%s:%s" % (path_text, digits))]
-            if lines is None:
-                # Nothing else can be learned about a file that cannot be read, so
-                # the rest of this round's citations of it are not walked.
-                spent.add(path_text)
-                add(text.citation_unreadable(path_text))
-                continue
-            number = _cited_symbol(prefix)
-            start = 0
-            if number:
-                for offset, line in enumerate(lines, 1):
-                    if "def %s(" % number in line:
-                        start = offset
-                        break
-                else:
-                    number = ""
-            cited = int(digits)
-            if cited > len(lines):
-                add(text.citation_past_end(path_text, cited, len(lines)))
-            elif number and start and start != cited:
-                add(text.citation_symbol_moved(path_text, cited, number, start))
-    return problems
 
 
-def render_citation_note(state: Dict[str, Any]) -> str:
-    """Reports the state's own file-and-line claims that the code contradicts.
-
-    Round 9's finding: the facts are the largest thing in the state block and the
-    only part of it that makes checkable claims about the code, and every one of
-    those claims was true only because the round that wrote it had just looked.
-    A fact pointing at the wrong line teaches the model to trust a pointer that
-    was never checked, which is worse than having no pointer at all.
-    """
-    text = _prompts()
-    if text is None:
-        return ""
-    problems = _citation_problems(state)
-    if not problems:
-        return ""
-    return text.note_citation(problems)
 
 
-def render_plan_note(scores: List[Any]) -> str:
-    """Reports a path the previous round's plan named that the loop cannot see.
-
-    The one observation of the code this module makes, and the only one the plan
-    field is fit for: REASONING_PROTOCOL requires the plan to name the file or
-    function to be changed, every round writes one, and until this nothing read
-    it. A plan naming a file that is not where the loop can see it means the round
-    did something other than what it said, and if that round also claimed every
-    requirement was fixed, the claim and the tree disagree.
-
-    Plans that say they are creating the path are skipped - a file that does not
-    exist yet is the expected state there - and every failure of the probe means
-    no note rather than no notes, because this is the first thing in the module
-    that touches the filesystem.
-    """
-    if not scores:
-        return ""
-    last = scores[-1]
-    missing = _missing_paths(_val(last, "plan"))
-    if not missing:
-        return ""
-    text = _prompts()
-    if text is None:
-        return ""
-    return text.note_plan(text.note_name_list_plain(missing, MAX_NAMES_IN_NOTE),
-                          bool(_val(last, "all_pass", False)))
 
 
 def _name_list(names: List[str], limit: int = MAX_NAMES_IN_NOTE) -> str:

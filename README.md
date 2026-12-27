@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.8--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.4.9--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -93,11 +93,11 @@ A container shell, `docker exec`, terminal, tmux pane or background process is *
 | Where | What |
 | :--- | :--- |
 | `.agent/` | the runtime (`jinx.py` and `src/jinx/`) and the text of the JINX license (`LICENSE.md` and its translations). JINX's run state, round files and lessons appear here as it works |
-| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | the JINX rules, one instruction file per editor (Claude Code reads `CLAUDE.md`. Codex CLI, OpenCode, Grok Build and Kimi Code CLI read `AGENTS.md`. Gemini CLI reads `GEMINI.md`), between `<!-- JINX:BEGIN … -->` and `<!-- JINX:END -->`. The text around them stays yours |
-| `.claude/skills/`, `.agents/skills/` | only the `/jinx` command (`jinx/SKILL.md`) in each editor's skill folder. Claude Code reads the first folder. Gemini CLI, Codex CLI, OpenCode, Grok Build and Kimi Code CLI read the second |
+| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | the JINX rules in each host's native project-instruction file: Claude Code reads `CLAUDE.md`; Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI read `AGENTS.md`; Gemini CLI and Antigravity CLI read `GEMINI.md`, between `<!-- JINX:BEGIN … -->` and `<!-- JINX:END -->`. The text around them stays yours |
+| `.claude/skills/`, `.agents/skills/` | only the `/jinx` command (`jinx/SKILL.md`) in each editor's skill folder. Claude Code reads the first folder. Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI read the second |
 | `.gitignore` | the managed JINX blocks that exclude the installed runtime, dedicated skills, JINX-only instruction files and run state from git in consuming projects. Instruction files containing project text remain trackable. The runtime block is not added to JINX’s own source repository |
 
-**What `/jinx` is.** `/jinx` is the editor's own command: the editor invokes it for you. It passes your message through unchanged and returns JINX's output. In Claude Code, the skill invokes the runtime directly, so the model does not need to write a shell command and your message needs no shell quoting: quotes, `$`, backticks and text in any language are passed as-is. Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI cannot run a command on a skill's behalf, so their skills tell the model which command to run and how to pass your message safely to bash or PowerShell.
+**What `/jinx` is.** `/jinx` is the editor's own command: the editor invokes it for you. It passes your message through unchanged and returns JINX's output. In Claude Code, the skill invokes the runtime directly, so the model does not need to write a shell command and your message needs no shell quoting: quotes, `$`, backticks and text in any language are passed as-is. Codex CLI, OpenCode, Gemini CLI, Grok Build, Kimi Code CLI and Antigravity CLI cannot run a command on a skill's behalf, so their skills tell the model which command to run and how to pass your message safely to bash or PowerShell.
 
 The release wheel also carries a build-generated `runtime-manifest.yaml` with the complete Python/YAML module inventory and SHA-256 hashes. The installer validates this manifest against the actual packaged bytes before installation or diagnosis, so a missing, extra or altered runtime module makes the release kit incomplete instead of silently producing a partial project runtime.
 
@@ -1496,7 +1496,7 @@ JINX does not automatically run the target project’s test suite. The editor CL
 
 ## 8. Host Integration and Request Routing Protocol
 
-JINX is a local runtime, not a model provider or editor. `jinx install` supports Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build and Kimi Code CLI. The editor/host remains responsible for model inference, credentials, native tools and permission prompts. JINX exposes a local file-based YAML request/response contract. It does not call Anthropic or another model-provider API itself and does not grant permission to execute host tools.
+JINX is a local runtime, not a model provider or editor. `jinx install` supports Claude Code, Codex CLI, OpenCode, Gemini CLI, Grok Build, Kimi Code CLI and Antigravity CLI. The editor/host remains responsible for model inference, credentials, native tools and permission prompts. JINX exposes a local file-based YAML request/response contract. It does not call Anthropic or another model-provider API itself and does not grant permission to execute host tools.
 
 ### Routing responsibilities
 
