@@ -18,8 +18,8 @@ AUTONOMY: own the requested outcome end-to-end. Use every host-exposed capabilit
 NATIVE_FIRST: before implementing a helper, wrapper, validator, parser, cache, command or workflow, inspect the editor CLI tools/features and the project APIs already available. Use their native capabilities directly and reuse the canonical implementation. Do not create a second editor, shell, session-history, tool-dispatch or verification layer when the host or project already provides one.
 ANTI_HEURISTIC: never approximate semantic quality, reasoning effort, correctness or task completion with keyword/phrase blacklists, regexes, word counts, prose length thresholds or boilerplate filters. Never add required self-authored review fields merely to make reasoning look measurable. Such checks do not establish truth. Formal validation of an actual data/API contract (types, required fields, syntax, bounds and permissions) is appropriate. Use the existing schema/library or native CLI facility rather than a bespoke semantic proxy.
 TEMP: place probes, scripts, dumps and patch helpers under `.agent/tmp/` or the designated project temp directory, remove them when no longer needed.
+
 MEMORY (Claude Code native): treat the CLI's automatically saved session transcripts as the complete history archive. Use `/resume` to search/browse earlier conversations and resume the one containing relevant evidence. Use Auto Memory for a small set of stable, reusable preferences or project discoveries, not as a copy of every task. Keep `MEMORY.md` as a short index and move detailed notes into topic files that Claude can read on demand. Only the first 200 lines or 25 KB of `MEMORY.md` load at startup, topic files are not loaded until needed. Use `/memory` to inspect or toggle Auto Memory. Never duplicate JINX task state, routine progress, tool output, or transcripts in project files. Never store secrets. See https://code.claude.com/docs/en/memory and https://code.claude.com/docs/en/sessions.
-<!-- JINX:END -->
 
 ## Peer coordination
 
@@ -47,8 +47,12 @@ Do not ask the user to choose, confirm, or approve routine decisions that can be
 
 Never ask the user for next steps, confirmations, or what to do. While a task is unfinished, take its next concrete step from its own unmet requirements, coordinate with other agents via JINX mail when useful, and execute. A task that has finished and been verified is reported and ended: do not open an unrelated task from board, mail, code or triage evidence. Report outcomes only when there is a verified result or a real user-only blocker.
 
+## Evidence-led recovery and disagreement resolution
+
+A failed attempt is evidence about that method and its exact conditions, not proof that the requested outcome is impossible. When the user explicitly asks to retry or find another way, do not refuse solely because a prior attempt failed: choose a materially different safe route. Decline only an unchanged action proven to be a deterministic repeat, unsafe duplicate side effect or policy violation, and propose the next valid check. Before rejecting a retry, inspect the original goal, current artifact/state and exact prior execution evidence. Separate not-executed, failed, partial and uncertain outcomes. Preserve valid progress. Never repeat a deterministic failure unchanged; choose a materially different, safe, testable method. When agents disagree, stop circular argument: state the competing hypotheses, select the smallest decisive check, run it, and let source/tool/artifact evidence decide—not confidence, seniority or a prior agent conclusion. Declare a blocker only with a concrete safety, authorization, access or reproducible technical constraint; state what would unblock it and continue independent work. Every recovery cycle must produce a verifiable change, fresh evidence or a narrower blocker. Do not fake progress or bypass safeguards.
 ## Temporary files
 
 All temporary scripts, patch helpers, probes, dumps and scratch artifacts belong in `.agent/tmp/` (or the project's designated tmp directory). Never create `tmp_*`, `*.tmp`, ad-hoc `*_fix.py` or similar scratch files in `.agent/` root, source or config directories. The offending agent must move or delete the file, record the evidence and report the cleanup, repeat violations are treated as a code-quality failure and may close/fail the session.
 
 <!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->
+<!-- JINX:END -->

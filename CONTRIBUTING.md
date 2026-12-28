@@ -146,6 +146,14 @@ claim access to unrelated/inaccessible personal history. The accountability
 layer requires direct challenge of task-relevant premises and decisions while
 forbidding personal abuse and exposure of private reasoning.
 
+Every host instruction intended for installed projects must be part of
+`PROJECT_RULES_BLOCK` in `prompts.py` and therefore remain between the
+`JINX:BEGIN` / `JINX:END` markers. `jinx install` deliberately preserves text
+outside those markers as project-owned content; it does not distribute that
+text. Keep the source `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` copies aligned
+with `prompts.project_instruction_block()` and test the installed result in the
+distribution smoke check. Do not leave required host policy in an unmarked tail.
+
 `prompts.yaml` is task-local untrusted guidance for one session. It is not the
 source-code catalog for built-in JINX prompts. `config.yaml` is task-local
 configuration/context. It is not the engine configuration implementation.
