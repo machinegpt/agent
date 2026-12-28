@@ -6,7 +6,7 @@
 
 The editor remains responsible for driving model calls. This module owns the
 shared DAG and atomic work claims. Only direct worker sessions admitted by the
-root coordinator may claim assignments; joined room peers and the root itself
+root coordinator may claim assignments. Joined room peers and the root itself
 are not workers.
 """
 from __future__ import annotations
@@ -65,7 +65,7 @@ from .config import (
 
 
 PROTOCOL_VERSION = 2  # v2 makes the dynamic-workforce plan contract explicit
-SUPPORTED_PROTOCOL_VERSIONS = frozenset((1, PROTOCOL_VERSION))  # read v1; write v2
+SUPPORTED_PROTOCOL_VERSIONS = frozenset((1, PROTOCOL_VERSION))  # Read v1, write v2
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _TERMINAL = frozenset(("completed", "failed", "blocked", "cancelled"))
 _PROFILES = frozenset(("general", "research", "implementation", "verification", "architecture", "observer", "recovery"))
@@ -192,14 +192,14 @@ def validate_plan(raw: Any, *, allow_legacy_duplicates: bool = False, allow_inte
         raise SplitError(prompts.SPLIT_TASK_COUNT)
     # ``max_workers`` and ``max_concurrency`` remain tolerated for old plan files,
     # but do not control staffing or runtime dispatch. The root coordinator owns
-    # workforce sizing; only verified native host capacity bounds each live wave.
+    # workforce sizing. Only verified native host capacity bounds each live wave.
     max_concurrency = raw.get("max_concurrency")
     if max_concurrency is not None and (
         isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int)
         or max_concurrency < 1
     ):
         raise SplitError(errors.ERROR_MESSAGES["split.max_concurrency_invalid"].format(
-            maximum="any positive integer (legacy field; ignored by scheduler)",
+            maximum="any positive integer (legacy field, ignored by scheduler)",
         ))
     workspace_mode = raw.get("workspace_mode", "shared")
     if workspace_mode not in ("shared", "worktree"):
@@ -1825,7 +1825,7 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         running = [item for item in tasks.values() if item.get("status") == "running"]
         # The host handoff already caps native worker starts at verified host
         # capacity. This bounds claims by the number of actual assignment nodes
-        # in the durable plan; it is not a configured headcount limit.
+        # in the durable plan. It is not a configured headcount limit.
         worker_capacity = len(plan.get("tasks") or [])
         active_count = sum(1 for item in tasks.values() if item.get("status") in ("running", "submitted"))
         if active_count >= worker_capacity:
@@ -2311,7 +2311,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
     ``native_model_policy`` confirms that workers inherit the coordinator's
     effective model and generation settings without any downgrade.
     ``native_worker_spawn_policy`` confirms a host-enforced no-nesting boundary
-    for every worker; ``native_coordinator_shell_policy`` ensures the root cannot
+    for every worker. ``native_coordinator_shell_policy`` ensures the root cannot
     bypass the native spawn API by launching a new JINX task/session from shell.
     Prompt-only instructions are not an enforcement mechanism.
     """
@@ -2367,7 +2367,7 @@ def handoff_request(office: mail.Office, parent_sid: str, worker_command: str,
         # Bound *concurrent* child sessions only by verified native host capacity
         # and JINX workers that currently own running DAG assignments. Manually
         # joined sessions and unrelated room peers are not native child slots.
-        # JINX has no independent worker-count ceiling; pending tasks remain
+        # JINX has no independent worker-count ceiling. Pending tasks remain
         # durable and are dispatched in later waves.
         if native_capacity is not None:
             if (not isinstance(native_capacity, int) or isinstance(native_capacity, bool)

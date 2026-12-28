@@ -214,7 +214,7 @@ def _resolve_bare(office: mail.Office, who: List[str]) -> mail.Session:
 def _idle_help_target(office: mail.Office, exclude: Optional[str] = None) -> Optional[str]:
     """Choose one live root coordinator that can use an already-started idle editor session.
 
-    This reuses a process the host has already started; it does not launch another
+    This reuses a process the host has already started. It does not launch another
     process, create a DAG task, or choose the root swarm's staffing level.
     """
     from . import barrier
@@ -251,7 +251,7 @@ def _auto_join_idle(office: mail.Office, who: List[str]) -> Optional[Context]:
     """Attach an already-started idle CLI process to one active root that needs help.
 
     The unique session claim prevents two idle processes from registering for the
-    same root. Existing helpers are reused by the root-side barrier; idle attach
+    same root. Existing helpers are reused by the root-side barrier. Idle attach
     never creates another host process or changes the root DAG/concurrency.
     """
     from . import barrier
@@ -333,7 +333,7 @@ def _join(
     text = " ".join((task or "").split()) or prompts.SESSION_HELP_TASK.format(session=host, task=hcard.get("task") or "").strip()
     # Automatic helper attachment is a separate, bounded room-assistance path,
     # not DAG-worker creation. It is authorized only by the root coordinator
-    # that is currently ending; worker/helper contexts cannot call it.
+    # that is currently ending. Worker/helper contexts cannot call it.
     automatic = False
     if automatic_helper_by is not None:
         caller_sid = str(automatic_helper_by).strip()
@@ -350,7 +350,7 @@ def _join(
     else:
         # --join is a deliberate human-operated collaboration command, not a
         # worker delegation primitive. Refuse it from active JINX contexts or
-        # detected tool batches; workers use the root-owned split DAG.
+        # detected tool batches. Workers use the root-owned split DAG.
         ambient_sid = (os.environ.get("JINX_SESSION") or "").strip()
         if ambient_sid and mail._SID_RE.fullmatch(ambient_sid):
             ambient_card = office.card(ambient_sid)
@@ -485,7 +485,7 @@ def open_session(task: Optional[str], session_id: Optional[str], join: Optional[
     """Finds or creates the session for this invocation.
 
     The launch command is the same for every agent. A root-assigned worker must use ``split_worker`` with
-    an explicit root ``parent``. ``join`` remains a user-operated room peer outside an active JINX run; it is
+    an explicit root ``parent``. ``join`` remains a user-operated room peer outside an active JINX run. It is
     not a worker/delegation mechanism. Without a task the
     session is the one named with ``--session`` (or JINX_SESSION), with neither, the session the runtime
     recognises as this editor's, which is the only unfinished one when there is just one.
@@ -1471,7 +1471,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                         add_note(errors.RUNTIME_NOTICES["split.plan_held"])
                     else:
                         # Only the root coordinator publishes the root DAG. Native capacity
-                        # is a host-owned concurrency bound; ancestors from a nested
+                        # is a host-owned concurrency bound. Ancestors from a nested
                         # coordinator are no longer deducted because workers cannot nest.
                         split.create_plan(
                             ctx.office, ctx.session, raw_plan,
@@ -1555,7 +1555,7 @@ def _prepare_split_plan(ctx: Context) -> None:
                     if outcome == "completed" and not is_swarm_worker(ctx):
                         # The accepted report is durable in the root DAG now.
                         # Remove only this task's disposable scratch namespace and
-                        # its closed JINX worker session; busy workers are retried
+                        # its closed JINX worker session. Busy workers are retried
                         # by root cleanup after their step lock is released.
                         try:
                             from . import swarm_cleanup

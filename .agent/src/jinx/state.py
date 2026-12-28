@@ -597,7 +597,7 @@ class PreflightRepositoryFinding(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
     finding: str = Field(min_length=1, max_length=700)
     tool_call_id: str = Field(min_length=1, max_length=128)
-    # Accepted only to read pre-v2 saved preflight records; new prompts do not request it.
+    # Accepted only to read pre-v2 saved preflight records. New prompts do not request it.
     content_sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("path", "finding", "tool_call_id")

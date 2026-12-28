@@ -2497,7 +2497,7 @@ def _validate_tool_result_batch(
             diagnostics.append(f"{reason} for pending tool_use_id {call_id}")
             accepted.append({
                 "tool_use_id": call_id,
-                "content": f"JINX rejected this result: {reason}; no execution evidence was recorded.",
+                "content": f"JINX rejected this result: {reason}. No execution evidence was recorded.",
                 "executed": False,
                 "blocked": True,
                 "synthetic": True,
@@ -3318,8 +3318,8 @@ def write_llm_request(
         "host_facilities_confirmed": carried.get("host_facilities_confirmed") is True,
         "host_team": dict(carried.get("host_team") or {}) if isinstance(carried.get("host_team"), dict) else {},
         "host_team_confirmed": carried.get("host_team_confirmed") is True,
-        # A failed concrete host dispatch must stay blocked for this root run;
-        # the unchanged startup attestation must not cause an infinite retry.
+        # A failed concrete host dispatch must stay blocked for this root run.
+        # The unchanged startup attestation must not cause an infinite retry.
         "native_dispatch_blocked": carried.get("native_dispatch_blocked") is True,
         "host_evidence": list(carried.get("host_evidence") or []),
         "parent_preflight_contract": carried.get("parent_preflight_contract") or {},

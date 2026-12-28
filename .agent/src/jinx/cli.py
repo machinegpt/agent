@@ -313,7 +313,7 @@ def main() -> None:
 
     # The step lock is held from here until the process ends: one call advances a session at a time.
     # Completed swarm cleanup must run only after this ExitStack releases the root
-    # step lock; otherwise it could never safely remove the root session directory.
+    # step lock. Otherwise, it could never safely remove the root session directory.
     cleanup_ctx = None
     with contextlib.ExitStack() as stack:
         if sessions.enabled():
@@ -361,7 +361,7 @@ def main() -> None:
         is_resuming = runner.RUN_STATE_PATH.exists()
 
         if not task_str and not is_resuming and sessions.enabled():
-            # Idle session with no claimed root-DAG assignment; no implicit peer join is performed.
+            # Idle session with no claimed root-DAG assignment. No implicit peer join is performed.
             try:
                 task_str = str(runner.SESSION.session.card().get("task") or "").strip() if runner.SESSION else ""
             except Exception:
@@ -403,8 +403,8 @@ def main() -> None:
                         cleanup_ctx.sid, cleanup_result["native_cleanup_reason"],
                     )
         except Exception:
-            # Cleanup is best-effort after accepted results are safely integrated;
-            # a cleanup failure must not turn a successful project task into a failure.
+            # Cleanup is best-effort after accepted results are safely integrated.
+            # A cleanup failure must not turn a successful project task into a failure.
             logger.warning("Could not clean completed JINX swarm %s", cleanup_ctx.sid, exc_info=True)
 
 

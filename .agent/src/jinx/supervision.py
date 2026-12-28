@@ -550,7 +550,7 @@ def _authorized_actor(office: mail.Office, parent_sid: str, actor_sid: Optional[
     ``--session`` is caller-supplied CLI input, not proof of process identity. In
     particular, a leaf worker must not be able to pass the root session ID and
     impersonate the coordinator. The trusted host adapter injects a process-local
-    role; the ambient session, when present, must also agree with the requested root.
+    role. The ambient session, when present, must also agree with the requested root.
     """
     if not actor_sid or actor_sid != parent_sid:
         return False
@@ -823,7 +823,7 @@ def promote_observer_to_recovery(
     # Recovery work is appended to the root-owned DAG, but this subsystem never
     # enlarges the coordinator's chosen workforce or the host's native capacity.
     # The normal dispatcher starts the replacement observer and then the repair
-    # task as slots become available; the verifier follows the repair dependency.
+    # task as slots become available. The verifier follows the repair dependency.
 
     stamp = time.time_ns()
     observer_id = f"obs_{observer_kind}_{stamp}"
@@ -935,7 +935,7 @@ def _automatic_repair_wave(
 def _record_root_repair_recommendation(
     office: mail.Office, parent_sid: str, task_id: str, recovery_count: int, signals: List[str],
 ) -> Optional[Dict[str, Any]]:
-    """Persist evidence for root review after repeated recoveries; never create work.
+    """Persist evidence for root review after repeated recoveries. Never create work.
 
     Staffing and DAG changes remain exclusively owned by the root coordinator. This
     helper only writes a bounded, durable recommendation into the supervisor event
@@ -996,7 +996,7 @@ def _record_root_repair_recommendation(
         "recovery_evidence": evidence,
         "action": "root_review_required",
         "summary": (
-            "Repeated independent worker recoveries require root review. Inspect the evidence; "
+            "Repeated independent worker recoveries require root review. Inspect the evidence. "
             "the supervisor has not changed the DAG or staffing."
         ),
     }
@@ -1395,7 +1395,7 @@ def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str]
                  observer_kind: Optional[str] = None) -> int:
     parent_sid = _sid(parent_sid)
     # The detached watchdog handles automated recovery. Interactive supervisor
-    # commands are coordinator controls; workers cannot inspect/manage the team
+    # commands are coordinator controls. Workers cannot inspect/manage the team
     # or submit a forged parent identity through an omitted --session argument.
     if not actor_sid or actor_sid != parent_sid or not _authorized_actor(office, parent_sid, actor_sid):
         _print_command_result({"status": "denied", "reason": prompts.SUPERVISOR_COMMAND_DENIED})

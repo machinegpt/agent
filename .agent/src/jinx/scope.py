@@ -19,12 +19,12 @@ re-entry. This module records lifecycle and lineage so refused or legacy launche
 lineage
     Legacy lineage fields remain readable for cleanup. A new linked session is admitted only when ``--split-worker``
     is explicitly set and the linked parent card is a root coordinator. ``--parent`` and ``JINX_PARENT`` are evidence
-    about the caller, not authorization to create a child; unlinked shell-launched CLI re-entry must be blocked by the
+    about the caller, not authorization to create a child. Unlinked shell-launched CLI re-entry must be blocked by the
     host adapter in every worker context.
 
 rules (all enforced here, in code)
-    * new linked child sessions are admitted only as direct ``--split-worker`` assignments from a root coordinator;
-      arbitrary nested JINX launches are refused, and the split queue separately verifies that only such direct
+    * new linked child sessions are admitted only as direct ``--split-worker`` assignments from a root coordinator.
+      Arbitrary nested JINX launches are refused, and the split queue separately verifies that only such direct
       root workers may claim assignments (manual room peers are not workers),
     * two calls never advance one session at the same moment (:func:`step_lock`), and launches that start together publish
       their session cards one at a time (:func:`admission`),
@@ -301,8 +301,8 @@ def _command_starts_jinx(argv: Sequence[str], *, depth: int = 0) -> bool:
                 if _basename(token) == "jinx.py":
                     return True
             return False
-        # A Python launcher can be invoked through the Windows `py -3.x` form;
-        # other executables mentioning jinx in flags or filenames are not launches.
+        # A Python launcher can be invoked through the Windows `py -3.x` form.
+        # Other executables mentioning jinx in flags or filenames are not launches.
         return False
     return False
 
@@ -405,7 +405,7 @@ def resolve_parent(office: mail.Office, cards: Dict[str, Dict[str, Any]], *, fla
                    env: Optional[str], task: str, now: Optional[float] = None) -> Optional[Link]:
     """Identify the calling session for admission checks, or return None for an independent launch.
 
-    ``flag`` (``--parent``) and ``env`` (``JINX_PARENT``) are caller evidence only; they do not grant permission to
+    ``flag`` (``--parent``) and ``env`` (``JINX_PARENT``) are caller evidence only. They do not grant permission to
     create a child. A linked worker must separately pass ``sessions._validate_split_parent`` with ``--split-worker``
     and a root-coordinator parent. Without an explicit hint, pending batches are inspected by
     :func:`find_parent_by_batch` so an unapproved nested launch can be refused rather than admitted.

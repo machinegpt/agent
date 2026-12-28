@@ -82,7 +82,7 @@ _UV_MIN = (0, 13, 15)
 
 # The instruction file each editor reads (always, for the whole session), and the editors that read it. OpenCode reads
 # AGENTS.md and falls back to CLAUDE.md only where there is no AGENTS.md. Grok Build reads both files. Kimi Code CLI reads
-# AGENTS.md and no other of the three. Antigravity CLI reads both AGENTS.md and GEMINI.md; JINX uses the shared
+# AGENTS.md and no other of the three. Antigravity CLI reads both AGENTS.md and GEMINI.md. JINX uses the shared
 # always-on contract in AGENTS.md and the shared reusable skill in .agents/skills.
 INSTRUCTION_FILES = (("CLAUDE.md", "Claude Code"),
                      ("AGENTS.md", "Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"),

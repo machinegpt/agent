@@ -92,7 +92,7 @@ module docstrings, imports/callers, public contracts and existing implementation
 | `.agent/src/jinx/cli.py` | CLI argument definitions, parsing and top-level command routing | Command implementation, business logic or inline help prose |
 | `.agent/src/jinx/config.py` | Typed engine settings, defaults, limits, environment overrides and configuration validation, references human-readable field descriptions from `prompts.py` | Prompt text, CLI behavior or session business logic |
 | `.agent/src/jinx/tools.py` | Tool identifiers, parameter schemas, required fields, enums and host protocol shapes | Tool descriptions or natural-language schema descriptions |
-| `.agent/src/jinx/state.py` | Persisted state schema, structural validation and state transitions | Prompt wording or orchestration; diagnostics belong in `errors.py` |
+| `.agent/src/jinx/state.py` | Persisted state schema, structural validation and state transitions | Prompt wording or orchestration. Diagnostics belong in `errors.py` |
 | `.agent/src/jinx/runner.py` | Model/tool execution loop, IPC lifecycle and orchestration | Prompt catalogs, CLI parsing or unrelated domain behavior |
 | `.agent/src/jinx/split.py` | Durable task DAG, validation, assignment and dependency handoff | Prompt prose, session lifecycle or generic persistence |
 | `.agent/src/jinx/sessions.py` | Session lifecycle, coordination, resume and close behavior | CLI parsing or durable DAG implementation |
@@ -131,7 +131,7 @@ descriptions, configuration-field descriptions, CLI help, installation copy
 and prompt-rendering templates are stored in `prompts.py`. All error
 wording, doctor and validation diagnostics, operational log messages and runtime
 notices are stored separately in `errors.py`. Functional modules reference stable keys
-in the owning catalog; they do not define duplicate message literals. Keep
+in the owning catalog. They do not define duplicate message literals. Keep
 format placeholders explicit and verify that each placeholder is supplied by
 the call site.
 

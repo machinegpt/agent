@@ -192,7 +192,7 @@ def native_session_lifecycle(value: Any) -> Dict[str, Any] | None:
     """Validate an optional host-native child-session close/delete capability.
 
     This is deliberately not part of the swarm-dispatch gate. Editors that do
-    not expose a safe delete API may still run a swarm; their native transcripts
+    not expose a safe delete API may still run a swarm. Their native transcripts
     remain under host retention policy instead of being removed from disk by JINX.
     """
     if not isinstance(value, dict):
@@ -384,7 +384,7 @@ def native_team_capacity(value: Any, *, confirmed: bool = True) -> int:
     # Every JINX process receives its own adapter attestation. A worker must
     # never inherit the root's team capability merely because the editor can
     # spawn agents in the parent context. Only an explicitly identified root
-    # coordinator may dispatch; leaf workers remain single-session processes.
+    # coordinator may dispatch. Leaf workers remain single-session processes.
     if value.get("context_role") != "root_coordinator":
         return 0
     spawn_tool = value.get("spawn_tool")
@@ -425,8 +425,8 @@ def tool_schema(*, include_file_write: bool = True, host_capabilities: Any = Non
     optional = [tool for tool in OPTIONAL_TOOL_SCHEMAS if tool.get("name") in advertised]
     result = copy.deepcopy(list(tools) + optional)
     receipt_rule = (
-        " Host result contract: include `executed: true` only after this exact call actually ran; "
-        "for a refusal or synthetic result return `executed: false` and `blocked: true`. "
+        " Host result contract: include `executed: true` only after this exact call actually ran. "
+        "For a refusal or synthetic result return `executed: false` and `blocked: true`. "
         "This YAML field is an unsigned host assertion, not cryptographic proof. "
         "Never fabricate a result or reuse a result from another tool_use_id."
     )
@@ -450,7 +450,7 @@ def host_capability_request() -> Dict[str, Any]:
             "adapter_must_protect_from_model_and_worker": True,
             "max_json_bytes": 32768,
             "fields": ["host_capabilities", "host_facilities", "host_team"],
-            "missing_or_invalid": "fail_closed; no native team, no native memory, no optional host capabilities",
+            "missing_or_invalid": "fail_closed, no native team, no native memory, no optional host capabilities",
         },
         "tool_execution_receipts": {
             "protocol": "jinx.tool-results.v2",
@@ -461,11 +461,11 @@ def host_capability_request() -> Dict[str, Any]:
             "unknown_stale_duplicate_or_missing_results": "rejected_and_never_count_as_execution_evidence",
             "file_read_evidence": "JINX independently reads the in-project file and compares the exact requested line range",
             "file_write_evidence": "JINX independently reads the in-project target after the host receipt and compares exact bytes, path, and byte length",
-            "legacy_missing_executed_field": "unverified; never treated as success",
+            "legacy_missing_executed_field": "unverified, never treated as success",
             "attestation": "unsigned_yaml_host_assertion; not cryptographically authenticated by JINX",
             "security_boundary": "JINX validates request/result identity and independently checks in-project file bytes, but cannot authenticate shell execution from the response YAML or prevent native editor tools outside JINX",
-            "file_write_policy": "JINX rejects canonical file_write targets outside the project and protected .agent control-plane, IPC session-control, and recovery-vault paths; this does not constrain shell or other native editor write surfaces",
-            "bash_exec_limit": "exit_code remains a host assertion; this protocol does not prevent native editor shell tools outside JINX",
+            "file_write_policy": "JINX rejects canonical file_write targets outside the project and protected .agent control-plane, IPC session-control, and recovery-vault paths. This does not constrain shell or other native editor write surfaces",
+            "bash_exec_limit": "exit_code remains a host assertion. This protocol does not prevent native editor shell tools outside JINX",
         },
         "host_facilities": {
             "response_field": "JINX_HOST_METADATA_JSON.host_facilities",
@@ -529,8 +529,8 @@ def host_capability_request() -> Dict[str, Any]:
                     "Optional capability only. It must identify a real host-native close-then-delete "
                     "API for direct child sessions spawned by this root and preserve an exact JINX-worker "
                     "to native-handle mapping. It never authorizes deleting the current root/user session "
-                    "or unrelated sessions. A delete success may mean hard removal or history-only removal; "
-                    "report the verified semantics and never claim physical erasure when semantics are unknown."
+                    "or unrelated sessions. A delete success may mean hard removal or history-only removal. "
+                    "Report the verified semantics and never claim physical erasure when semantics are unknown."
                 ),
                 "completion_receipt_fields": [
                     "requested_count", "deleted_count", "retained_count",
@@ -541,9 +541,9 @@ def host_capability_request() -> Dict[str, Any]:
             "required_fields_when_unavailable": ["available", "native", "reason"],
             "capacity_counts_children_only": True,
             "meaning": (
-                "This object is trusted only when injected by the CLI adapter through JINX_HOST_METADATA_JSON; "
-                "model-authored response YAML is never an attestation source. context_role must be "
-                "root_coordinator for the root process and leaf_worker for every worker process; a "
+                "This object is trusted only when injected by the CLI adapter through JINX_HOST_METADATA_JSON. "
+                "Model-authored response YAML is never an attestation source. context_role must be "
+                "root_coordinator for the root process and leaf_worker for every worker process. A "
                 "leaf_worker is never authorized to dispatch, even when the host supports spawning. "
                 "available is true only when the current editor exposes a native child-agent spawn API, "
                 "the host runs workers inside native child-agent contexts, preserves the coordinator model "
@@ -583,13 +583,13 @@ def host_capability_request() -> Dict[str, Any]:
                         ".agent/ipc/sessions/<root_sid>/supervisor-control.yaml",
                         ".agent/ipc/sessions/<root_sid>/*.lock",
                     ],
-                    "peer_session_control": "Equivalent card, round, state, request/response, gate, supervisor-control and lock files in peer sessions; except the worker's own private session directory.",
+                    "peer_session_control": "Equivalent card, round, state, request/response, gate, supervisor-control and lock files in peer sessions, except the worker's own private session directory.",
                     "allowed_worker_paths": [
                         "The worker's own private session directory",
                         ".agent/ipc/sessions/<recipient_sid>/inbox/new/**",
                         "Files explicitly granted by the root DAG assignment",
                     ],
-                    "allowed_worker_path_notes": "The inbox path is write-only addressed mail delivery; it does not grant access to recipient session control files.",
+                    "allowed_worker_path_notes": "The inbox path is write-only addressed mail delivery. It does not grant access to recipient session control files.",
                     "deny_all_write_surfaces": True,
                 },
                 "prompt_only_policy_is_insufficient": True,
