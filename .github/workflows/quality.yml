@@ -359,6 +359,9 @@ jobs:
           assert prompts.TASK_PREFLIGHT_PROTOCOL
           assert prompts.ENGINEERING_REALITY_PROTOCOL
           assert prompts.CODE_OWNERSHIP_PROTOCOL
+          assert 'EVIDENCE_LED_RECOVERY|v1' in prompts.COGNITIVE_PROTOCOL
+          assert 'FAILURE_RECOVERY:' in prompts.ROUND_REASONING_PROTOCOL
+          assert 'evaluate that approach on its merits' in prompts.SWARM_WORKER_GUIDANCE
           assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.yaml').is_file()
           for module in pkgutil.walk_packages(jinx.__path__, f'{jinx.__name__}.'):
               importlib.import_module(module.name)
@@ -367,6 +370,15 @@ jobs:
               text = (project / name).read_text(encoding='utf-8')
               assert '<!-- JINX:BEGIN' in text and '<!-- JINX:END -->' in text
               assert 'FULL is mandatory' in text
+              for heading in (
+                  '## Peer coordination', '## Host handling for split requests',
+                  '## Host handling for helper handoffs', '## Anti-stop / host-drive gate',
+                  '## Autonomous decisions', '## Autonomous task pickup',
+                  '## Evidence-led recovery and disagreement resolution', '## Temporary files',
+              ):
+                  assert text.count(heading) == 1, f'{name} is missing installable host guidance: {heading}'
+                  assert text.index(heading) < text.index('<!-- JINX:END -->'), f'{name} left {heading} outside the managed block'
+              assert '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' in text
           for name in ('.claude/skills/jinx/SKILL.md', '.agents/skills/jinx/SKILL.md'):
               assert (project / name).is_file(), f'missing installed editor skill: {name}'
           print('complete runtime, prompt catalog, editor rules and skills installed')

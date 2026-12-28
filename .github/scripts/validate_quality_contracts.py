@@ -118,10 +118,37 @@ rules_pattern = re.compile(
 )
 manual_sections = (
     "Peer coordination", "Host handling for split requests",
-    "Host handling for helper handoffs", "Autonomous decisions",
-    "Autonomous task pickup",
+    "Host handling for helper handoffs", "Anti-stop / host-drive gate",
+    "Autonomous decisions", "Autonomous task pickup",
+    "Evidence-led recovery and disagreement resolution", "Temporary files",
 )
 manual_section_text = {heading: [] for heading in manual_sections}
+
+# Updating the managed block must leave project-owned text on both sides
+# untouched. This is especially important now that the managed JINX block
+# includes the complete host contract rather than a shorter prefix.
+with tempfile.TemporaryDirectory() as temporary:
+    path = Path(temporary) / "AGENTS.md"
+    prefix = "# Project-owned prefix\n\n"
+    suffix = "\n\n# Project-owned suffix\n"
+    old_block = (
+        "<!-- JINX:BEGIN (test) -->\n"
+        "old managed instructions\n"
+        "<!-- JINX:END -->"
+    )
+    new_block = (
+        "<!-- JINX:BEGIN (test) -->\n"
+        "new managed instructions\n"
+        "<!-- JINX:END -->"
+    )
+    path.write_text(prefix + old_block + suffix, encoding="utf-8")
+    status, _recorded = installer.merge_block(
+        path, new_block, rules_pattern, "test host rules",
+        installer.digest(old_block.encode("utf-8")),
+    )
+    if status != "updated" or path.read_text(encoding="utf-8") != prefix + new_block + suffix:
+        raise SystemExit("updating a managed instruction block changed text outside its markers")
+
 for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
     rendered = prompts.project_instruction_block(name)
     if "MODEL_POLICY:" not in rendered:
@@ -130,15 +157,27 @@ for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
     match = rules_pattern.search(content)
     if match is None or match.group(0) != rendered:
         raise SystemExit(f"{name}: generated JINX rules differ from the canonical template")
+    if (content[:match.start()] + content[match.end():]).strip():
+        raise SystemExit(f"{name}: required host instructions remain outside the installable JINX block")
+    if "<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->" not in rendered:
+        raise SystemExit(f"{name}: the installed JINX block omits its SPDX notice")
+    elr_host_requirements = (
+        "A failed attempt is evidence about that method",
+        "smallest decisive check",
+        "continue independent work",
+        "do not refuse solely because a prior attempt failed",
+    )
+    if any(item.casefold() not in rendered.casefold() for item in elr_host_requirements):
+        raise SystemExit(f"{name}: installable host contract is missing evidence-led recovery guidance")
 
-    # The manual host instructions must not diverge on peer/helper permissions
-    # or task pickup after the canonical generated block is rendered.
+    # Every operational host instruction must be in the same canonical block
+    # that `jinx install` writes to downstream editor projects.
     for heading in manual_sections:
         section_heading = f"## {heading}"
-        if content.count(section_heading) != 1:
-            raise SystemExit(f"{name}: expected exactly one {section_heading!r} section")
+        if rendered.count(section_heading) != 1:
+            raise SystemExit(f"{name}: expected exactly one installable {section_heading!r} section")
         section = re.search(
-            rf"^## {re.escape(heading)}\s*\n(.*?)(?=^## |\Z)", content, re.M | re.S
+            rf"^## {re.escape(heading)}\s*\n(.*?)(?=^## |\Z)", rendered, re.M | re.S
         )
         if section is None:
             raise SystemExit(f"{name}: could not extract {section_heading!r}")
@@ -150,9 +189,9 @@ for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
         "create/join another helper", "do not execute it",
         "do not open an unrelated task",
     ):
-        if required_text.casefold() not in content.casefold():
-            raise SystemExit(f"{name}: manual agent instructions omit {required_text!r}")
-    if "If a helper prints another [JINX_TEAM] line, drive that helper too" in content:
+        if required_text.casefold() not in rendered.casefold():
+            raise SystemExit(f"{name}: installable host instructions omit {required_text!r}")
+    if "If a helper prints another [JINX_TEAM] line, drive that helper too" in rendered:
         raise SystemExit(f"{name}: recursive helper handoff is still authorized")
 
 for heading, variants in manual_section_text.items():
@@ -241,6 +280,25 @@ if "CONCEPT_DESIGN=" not in prompts.TASK_PREFLIGHT_PROTOCOL:
     raise SystemExit("preflight is missing outcome-led concept design")
 if "Preserve the full original ambition" not in prompts.TASK_PREFLIGHT_REMINDER:
     raise SystemExit("preflight continuation can silently narrow accepted scope")
+elr_required = (
+    "EVIDENCE_LED_RECOVERY|v1", "NON_FINALITY=", "FAILURE_RECORD=", "DIAGNOSE=",
+    "PIVOT=", "DISAGREEMENT=", "BOUNDS=", "PROGRESS=", "BLOCKER=",
+)
+missing_elr = [item for item in elr_required if item not in prompts.COGNITIVE_PROTOCOL]
+if missing_elr:
+    raise SystemExit(f"always-on evidence-led recovery protocol is incomplete: {missing_elr}")
+if "FAILURE_RECOVERY:" not in prompts.ROUND_REASONING_PROTOCOL:
+    raise SystemExit("per-pass reasoning omits evidence-led failure recovery")
+if "do not refuse solely because a prior attempt failed" not in prompts.COGNITIVE_PROTOCOL:
+    raise SystemExit("explicit user retry requests can be rejected based on an earlier failure")
+if "is not proof that the objective is impossible" not in prompts.SPLIT_RETRY_CONTEXT_FACT:
+    raise SystemExit("split retry context still treats a previous failed attempt as final")
+if "materially different follow-up/recovery task" not in prompts.SWARM_COORDINATOR_GUIDANCE:
+    raise SystemExit("coordinator does not recover the parent goal after a bounded task exhausts attempts")
+if "evaluate that approach on its merits" not in prompts.SWARM_WORKER_GUIDANCE:
+    raise SystemExit("worker can refuse a new approach solely because an earlier approach failed")
+if "falsifiable check" not in prompts.REASONING_PROTOCOL:
+    raise SystemExit("conditional failure reasoning omits evidence-based disagreement resolution")
 if "conduct a separate red-team pass" not in prompts.ROUND_REASONING_PROTOCOL:
     raise SystemExit("quality sweep is missing a true independent challenge path")
 if "design-only review is not final product verification" not in prompts.AGENT_PROFILE_DIRECTIVES["verification"]:
@@ -284,8 +342,14 @@ for depth, state in states.items():
         missing_change = [marker for marker in change_markers if marker.casefold() not in rendered_folded]
         if missing_change:
             raise SystemExit(f"intent-change reasoning missing: {depth}, pass {work_pass}: {missing_change}")
-        if rendered.count("JINX_SWARM_REQUIRED|v5") != 1:
+        if rendered.count("JINX_SWARM_REQUIRED|v6") != 1:
             raise SystemExit(f"root swarm mandate missing/duplicated: {depth}, pass {work_pass}")
+        if (rendered.count("EVIDENCE_LED_RECOVERY|v1") != 1
+                or rendered.count("WORK_REASONING|v3") != 1
+                or "FAILURE_RECOVERY:" not in rendered):
+            raise SystemExit(f"root evidence-led recovery overlay missing/duplicated: {depth}, pass {work_pass}")
+        if "smallest decisive check" not in rendered.casefold():
+            raise SystemExit(f"root prompt lacks a concrete disagreement-resolution method: {depth}, pass {work_pass}")
         if ("MODEL=" not in rendered
                 or "user-selected editor model takes precedence" not in rendered.casefold()
                 or "never downgrade or use an implicit weaker worker default" not in rendered.casefold()):
@@ -295,14 +359,18 @@ for depth, state in states.items():
         worker_rendered = prompts.construct_round_prompt(
             work_pass, 0, state, split_capable=True, swarm_worker=True
         )
-        if (worker_rendered.count("JINX_SWARM_WORKER|v2") != 1
-                or "JINX_SWARM_REQUIRED|v5" in worker_rendered
+        if (worker_rendered.count("JINX_SWARM_WORKER|v3") != 1
+                or "JINX_SWARM_REQUIRED|v6" in worker_rendered
                 or worker_rendered.count("JINX_SUPERVISION|v1") != 1):
             raise SystemExit(f"worker swarm contract invalid: {depth}, pass {work_pass}")
         if ("MODEL=" not in worker_rendered
                 or "exact model and generation settings inherited from the coordinator" not in worker_rendered.casefold()
                 or "lower-tier default or downgrade" not in worker_rendered.casefold()):
             raise SystemExit(f"worker model inheritance policy missing: {depth}, pass {work_pass}")
+        if (worker_rendered.count("EVIDENCE_LED_RECOVERY|v1") != 1
+                or "evaluate that approach on its merits" not in worker_rendered.casefold()
+                or "do not debate in circles" not in worker_rendered.casefold()):
+            raise SystemExit(f"worker evidence-led recovery guidance missing: {depth}, pass {work_pass}")
 unavailable = prompts.construct_round_prompt(1, 0, states["light"], split_capable=False)
 if "JINX_SWARM_CAPABILITY_UNAVAILABLE|v3" not in unavailable:
     raise SystemExit("single-session capability limitation is not disclosed")
