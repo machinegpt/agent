@@ -1011,7 +1011,8 @@ jobs:
                   member = archive.extractfile(f'{sdist_root}/{name}')
                   if member is None or member.read() != expected_bytes:
                       raise SystemExit(f'source distribution contains a stale or altered {name}')
-              for name in source_docs + ('.agents/skills/jinx/SKILL.md', '.claude/skills/jinx/SKILL.md'):
+              # Generated editor skill entrypoints are packaged, but do not require Markdown EULA markers.
+              for name in source_docs:
                   member = archive.extractfile(f'{sdist_root}/{name}')
                   if member is None or '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in member.read().decode('utf-8'):
                       raise SystemExit(f'source distribution is missing a Markdown EULA marker: {name}')
