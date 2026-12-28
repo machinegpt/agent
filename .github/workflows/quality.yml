@@ -358,7 +358,7 @@ jobs:
           assert prompts.CODE_OWNERSHIP_PROTOCOL
           assert 'EVIDENCE_LED_RECOVERY|v1' in prompts.COGNITIVE_PROTOCOL
           assert 'FAILURE_RECOVERY:' in prompts.ROUND_REASONING_PROTOCOL
-          assert 'evaluate that approach on its merits' in prompts.SWARM_WORKER_GUIDANCE
+          assert 'coordinator requests on their merits' in prompts.SWARM_WORKER_GUIDANCE
           assert (Path(jinx.__file__).parent / '_kit' / 'runtime-manifest.yaml').is_file()
           for module in pkgutil.walk_packages(jinx.__path__, f'{jinx.__name__}.'):
               importlib.import_module(module.name)
