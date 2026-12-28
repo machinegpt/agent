@@ -30,10 +30,10 @@ their own notices and terms.
 - **Compile/import smoke checks** compile the package and import every module
   under CPython 3.15 on Linux, Windows, and macOS. Both public command-line
   entry points are also invoked with `--help`.
-- **Behavioral regression checks** run the standard-library test suite for split
-  plan validation, path conflicts, weighted scheduling, generation fencing,
-  submission/review transitions, dependency handoff, worktree metadata and
-  swarm telemetry.
+- **Behavioral contract checks** run `.github/scripts/validate_quality_contracts.py`,
+  the same checked-in harness used by GitHub Actions. It validates prompt and
+  host-adapter contracts, split-plan rules, generation fencing, review evidence,
+  helper restrictions, and a concurrent three-worker queue/dependency simulation.
 - **Distribution smoke check** builds the wheel and source distribution, verifies
   that every runtime module, YAML resource, launcher and license is packaged,
   rejects `/test/` and `/tests/` from the source distribution, builds a wheel
@@ -55,7 +55,7 @@ uv sync --group dev
 uv run ruff check .agent/src/jinx .agent/jinx.py setup.py
 uv run pyright --level error .agent/src/jinx
 uv run python -m compileall -q .agent/src/jinx .agent/jinx.py setup.py
-uv run python -m unittest discover -s test -v
+uv run python .github/scripts/validate_quality_contracts.py
 ```
 
 ## Require the checks before merging
@@ -70,8 +70,9 @@ rather than a report that can be ignored.
 ## What these checks do not prove
 
 Static analysis and smoke checks catch a broad class of defects, but they cannot
-prove arbitrary runtime behavior or the absence of all bugs. The current behavioral suite covers the new swarm contracts but is not a complete
-proof of runtime correctness. In particular, real editor-host concurrency, model
+prove arbitrary runtime behavior or the absence of all bugs. The repository contract harness covers critical protocol paths and simulates
+concurrent split workers, but it is not a complete proof of runtime correctness.
+In particular, real editor-native agent concurrency, model
 quality, tool execution and provider-specific worktree behavior require end-to-end
 evaluation in each supported host. Property-based tests remain valuable for YAML
 parsers, state transitions, path handling and message/acknowledgement protocols.
