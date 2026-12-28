@@ -203,10 +203,17 @@ jobs:
           from jinx import split as split_runtime, state as state_runtime
           from jinx import tools as tools_runtime
 
-          # Installed editor skills must describe the trusted adapter contract,
-          # not ask the model to author host metadata in response YAML.
-          for skill_path in (".agents/skills/jinx/SKILL.md", ".claude/skills/jinx/SKILL.md"):
+          # Installed editor skills must be exact outputs of the canonical
+          # renderers and describe the trusted adapter contract.
+          source_checkout_python = "uv run --managed-python --python 3.15 python"
+          skill_renderers = {
+              ".agents/skills/jinx/SKILL.md": prompts.agents_skill(source_checkout_python, shell="bash"),
+              ".claude/skills/jinx/SKILL.md": prompts.claude_skill(source_checkout_python, shell="bash"),
+          }
+          for skill_path, expected_skill in skill_renderers.items():
               skill_text = Path(skill_path).read_text(encoding="utf-8")
+              if skill_text.replace("\r\n", "\n") != expected_skill:
+                  raise SystemExit(f"{skill_path} differs from the canonical skill renderer")
               capability_line = next((line for line in skill_text.splitlines() if line.startswith("CAPABILITY_HANDSHAKE:")), "")
               facilities_line = next((line for line in skill_text.splitlines() if line.startswith("NATIVE_FACILITIES:")), "")
               if ("JINX_HOST_METADATA_JSON" not in capability_line
@@ -878,9 +885,18 @@ jobs:
           markdown_notice_files = [
               path for path in Path('.').glob('*.md') if path.name not in license_names
           ]
+          # Generated editor skill entrypoints are exempt from the Markdown SPDX marker check.
+          # Their license terms are distributed separately with the project package.
+          skill_entrypoints = {
+              '.agents/skills/jinx/SKILL.md',
+              '.claude/skills/jinx/SKILL.md',
+          }
           for docs_root in (Path('.agents'), Path('.claude')):
               if docs_root.is_dir():
-                  markdown_notice_files.extend(docs_root.rglob('*.md'))
+                  markdown_notice_files.extend(
+                      path for path in docs_root.rglob('*.md')
+                      if path.as_posix() not in skill_entrypoints
+                  )
           missing_markdown_notices = [
               path.as_posix() for path in markdown_notice_files
               if '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in
@@ -995,7 +1011,8 @@ jobs:
                   member = archive.extractfile(f'{sdist_root}/{name}')
                   if member is None or member.read() != expected_bytes:
                       raise SystemExit(f'source distribution contains a stale or altered {name}')
-              for name in source_docs + ('.agents/skills/jinx/SKILL.md', '.claude/skills/jinx/SKILL.md'):
+              # Generated editor skill entrypoints are packaged, but do not require Markdown EULA markers.
+              for name in source_docs:
                   member = archive.extractfile(f'{sdist_root}/{name}')
                   if member is None or '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in member.read().decode('utf-8'):
                       raise SystemExit(f'source distribution is missing a Markdown EULA marker: {name}')
