@@ -190,19 +190,20 @@ flowchart LR
         DISPATCH --> MODEL
         DISPATCH --> TOOLS
         DISPATCH --> TEAM
-        MODEL --> CAP
+        DISPATCH --> CAP
         TEAM --> NATIVE --> CHILD
+        ENV["JINX_HOST_METADATA_JSON<br/>trusted adapter-only process environment"]:::host
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
     RUNNER -->|"Write typed request"| REQ
     REQ -->|"Host reads and dispatches"| DISPATCH
-    MODEL -->|"content + top-level host_team"| RESP
-    CAP -->|"available/native/spawn_tool/max_concurrency"| RESP
+    MODEL -->|"content only"| RESP
+    CAP -->|"trusted host_team metadata"| ENV
+    ENV -->|"process environment, never response YAML"| GATE
     TOOLS -->|"tool results + execution metadata"| RESP
     CHILD -->|"private worker session IPC"| IPC
     RESP -->|"Runner consumes matching response"| RUNNER
-    RESP -->|"Updates host_team capability for dispatch gate"| GATE
     RUNNER <--> STATE
     RUNNER <--> MANIFEST
     ROOM -.->|"coordination messages only"| SPLIT
@@ -270,20 +271,23 @@ processed_tool_use_ids:  # already-executed calls, for editor-side dedupe
 tool_result_cache: {}                        # llm_generate does not dispatch/replay tool results
 retry: false                                  # true when reissued after a stale wait
 host_capability_request:                         # sent with every llm_generate request
+  trusted_metadata_transport:
+    environment_variable: JINX_HOST_METADATA_JSON
+    producer: "trusted CLI host adapter outside model-generated response YAML"
+    model_may_author: false
+    cryptographic_signature: false
+    adapter_must_protect_from_model_and_worker: true
+    fields: [host_capabilities, host_facilities, host_team]
+    missing_or_invalid: fail_closed; no native team, no native memory, no optional host capabilities
   team_orchestration:
-    response_field: host_team
+    response_field: JINX_HOST_METADATA_JSON.host_team
     native_only: true
-    minimum_concurrency: 5
+    minimum_concurrency: 1
 ```
 
-**Expected host response:** the capability report is top-level metadata, not part of `content`. Return `available: false` with a concrete reason unless the current editor exposes a callable native child-agent API and its capacity is verified.
+**Expected host behavior:** the trusted CLI adapter injects verified capability metadata into the JINX process environment through `JINX_HOST_METADATA_JSON` and protects it from both model-generated content and worker contexts; it must never ask the model to author this metadata or accept a positive capability claim from response YAML. The adapter reports `context_role: root_coordinator` for the root and `leaf_worker` for every child process. When available, `host_team` must verify the exact native spawn tool, child capacity (at least one), identical coordinator/worker model settings, leaf-worker spawn and control-plane-write restrictions, and the coordinator shell re-entry restriction. If any requirement is not verified, inject `available: false` with a concrete reason. The `llm_generate` model response contains `content` only:
 
 ```yaml
-host_team:
-  available: true
-  native: true
-  spawn_tool: "<exact native tool name>"
-  max_concurrency: 5
 content:
   - type: text
     text: "Analyzing codebase structure."
@@ -587,7 +591,7 @@ flowchart TD
     B --> C{"Host dispatches request type"}:::decision
 
     C -->|"llm_generate"| D["Host calls configured model<br/>request includes host_capability_request"]:::process
-    D --> E["Host writes content and top-level host_team"]:::process
+    D --> E["Host writes model content only"]:::process
     E --> F["Resume JINX: waiting_for = llm_generate"]:::process
     F --> G{"Valid tool_use blocks?"}:::decision
     G -->|"Yes"| H["Write tool_calls request<br/>waiting_for = tool_calls"]:::process
@@ -618,7 +622,7 @@ flowchart TD
 
     C -->|"tool_calls"| AA["Host deduplicates / replays cached results<br/>and executes only approved tool calls"]:::process
     AA --> AB["Host writes results. Resume waiting_for = tool_calls"]:::process
-    AB --> AC["Record tool results, evidence, recovery receipts<br/>and idempotency caches. Update host capability if supplied"]:::process
+    AB --> AC["Record tool results, evidence, recovery receipts<br/>and idempotency caches; preserve trusted capability attestation"]:::process
     AC --> AD["Write next llm_generate or eligible type: team request<br/>(this branch does not close a work pass)"]:::process
     AD --> B
 
@@ -772,7 +776,7 @@ sequenceDiagram
         alt Request type = llm_generate
             Note over Host: Request includes host_capability_request
             Host->>Host: Call configured model, inspect native child-agent tools
-            Host->>IPC: Write response: content plus top-level host_team
+            Host->>IPC: Write model response: content only
             Host->>CLI: Run printed resume command
             CLI->>Runner: run(None, ...)
             Runner->>IPC: Consume response for waiting_for = llm_generate
@@ -816,7 +820,7 @@ sequenceDiagram
                 Child->>IPC: Drive its own llm_generate / tool_calls session loop
                 Child->>IPC: Publish submitted result and artifacts
             end
-            Host->>IPC: Write team response with host_team only after actual dispatch
+            Host->>IPC: Write acknowledgement / optional summary; deny-only host_team on failure
             Note over Host: On dispatch failure return available: false with a concrete reason
             Host->>CLI: Run printed parent resume command
             CLI->>Runner: run(None, ...)
@@ -1431,15 +1435,15 @@ if __name__ == "__main__":
 | :--- | :--- | :--- |
 | `llm_generate` | `system`, `messages`, `tools` | `content:` list of `text` / `tool_use` blocks |
 | `tool_calls` | `calls[]` with `id`, `name`, `params` | Exactly one `results[]` entry per current `tool_use_id`, with `executed` (`true` only when the host adapter actually ran the call; this is an unsigned host assertion, not cryptographic proof) and the required `structured_content` receipt for file/shell evidence |
-| `team` | `parent`, `host_team`, `workers`, `worker_command`, `resume_sessions`, `plan`, `status`, `instructions` | Top-level `host_team` dispatch result plus acknowledgement, optional `summary` is added to the parent context |
+| `team` | `parent`, `host_team`, `workers`, `worker_command`, `resume_sessions`, `plan`, `status`, `instructions` | Acknowledgement and optional `summary`; only a failed dispatch may include the deny-only `host_team: {available: false}` (or `host_team_available: false`) signal |
 
 The canonical JINX `file_write` route rejects paths outside the project and protects `.agent` control-plane, per-session IPC control, and recovery-vault paths. This protects only writes routed through JINX `file_write`; it does not stop a native editor shell, patch, or other tool from modifying those paths outside IPC.
 
 The two execution request types, `llm_generate` and `tool_calls`, carry `tool_result_cache`, a map of `tool_use_id` to the result that call produced. The control-plane `team` request does not. File-IPC `tool_calls` requests also carry `tool_execution_cache`, a parallel map recording whether each cached result came from an executed call. The runner bounds both maps by `JINX_TOOL_RESULT_CACHE_CAP` (default **64**, oldest evicted), so a stale-wait replay preserves both the original output and whether it represents real execution. A cached result may be replayed for context only as `executed: false`, `synthetic: true`; it is not fresh evidence. The host must not upgrade cached text to `executed: true` or fabricate a structured receipt. The response YAML itself is not signed: JINX can validate tool IDs and independently read back in-project file contents, but it cannot cryptographically authenticate a shell execution claim from `executed` or `exit_code`, nor prevent the editor from using native tools outside JINX.
 
-`team` is a distinct control-plane request, not another spelling of `tool_calls`. It is emitted only when a parent session has an active validated split plan (or is resuming a team wave) and the host has confirmed native child-agent support. Each `llm_generate` request includes `host_capability_request`. The host must return a top-level `host_team` field in its response. `available: true` is valid only when the current CLI context actually exposes a callable native child-agent spawn tool. Report its exact name and verified `max_concurrency` (the number of concurrent native children, excluding the coordinator). Any positive verified `max_concurrency` is sufficient; it is the simultaneous-child limit, not a requirement for five concurrent slots. The five initial assignments are dispatched in feasible waves. If the tool or its capacity cannot be verified, return `available: false`. JINX uses `state.phases` as the single-session fallback. IPC sessions, shell commands, terminals, tmux panes, background processes and helper sessions do not count as native subagents.
+`team` is a distinct control-plane request, not another spelling of `tool_calls`. It is emitted only when a parent session has an active validated split plan (or is resuming a team wave) and the host has confirmed native child-agent support. Each `llm_generate` request includes `host_capability_request`, which names `JINX_HOST_METADATA_JSON.host_team` as the trusted metadata path. The CLI adapter must inject the complete verified metadata into the JINX process environment; it must not return positive `host_team` capability in model response YAML. Required available-state fields include the root process role, exact native spawn tool, positive child capacity, verified model inheritance, worker spawn/control-plane-write enforcement, and coordinator shell re-entry enforcement. Any positive verified `max_concurrency` is sufficient; it is the simultaneous-child limit, not a requirement for five concurrent slots. The runtime dispatches the validated DAG in capacity- and dependency-bounded waves; there is no fixed initial assignment count. If any capability cannot be verified, the adapter injects `available: false` with a concrete reason and JINX uses `state.phases` as the single-session fallback. IPC sessions, shell commands, terminals, tmux panes, background processes and helper sessions do not count as native subagents.
 
-The `type: team` handoff repeats the verified `host_team` metadata, including the exact `spawn_tool` name and child capacity, so dispatch does not depend on conversational memory. The host must call that editor-native spawn tool and run `worker_command` inside each newly created child context. For `resume_sessions`, it must resume the corresponding existing native child context rather than creating a duplicate. The host keeps a mapping between each editor-native handle and its JINX worker session id, and drives that child through its own `llm_generate` / `tool_calls` requests until exit. The team response must echo `host_team` only after all requested children were actually started/resumed, on any dispatch failure it must return `available: false` with a concrete reason, which prevents JINX from retrying an unavailable native handoff indefinitely. It must not execute worker commands in the coordinator context or imitate subagents with shells, extra terminals, tmux or another top-level editor process. It then writes a response for the parent, `summary` is optional and informational only. The durable split queue is authoritative: host prose must never mark a task completed, failed or blocked. The next parent transition reads the queue and schedules the next dependency wave. A host that does not implement team orchestration must reject `type: team` explicitly rather than falling through to its tool dispatcher.
+The `type: team` handoff repeats the verified `host_team` metadata, including the exact `spawn_tool` name and child capacity, so dispatch does not depend on conversational memory. The host must call that editor-native spawn tool and run `worker_command` inside each newly created child context. For `resume_sessions`, it must resume the corresponding existing native child context rather than creating a duplicate. The host keeps a mapping between each editor-native handle and its JINX worker session id, and drives that child through its own `llm_generate` / `tool_calls` requests until exit. A successful team response contains an acknowledgement and may include an informational `summary`, but does not echo positive capability metadata. On dispatch failure, the response may carry only a deny signal (`host_team: {available: false, native: false, reason: ...}` or `host_team_available: false` with an optional reason); JINX treats this as run-local revocation. The host must not execute worker commands in the coordinator context or imitate subagents with shells, extra terminals, tmux or another top-level editor process. The durable split queue is authoritative: host prose must never mark a task completed, failed or blocked. The next parent transition reads the queue and schedules the next dependency wave. A host that does not implement team orchestration must reject `type: team` explicitly rather than falling through to its tool dispatcher.
 
 For every new session-backed root task where native capability is confirmed, the prompt contract requires a `worktree` task graph shaped by the goal: each meaningful independent workstream gets a bounded assignment and unique owner; include independent verification when risk or complexity warrants it. There is no fixed five-task or five-role roster. The detached runtime supervisor monitors liveness, repeated loops and communication outside model-worker sessions and does not consume a native worker slot; observer assignments are used only when the root identifies a useful read-only monitoring task or the supervisor promotes replacement coverage during a bounded recovery wave. Workers cannot create nested swarms; newly discovered delegation needs are reported to the root, which alone may revise the parent DAG.
 

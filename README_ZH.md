@@ -187,19 +187,20 @@ flowchart LR
         DISPATCH --> MODEL
         DISPATCH --> TOOLS
         DISPATCH --> TEAM
-        MODEL --> CAP
+        DISPATCH --> CAP
         TEAM --> NATIVE --> CHILD
+        ENV["JINX_HOST_METADATA_JSON<br/>仅由可信适配器设置的进程环境变量"]:::host
     end
     style HOST fill:#0d1117,stroke:#30363d,color:#e6edf3
 
     RUNNER -->|"写入带类型的请求"| REQ
     REQ -->|"宿主读取并分发"| DISPATCH
-    MODEL -->|"content + 顶层 host_team"| RESP
-    CAP -->|"available/native/spawn_tool/max_concurrency"| RESP
+    MODEL -->|"仅 content"| RESP
+    CAP -->|"可信 host_team 元数据"| ENV
+    ENV -->|"仅进程环境变量，不进入响应 YAML"| GATE
     TOOLS -->|"工具结果和执行元数据"| RESP
     CHILD -->|"子会话的私有 IPC"| IPC
     RESP -->|"运行时读取对应响应"| RUNNER
-    RESP -->|"更新 host_team capability，供 dispatch gate 使用"| GATE
     RUNNER <--> STATE
     RUNNER <--> MANIFEST
     ROOM -.->|"仅承载协作消息"| SPLIT
@@ -267,20 +268,23 @@ processed_tool_use_ids:  # 已执行的调用 ID，供编辑器侧去重
 tool_result_cache: {}                        # llm_generate 不会执行或重放工具结果
 retry: false                                  # 因等待超时而重新下发时为 true
 host_capability_request:                         # 每个 llm_generate 请求都会携带
+  trusted_metadata_transport:
+    environment_variable: JINX_HOST_METADATA_JSON
+    producer: "trusted CLI host adapter outside model-generated response YAML"
+    model_may_author: false
+    cryptographic_signature: false
+    adapter_must_protect_from_model_and_worker: true
+    fields: [host_capabilities, host_facilities, host_team]
+    missing_or_invalid: fail_closed; no native team, no native memory, no optional host capabilities
   team_orchestration:
-    response_field: host_team
+    response_field: JINX_HOST_METADATA_JSON.host_team
     native_only: true
-    minimum_concurrency: 5
+    minimum_concurrency: 1
 ```
 
-**宿主应返回的响应：**能力信息属于顶层元数据，不在 `content` 内。只有当前编辑器确实暴露可调用的原生子代理 API 且容量已验证时，才返回 `available: true`，否则应返回带具体原因的 `available: false`。
+**宿主应执行的行为：**可信 CLI 适配器通过 `JINX_HOST_METADATA_JSON` 将经过验证的能力元数据注入 JINX 进程环境，并防止模型生成的内容或 worker 上下文修改这些元数据；不得让模型生成这些元数据，也不得接受模型响应 YAML 中的正向能力声明。适配器应为 root 进程设置 `context_role: root_coordinator`，并为每个子进程设置 `leaf_worker`。若能力可用，`host_team` 必须验证准确的原生 spawn 工具、至少一个子代理的容量、协调者与 worker 完全一致的模型设置、worker 的 spawn 和控制面写入限制，以及协调者 shell 重入限制。任一要求未验证时，适配器都应注入带具体原因的 `available: false`。`llm_generate` 的模型响应只包含 `content`：
 
 ```yaml
-host_team:
-  available: true
-  native: true
-  spawn_tool: "<准确的原生工具名称>"
-  max_concurrency: 5
 content:
   - type: text
     text: "Analyzing codebase structure."
@@ -563,7 +567,7 @@ flowchart TD
     B --> C{"宿主按 type 分发请求"}:::decision
 
     C -->|"llm_generate"| D["宿主调用配置的模型<br/>请求中包含 host_capability_request"]:::process
-    D --> E["宿主写入 content 和顶层 host_team"]:::process
+    D --> E["宿主只写入模型 content"]:::process
     E --> F["恢复 JINX：waiting_for = llm_generate"]:::process
     F --> G{"是否有有效的 tool_use 块？"}:::decision
     G -->|"是"| H["写入 tool_calls 请求<br/>waiting_for = tool_calls"]:::process
@@ -746,7 +750,7 @@ sequenceDiagram
         alt 请求类型 = llm_generate
             Note over Host: 请求包含 host_capability_request
             Host->>Host: 调用配置模型，并检查原生子代理工具
-            Host->>IPC: 写入响应：content 和顶层 host_team
+            Host->>IPC: 写入模型响应：仅 content
             Host->>CLI: 执行输出的 resume 命令
             CLI->>Runner: run(None, ...)
             Runner->>IPC: 消费 waiting_for = llm_generate 的响应
@@ -790,12 +794,12 @@ sequenceDiagram
                 Child->>IPC: 执行自己的 JINX llm_generate / tool_calls loop
                 Child->>IPC: 发布 submitted 结果和交付物
             end
-            Host->>IPC: 只有实际完成分发后才在 team 响应中写入 host_team
+            Host->>IPC: 写入确认 / 可选 summary；仅失败时携带拒绝型 host_team
             Note over Host: dispatch 失败时返回 available: false 和具体原因
             Host->>CLI: 执行父会话的 resume 命令
             CLI->>Runner: run(None, ...)
             Runner->>IPC: 消费 waiting_for = team 的响应
-            Runner->>Runner: 刷新 capability 并读取持久化 split 队列状态
+            Runner->>Runner: 应用仅用于拒绝的分发结果并读取持久化 split 队列状态
             Runner->>IPC: 写入下一个 llm_generate 或符合条件的 type: team
             Note over Runner: team 响应不会结束工作轮次
             Note over Host,Runner: 后续的父会话 llm_generate 由 root 模型检查已提交证据并返回 protocol.split_review，并由 JINX 将带 generation 的 review 应用到持久化队列。
@@ -1398,15 +1402,15 @@ if __name__ == "__main__":
 | :--- | :--- | :--- |
 | `llm_generate` | `system`、`messages`、`tools` | `content:`，即 `text` / `tool_use` 块列表 |
 | `tool_calls` | `calls[]`，含 `id`、`name`、`params` | 每个当前 `tool_use_id` 恰好一个 `results[]` 条目，带有 `executed`（仅 host adapter 实际执行后才为 `true`；这是未签名的主机声明，不是密码学证明）以及文件/命令证据所需的 `structured_content` 收据 |
-| `team` | `parent`、`host_team`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 顶层 `host_team` 分发结果及确认，可选 `summary` 会附加到父会话上下文 |
+| `team` | `parent`、`host_team`、`workers`、`worker_command`、`resume_sessions`、`plan`、`status`、`instructions` | 确认及可选 `summary`；仅分发失败时允许包含仅用于拒绝的 `host_team: {available: false}`（或 `host_team_available: false`）信号 |
 
 JINX 的标准 `file_write` 路径会拒绝项目目录之外的目标，并保护 `.agent` 控制面、每个会话的 IPC 控制文件和 recovery vault。此限制仅适用于通过 JINX `file_write` 执行的写入；它不会阻止编辑器在 IPC 之外使用原生 shell、patch 或其他工具修改这些路径。
 
 两个执行请求类型 `llm_generate` 与 `tool_calls` 都带有 `tool_result_cache`，即 `tool_use_id` 到结果文本的映射，控制面请求 `team` 不包含该缓存。File-IPC 的 `tool_calls` 请求还会携带并行的 `tool_execution_cache`，保存每个缓存结果是否来自实际执行。两个缓存都受 `JINX_TOOL_RESULT_CACHE_CAP` 限制（默认 **64**，超出时淘汰最旧条目），因此重试时会同时保留输出文本和执行状态。缓存结果只能作为上下文重放，并标记为 `executed: false`、`synthetic: true`；它不是新的执行证据。宿主不得将缓存文本升级为 `executed: true`，也不得伪造结构化收据。 响应 YAML 本身没有签名：JINX 可以校验工具 ID 并独立回读项目内文件内容，但仅凭 `executed` 或 `exit_code` 无法通过密码学方式认证 shell 执行声明，也不能阻止编辑器在 JINX 之外调用原生工具。
 
-`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`，宿主必须在响应顶层返回 `host_team`。只有当前 CLI 上下文确实暴露可调用的原生子代理 spawn 工具时，`available: true` 才有效，宿主必须报告准确的工具名称和经过验证的 `max_concurrency`（仅计算同时运行的原生子代理，不含协调者）。任何正数的已验证 `max_concurrency` 都足够；它表示同时运行的子代理上限，并不要求五个并发槽位。五个初始 assignment 会按可用容量分轮派发。如果工具或容量无法验证，宿主应返回带具体原因的 `available: false`，JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
+`team` 是独立的控制面请求类型，并不是 `tool_calls` 的另一种写法。它仅在父会话有活动且已验证的拆分计划（或正在恢复团队调度波次），并且宿主已确认原生子代理能力时发出。每个 `llm_generate` 请求都包含 `host_capability_request`，其中将 `JINX_HOST_METADATA_JSON.host_team` 指定为可信元数据路径。CLI 适配器必须将完整且经过验证的元数据注入 JINX 进程环境；模型响应 YAML 不得返回正向 `host_team` 能力。对于可用状态，必须验证 root 进程角色、准确的原生 spawn 工具、正数容量、模型设置继承、worker spawn/控制面写入限制，以及协调者 shell 重入限制。任何正数的已验证 `max_concurrency` 都足够；它表示同时运行的子代理上限，并不要求五个并发槽位。运行时会按容量和依赖关系分波调度已验证的 DAG；初始 assignment 数量没有固定值。任一能力无法验证时，适配器都应注入带具体原因的 `available: false`，JINX 随后使用 `state.phases` 单会话回退。IPC 会话、shell、终端、tmux、后台进程和 helper 会话都不算原生子代理。
 
-`type: team` handoff 会再次携带已验证的 `host_team` 元数据，包括准确的 `spawn_tool` 和容量，因此分发不依赖对话历史。宿主必须调用该编辑器原生工具，并在每个新建的子代理上下文中执行 `worker_command`。对于 `resume_sessions`，必须恢复对应的既有原生子代理上下文，不得重新创建重复会话。宿主应保存编辑器原生 handle 与 JINX worker session ID 的映射，并持续驱动每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到退出。只有在所有请求的子代理都确实启动或恢复后，团队响应才能重复返回 `host_team`，任何分发失败都必须返回带具体原因的 `available: false`，以免 JINX 无限重试不可用的 handoff。不得在协调者上下文中运行 worker 命令，也不得用 shell、额外终端、tmux 或另一个顶层编辑器进程模拟子代理。持久化 split 队列是唯一权威状态：宿主文字不得自行把任务标记为 completed、failed 或 blocked。下一次父会话运行会读取队列并调度后续依赖波次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具分发器。
+`type: team` handoff 会再次携带已验证的 `host_team` 元数据，包括准确的 `spawn_tool` 和容量，因此分发不依赖对话历史。宿主必须调用该编辑器原生工具，并在每个新建的子代理上下文中执行 `worker_command`。对于 `resume_sessions`，必须恢复对应的既有原生子代理上下文，不得重新创建重复会话。宿主应保存编辑器原生 handle 与 JINX worker session ID 的映射，并持续驱动每个子会话自己的 `llm_generate` / `tool_calls` 请求，直到退出。成功的 team 响应只包含确认，并可附带仅供参考的 `summary`，不会回显正向能力元数据。分发失败时，响应只能包含拒绝信号（`host_team: {available: false, native: false, reason: ...}`，或带可选原因的 `host_team_available: false`）；JINX 会将其视为本次运行内的能力撤销。不得在协调者上下文中运行 worker 命令，也不得用 shell、额外终端、tmux 或另一个顶层编辑器进程模拟子代理。持久化 split 队列是唯一权威状态：宿主文字不得自行把任务标记为 completed、failed 或 blocked。下一次父会话运行会读取队列并调度后续依赖波次。不支持团队编排的宿主必须明确拒绝 `type: team`，不能将其误送到工具分发器。
 
 对于每个已确认原生团队能力的新 session-backed 根任务，prompt 契约要求使用 `worktree` 模式，并根据目标设计任务图：每个有意义且独立的工作流都应有边界明确、责任唯一的 assignment；只有在风险或复杂度需要时才加入独立 verification。不存在固定的五任务或五角色名单。独立 runtime supervisor 在模型 worker 会话之外监控 liveness、重复循环和通信，不占用原生 worker 槽位；只有确有只读监控需求或有限恢复波次需要替换监控覆盖时，才使用 observer assignment。worker 不能创建嵌套 swarm；新增委派需求必须报告给 root，由 root 单独修改父 DAG。
 
