@@ -2359,8 +2359,7 @@ Keep the detailed audit internal. Never expose chain-of-thought or fabricate <an
                                    ),
                                    'install.put_jinx_into_project': 'Install JINX into a project (the current folder unless DIR is '
                                                                     'supplied). Run the command again to update it.',
-                                   'install.replace_runtime_files_even': 'replace runtime files even if they have changed since the '
-                                                                         'previous install',
+                                   'install.replace_runtime_files_even': 'allow installation into a directory normally rejected as unsafe',
                                    'install.shell_claude_code_runs': 'Shell used by Claude Code to run /jinx (default: the shell '
                                                                      "targeted by the project's skill, otherwise PowerShell on "
                                                                      'Windows and bash elsewhere).',

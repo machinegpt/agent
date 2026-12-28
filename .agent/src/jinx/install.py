@@ -15,8 +15,10 @@ for Gemini CLI and Antigravity CLI), the ``/jinx`` command into the skill folder
 keep JINX's runtime payload and local state out of git into ``.gitignore``. In other projects, the installed runtime, copied licenses and JINX-only
 skill folders and instruction files created solely by JINX are ignored. Mixed instruction files that also contain project text stay trackable. In JINX's own source repository all source files remain trackable. The installer then runs ``doctor``. To update the global CLI, use
 ``uv tool upgrade jinx --python 3.15``, then run ``jinx install`` in a project when its copied runtime or skills need updating.
-A file changed since it was installed (by a person, or by JINX improving its own source) is left alone, and the new
-release is written beside it as ``<name>.new``. Never reinstall or run ``jinx install`` before every task/resume.
+The project-local runtime is a deployment copy of the current release: every managed runtime file is replaced
+from the verified source payload, unlisted modules and stale ``.new`` copies are removed, and doctor fails on any
+drift. Managed instruction blocks and generated skills are refreshed from the release too; project text outside
+marked instruction blocks is preserved. Never reinstall or run ``jinx install`` before every task/resume.
 
 The instruction files and .gitignore are not owned by JINX: only the text between its markers is ever written, and a
 project's own text around it is kept as it is, line endings included. Installation uses the declared runtime dependencies
@@ -96,7 +98,7 @@ AGENTS_SKILL = ".agents/skills/jinx/SKILL.md"
 SKILLS = ((CLAUDE_SKILL, "Claude Code"), (AGENTS_SKILL, "Gemini CLI, Codex CLI, OpenCode, Grok Build, Kimi Code CLI and Antigravity CLI"))
 LEGACY_BUILTIN_SKILLS = frozenset(("find-skills", "jinx-config", "skill-creator", "skill-preparer"))
 # The skill folders of both editor groups. Skills other than /jinx are written to both: an editor can read either one.
-# Where the release's text is left when the file in the project is the person's by now (a file of the project is never replaced then).
+# Staging names are used only when a destination is shared/outside the project or contains unmarked legacy rules.
 _NEW_NAME = {".gitignore": "gitignore.new", CLAUDE_SKILL: "jinx-skill-claude.md.new", AGENTS_SKILL: "jinx-skill-agents.md.new"}
 _EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")        # how the editors are started
 # The text of the license, English first (it is the one that governs). A project that is given the runtime is given it with this.
@@ -134,15 +136,28 @@ def _licenses(folder: Path) -> Dict[str, Path]:
 
 
 def find_kit() -> Kit:
-    """The kit of this copy of JINX: packed next to the package by the build (``uv tool install``), or the checkout itself."""
+    """Resolve the release kit without allowing generated/stale assets to shadow source files.
+
+    A real repository checkout is the canonical source of truth. Wheels use the
+    build-generated, hash-verified ``_kit`` beside the installed package. In
+    particular, a leftover ``_kit`` directory in a checkout must never win over
+    the files currently tracked by that repository.
+    """
+    checkout_agent = PKG.parent.parent          # .agent/src/jinx -> .agent
+    checkout_root = checkout_agent.parent
+    is_checkout = (
+        PKG.resolve() == (checkout_root / ".agent" / "src" / "jinx").resolve()
+        and _is_jinx_project(checkout_root)
+    )
     packed = PKG / "_kit"
-    if (packed / "jinx.py").is_file():
+    if is_checkout:
+        kit = Kit(checkout_agent / "jinx.py", checkout_root / ".gitignore", PKG,
+                  _licenses(checkout_root))
+    elif (packed / "jinx.py").is_file():
         kit = Kit(packed / "jinx.py", packed / "gitignore", PKG, _licenses(packed),
                   packed / RELEASE_RUNTIME_MANIFEST, manifest_required=True)
     else:
-        agent = PKG.parent.parent                   # a checkout: .agent/src/jinx
-        root = agent.parent
-        kit = Kit(agent / "jinx.py", root / ".gitignore", PKG, _licenses(root))
+        kit = Kit(checkout_agent / "jinx.py", checkout_root / ".gitignore", PKG, _licenses(checkout_root))
     missing = [p.name for p in (kit.entry, kit.ignore) if not p.is_file()]
     missing.extend(name for name in LICENSE_FILES if name not in kit.licenses)
     if kit.manifest_required and (kit.runtime_manifest is None or not kit.runtime_manifest.is_file()):
@@ -614,15 +629,76 @@ def _active_runs(agent: Path) -> List[str]:
     return names
 
 
+def _prune_runtime_package(agent: Path, files: Dict[str, bytes]) -> List[str]:
+    """Remove every non-release file from the project-local runtime package.
+
+    ``.agent/src/jinx`` is an installed copy of the package, not an extension
+    directory. Keeping unlisted modules, bytecode or old ``.new`` candidates
+    beside the current release lets Python/editor integrations discover stale
+    code. The release manifest is the complete allow-list for this tree.
+    """
+    source_root = agent / "src"
+    package = source_root / "jinx"
+    if (source_root.is_symlink() or package.is_symlink()
+            or not _real_inside(agent, "src/jinx/__init__.py")):
+        raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(
+            path="src/jinx"))
+    if source_root.exists() and not source_root.is_dir():
+        if not source_root.is_file():
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(
+                path="src"))
+        source_root.unlink()
+    if package.exists() and not package.is_dir():
+        if not package.is_file():
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(
+                path="src/jinx"))
+        package.unlink()
+    if not package.exists():
+        return []
+    expected = {
+        Path(rel).relative_to(Path("src/jinx")).as_posix()
+        for rel in files
+        if Path(rel).parts[:2] == ("src", "jinx")
+    }
+    expected_dirs = set()
+    for relative in expected:
+        parent = Path(relative).parent
+        while parent != Path("."):
+            expected_dirs.add(parent.as_posix())
+            parent = parent.parent
+
+    removed: List[str] = []
+    paths = sorted(package.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    for path in paths:
+        relative = path.relative_to(package).as_posix()
+        if path.is_symlink():
+            # Never follow a symlink in the package tree. Expected file
+            # symlinks are recreated as regular files by install_runtime.
+            path.unlink(missing_ok=True)
+            removed.append(f"src/jinx/{relative}")
+        elif path.is_file():
+            if relative not in expected:
+                path.unlink()
+                removed.append(f"src/jinx/{relative}")
+        elif path.is_dir():
+            if relative == "__pycache__" or relative not in expected_dirs:
+                shutil.rmtree(path)
+                removed.append(f"src/jinx/{relative}/")
+    return removed
+
+
 def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str], force: bool = False,
                     record: Optional[Dict[str, str]] = None) -> Tuple[List[Tuple[str, str]], Dict[str, str]]:
-    """Writes the runtime into ``agent``. Returns (what happened, path) per file (added, updated, same, kept, removed)
-    and the digests to record.
+    """Synchronize the managed runtime to the exact release payload.
 
-    A file that differs from the release is replaced only when it is what the last install wrote (nobody changed
-    it since) or when ``force`` is set. Otherwise, it stays in place, and the release's version is written beside it as ``.new``.
-    The digests go into ``record`` as the files are written (the dict is handed back), so that a caller whose install
-    fails half way still has the ones of the files that were written.
+    Runtime code, YAML resources, the launcher and licenses are repository-
+    owned files. They are always replaced by the verified release bytes; local
+    edits must live outside this reserved runtime tree. Obsolete manifest
+    entries are removed, not retained as importable historical modules.
+
+    ``force`` remains in the signature for compatibility with older callers;
+    it no longer controls runtime-file freshness. It is still used by the
+    higher-level installer for the project-root safety override.
     """
     done: List[Tuple[str, str]] = []
     record = {} if record is None else record
@@ -631,62 +707,42 @@ def install_runtime(agent: Path, files: Dict[str, bytes], known: Dict[str, str],
             raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
         target, want = agent / rel, digest(data)
         leftover = target.with_name(target.name + ".new")
-        # A file symlink is project-owned content, not a safe source of bytes for an
-        # installer comparison. Keep it unless --force explicitly replaces it. The
-        # release copy is written beside it without following the link.
-        if target.is_symlink():
-            if force:
-                _write(target, data)
-                leftover.unlink(missing_ok=True)
-                record[rel] = want
-                done.append(("updated", rel))
-            else:
-                if not _real_inside(agent, str(Path(rel).with_name(Path(rel).name + ".new"))):
-                    raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
-                _write(leftover, data)
-                if rel in known:
-                    record[rel] = known[rel]
-                done.append(("kept", rel))
-            continue
-        if not target.exists():
+        leftover_rel = str(Path(rel).with_name(Path(rel).name + ".new"))
+        if not _real_inside(agent, leftover_rel):
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
+
+        existed = target.exists() or target.is_symlink()
+        have: Optional[str] = None
+        if target.is_file() and not target.is_symlink():
+            try:
+                have = digest(target.read_bytes())
+            except OSError:
+                have = None
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        if have != want:
             _write(target, data)
-            record[rel] = want
-            done.append(("added", rel))
-            continue
-        have = digest(target.read_bytes())
-        if have == want or force or known.get(rel) == have:
-            if have != want:
-                _write(target, data)
-            # unlink removes the .new link itself. It never follows its target.
-            leftover.unlink(missing_ok=True)
-            record[rel] = want
-            done.append(("same" if have == want else "updated", rel))
-        else:
-            _write(leftover, data)
-            if rel in known:
-                record[rel] = known[rel]
-            done.append(("kept", rel))
-    for rel, old in sorted(known.items()):               # written by an earlier release, not part of this one
+        leftover.unlink(missing_ok=True)
+        record[rel] = want
+        done.append(("same" if have == want else "updated" if existed else "added", rel))
+
+    for rel, _old in sorted(known.items()):
         if rel in files:
             continue
         if not _stays_under_agent(rel) or not _real_inside(agent, rel):
             raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel))
-        if not (agent / rel).is_file():
-            continue
-        if (agent / rel).is_symlink():
-            if force:
-                (agent / rel).unlink()
-                done.append(("removed", rel))
-            else:
-                record[rel] = old
-                done.append(("kept", rel))
-            continue
-        if digest((agent / rel).read_bytes()) == old or force:
-            (agent / rel).unlink()
+        target = agent / rel
+        leftover = target.with_name(target.name + ".new")
+        leftover_rel = str(Path(rel).with_name(Path(rel).name + ".new"))
+        if not _real_inside(agent, leftover_rel):
+            raise InstallError(errors.ERROR_MESSAGES["install.runtime_path_unsafe"].format(path=rel + ".new"))
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
             done.append(("removed", rel))
-        else:
-            record[rel] = old
-            done.append(("kept", rel))
+        elif target.is_dir():
+            shutil.rmtree(target)
+            done.append(("removed", rel))
+        leftover.unlink(missing_ok=True)
     return done, record
 
 
@@ -824,18 +880,20 @@ def _runtime_ignore_block(root: Path) -> Optional[str]:
 
 
 def _new_name(name: str) -> str:
-    """The name, under .agent/, that this release's version of the project's file ``name`` is left under when the file stays."""
+    """The staging name under .agent/ when a destination cannot safely be updated in place."""
     return _NEW_NAME.get(name, f"{name}.new")
 
 
-# --------------------------------------------------------------------------- install
+
+
 def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = None, out=print,
                       agents_shell: Optional[str] = None) -> int:
     """Installs JINX into the project at ``root`` (``jinx install``), then runs ``check``. Returns the exit code: 0 when the
     project is ready for JINX.
 
-    ``force`` replaces changed files, ``shell`` selects Claude Code's command shell, ``agents_shell`` selects the shell
-    used by the AGENTS.md editor group, ``out`` prints the report. Both shells default to the platform default.
+    Runtime files and generated skill/rule content are always refreshed from the verified release. ``force`` only
+    overrides the project-root safety guard, ``shell`` selects Claude Code's command shell, ``agents_shell`` selects
+    the shell used by the AGENTS.md editor group, and ``out`` prints the report.
     """
     root = root.resolve()
     if not root.is_dir():
@@ -868,12 +926,14 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
             out(prompts.INSTALL_TEXT["own_tree"])
         else:
             busy = _active_runs(agent)
-            if busy and (agent / "jinx.py").exists() and not force:
+            if busy:
                 out(errors.ERROR_MESSAGES["install.active_run"].format(sessions=", ".join(busy[:4])))
                 return 1
             written = True
             try:
-                done, files = install_runtime(agent, runtime_files(kit), known["files"], force, progress)
+                release_files = runtime_files(kit)
+                _prune_runtime_package(agent, release_files)
+                done, files = install_runtime(agent, release_files, known["files"], force, progress)
             except OSError:
                 files = {**files, **progress}           # the files it wrote before it failed are on record all the same
                 raise
@@ -883,10 +943,6 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 tally[status] = tally.get(status, 0) + 1
             out(prompts.INSTALL_TEXT["runtime_tally"].format(
                 tally=", ".join(f"{n} {s}" for s, n in sorted(tally.items()))))
-            for _status, rel in (d for d in done if d[0] == "kept"):
-                out(prompts.INSTALL_TEXT["kept_runtime"].format(
-                    agent=AGENT_DIR, rel=rel, new_name=rel + ".new",
-                    force_note="" if force else prompts.INSTALL_TEXT["force_note"]))
         wanted = [(name, prompts.project_instruction_block(name), _RULES, "rules")
                   for name, _editor in INSTRUCTION_FILES]
         wanted.append((".gitignore", ignore, _IGNORE, ".gitignore lines"))
@@ -905,7 +961,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 out(prompts.INSTALL_TEXT["legacy_rules"].format(
                     name=name, label=label, agent=AGENT_DIR, new_name=new_name))
                 continue
-            status, blocks_digest = merge_block(target, block, pattern, what, blocks.get(name), force)
+            status, blocks_digest = merge_block(target, block, pattern, what, blocks.get(name), force=True)
             if blocks_digest:
                 blocks[name] = blocks_digest
             out(prompts.INSTALL_TEXT["file_status"].format(
@@ -929,7 +985,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
             else:
                 status, runtime_digest = merge_block(
                     target, runtime_ignore, _RUNTIME_IGNORE, "JINX runtime exclusions",
-                    blocks.get(_RUNTIME_IGNORE_KEY), force)
+                    blocks.get(_RUNTIME_IGNORE_KEY), force=True)
                 if runtime_digest:
                     blocks[_RUNTIME_IGNORE_KEY] = runtime_digest
                 out(prompts.INSTALL_TEXT["runtime_ignore_status"].format(
@@ -958,7 +1014,7 @@ def _install_unlocked(root: Path, force: bool = False, shell: Optional[str] = No
                 out(prompts.INSTALL_TEXT["shared_skill"].format(
                     name=name, note=note, agent=AGENT_DIR, new_name=new_name))
                 continue
-            status, skill_digest = put_file(target, text, blocks.get(name), force)
+            status, skill_digest = put_file(target, text, blocks.get(name), force=True)
             if skill_digest:
                 blocks[name] = skill_digest
             out(prompts.INSTALL_TEXT["jinx_skill_status"].format(
@@ -1229,12 +1285,11 @@ def _doctor(key: str, **values: object) -> str:
 
 
 def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
-    """Verify every runtime asset that this release would install into ``.agent/``.
+    """Require the installed runtime to match the verified release byte-for-byte.
 
-    Missing files are a hard failure: a runtime with only its launcher and CLI
-    entry module present is not a complete installation. Modified files remain
-    untouched and are reported as warnings, preserving the installer's
-    non-destructive update contract.
+    The project-local package is a deployment copy, not a customization point.
+    Any modified, missing or unlisted runtime file is a hard failure: an older
+    module must never be allowed to remain importable beside the current kit.
     """
     label = _doctor("runtime.payload.label")
     agent = root / AGENT_DIR
@@ -1245,10 +1300,9 @@ def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
 
     try:
         expected = runtime_files(kit)
-    except OSError as exc:
+    except (OSError, InstallError) as exc:
         return "FAIL", label, _doctor("runtime.payload.unavailable") + ": " + str(exc)
 
-    recorded = _load_manifest(agent)["files"]
     missing: List[str] = []
     changed: List[str] = []
     for rel, release_bytes in sorted(expected.items()):
@@ -1257,7 +1311,7 @@ def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
             continue
         path = agent / rel
         if path.is_symlink():
-            changed.append(rel + " (symbolic link preserved)")
+            changed.append(rel + " (symbolic link; canonical file required)")
             continue
         try:
             actual = path.read_bytes()
@@ -1268,10 +1322,27 @@ def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
             missing.append(rel + " (unreadable)")
             continue
         if digest(actual) != digest(release_bytes):
-            if recorded.get(rel) == digest(actual):
-                changed.append(rel + " (managed copy needs update)")
-            else:
-                changed.append(rel + " (local modification preserved)")
+            changed.append(rel + " (not from the current release)")
+
+    package = agent / "src" / "jinx"
+    if package.is_symlink() or not _real_inside(agent, "src/jinx/__init__.py"):
+        changed.append("src/jinx (unsafe package path)")
+    elif package.is_dir():
+        expected_package = {
+            Path(rel).relative_to(Path("src/jinx")).as_posix()
+            for rel in expected
+            if Path(rel).parts[:2] == ("src", "jinx")
+        }
+        for path in package.rglob("*"):
+            relative_path = path.relative_to(package)
+            relative = relative_path.as_posix()
+            if path.is_symlink():
+                changed.append(f"src/jinx/{relative} (unlisted runtime file)")
+                continue
+            if "__pycache__" in relative_path.parts and (path.is_dir() or path.suffix == ".pyc"):
+                continue  # Ignore only CPython-generated cache artifacts.
+            if path.is_file() and relative not in expected_package:
+                changed.append(f"src/jinx/{relative} (unlisted runtime file)")
 
     if missing:
         shown = ", ".join(missing[:8])
@@ -1282,7 +1353,7 @@ def _runtime_payload_check(root: Path, kit: Optional[Kit]) -> Check:
         shown = ", ".join(changed[:8])
         if len(changed) > 8:
             shown += f", +{len(changed) - 8} more"
-        return "warn", label, _doctor("runtime.payload.drift", files=shown)
+        return "FAIL", label, _doctor("runtime.payload.drift", files=shown)
     return "ok", label, ""
 
 
@@ -1290,8 +1361,8 @@ def _gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
     """Verify that the base JINX run-state ignore block is present and current.
 
     This block is separate from the required runtime-code block checked by
-    ``_runtime_gitignore_check``. Preserve a hand-edited block, but report it
-    as stale and point at the release copy.
+    ``_runtime_gitignore_check``. The installer refreshes its managed block;
+    doctor fails closed if the installed block still differs from the release.
     """
     label = _doctor("gitignore.label")
     try:
@@ -1309,7 +1380,7 @@ def _gitignore_check(root: Path, kit: Optional[Kit]) -> Check:
         except InstallError:
             expected = ""
         if expected and actual.group(0).strip() != expected.replace("\r\n", "\n").strip():
-            return "warn", label, _doctor("gitignore.outdated", path=f"{AGENT_DIR}/gitignore.new")
+            return "FAIL", label, _doctor("gitignore.outdated", path=f"{AGENT_DIR}/gitignore.new")
 
     return "ok", label, ""
 
@@ -1462,11 +1533,11 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
                 path = f"{AGENT_DIR}/{_new_name(name)}"
                 fix = (_doctor("rules.outdated.shared", name=name, note=note, path=path) if shared
                        else _doctor("rules.outdated.local", path=path))
-                out.append(("warn", _doctor("rules.outdated.label", name=name), f"{editor}: {fix}"))
+                out.append(("FAIL", _doctor("rules.outdated.label", name=name), f"{editor}: {fix}"))
             else:
                 out.append(("ok", _doctor("rules.current", name=name), editor))
         elif state == "legacy":
-            out.append(("warn", _doctor("rules.legacy.label", name=name),
+            out.append(("FAIL", _doctor("rules.legacy.label", name=name),
                         _doctor("rules.legacy.hint", path=f"{AGENT_DIR}/{_new_name(name)}")))
         else:
             path = f"{AGENT_DIR}/{_new_name(name)}"
@@ -1507,7 +1578,7 @@ def _check_editors(root: Path, kit: Optional[Kit], usable: Optional[str]) -> Lis
             else:
                 expected = skill_text(name, runtime_command[0], shell) if len(runtime_command) == 1 else _source_skill_text(name)
                 if text != expected:
-                    out.append(("warn", _doctor("skill.outdated.label", name=name),
+                    out.append(("FAIL", _doctor("skill.outdated.label", name=name),
                                 _doctor("skill.outdated.hint", editors=editors, path=release_path)))
                 else:
                     label = _doctor("skill.ready.label", name=name)

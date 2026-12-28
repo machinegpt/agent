@@ -457,8 +457,8 @@ ERROR_MESSAGES = {
  'install.root_unsafe': 'jinx: {root} is not a project folder: instruction files would route every '
                         'editor session below it through JINX, run in the project folder or pass '
                         'DIR (--force overrides)',
- 'install.active_run': 'jinx: a JINX run is in progress here ({sessions}), let it finish, then '
-                       'retry (or pass --force to update the runtime)',
+ 'install.active_run': 'jinx: a JINX run is in progress here ({sessions}). Let it finish before '
+                       'replacing the project runtime, then retry; `--force` cannot bypass this safety check',
  'install.runtime_path_unsafe': 'jinx: refusing to write runtime path outside the project-local '
                                 '.agent directory: {path}',
  'install.lock_busy': 'jinx: could not acquire the project installation lock ({lock}). Another '
@@ -1794,17 +1794,17 @@ DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
  'runtime.payload.label': 'installed runtime payload',
  'runtime.payload.missing': 'required runtime files are missing or unsafe: {files}, rerun `jinx '
                             'install` to restore the release payload',
- 'runtime.payload.drift': 'runtime files differ from this release: {files}. Local edits are '
-                          'preserved. Review any `.new` copies, then run `jinx install` or use '
-                          '`jinx install --force` only when replacing local changes is intentional',
+ 'runtime.payload.drift': 'runtime files differ from the verified release: {files}. The installed '
+                          'runtime is not safe to use; run `jinx install` to replace it from the '
+                          'current source package and remove unlisted modules',
  'runtime.payload.unavailable': 'the release runtime kit is unavailable. Repair or reinstall the '
                                 'global JINX package before trusting this project runtime',
  'license.label': 'the text of the JINX license is next to the runtime',
  'license.missing': '`jinx install` puts {license} into {agent}/',
  'gitignore.label': '.gitignore keeps JINX run state out of git',
  'gitignore.missing': '`jinx install` adds the lines',
- 'gitignore.outdated': 'the JINX block differs from this release. Review and copy the current '
-                       'block from `{path}` (the install keeps manual edits)',
+ 'gitignore.outdated': 'the JINX block differs from this release. Run `jinx install` to refresh '
+                       'the managed block from `{path}`; text outside the block is preserved',
  'gitignore.runtime.label': 'JINX-owned editor runtime assets are excluded from git',
  'gitignore.runtime.source': 'this is JINX’s own source repository. Its source files remain '
                              'trackable',
@@ -1869,8 +1869,8 @@ DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
  'rules.outdated.label': 'JINX rules in {name} are not from this release',
  'rules.outdated.shared': '{name} is {note}, which `jinx install` leaves alone: copy this '
                           "release's block from {path} into that file",
- 'rules.outdated.local': '`jinx install` updates them (a block changed by hand is kept, this '
-                         "release's block is written to {path})",
+ 'rules.outdated.local': '`jinx install` refreshes the managed block from this release; text '
+                         'outside the markers is preserved ({path})',
  'rules.current': '{name} has the JINX rules',
  'rules.legacy.label': '{name} has the JINX rules, without the markers',
  'rules.legacy.hint': 'they work, but `jinx install` cannot keep them up to date: replace them '
@@ -1888,11 +1888,11 @@ DOCTOR_TEXT = {'runtime.label': 'JINX runtime in .agent/',
  'skill.missing.shared': '{name} is {note}, which `jinx install` leaves alone',
  'skill.missing.local': '`jinx install` writes it',
  'skill.no_command.label': '/jinx in {name} runs no JINX command',
- 'skill.no_command.hint': 'it was changed by hand: `jinx install` keeps it and writes this '
-                          "release's skill to {path}",
+ 'skill.no_command.hint': 'it is not a valid generated entrypoint: run `jinx install` to replace '
+                          'it with this release ({path})',
  'skill.outdated.label': 'the /jinx skill in {name} is not from this release',
- 'skill.outdated.hint': '{editors}: `jinx install` updates it (a file changed by hand is kept. '
-                        "This release's version is written to {path})",
+ 'skill.outdated.hint': '{editors}: `jinx install` replaces the generated skill with this '
+                        'release ({path})',
  'skill.python_missing.label': '/jinx in {name} runs `{python}`, which this machine does not have',
  'skill.python_missing.hint': 'Install/update uv 0.13.15+ and CPython 3.15. Upgrade the managed '
                               'JINX tool with `uv tool upgrade jinx --python 3.15` or install it '
