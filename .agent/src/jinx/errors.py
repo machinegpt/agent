@@ -59,7 +59,7 @@ ERROR_MESSAGES = {
  'split.path_list_duplicate': '{task_id}.{field} contains duplicate paths',
  'split.max_concurrency_invalid': 'max_concurrency must be between 1 and {maximum}',
  'split.root_swarm_runtime_capacity': 'The host currently exposes only {available} free native '
-                                      'worker slot(s); retain the durable queue and dispatch the '
+                                      'worker slot(s). Retain the durable queue and dispatch the '
                                       'remaining planned tasks when capacity becomes available.',
  'split.root_swarm_requires_initial_ready_task': 'a root swarm requires at least one initially '
                                                  'ready task',

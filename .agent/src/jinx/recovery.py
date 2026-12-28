@@ -80,7 +80,7 @@ def _canonical_storage_path(path: Path) -> Path:
     macOS exposes ``/var`` as a symlink to ``/private/var``. Temporary and
     installed package paths can therefore be lexically under ``/var`` even
     though their physical location is under ``/private/var``. Check the exact
-    system target before rewriting it; every component of the canonical path
+    system target before rewriting it. Every component of the canonical path
     is still checked by :func:`_mkdir_safe` for links and reparse points.
     """
     absolute = Path(os.path.abspath(str(path)))
@@ -449,7 +449,7 @@ class RecoveryStore:
                 # the target back in the JINX process and compare exact bytes with
                 # the checkpointed payload. This detects path/content mismatches
                 # and post-write changes. The host's atomic_replace/fsync flags
-                # remain unsigned assertions; this read-back does not authenticate them.
+                # remain unsigned assertions. This read-back does not authenticate them.
                 disk_matches = False
                 if safe_target is not None:
                     try:

@@ -56,7 +56,7 @@ for heading, variants in manual_section_text.items():
         raise SystemExit(f"manual {heading!r} section differs between editor instruction files")
 
 # Translated host documentation must describe the same trusted metadata source
-# and dynamic queue capacity as the runtime; reject the former YAML attestation
+# and dynamic queue capacity as the runtime. Reject the former YAML attestation
 # and fixed-five-worker contract before it can drift back into a README.
 for readme in ("README.md", "README_RU.md", "README_ZH.md"):
     content = Path(readme).read_text(encoding="utf-8")
@@ -230,7 +230,7 @@ for skill_path, expected_skill in skill_renderers.items():
         raise SystemExit(f"{skill_path} does not use trusted host-facilities metadata")
 
 # v2 makes dynamic-workforce queues explicit. New readers keep v1
-# compatibility; old v1-only readers must reject v2 instead of
+# compatibility. Old v1-only readers must reject v2 instead of
 # silently accepting a shape they cannot validate.
 if (split_runtime.PROTOCOL_VERSION != 2
         or not {1, 2}.issubset(split_runtime.SUPPORTED_PROTOCOL_VERSIONS)):
@@ -361,7 +361,7 @@ from jinx import runner as runner_runtime, scope as scope_runtime, tools as tool
 from jinx import sessions as sessions_runtime, supervision as supervision_runtime
 
 # One canonical host-result classifier is shared by the runner and
-# recovery vault; keep refusals and failures consistent at both sites.
+# recovery vault. Keep refusals and failures consistent at both sites.
 host_result_cases = (
     ({"executed": True}, True, True),
     ({"executed": True, "status": "blocked"}, False, False),
@@ -376,7 +376,7 @@ for host_result, was_executed, succeeded in host_result_cases:
     assert runner_runtime._tool_result_succeeded(host_result) is succeeded
     assert recovery_runtime._host_result_reports_success(host_result) is succeeded
 # Use the editor's native project search only when the active host
-# explicitly advertises it; otherwise the model must retain its normal
+# explicitly advertises it. Otherwise, the model must retain its normal
 # shell/read fallback instead of assuming a tool exists.
 assert "prefer it over shell grep/rg" in prompts.TOOL_TEXT["project_search.description"]
 advertised_tools = tools_runtime.tool_schema(host_capabilities=["project_search"])
@@ -537,8 +537,8 @@ with TemporaryDirectory() as temp_dir:
         else:
             raise SystemExit("worker session was allowed to create/join an automatic helper")
 
-        # An already-started idle CLI process may attach to one root;
-        # it must claim the slot and publish a reusable resume command.
+        # An already-started idle CLI process may attach to one root.
+        # It must claim the slot and publish a reusable resume command.
         idle_session = _FakeSession("g1h2i", Path(temp_dir) / "g1h2i", fake_office)
         idle_context = SimpleNamespace(office=fake_office, sid="g1h2i", session=idle_session)
         with patch.object(sessions_runtime, "_idle_help_target", return_value="a1b2c"), \
@@ -550,8 +550,8 @@ with TemporaryDirectory() as temp_dir:
         assert fake_office.cards["a1b2c"]["auto_helper_cmd"] == "jinx --session g1h2i"
         assert idle_session.sent and idle_session.released
 
-    # When a root finishes, its bounded room bridge creates one peer;
-    # subsequent handoffs reuse that live helper instead of duplicating it.
+    # When a root finishes, its bounded room bridge creates one peer.
+    # Subsequent handoffs reuse that live helper instead of duplicating it.
     class _BridgeSession(_FakeSession):
         def beat(self, **fields):
             self.office.cards[self.sid].update(fields)
@@ -619,7 +619,7 @@ for unfinished in (
     {**completed_queue, "tasks": unfinished_tasks},
 ):
     assert not runner_runtime._required_swarm_queue_completed(unfinished)
-# Sequential reuse of a worker identity is allowed; queue completion
+# Sequential reuse of a worker identity is allowed. Queue completion
 # is about accepted DAG tasks, never a fixed number of distinct workers.
 reused_worker = dict(completed_queue["tasks"])
 reused_worker["review"] = {"status": "completed", "worker": "worker_a"}
@@ -709,7 +709,7 @@ if not quality_review_case("source", reads=1, checks=1, output_mode="mixed"):
     raise SystemExit("mixed code deliverable did not require/accept executable evidence correctly")
 
 # Only explicit host execution receipts count. The exact call is
-# associated through tool_use_id; the editor does not compute hashes.
+# associated through tool_use_id. The editor does not compute hashes.
 command = "npm test"
 def recorded_check(host_result):
     ledger = runner_runtime._new_ledger()
@@ -922,7 +922,7 @@ with TemporaryDirectory(prefix="jinx-swarm-contract-") as swarm_temp:
                 or len({assignment["id"] for _, assignment in assignments}) != 3):
             raise SystemExit(f"concurrent workers did not claim distinct ready tasks: {assignments}")
 
-        # A worker may submit; only the root's generation-bound acceptance can
+        # A worker may submit. Only the root's generation-bound acceptance can
         # unlock the dependent integration task.
         for worker, assignment in assignments:
             criterion = next(
@@ -981,4 +981,4 @@ with TemporaryDirectory(prefix="jinx-swarm-contract-") as swarm_temp:
         ):
             raise SystemExit("simulated multi-worker DAG did not reach fully reviewed completion")
 
-print("intent-change, concept design, evidence traceability, hash-free shell receipts, independent verification and swarm contracts verified; three-worker split queue simulation passed")
+print("intent-change, concept design, evidence traceability, hash-free shell receipts, independent verification and swarm contracts verified. Three-worker split queue simulation passed")

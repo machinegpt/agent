@@ -273,7 +273,7 @@ def _remove_integrated_worktrees(root: Path, queue: Mapping[str, Any]) -> int:
             )
             if status.returncode != 0 or status.stdout.strip() or actual_head.returncode != 0:
                 continue
-            # The report is model-produced data; it cannot stand in for the
+            # The report is model-produced data. It cannot stand in for the
             # actual commit currently checked out in the worktree. Both must
             # be ancestors of the root's captured HEAD before removal.
             candidates = [actual_head.stdout.strip()]
@@ -358,7 +358,7 @@ def _remove_session_dir(office: mail.Office, sid: str, *, expected_parent: Optio
         # with deletion of its stable lock files.
         with scope.admission(office):
             with ExitStack() as stack:
-                # The step lock prevents a concurrent resume; the mail-send lock
+                # The step lock prevents a concurrent resume. The mail-send lock
                 # prevents a sender already admitted to this session from publishing
                 # into the directory while it is being removed.
                 for lock_path in lock_paths:
@@ -420,8 +420,8 @@ def cleanup_accepted_task(office: mail.Office, root: Path, root_sid: str, task_i
         "native_sessions_retained": None,
         "native_cleanup_reason": (
             "JINX owns only its IPC session directories, not editor-native transcripts. "
-            "The host must close/delete mapped child sessions through its verified native API; "
-            "otherwise the transcript remains under the editor's retention policy."
+            "The host must close/delete mapped child sessions through its verified native API. "
+            "Otherwise the transcript remains under the editor's retention policy."
         ),
     }
     if (not isinstance(office, mail.Office) or not isinstance(root, Path)
@@ -457,7 +457,7 @@ def cleanup_accepted_task(office: mail.Office, root: Path, root_sid: str, task_i
 
     # First prove that the worker process has released its step lock and remove
     # the entire private JINX session. If it is still closing, retain its scratch
-    # files too; the final root cleanup will retry after every process is closed.
+    # files too. The final root cleanup will retry after every process is closed.
     result["worker_session_removed"] = _remove_session_dir(
         office, worker_sid, expected_parent=root_sid, expected_task=task_id,
     )
@@ -510,8 +510,8 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
         "native_sessions_retained": None,
         "native_cleanup_reason": (
             "JINX owns only its IPC session directories, not editor-native transcripts. "
-            "The host must close/delete mapped child sessions through its verified native API; "
-            "otherwise the transcript remains under the editor's retention policy."
+            "The host must close/delete mapped child sessions through its verified native API. "
+            "Otherwise the transcript remains under the editor's retention policy."
         ),
     }
     if ctx is None or not getattr(ctx, "sid", None) or getattr(ctx, "split_team", "") or getattr(ctx, "split_task", ""):
@@ -543,7 +543,7 @@ def cleanup_completed_root_swarm(ctx: Any) -> Dict[str, Any]:
         if (is_link_or_reparse_point(root_path) or not root_path.is_dir()
                 or root_path != context_root):
             # Never clean the caller's current directory by accident. The
-            # durable queue records the original root workspace; it must still
+            # durable queue records the original root workspace. It must still
             # resolve to the workspace from which this cleanup was invoked.
             return result
     except (OSError, RuntimeError, ValueError):
