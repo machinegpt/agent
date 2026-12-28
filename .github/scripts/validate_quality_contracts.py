@@ -3,9 +3,113 @@
 # See LICENSE.md at the repository root.
 
 import re
+import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
+from jinx import install as installer
 from jinx import prompts
+
+
+def validate_install_source_sync():
+    """The project runtime must always be an exact copy of the canonical release."""
+    # A stale generated kit in a source checkout must never shadow tracked files.
+    with tempfile.TemporaryDirectory() as temporary:
+        checkout = Path(temporary) / "checkout"
+        package = checkout / ".agent" / "src" / "jinx"
+        package.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_text('[project]\nname = "jinx"\n', encoding="utf-8")
+        for relative, content in {
+            ".agent/jinx.py": "canonical launcher\n",
+            ".gitignore": "canonical ignore\n",
+            "setup.py": "# build\n",
+            "MANIFEST.in": "# manifest\n",
+            "LICENSE.md": "license\n",
+            "LICENSE_RU.md": "лицензия\n",
+            "LICENSE_ZH.md": "许可证\n",
+        }.items():
+            target = checkout / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        for relative in installer._REQUIRED_RUNTIME_FILES:
+            target = package / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("# canonical source\n", encoding="utf-8")
+        stale_kit = package / "_kit"
+        stale_kit.mkdir()
+        (stale_kit / "jinx.py").write_text("stale generated launcher\n", encoding="utf-8")
+        with patch.object(installer, "PKG", package):
+            kit = installer.find_kit()
+        if kit.entry != checkout / ".agent" / "jinx.py":
+            raise SystemExit("source checkout selected a stale generated _kit instead of tracked files")
+
+    # Local edits, stale modules, bytecode and release sidecars are replaced/removed.
+    with tempfile.TemporaryDirectory() as temporary:
+        agent = Path(temporary) / ".agent"
+        package = agent / "src" / "jinx"
+        package.mkdir(parents=True)
+        release = {
+            "jinx.py": b"print('canonical launcher')\n",
+            "src/jinx/__init__.py": b"from .runtime import VALUE\n",
+            "src/jinx/runtime.py": b"VALUE = 'current release'\n",
+            "LICENSE.md": b"current license\n",
+        }
+        old_runtime = b"VALUE = 'old release'\n"
+        (package / "__init__.py").write_bytes(b"old package\n")
+        (package / "runtime.py").write_bytes(old_runtime)
+        (package / "obsolete.py").write_bytes(b"old module\n")
+        (package / "untracked.py").write_bytes(b"unlisted module\n")
+        cache = package / "__pycache__"
+        cache.mkdir()
+        (cache / "runtime.cpython-315.pyc").write_bytes(b"old bytecode")
+        (agent / "jinx.py").write_bytes(b"old launcher\n")
+        (agent / "jinx.py.new").write_bytes(b"older staged launcher\n")
+        (package / "runtime.py.new").write_bytes(b"staged stale runtime\n")
+        known = {
+            "src/jinx/runtime.py": installer.digest(old_runtime),
+            "src/jinx/obsolete.py": installer.digest(b"old module\n"),
+        }
+        installer._prune_runtime_package(agent, release)
+        _done, installed = installer.install_runtime(agent, release, known, force=False)
+        for relative, expected in release.items():
+            if (agent / relative).read_bytes() != expected:
+                raise SystemExit(f"installer did not replace {relative} from the current release")
+        for stale in (
+            package / "obsolete.py", package / "untracked.py", package / "__pycache__",
+            package / "runtime.py.new", agent / "jinx.py.new",
+        ):
+            if stale.exists():
+                raise SystemExit(f"installer retained stale runtime asset: {stale.relative_to(agent)}")
+        if installed != {name: installer.digest(data) for name, data in release.items()}:
+            raise SystemExit("installed runtime manifest does not describe the exact release payload")
+
+    # --force must not permit a package swap while a project run is active.
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        agent = root / ".agent"
+        agent.mkdir()
+        (agent / "jinx_run_state.yaml").write_text("active: true\n", encoding="utf-8")
+        messages = []
+        status = installer.install(root, force=True, out=messages.append)
+        if status == 0 or not any("run is in progress" in message for message in messages):
+            raise SystemExit("--force bypassed the active-run installation safety check")
+
+    # Doctor must fail closed on an extra importable module that is not in the release.
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        kit = installer.find_kit()
+        expected = installer.runtime_files(kit)
+        agent = root / ".agent"
+        for relative, data in expected.items():
+            installer._write(agent / relative, data)
+        rogue = agent / "src" / "jinx" / "legacy.py"
+        rogue.write_text("VALUE = 'stale'\n", encoding="utf-8")
+        status, _label, _hint = installer._runtime_payload_check(root, kit)
+        if status != "FAIL":
+            raise SystemExit("doctor did not fail on an unlisted importable runtime module")
+
+
+validate_install_source_sync()
 
 # The installed instruction files must be rendered from the canonical
 # project-rules template so jinx install and jinx doctor agree.
