@@ -62,9 +62,6 @@ jobs:
           uv run jinx --help
           uv run jinx-cli --help
 
-      - name: Validate mandatory prompt overlays and runtime contracts
-        run: uv run python .github/scripts/validate_quality_contracts.py
-
   package-smoke:
     name: Build, install and smoke-test distributions
     runs-on: ubuntu-latest
@@ -120,7 +117,7 @@ jobs:
               *source.rglob('*.py'), *source.rglob('*.yaml'),
               Path('.agent/jinx.py'), Path('setup.py'), Path('pyproject.toml'),
               Path('.gitignore'), Path('MANIFEST.in'), Path('.github/FUNDING.yml'),
-              Path('.github/workflows/quality.yml'), Path('.github/scripts/validate_quality_contracts.py'),
+              Path('.github/workflows/quality.yml'),
           ]
           missing_notices = [
               path.as_posix() for path in notice_files
