@@ -55,48 +55,60 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
 def _reject_recursive_aliases(
     value: Any, *, source: str, max_nodes: int, max_depth: int,
 ) -> None:
-    """Reject cyclic YAML aliases while allowing ordinary shared aliases.
+    """Reject cyclic aliases and enforce depth on the longest shared path.
 
-    PyYAML's safe loader intentionally supports recursive aliases. They are
-    valid YAML, but cyclic configuration/prompt data is not a useful runtime
-    representation and can trigger unbounded recursion in later consumers.
-    The iterative walk also applies a conservative structural depth/node cap.
+    YAML aliases form an object graph rather than necessarily a tree. Marking a
+    shared collection complete after visiting it at a shallow path is unsafe:
+    the same collection may be reached later through a deeper path, where its
+    descendants exceed the nesting limit. Compute each collection's descendant
+    height once (iterative post-order), then validate the longest path. This
+    keeps ordinary shared aliases valid, rejects cycles, and avoids recursion.
     """
     active: set[int] = set()
-    complete: set[int] = set()
-    stack: list[tuple[Any, bool, int]] = [(value, False, 0)]
+    heights: dict[int, int] = {}
+    stack: list[tuple[Any, bool]] = [(value, False)]
     visited_nodes = 0
+    collections = (dict, list, tuple, set, frozenset)
 
     while stack:
-        current, leaving, depth = stack.pop()
-        if not isinstance(current, (dict, list, tuple, set, frozenset)):
+        current, leaving = stack.pop()
+        if not isinstance(current, collections):
             continue
         identity = id(current)
         if leaving:
             active.discard(identity)
-            complete.add(identity)
+            if isinstance(current, dict):
+                children = [part for pair in current.items() for part in pair]
+            else:
+                children = list(current)
+            child_heights = [heights[id(child)] for child in children
+                             if isinstance(child, collections)]
+            height = 1 + max(child_heights) if child_heights else 0
+            if height > max_depth:
+                raise PackageDataError(_message("package_data.nesting_limit", source=source))
+            heights[identity] = height
             continue
         if identity in active:
             raise PackageDataError(_message("package_data.recursive_alias", source=source))
-        if identity in complete:
+        if identity in heights:
             continue
-        if depth > max_depth:
-            raise PackageDataError(_message("package_data.nesting_limit", source=source))
         visited_nodes += 1
         if visited_nodes > max_nodes:
             raise PackageDataError(_message("package_data.collection_limit", source=source))
         active.add(identity)
-        stack.append((current, True, depth))
+        stack.append((current, True))
         if isinstance(current, dict):
-            children = []
-            for key, item in current.items():
-                children.append(key)
-                children.append(item)
+            children = [part for pair in current.items() for part in pair]
         else:
             children = list(current)
         for child in reversed(children):
-            if isinstance(child, (dict, list, tuple, set, frozenset)):
-                stack.append((child, False, depth + 1))
+            if not isinstance(child, collections):
+                continue
+            child_id = id(child)
+            if child_id in active:
+                raise PackageDataError(_message("package_data.recursive_alias", source=source))
+            if child_id not in heights:
+                stack.append((child, False))
 
 
 def load_yaml_text(text: str, *, source: str = "<memory>") -> Any:

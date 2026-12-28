@@ -404,8 +404,9 @@ def _release_runtime_inventory(kit: Kit) -> Dict[str, str]:
                 missing=f"invalid _kit/{RELEASE_RUNTIME_MANIFEST}: {exc}")) from exc
         inventory = document.get("files") if isinstance(document, dict) else None
         kit_inventory = document.get("kit_files") if isinstance(document, dict) else None
-        if (not isinstance(document, dict) or document.get("schema_version") != 1 or
-                not isinstance(inventory, dict) or not isinstance(kit_inventory, dict)):
+        if (not isinstance(document, dict) or type(document.get("schema_version")) is not int or
+                document.get("schema_version") != 1 or not isinstance(inventory, dict) or
+                not isinstance(kit_inventory, dict)):
             raise InstallError(prompts.INSTALL_KIT_INCOMPLETE.format(
                 missing=f"unsupported _kit/{RELEASE_RUNTIME_MANIFEST} schema"))
         expected_kit = {"jinx.py": kit.entry, "gitignore": kit.ignore}
