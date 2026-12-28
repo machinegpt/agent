@@ -885,9 +885,18 @@ jobs:
           markdown_notice_files = [
               path for path in Path('.').glob('*.md') if path.name not in license_names
           ]
+          # Generated editor skill entrypoints are exempt from the Markdown SPDX marker check.
+          # Their license terms are distributed separately with the project package.
+          skill_entrypoints = {
+              '.agents/skills/jinx/SKILL.md',
+              '.claude/skills/jinx/SKILL.md',
+          }
           for docs_root in (Path('.agents'), Path('.claude')):
               if docs_root.is_dir():
-                  markdown_notice_files.extend(docs_root.rglob('*.md'))
+                  markdown_notice_files.extend(
+                      path for path in docs_root.rglob('*.md')
+                      if path.as_posix() not in skill_entrypoints
+                  )
           missing_markdown_notices = [
               path.as_posix() for path in markdown_notice_files
               if '<!-- SPDX-License-Identifier: LicenseRef-JINX-EULA -->' not in
