@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from datetime import date, datetime
 from urllib.parse import urlsplit
 from typing import Any, Dict, List, Literal, Optional
@@ -28,6 +28,13 @@ from .config import (
 )
 
 logger = logging.getLogger("jinx.state")
+
+
+def normalize_evidence_path(value: Any) -> str:
+    """Normalize path separators and dot segments without stripping dotfiles."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    return PurePosixPath(value.strip().replace("\\", "/")).as_posix()
 
 
 def _safe_approach_text(value: Any, default: str = "unspecified") -> str:
@@ -1716,12 +1723,12 @@ def _validate_v3_evidence(
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
         verified_file = entry.get("verified_file") if isinstance(entry.get("verified_file"), dict) else {}
-        requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
-        returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
-        verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
+        requested_path = normalize_evidence_path(params.get("path"))
+        returned_path = normalize_evidence_path(file_record.get("path") or verified_file.get("path"))
+        # Older run-state records stripped leading dots from this compact summary
+        # path. The structured host path and original request remain authoritative.
         if (file_record.get("read_success") is not True or requested_path != returned_path
-                or returned_path != finding.path.replace("\\", "/").lstrip("./")
-                or verified_path != returned_path
+                or returned_path != normalize_evidence_path(finding.path)
                 or (verified_file.get("byte_length") is None and not verified_file.get("sha256"))):
             raise ValueError(errors.ERROR_MESSAGES['state.validation.repository_finding_file_read_path_does_not_match_the_host_result'])
 
@@ -1790,12 +1797,11 @@ def _validate_v3_evidence(
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
         params = readback.get("params") if isinstance(readback.get("params"), dict) else {}
         verified_file = readback.get("verified_file") if isinstance(readback.get("verified_file"), dict) else {}
-        expected_path = deliverable.path.replace("\\", "/").lstrip("./")
-        requested_path = str(params.get("path") or "").replace("\\", "/").lstrip("./")
-        returned_path = str(file_record.get("path") or verified_file.get("path") or "").replace("\\", "/").lstrip("./")
-        verified_path = str(verified_file.get("path") or returned_path).replace("\\", "/").lstrip("./")
+        expected_path = normalize_evidence_path(deliverable.path)
+        requested_path = normalize_evidence_path(params.get("path"))
+        returned_path = normalize_evidence_path(file_record.get("path") or verified_file.get("path"))
         if (file_record.get("read_success") is not True or requested_path != expected_path
-                or returned_path != expected_path or verified_path != expected_path
+                or returned_path != expected_path
                 or (verified_file.get("byte_length") is None and not verified_file.get("sha256"))):
             raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_read_back_path_does_not_match_its_declared_receipt'])
         if deliverable.required:

@@ -26,7 +26,7 @@ from . import context as runtime_context, errors, prompts
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
     AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx,
-    score_matches_preflight_acceptance, verification_command_digest,
+    normalize_evidence_path, score_matches_preflight_acceptance, verification_command_digest,
     write_jinx,
 )
 from .tools import (
@@ -3140,6 +3140,12 @@ def _compact_run_state_for_storage(run_state: Dict[str, Any]) -> Dict[str, Any]:
     both this encoding and the legacy YAML list format.
     """
     stored = dict(run_state)
+    raw_host_evidence = stored.get("host_evidence")
+    if isinstance(raw_host_evidence, list):
+        stored["host_evidence"] = [
+            _compact_host_evidence_entry(entry) if isinstance(entry, dict) else entry
+            for entry in raw_host_evidence
+        ]
     history = stored.get("history")
     if isinstance(history, list):
         visible_ids = set(_tool_calls_in(history))
@@ -3834,11 +3840,11 @@ def _host_evidence_entry(
         entry["content"] = content[:12000] if isinstance(content, str) else ""
     elif isinstance(content, str) and name == "file_read":
         file_record = structured.get("file") if isinstance(structured.get("file"), dict) else {}
-        requested = str(params.get("path") or "").replace("\\", "/").lstrip("./")
-        returned = str(file_record.get("path") or "").replace("\\", "/").lstrip("./")
+        requested = normalize_evidence_path(params.get("path"))
+        returned = normalize_evidence_path(file_record.get("path"))
         content_bytes = content.encode("utf-8")
         store = recovery.RecoveryStore(project_root=sessions.project_root())
-        if (file_record.get("read_success") is not True or requested != returned
+        if (file_record.get("read_success") is not True or not requested or requested != returned
                 or not store.verify_file_read_result(call, result)):
             return None
         # Retain only the path and byte count. The exact text was independently
@@ -3855,7 +3861,53 @@ def _host_evidence_entry(
     else:
         # Research extracts and structured records remain bounded in the run ledger.
         entry["content"] = content[:12000] if isinstance(content, str) else ""
-    return entry
+    return _compact_host_evidence_entry(entry)
+
+
+def _compact_host_evidence_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Replace a verified file-write payload with its digest in run-state evidence.
+
+    The recovery vault retains the exact payload under ``tool_call_id``. Keep
+    that reference, requested path, byte count, and digest in the run ledger;
+    leave malformed or inconsistent legacy records intact for safe inspection.
+    """
+    if entry.get("name") != "file_write" or entry.get("executed") is not True:
+        return entry
+    params = entry.get("params")
+    verified = entry.get("verified_file_write")
+    if not isinstance(params, dict) or not isinstance(verified, dict):
+        return entry
+    if not isinstance(entry.get("tool_call_id"), str) or not entry["tool_call_id"].strip():
+        return entry
+    requested_path = PurePosixPath(str(params.get("path") or "").replace("\\", "/")).as_posix()
+    verified_path = PurePosixPath(str(verified.get("path") or "").replace("\\", "/")).as_posix()
+    if requested_path == "." or requested_path != verified_path:
+        return entry
+    payload = params.get("content")
+    if not isinstance(payload, str):
+        return entry
+    payload_bytes = payload.encode("utf-8")
+    byte_length = verified.get("byte_length")
+    if isinstance(byte_length, bool) or not isinstance(byte_length, int) or byte_length != len(payload_bytes):
+        return entry
+
+    digest = hashlib.sha256(payload_bytes).hexdigest()
+    existing_digest = verified.get("content_sha256")
+    if isinstance(existing_digest, str) and existing_digest != digest:
+        return entry
+    existing_param_digest = params.get("content_sha256")
+    if isinstance(existing_param_digest, str) and existing_param_digest != digest:
+        return entry
+
+    compacted = dict(entry)
+    compacted_params = dict(params)
+    compacted_params.pop("content", None)
+    compacted_params["content_sha256"] = digest
+    compacted["params"] = compacted_params
+    compacted_verified = dict(verified)
+    compacted_verified["content_sha256"] = digest
+    compacted["verified_file_write"] = compacted_verified
+    return compacted
 
 
 def _append_host_evidence(
@@ -3863,7 +3915,11 @@ def _append_host_evidence(
     *, verified_file_write_ids: Optional[set[str]] = None,
 ) -> None:
     entries = run_state.get("host_evidence") if isinstance(run_state.get("host_evidence"), list) else []
-    by_id = {entry.get("tool_call_id"): entry for entry in entries if isinstance(entry, dict)}
+    by_id = {
+        compacted.get("tool_call_id"): compacted
+        for entry in entries if isinstance(entry, dict)
+        for compacted in (_compact_host_evidence_entry(entry),)
+    }
     for result in results:
         if not isinstance(result, dict):
             continue

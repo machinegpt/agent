@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""Installs JINX into a project and exposes ``jinx install``, ``jinx doctor`` and ``jinx knowledge``.
+"""Installs JINX and exposes the portable ``jinx drive`` YAML host adapter.
 
     uv tool install --managed-python --python 3.15 git+https://github.com/machinegpt/agent
     uv tool update-shell  # add the tool directory to the persistent shell PATH
@@ -105,7 +105,7 @@ _EDITORS = ("claude", "codex", "opencode", "gemini", "agy", "grok", "kimi")     
 LICENSE_FILES = ("LICENSE.md", "LICENSE_RU.md", "LICENSE_ZH.md")
 _REQUIRED_RUNTIME_FILES = (
     "__init__.py", "prompts.py", "errors.py", "cli.py", "config.py", "install.py",
-    "runner.py", "tools.py", "state.py", "split.py", "sessions.py",
+    "runner.py", "hostdrive.py", "tools.py", "state.py", "split.py", "sessions.py",
     "recovery.py", "package_data.py", "supervision.py", "config.yaml", "prompts.yaml",
 )
 
@@ -1625,6 +1625,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_install_args(args_in, kit_version)
     if args is None:
         return 2
+    if args.cmd == "drive":
+        from .hostdrive import drive_tool_calls
+        return drive_tool_calls(Path(args.project), args.session, args.shell, timeout_seconds=args.timeout)
     if args.cmd == "recover":
         from .recovery import RecoveryError, RecoveryStore
         root = Path(args.project).resolve()

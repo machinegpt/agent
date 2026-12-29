@@ -657,13 +657,13 @@ def render_requirement_note(scores: List[Any]) -> str:
 
 
 def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
-    """Render a bounded state view without exposing historical cycle counters.
+    """Render state without its generated comment-only navigation index.
 
-    Runtime score rows retain their numeric linkage in persisted state, but all
-    score/review identifiers are removed from the model-facing view. Their order
-    remains chronological. The runner attaches trusted identifiers on merge.
+    ``keep`` is retained for API compatibility. State history and review
+    identifiers remain part of the model-facing data so a rendered view is
+    lossless after YAML parsing.
     """
-    keep = max(0, keep)
+    del keep
     if isinstance(state_dump, dict):
         data = copy.deepcopy(state_dump)
     else:
@@ -673,21 +673,9 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
             return str(state_dump)
     if not isinstance(data, dict):
         return str(state_dump)
-    state = data["state"] if isinstance(data.get("state"), dict) else data
-    scores = state.get("scores")
-    if isinstance(scores, list):
-        visible_scores = copy.deepcopy(scores[-keep:]) if keep else []
-        for entry in visible_scores:
-            if isinstance(entry, dict):
-                entry.pop("round", None)
-        state["scores"] = visible_scores
-    review = state.get("quality_review")
-    if isinstance(review, dict):
-        review = dict(review)
-        for key in ("iteration", "basis_round", "reviewed_round"):
-            review.pop(key, None)
-        state["quality_review"] = review
-    return dump_yaml_document(data, width=100).strip()
+    # The section index is useful in the canonical on-disk state, but it is
+    # comment-only metadata and adds no information to the model-facing view.
+    return dump_yaml_document(data, width=100, include_index=False).strip()
 
 
 
