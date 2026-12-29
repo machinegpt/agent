@@ -38,7 +38,6 @@ from __future__ import annotations
 from . import errors, prompts
 import contextlib
 import hashlib
-import io
 import logging
 import math
 import os
@@ -53,7 +52,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from .yamlutil import load_yaml_document
+from .yamlutil import dump_yaml_document, load_yaml_document
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import prompts
@@ -759,16 +758,9 @@ def _save(path: Path, data: StoreData) -> None:
     data.history = data.history[-MAX_HISTORY:]
     data.updated_at = utc_now_iso("microseconds")
     document = data.model_dump(mode="python")
-    # Match state.atomic_write_yaml's serializer exactly, then enforce the same
-    # byte ceiling that _load applies before replacing the existing valid store.
-    stream = io.StringIO()
-    yaml.safe_dump(
-        document, stream, allow_unicode=True, default_flow_style=False,
-        sort_keys=False, width=sys.maxsize,
-    )
-    serialized = stream.getvalue()
-    if serialized and not serialized.endswith("\n"):
-        serialized += "\n"
+    # Use the shared layout and index policy, then enforce the same byte ceiling
+    # that _load applies before replacing the existing valid store.
+    serialized = dump_yaml_document(document)
     if len(serialized.encode("utf-8")) > MAX_YAML_DOCUMENT_BYTES:
         raise KnowledgeError(errors.ERROR_MESSAGES['knowledge.serialized_store_exceeds_document_limit'].format(
             size=len(serialized.encode("utf-8")), limit=MAX_YAML_DOCUMENT_BYTES,
@@ -1969,7 +1961,7 @@ def _read_ops(path: str) -> Any:
 
 
 def _print_yaml(value: Any) -> None:
-    print(yaml.safe_dump(value, allow_unicode=True, sort_keys=True, default_flow_style=False), end="")
+    print(dump_yaml_document(value, sort_keys=True), end="")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2047,7 +2039,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if record is None:
                 print(prompts.KNOWLEDGE_CLI_NO_RECORD.format(id=args.id), file=sys.stderr)
                 return 1
-            print(yaml.safe_dump(record.model_dump(mode="python"), allow_unicode=True, sort_keys=False), end="")
+            print(dump_yaml_document(record.model_dump(mode="python")), end="")
             return 0
         if args.command == "render":
             rendered = render_for_task(store, " ".join(args.query), limit=args.limit, budget=args.budget)

@@ -11,29 +11,32 @@ then verify the host's structured write receipt and read the resulting file
 back before allowing the task to claim completion.
 
 The vault consists of immutable SHA-256 blobs and an append-only, hash-chained
-JSONL journal. Journal appends and blob writes are fsync'd. A damaged journal
-fails closed instead of silently discarding older recovery history.
+YAML document-stream journal. Journal appends and blob writes are fsync'd. A
+damaged journal fails closed instead of silently discarding older history.
+Existing JSONL journals are read as legacy input and converted on the first
+subsequent journal write.
 """
 
 from __future__ import annotations
-
-from . import errors, prompts
 
 import hashlib
 import json
 import logging
 import os
 import secrets
-import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import yaml
+
+from . import errors
 from .config import AGENT_DIR
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
 from .tools import host_result_succeeded as _host_result_reports_success
+from .yamlutil import canonical_yaml_bytes, dump_yaml_document, load_yaml_documents
 
 logger = logging.getLogger("jinx.recovery")
 
@@ -46,7 +49,8 @@ class RecoveryError(RuntimeError):
     """The recovery vault could not safely checkpoint or restore an artifact."""
 
 
-def _canonical_json(value: Mapping[str, Any]) -> bytes:
+def _canonical_legacy_json(value: Mapping[str, Any]) -> bytes:
+    """Canonical encoding retained solely to validate pre-YAML journal hashes."""
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
@@ -54,6 +58,15 @@ def _canonical_json(value: Mapping[str, Any]) -> bytes:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _event_hash(value: Mapping[str, Any]) -> str:
+    """Hash new events as canonical YAML and validate legacy JSONL events."""
+    if value.get("hash_format") == "yaml-v1":
+        encoded = canonical_yaml_bytes(value)
+    else:
+        encoded = _canonical_legacy_json(value)
+    return _sha256(encoded)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -193,7 +206,8 @@ class RecoveryStore:
             else AGENT_DIR / "recovery"
         )
         self.objects = self.directory / "objects"
-        self.journal = self.directory / "journal.jsonl"
+        self.journal = self.directory / "journal.yaml"
+        self.legacy_journal = self.directory / "journal.jsonl"
         self.lock = self.directory / "recovery.lock"
 
     def _object_path(self, digest: str) -> Path:
@@ -221,29 +235,51 @@ class RecoveryStore:
         return digest
 
     def _read_events_locked(self) -> Tuple[List[Dict[str, Any]], str]:
-        if not self.journal.exists():
+        use_yaml = self.journal.exists()
+        path = self.journal if use_yaml else self.legacy_journal
+        if not path.exists():
             return [], "0" * 64
-        if is_link_or_reparse_point(self.journal):
+        if is_link_or_reparse_point(path):
             raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_is_a_link_reparse_point'])
-        raw = read_bytes(self.journal, MAX_JOURNAL_BYTES)
+        raw = read_bytes(path, MAX_JOURNAL_BYTES)
+        if not raw:
+            return [], "0" * 64
         if not raw.endswith(b"\n"):
             raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_has_an_incomplete_final_record_preserve_it_and_inspect_before_continuing'])
+
+        if use_yaml:
+            try:
+                entries = load_yaml_documents(
+                    raw, max_bytes=MAX_JOURNAL_BYTES, max_tokens=MAX_JOURNAL_BYTES + 2,
+                    max_documents=MAX_JOURNAL_EVENTS,
+                )
+            except (UnicodeError, ValueError, yaml.YAMLError, RecursionError) as exc:
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_unreadable_value'].format(line_number="unknown", exc=exc)) from exc
+            numbered_entries = enumerate(entries, 1)
+        else:
+            numbered_entries = []
+            for line_number, line in enumerate(raw.splitlines(), 1):
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_unreadable_value'].format(line_number=line_number, exc=exc)) from exc
+                numbered_entries.append((line_number, entry))
+
         events: List[Dict[str, Any]] = []
         previous = "0" * 64
-        for line_number, line in enumerate(raw.splitlines(), 1):
-            if not line:
-                continue
-            try:
-                entry = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_unreadable_value'].format(line_number=line_number, exc=exc)) from exc
+        for line_number, entry in numbered_entries:
             if not isinstance(entry, dict):
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_record_value_is_not_an_object'].format(line_number=line_number))
             claimed = entry.get("event_hash")
             unsigned = dict(entry)
             unsigned.pop("event_hash", None)
-            actual = _sha256(_canonical_json(unsigned))
-            if (entry.get("seq") != len(events) + 1 or entry.get("previous_hash") != previous
+            hash_format = entry.get("hash_format")
+            actual = _event_hash(unsigned)
+            if ((hash_format not in (None, "yaml-v1"))
+                    or type(entry.get("seq")) is not int or entry.get("seq") != len(events) + 1
+                    or entry.get("previous_hash") != previous
                     or claimed != actual or not isinstance(entry.get("action"), str)
                     or not isinstance(entry.get("record"), dict)):
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_integrity_check_failed_at_record_value'].format(line_number=line_number))
@@ -261,18 +297,42 @@ class RecoveryStore:
             if not acquired:
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.could_not_acquire_the_recovery_journal_lock'])
             events, previous = self._read_events_locked()
+            if len(events) >= MAX_JOURNAL_EVENTS:
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_event_limit_exceeded'])
+
+            # Upgrade the old append-only JSONL journal once, under the same
+            # lock, before adding the first YAML event. Legacy event hashes are
+            # preserved so the historical chain remains independently checkable.
+            if not self.journal.exists() and self.legacy_journal.exists():
+                migrated = b"".join(
+                    dump_yaml_document(event, explicit_start=True, include_index=False).encode("utf-8")
+                    for event in events
+                )
+                if len(migrated) > MAX_JOURNAL_BYTES:
+                    raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_event_limit_exceeded'])
+                if migrated:
+                    _atomic_bytes(self.journal, migrated)
+
             unsigned: Dict[str, Any] = {
                 "seq": len(events) + 1,
                 "timestamp": time.time(),
                 "action": action,
                 "record": dict(record),
                 "previous_hash": previous,
+                "hash_format": "yaml-v1",
             }
             entry = dict(unsigned)
-            entry["event_hash"] = _sha256(_canonical_json(unsigned))
-            line = _canonical_json(entry) + b"\n"
+            entry["event_hash"] = _event_hash(unsigned)
+            document = dump_yaml_document(entry, explicit_start=True, include_index=False).encode("utf-8")
+            current_size = self.journal.stat().st_size if self.journal.exists() else 0
+            if current_size + len(document) > MAX_JOURNAL_BYTES:
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_event_limit_exceeded'])
+            if is_link_or_reparse_point(self.journal):
+                raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_journal_is_a_link_reparse_point'])
             with open(self.journal, "ab") as stream:
-                stream.write(line)
+                written = stream.write(document)
+                if written != len(document):
+                    raise OSError("short write while appending the recovery journal")
                 stream.flush()
                 os.fsync(stream.fileno())
             _fsync_directory(self.directory)

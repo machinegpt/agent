@@ -10,14 +10,13 @@ import logging
 import os
 import re
 from pathlib import Path
-import sys
 from datetime import date, datetime
 from urllib.parse import urlsplit
 from typing import Any, Dict, List, Literal, Optional
 import yaml
 
-from .yamlutil import load_yaml_document
-from .fileops import durable_atomic_write_bytes, replace_file, staging_path
+from .yamlutil import canonical_yaml_bytes, dump_yaml_document, load_yaml_document
+from .fileops import durable_atomic_write_bytes
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from . import errors, prompts
@@ -62,28 +61,18 @@ def _resolve_jinx_path() -> Path:
 
 
 
-def atomic_write_yaml(path: Path, data: Any, width: int = sys.maxsize) -> None:
+def atomic_write_yaml(path: Path, data: Any, width: int = 100) -> None:
     """Atomically writes data to a YAML file via a temporary staging file.
 
     Used for state, knowledge, and lesson documents.
-    The runner keeps its specialized Dumper for model-facing IPC formatting, but
-    shares the same low-level Windows-safe replace operation through ``fileops``.
+    YAML formatting is shared through ``yamlutil``. The runner supplies its
+    specialized safe dumper for model-facing string formatting.
 
     The write goes to ``<path>.tmp`` and is then atomically replaced into place,
     so a reader never observes a half-written document.
     """
     try:
-        import io
-        # safe_dump, like the runner's own dumper: the plain ``yaml.dump`` writes a tuple or a set the model's
-        # protocol update carried in as ``!!python/tuple`` & co., which ``safe_load`` refuses.
-        buf = io.StringIO()
-        yaml.safe_dump(
-            data, buf, allow_unicode=True,
-            default_flow_style=False, sort_keys=False, width=width,
-        )
-        clean_yaml = buf.getvalue()
-        if clean_yaml and not clean_yaml.endswith('\n'):
-            clean_yaml += '\n'
+        clean_yaml = dump_yaml_document(data, width=width)
         durable_atomic_write_bytes(path, clean_yaml.encode("utf-8"), keep_backup=True)
     except Exception as e:
         logger.error(errors.LOG_MESSAGES['runner.atomic_write_s_s'], path, e, exc_info=True)
@@ -214,7 +203,7 @@ class QualityReview(BaseModel):
             raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
         normalized: Dict[str, List[str]] = {}
         for criterion, references in value.items():
-            if (not isinstance(criterion, str) or not criterion.strip() or len(criterion.strip()) > 120
+            if (not isinstance(criterion, str) or not criterion.strip() or len(criterion.strip()) > 500
                     or not isinstance(references, list) or not references or len(references) > 10):
                 raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requirement_evidence_invalid"])
             refs: List[str] = []
@@ -739,6 +728,7 @@ class PreflightDeliverable(BaseModel):
     kind: Literal["source", "patch", "report", "asset", "build", "other"] = "other"
     path: str = Field(min_length=1, max_length=1024)
     purpose: str = Field(min_length=1, max_length=500)
+    verification_command: Optional[str] = Field(default=None, max_length=6000)
     required: bool = True
     status: Literal["planned", "verified"] = "planned"
     # Legacy compatibility: runtime verification no longer depends on a model-supplied hash.
@@ -754,6 +744,16 @@ class PreflightDeliverable(BaseModel):
         normalized = value.strip()
         if not normalized:
             raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_path_purpose_and_optional_receipt_ids_must_be_nonblank'])
+        return normalized
+
+    @field_validator("verification_command")
+    @classmethod
+    def normalize_verification_command(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.verification_command_must_be_nonblank_when_provided'])
         return normalized
 
     @field_validator("path")
@@ -775,6 +775,8 @@ class PreflightDeliverable(BaseModel):
     def validate_receipt(self) -> "PreflightDeliverable":
         if self.status == "verified" and not all((self.verification_tool_call_id, self.recovery_artifact_id)):
             raise ValueError(errors.ERROR_MESSAGES['state.validation.verified_deliverables_require_read_back_tool_call_and_recovery_artifact_ids'])
+        if self.status == "verified" and self.required and not self.verification_command:
+            raise ValueError(errors.ERROR_MESSAGES['state.validation.required_deliverable_verification_command_missing'])
         if self.status == "planned" and any((self.verification_tool_call_id, self.recovery_artifact_id)):
             raise ValueError(errors.ERROR_MESSAGES['state.validation.planned_deliverables_cannot_claim_a_verification_receipt'])
         return self
@@ -937,6 +939,11 @@ class TaskPreflight(BaseModel):
                         raise ValueError(errors.ERROR_MESSAGES['state.validation.native_execution_approval_must_cover_the_likely_person_hour_and_elapsed_time_estimates'])
                 if self.output_mode in ("artifact", "mixed") and not any(item.required for item in self.deliverables):
                     raise ValueError(errors.ERROR_MESSAGES['state.validation.artifact_mixed_output_requires_at_least_one_required_planned_deliverable'])
+                if self.stage == "ready" and any(
+                    item.required and not item.verification_command
+                    for item in self.deliverables
+                ):
+                    raise ValueError(errors.ERROR_MESSAGES['state.validation.required_deliverable_verification_command_missing'])
                 if len({item.id for item in self.deliverables}) != len(self.deliverables):
                     raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_ids_must_be_unique'])
                 if len({item.path.casefold() for item in self.deliverables}) != len(self.deliverables):
@@ -964,6 +971,63 @@ class TaskPreflight(BaseModel):
             if set(criterion.scores) != expected_alternatives or set(criterion.rationale) != expected_alternatives:
                 raise ValueError(errors.ERROR_MESSAGES['state.validation.each_decision_criterion_must_score_and_explain_every_compared_alternative_exactly_once'])
         return self
+
+
+def score_matches_preflight_acceptance(score: Any, preflight: Any) -> bool:
+    """Whether a score uses the exact acceptance contract of a ready V3 preflight."""
+    if isinstance(preflight, dict):
+        schema_version = preflight.get("schema_version")
+        stage = preflight.get("stage")
+        acceptance = preflight.get("acceptance")
+    else:
+        schema_version = getattr(preflight, "schema_version", None)
+        stage = getattr(preflight, "stage", None)
+        acceptance = getattr(preflight, "acceptance", None)
+    if schema_version != 3 or stage != "ready":
+        return True
+
+    requirements = score.get("requirements") if isinstance(score, dict) else getattr(score, "requirements", None)
+    if not isinstance(requirements, dict) or not isinstance(acceptance, list) or not acceptance:
+        return False
+    if any(not isinstance(key, str) or not key.strip() for key in requirements):
+        return False
+    if any(not isinstance(item, str) or not item.strip() for item in acceptance):
+        return False
+    return len(requirements) == len(acceptance) and set(requirements) == set(acceptance)
+
+
+def verification_command_digest(command: str) -> str:
+    """Stable digest for an exact preflight-declared shell command."""
+    return hashlib.sha256(command.strip().encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def verified_command_receipt_matches(record: Any, command: str) -> bool:
+    """Whether an executed evidence record proves this exact successful command."""
+    if not isinstance(record, dict) or not isinstance(command, str) or not command.strip():
+        return False
+    params = record.get("params") if isinstance(record.get("params"), dict) else {}
+    script = params.get("script")
+    execution = record.get("execution") if isinstance(record.get("execution"), dict) else {}
+    return (
+        record.get("name") == "bash_exec"
+        and record.get("executed") is True
+        and isinstance(script, str)
+        and script.strip() == command.strip()
+        and execution.get("executed") is True
+        and type(execution.get("exit_code")) is int
+        and execution.get("exit_code") == 0
+    )
+
+
+def _validate_current_score_acceptance(
+    scores: List[ScoreEntry], preflight: Optional[TaskPreflight], execution_round: Optional[int],
+) -> None:
+    """Reject a current V3 score that renames, drops, or adds acceptance criteria."""
+    if preflight is None or execution_round is None:
+        return
+    current = next((score for score in reversed(scores) if score.round == execution_round), None)
+    if current is not None and not score_matches_preflight_acceptance(current, preflight):
+        raise ValueError(errors.ERROR_MESSAGES["state.score_requirements_must_match_preflight_acceptance"])
 
 
 def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> None:
@@ -1016,7 +1080,7 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
                 current_item = new_deliverables[deliverable_id]
                 previous_status = previous_item.get("status", "planned")
                 current_status = current_item.get("status", "planned")
-                immutable_keys = ("id", "kind", "path", "purpose", "required")
+                immutable_keys = ("id", "kind", "path", "purpose", "verification_command", "required")
                 if any(previous_item.get(key) != current_item.get(key) for key in immutable_keys):
                     raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_deliverable_identity_and_destination_are_immutable'])
                 if previous_status == "verified" and previous_item != current_item:
@@ -1734,6 +1798,15 @@ def _validate_v3_evidence(
                 or returned_path != expected_path or verified_path != expected_path
                 or (verified_file.get("byte_length") is None and not verified_file.get("sha256"))):
             raise ValueError(errors.ERROR_MESSAGES['state.validation.deliverable_read_back_path_does_not_match_its_declared_receipt'])
+        if deliverable.required:
+            if not deliverable.verification_command:
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.required_deliverable_verification_command_missing'])
+            matching_check = any(
+                verified_command_receipt_matches(record, deliverable.verification_command)
+                for record in by_id.values()
+            )
+            if not matching_check:
+                raise ValueError(errors.ERROR_MESSAGES['state.validation.required_deliverable_verification_receipt_missing'])
         recovery_item = recovery_by_id.get(deliverable.recovery_artifact_id)
         if (not recovery_item or recovery_item.get("status") != "verified"
                 or recovery_item.get("target_path") != expected_path
@@ -1856,9 +1929,15 @@ def _validate_v3_evidence(
         evidence = parent_contract.get("evidence") if isinstance(parent_contract, dict) else None
         capabilities = parent_contract.get("host_capabilities") if isinstance(parent_contract, dict) else None
         canonical_value = {"preflight": payload, "evidence": evidence, "host_capabilities": capabilities}
-        canonical = json.dumps(canonical_value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") if isinstance(payload, dict) and isinstance(evidence, list) and isinstance(capabilities, list) else b""
-        actual = hashlib.sha256(canonical).hexdigest() if canonical else ""
-        if not digest or digest != actual or preflight.parent_contract_digest != digest:
+        valid_contract_shape = isinstance(payload, dict) and isinstance(evidence, list) and isinstance(capabilities, list)
+        actual = hashlib.sha256(canonical_yaml_bytes(canonical_value)).hexdigest() if valid_contract_shape else ""
+        legacy = (
+            hashlib.sha256(json.dumps(
+                canonical_value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+            if valid_contract_shape else ""
+        )
+        if not digest or digest not in (actual, legacy) or preflight.parent_contract_digest != digest:
             raise ValueError(errors.ERROR_MESSAGES['state.validation.worker_preflight_does_not_match_the_immutable_parent_contract_digest'])
         if preflight.stage == "ready":
             assigned = set(assigned_milestone_ids or [])
@@ -1889,6 +1968,7 @@ def _quality_score_passes(entry: Any) -> bool:
 
 def _validate_quality_review_progression(
     existing: Any, proposed: QualityReview, merged_scores: List[Dict[str, Any]],
+    preflight: Optional[TaskPreflight] = None,
 ) -> None:
     """Tie each quality review to the current passing score and a prior passing baseline."""
     if isinstance(existing, dict):
@@ -1919,9 +1999,13 @@ def _validate_quality_review_progression(
                     if entry.get("round") == proposed.reviewed_round), None)
     if current is None or not _quality_score_passes(current):
         raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requires_current_passing_score"])
+    if not score_matches_preflight_acceptance(current, preflight):
+        raise ValueError(errors.ERROR_MESSAGES["state.score_requirements_must_match_preflight_acceptance"])
     previous_passing = [
         entry for entry in numbered
-        if entry.get("round", 0) < proposed.reviewed_round and _quality_score_passes(entry)
+        if entry.get("round", 0) < proposed.reviewed_round
+        and _quality_score_passes(entry)
+        and score_matches_preflight_acceptance(entry, preflight)
     ]
     if not previous_passing:
         raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requires_prior_passing_baseline"])
@@ -1976,22 +2060,15 @@ def _validate_quality_review_evidence(
     if None in required_readbacks or not required_readbacks.issubset(referenced):
         raise ValueError(errors.ERROR_MESSAGES["state.quality_review_evidence_must_cover_every_required_deliverable"])
 
-    code_kinds = {"source", "patch", "build"}
-    requires_shell = any(item.kind in code_kinds for item in required_deliverables)
-    if requires_shell:
-        valid_shell_refs = set()
-        for reference in referenced:
-            record = by_id.get(reference, {})
-            if record.get("name") != "bash_exec":
-                continue
-            execution = record.get("execution") if isinstance(record.get("execution"), dict) else {}
-            params = record.get("params") if isinstance(record.get("params"), dict) else {}
-            script = params.get("script")
-            if (execution.get("executed") is True and type(execution.get("exit_code")) is int
-                    and execution.get("exit_code") == 0):
-                valid_shell_refs.add(reference)
-        if not valid_shell_refs:
-            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_code_requires_verified_shell_evidence"])
+    for deliverable in required_deliverables:
+        if not deliverable.verification_command:
+            raise ValueError(errors.ERROR_MESSAGES["state.validation.required_deliverable_verification_command_missing"])
+        if not any(
+            reference in referenced
+            and verified_command_receipt_matches(by_id.get(reference), deliverable.verification_command)
+            for reference in referenced
+        ):
+            raise ValueError(errors.ERROR_MESSAGES["state.quality_review_requires_each_declared_verification_command"])
 
 
 def _attach_runtime_score_links(
@@ -2098,12 +2175,22 @@ def merge_state(
     try:
         validated_block = StateBlock.model_validate(update)
         existing_state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
+        if (
+            "task" in update
+            and isinstance(existing_state.get("task"), str)
+            and existing_state["task"]
+            and validated_block.task != existing_state["task"]
+        ):
+            raise ValueError(errors.ERROR_MESSAGES["state.task_immutable"])
+        effective_preflight = validated_block.preflight
+        if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):
+            effective_preflight = TaskPreflight.model_validate(existing_state["preflight"])
         if "quality_review" in update and validated_block.quality_review is not None:
             incoming_scores = [entry.model_dump(exclude_none=True) for entry in validated_block.scores]
             merged_quality_scores = merge_scores(existing_state.get("scores") or [], incoming_scores)
             _validate_quality_review_progression(
                 existing_state.get("quality_review"), validated_block.quality_review,
-                merged_quality_scores,
+                merged_quality_scores, effective_preflight,
             )
         stored_protocol = jinx.get("protocol") if isinstance(jinx.get("protocol"), dict) else {}
         effective_split = (
@@ -2134,9 +2221,9 @@ def merge_state(
                 validated_block.preflight, effective_phases, effective_split,
                 require_swarm=require_swarm,
             )
-        effective_preflight = validated_block.preflight
-        if effective_preflight is None and isinstance(existing_state.get("preflight"), dict):
-            effective_preflight = TaskPreflight.model_validate(existing_state["preflight"])
+        _validate_current_score_acceptance(
+            validated_block.scores, effective_preflight, execution_round,
+        )
         if ("quality_review" in update and validated_block.quality_review is not None
                 and effective_preflight is not None and effective_preflight.schema_version >= 3):
             review_scores = merge_scores(

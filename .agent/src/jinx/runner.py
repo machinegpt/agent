@@ -20,12 +20,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path, PurePosixPath
 import yaml
 
-from .yamlutil import load_yaml_document
+from .yamlutil import canonical_yaml_bytes, dump_yaml_document, load_yaml_document
 
 from . import context as runtime_context, errors, prompts
 from .prompts import SYSTEM_PROMPT, TOOL_DEPTH_CRITICAL_MSG, construct_round_prompt
 from .state import (
-    AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx, replace_file, staging_path, write_jinx,
+    AGENT_SET_KEY, CONFIG_MIN_KEY, StateBlock, is_count, merge_state, read_jinx,
+    score_matches_preflight_acceptance, verification_command_digest,
+    write_jinx,
 )
 from .tools import (
     HOST_FACILITY_NAMES, OPTIONAL_CAPABILITY_NAMES, host_capability_request,
@@ -112,30 +114,23 @@ class Yaml:
     """YAML serialization engine with atomic writes for JINX operations."""
 
     @staticmethod
-    def dump_to_string(data: Any, width: int = sys.maxsize) -> str:
+    def dump_to_string(data: Any, width: int = 100) -> str:
         """Serializes structures to YAML strings using the isolated dumper.
 
         Blank lines are preserved verbatim: they occur inside literal block
         scalars (``str_presenter`` renders multi-line strings with ``style='|'``)
         where removing them would change the value, so no blank-line rewriting
-        is attempted. Compaction of the state block happens upstream in
-        ``state.merge_scores`` / ``state.merge_text_list``, where it is lossless.
+        is attempted. Large collections carry a generated section index for
+        bounded line-range reads by editors and model tools.
         """
         try:
-            raw = yaml.dump(
-                data, Dumper=Dumper, allow_unicode=True,
-                default_flow_style=False, sort_keys=False, width=width
-            )
-            return raw if raw.endswith('\n') or not raw else raw + '\n'
+            return dump_yaml_document(data, Dumper=Dumper, width=width)
         except Exception as e:
             raise SerializationError(prompts.RUNNER_YAML_SERIALIZE_FAILED.format(error=e)) from e
 
     @staticmethod
-    def safe_atomic_write(path: Path, data: Any, width: int = sys.maxsize) -> None:
-        """Writes data to files atomically via temporary staging files.
-
-        Post-processes YAML to remove blank lines for compact output.
-        """
+    def safe_atomic_write(path: Path, data: Any, width: int = 100) -> None:
+        """Write a complete YAML document through the shared durable replacement path."""
         try:
             # Serialize and fsync the complete replacement before atomically
             # publishing it. Critical manifests and IPC state keep one last-good
@@ -532,7 +527,7 @@ def _approach_graph_signature(graph: Any) -> str:
     ) if isinstance(data.get("edges"), list) else []
     if not nodes and not edges:
         return ""
-    return yaml.safe_dump({"nodes": nodes, "edges": edges}, allow_unicode=True, sort_keys=True, default_flow_style=False)
+    return canonical_yaml_bytes({"nodes": nodes, "edges": edges}).decode("utf-8")
 
 
 def _approach_signature(entry: Any) -> str:
@@ -629,7 +624,7 @@ def _deadlock_signature(scores: List[Any]) -> str:
 
     if not signatures:
         return ""
-    return _digest(yaml.safe_dump(sorted(signatures), allow_unicode=True, sort_keys=True, default_flow_style=False))
+    return _digest(canonical_yaml_bytes(sorted(signatures)).decode("utf-8"))
 
 
 def _score_entry_passes(entry: Any) -> bool:
@@ -732,10 +727,10 @@ def _quality_review_dimension_floor(jinx: Dict[str, Any]) -> int:
 
 
 def _quality_review_requires_execution_check(jinx: Dict[str, Any]) -> bool:
-    """Whether required code deliverables need executable final-review evidence.
+    """Whether required deliverables need executable final-review evidence.
 
-    Use the structured preflight deliverable contract, never task-word
-    heuristics: reading a source file cannot prove that code builds or runs.
+    Use the shared state contract: every required deliverable needs execution
+    evidence regardless of model-authored kind or path. A read-back alone is insufficient.
     """
     state = jinx.get("state") if isinstance(jinx.get("state"), dict) else {}
     preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else {}
@@ -744,11 +739,9 @@ def _quality_review_requires_execution_check(jinx: Dict[str, Any]) -> bool:
     deliverables = preflight.get("deliverables")
     if not isinstance(deliverables, list):
         return False
-    executable_kinds = {"source", "patch", "build"}
     return any(
         isinstance(item, dict)
         and item.get("required") is True
-        and item.get("kind") in executable_kinds
         for item in deliverables
     )
 
@@ -757,7 +750,7 @@ def _quality_review_ready(
     jinx: Dict[str, Any], scores: List[Any], rnd: int,
     ledger: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Require a current plateau review and executable evidence for code artifacts."""
+    """Require a current plateau review and executable evidence for required artifacts."""
     preflight_required = bool(
         jinx.get("preflight_required") is True
         or (ledger and ledger.get("preflight_required") is True)
@@ -769,6 +762,9 @@ def _quality_review_ready(
     if not review or review.get("verdict") != "no_material_gap":
         return False
     latest = scores[-1] if scores else None
+    preflight = state.get("preflight") if isinstance(state.get("preflight"), dict) else None
+    if latest is not None and preflight is not None and not score_matches_preflight_acceptance(latest, preflight):
+        return False
     latest_round = _get_val(latest, "round", None)
     if latest_round != rnd or review.get("reviewed_round") != rnd:
         return False
@@ -818,6 +814,7 @@ def _quality_review_ready(
                 and item.get("verification_tool_call_id").strip()
             }
             successful_ids = ledger.get("last_round_successful_check_ids")
+            successful_hashes = ledger.get("last_round_successful_check_script_hashes")
             verified_read_ids = ledger.get("last_round_verified_read_ids")
             referenced_ids = {
                 reference
@@ -834,12 +831,23 @@ def _quality_review_ready(
                     or not required_readback_ids.issubset(referenced_ids)):
                 return False
             if _quality_review_requires_execution_check(jinx):
-                # For source/patch/build, byte-level read-back is necessary but
-                # not sufficient: the exact final review cycle must also cite a
-                # host-confirmed successful command receipt.
-                if (int(ledger.get("last_round_successful_checks", 0) or 0) <= 0
-                        or not isinstance(successful_ids, list)
-                        or not referenced_ids.intersection(successful_ids)):
+                # Every required deliverable must pass its preflight-declared command
+                # during this exact review cycle, regardless of kind or path.
+                expected_hashes = {
+                    verification_command_digest(item["verification_command"])
+                    for item in required_deliverables
+                    if isinstance(item.get("verification_command"), str)
+                    and item["verification_command"].strip()
+                }
+                observed_hashes = set()
+                if isinstance(successful_hashes, dict) and isinstance(successful_ids, list):
+                    observed_hashes = {
+                        digest for tool_id, digest in successful_hashes.items()
+                        if isinstance(tool_id, str) and isinstance(digest, str)
+                        and tool_id in successful_ids and tool_id in referenced_ids
+                    }
+                if (not expected_hashes or not expected_hashes.issubset(observed_hashes)
+                        or not isinstance(successful_ids, list)):
                     return False
     return True
 
@@ -1273,12 +1281,6 @@ def _install_signal_handlers() -> None:
             continue
 
 
-def _resolve_min_rounds(jinx: Dict[str, Any], min_override: Optional[int]) -> int:
-    """Compatibility shim: task completion is never gated by a fixed cycle count."""
-    del jinx, min_override
-    return 0
-
-
 def _loop_of(jinx: Dict[str, Any]) -> Dict[str, Any]:
     """The ``protocol.loop`` mapping stored in the manifest, or a throwaway ``{}``."""
     protocol = jinx.get("protocol")
@@ -1577,10 +1579,12 @@ def _new_ledger() -> Dict[str, Any]:
         "file_write_count": 0, "confirmed_file_write_count": 0,
         "shell_write_generation": 0,
         "round_checks": 0, "round_successful_checks": 0, "round_successful_check_ids": [],
+        "round_successful_check_script_hashes": {},
         "round_reads": 0, "round_verified_read_ids": [], "round_file_writes": 0,
         "round_material_mutations": 0,
         "last_round_calls": 0, "last_round_checks": 0, "last_round_successful_checks": 0,
-        "last_round_successful_check_ids": [], "last_round_reads": 0,
+        "last_round_successful_check_ids": [], "last_round_successful_check_script_hashes": {},
+        "last_round_reads": 0,
         "last_round_verified_read_ids": [],
         "last_round_novel": 0, "last_round_file_writes": 0,
         "last_round_material_mutations": 0,
@@ -1633,6 +1637,17 @@ def _ledger_of(run_state: Dict[str, Any]) -> Dict[str, Any]:
                     item for item in value[-64:]
                     if isinstance(item, str) and item.strip() and len(item) <= 128
                 )) if isinstance(value, list) else []
+            for key in (
+                "round_successful_check_script_hashes",
+                "last_round_successful_check_script_hashes",
+            ):
+                value = raw.get(key)
+                ledger[key] = {
+                    tool_id: digest
+                    for tool_id, digest in list(value.items())[-64:]
+                    if isinstance(tool_id, str) and tool_id.strip() and len(tool_id) <= 128
+                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                } if isinstance(value, dict) else {}
         # A corrupt/future confirmation marker must never waive a later failure.
         ledger["confirmed_fail_round"] = min(
             ledger["confirmed_fail_round"], ledger["last_fail"],
@@ -1719,7 +1734,7 @@ def _digest(text: str) -> str:
 def _call_fingerprint(name: Any, params: Any) -> str:
     """Identifies a tool call by its name and its full, canonicalised input."""
     try:
-        body = yaml.safe_dump(params, sort_keys=True, default_flow_style=False, allow_unicode=True)
+        body = canonical_yaml_bytes(params).decode("utf-8")
     except (TypeError, ValueError):
         body = repr(params)
     return _digest("%s\n%s" % (name, body))
@@ -1777,7 +1792,11 @@ def _shell_execution_receipt(
     exit_code = execution.get("exit_code")
     if execution.get("executed") is not True or type(exit_code) is not int or exit_code != 0:
         return None
-    return {"executed": True, "exit_code": 0}
+    return {
+        "executed": True,
+        "exit_code": 0,
+        "command_sha256": verification_command_digest(script),
+    }
 
 
 def _tool_calls_in(history: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -1847,12 +1866,20 @@ def _record_tool_results(
         ledger["round_calls"] += 1
         if call.get("name") == "bash_exec":
             ledger["round_checks"] = ledger.get("round_checks", 0) + 1
-            if _shell_execution_receipt(call, result) is not None:
+            receipt = _shell_execution_receipt(call, result)
+            if receipt is not None:
                 ledger["round_successful_checks"] = ledger.get("round_successful_checks", 0) + 1
                 successful_ids = ledger.setdefault("round_successful_check_ids", [])
-                if isinstance(tool_use_id, str) and tool_use_id not in successful_ids:
-                    successful_ids.append(tool_use_id)
-                    del successful_ids[:-64]
+                if isinstance(tool_use_id, str):
+                    if tool_use_id not in successful_ids:
+                        successful_ids.append(tool_use_id)
+                        del successful_ids[:-64]
+                    script_hashes = ledger.setdefault("round_successful_check_script_hashes", {})
+                    if isinstance(script_hashes, dict):
+                        script_hashes[tool_use_id] = receipt["command_sha256"]
+                        if len(script_hashes) > 64:
+                            for expired_id in list(script_hashes)[:-64]:
+                                script_hashes.pop(expired_id, None)
         elif call.get("name") == "file_read":
             read_evidence = _host_evidence_entry(call, result)
             verified_file = read_evidence.get("verified_file") if isinstance(read_evidence, dict) else None
@@ -1963,6 +1990,9 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     ledger["last_round_checks"] = ledger.get("round_checks", 0)
     ledger["last_round_successful_checks"] = ledger.get("round_successful_checks", 0)
     ledger["last_round_successful_check_ids"] = list(ledger.get("round_successful_check_ids", []))[-64:]
+    ledger["last_round_successful_check_script_hashes"] = dict(
+        list(ledger.get("round_successful_check_script_hashes", {}).items())[-64:]
+    )
     ledger["last_round_reads"] = ledger.get("round_reads", 0)
     ledger["last_round_verified_read_ids"] = list(ledger.get("round_verified_read_ids", []))[-64:]
     ledger["last_round_novel"] = ledger["round_novel"]
@@ -1978,6 +2008,7 @@ def _finish_round(ledger: Dict[str, Any], prior_scores: List[Any], rnd: int) -> 
     ledger["round_checks"] = 0
     ledger["round_successful_checks"] = 0
     ledger["round_successful_check_ids"] = []
+    ledger["round_successful_check_script_hashes"] = {}
     ledger["round_reads"] = 0
     ledger["round_verified_read_ids"] = []
     ledger["round_novel"] = 0
@@ -2022,21 +2053,7 @@ def _note_round_result(ledger: Dict[str, Any], scores: List[Any], rnd: int) -> N
             ledger["confirmation_pending_round"] = rnd
 
 
-def _declared_base(
-    jinx: Dict[str, Any], min_override: Optional[int], ledger: Dict[str, Any], rnd: int
-) -> int:
-    """Compatibility shim: record no minimum execution floor."""
-    del jinx, min_override, rnd
-    ledger["declared"] = 0
-    return 0
-
-
-def _store_declared(jinx: Dict[str, Any], min_override: Optional[int], base: int) -> None:
-    """Retained as a compatibility no-op. Runtime counters never write into JINX.yaml."""
-    return None
-
-
-def _round_floors(base: int, ledger: Dict[str, Any]) -> Tuple[int, int]:
+def _round_floors(ledger: Dict[str, Any]) -> Tuple[int, int]:
     """``(floor, exit_floor)``: evidence-driven recovery/confirmation gates.
 
     ``floor`` is a short recovery eligibility guard based only on observed dead
@@ -2138,7 +2155,7 @@ def _advance_round_checkpoint(ledger: Dict[str, Any], rnd: int) -> Tuple[bool, O
 
 def _close_round(
     jinx: Dict[str, Any], update: Optional[Dict[str, Any]], ledger: Dict[str, Any],
-    min_override: Optional[int], rnd: int, diagnostics: List[str],
+    rnd: int, diagnostics: List[str],
     run_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Merge state and measure progress from obligations/evidence, not fresh wording."""
@@ -2162,9 +2179,7 @@ def _close_round(
                 and _native_team_capacity(current_run_state) >= 1
             ),
         )
-    base = _declared_base(jinx, min_override, ledger, rnd)
     if update:
-        _store_declared(jinx, min_override, base)
         write_jinx(jinx)
     scores = _scores_of(jinx)
     applied = bool(outcome.get("applied"))
@@ -2204,10 +2219,10 @@ def _close_round(
     else:
         ledger["same_state_streak"] = 0
 
-    floor, exit_floor = _round_floors(base, ledger)
+    floor, exit_floor = _round_floors(ledger)
     return {
         "jinx": jinx, "outcome": outcome, "applied": applied, "scores": scores,
-        "dead": dead, "base": base, "floor": floor, "exit_floor": exit_floor,
+        "dead": dead, "floor": floor, "exit_floor": exit_floor,
         "hard_cap": ledger.get("hard_cap", HARD_CAP),
     }
 
@@ -2263,8 +2278,7 @@ def _round_verdict(
 
 
 def _adaptive_info(
-    jinx: Dict[str, Any], base: int, ledger: Dict[str, Any], floor: int,
-    exit_floor: int, dead: bool, next_round: int, min_override: Optional[int],
+    ledger: Dict[str, Any], dead: bool,
 ) -> Dict[str, Any]:
     """Expose only actionable recovery facts, internal round floors stay private."""
     return {
@@ -2684,7 +2698,6 @@ def _elide_round_prompts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     newest = _newest_round_index(messages)
     if newest < 0:
         return list(messages)
-    newest_content = messages[newest].get("content")
     out: List[Dict[str, Any]] = []
     for index, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
@@ -3192,7 +3205,7 @@ def write_llm_request(
         history: List[Dict[str, Any]], rnd: int, tool_depth: int, min_rounds: int,
         retry: bool = False, applied_lessons: Optional[List[str]] = None,
         applied_knowledge: Optional[List[str]] = None,
-        min_override: Optional[int] = None, rounds: Optional[Dict[str, Any]] = None,
+        rounds: Optional[Dict[str, Any]] = None,
         force_team: bool = False
     ) -> None:
     """Writes the current prompt/history state and requests LLM generation.
@@ -3205,9 +3218,6 @@ def write_llm_request(
     When messages fall outside the window a one-line notice is prepended to the
     request only. It is deliberately not persisted, so the synthetic note cannot
     accumulate one entry per round.
-
-    ``min_override`` is a deprecated compatibility argument. It is deliberately
-    ignored: completion depends on verified outcomes, not a configured cycle count.
 
     ``rounds`` is the progress/recovery ledger (see ``_ledger_of``). It is rebuilt
     from an explicit key list like everything else here, so a caller that has
@@ -3229,8 +3239,6 @@ def write_llm_request(
     result_cache: Dict[str, str] = carried.get("tool_result_cache", {}) or {}
     execution_cache = _clean_tool_execution_cache(carried.get("tool_execution_cache"))
     # Legacy --min/min_override is accepted by the CLI but no longer gates exit.
-    override = None
-
     jinx_for_gate = read_jinx()
     preflight_required = (
         jinx_for_gate.get("preflight_required") is True
@@ -3351,6 +3359,8 @@ def write_llm_request(
 
 def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
     """Orchestrates JINX loop using a stateless File-based IPC protocol."""
+    # Keep the legacy CLI option accepted while cycle-count completion stays disabled.
+    del min_override
     _install_signal_handlers()
     _supervisor_guard_or_exit()
     if SESSION is not None:
@@ -3423,7 +3433,7 @@ def run_file_ipc(task: Optional[str], min_override: Optional[int]) -> None:
             write_llm_request(
                 [{"role": "user", "content": user_msg}], 1, 0, min_rounds,
                 applied_lessons=applied, applied_knowledge=applied_knowledge,
-                min_override=min_override, rounds=ledger,
+                rounds=ledger,
             )
         except (IPCError, OSError, JinxError) as e:
             logger.error(errors.LOG_MESSAGES['runner.write_initial_llm_request'], e, exc_info=True)
@@ -3829,7 +3839,6 @@ def _host_evidence_entry(
         content_bytes = content.encode("utf-8")
         store = recovery.RecoveryStore(project_root=sessions.project_root())
         if (file_record.get("read_success") is not True or requested != returned
-                or len(content_bytes) > 100000
                 or not store.verify_file_read_result(call, result)):
             return None
         # Retain only the path and byte count. The exact text was independently
@@ -3974,9 +3983,8 @@ def _handle_llm_response(
     # Fixed minimum-cycle floors are disabled. The only remaining exit delay is
     # evidence-driven confirmation after a failure or file mutation. Even a reply
     # with no state block closes as a real work pass.
-    min_override = run_state.get("min_override")
     round_ledger = _ledger_of(run_state)
-    closed = _close_round(jinx, update, round_ledger, min_override, rnd, diagnostics, run_state=run_state)
+    closed = _close_round(jinx, update, round_ledger, rnd, diagnostics, run_state=run_state)
     jinx, scores = closed["jinx"], closed["scores"]
     floor, min_rounds = closed["floor"], closed["exit_floor"]
     if SESSION is not None:
@@ -4060,10 +4068,7 @@ def _handle_llm_response(
     jinx = read_jinx()
     state_dump = Yaml.dump_to_string(jinx.get("state") or {})
     lessons_text, applied = _inject_lessons(run_state)
-    adaptive = _adaptive_info(
-        jinx, closed["base"], round_ledger, floor, min_rounds, closed["dead"], rnd,
-        min_override,
-    )
+    adaptive = _adaptive_info(round_ledger, closed["dead"])
     user_msg = construct_round_prompt(
         rnd=rnd, min_rounds=min_rounds, state_dump=state_dump,
         missing_state=not update, lessons_text=lessons_text, adaptive=adaptive,

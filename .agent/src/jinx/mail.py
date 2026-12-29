@@ -76,7 +76,7 @@ import yaml
 from . import errors, prompts
 from .config import (
     AGENT_DIR, PROTOCOL, MAX_YAML_BYTES, MAX_SUMMARY, MAX_UNREAD, TMP_MAX_AGE_S,
-    DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN, DEDUP_WINDOW_S,
+    DEFAULT_LEASE_S, DEFAULT_TTL_S, SEQ_BLOCK, MAX_SHOWN,
     BOARD_REFRESH_ROUNDS, MAX_BOARD, DOING_CHARS,
     MAX_RECORDED_TOUCHES, MAIL_SEEN_CAP, MAIL_FORCE_PURE_YAML,
     DEFAULT_FILE_LOCK_TIMEOUT_S, MAIL_NAMES_PREVIEW_LIMIT, MAIL_BLOB_MAX_BYTES,
@@ -87,7 +87,7 @@ from .config import (
     MAIL_ROUND_MBOX_MAX_BYTES,
     GIT_COMMAND_TIMEOUT_S,
 )
-from .yamlutil import load_yaml_document, reject_duplicate_mapping_keys
+from .yamlutil import dump_yaml_document, load_yaml_document, reject_duplicate_mapping_keys
 from .locking import process_lock
 from .fileops import read_bytes, replace_file
 from .pathutil import is_link_or_reparse_point
@@ -540,8 +540,7 @@ def load_yaml(text: "str | bytes", limit: int = MAX_YAML_BYTES) -> Any:
 
 
 def dump_yaml(obj: Any) -> str:
-    return yaml.dump(obj, Dumper=_Dumper, sort_keys=False, allow_unicode=True,
-                     default_flow_style=False, width=100)
+    return dump_yaml_document(obj, Dumper=_Dumper, width=100)
 
 
 def _problems(e: ValidationError) -> str:

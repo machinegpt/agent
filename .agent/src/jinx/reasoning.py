@@ -70,9 +70,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import yaml
-
-from .yamlutil import load_yaml_document
+from .yamlutil import dump_yaml_document, load_yaml_document
 from .config import (
     REASONING_COMPACT_KEEP_SCORES as COMPACT_KEEP_SCORES,
     REASONING_DEADLOCK_ABORT_CLUSTERS as DEADLOCK_ABORT_CLUSTERS,
@@ -689,9 +687,7 @@ def compact_dump(state_dump: Any, keep: int = COMPACT_KEEP_SCORES) -> str:
         for key in ("iteration", "basis_round", "reviewed_round"):
             review.pop(key, None)
         state["quality_review"] = review
-    return yaml.dump(
-        data, allow_unicode=True, sort_keys=False, width=1000, default_flow_style=False
-    ).strip()
+    return dump_yaml_document(data, width=100).strip()
 
 
 

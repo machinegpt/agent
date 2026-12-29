@@ -12,11 +12,11 @@ import sys
 import time
 from pathlib import Path
 
-import yaml
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import identity, mail, prompts
 from .pathutil import relative_posix
+from .yamlutil import dump_yaml_document
 from .config import (
     MAIL_NUDGE_TTL_S, MAIL_NUDGE_MAX, AWAIT_TIMEOUT_S, AWAIT_POLL_S,
     AWAIT_NUDGE_EVERY_S,
@@ -550,7 +550,7 @@ def wait_main(argv: Sequence[str], agent_dir: Path) -> int:
         "note": prompts.WAIT_TIMEOUT_NOTE if (not found and not closed) else "",
     }
     if args.yaml:
-        print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False), end="")
+        print(dump_yaml_document(result), end="")
     else:
         print(_text(result))
         if cleared_pending:

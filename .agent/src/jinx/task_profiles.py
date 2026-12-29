@@ -18,10 +18,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
-import yaml
-
 from .fileops import read_bytes, replace_file
 from .package_data import PackageDataError, load_yaml_text
+from .yamlutil import dump_yaml_document
 from . import errors, prompts
 from .config import (
     MAX_PROFILE_BYTES,
@@ -150,7 +149,7 @@ def load_profile(path: Path | str, *, kind: str) -> dict[str, Any]:
 
 
 def _dump(document: Mapping[str, Any]) -> str:
-    return yaml.safe_dump(dict(document), allow_unicode=True, sort_keys=False, default_flow_style=False, width=100)
+    return dump_yaml_document(dict(document), width=100)
 
 
 def render_session_context(

@@ -13,7 +13,7 @@ from typing import Iterator, Optional, Union
 from filelock import FileLock, Timeout
 
 from .config import DEFAULT_FILE_LOCK_TIMEOUT_S, LOCK_POLL_INTERVAL_S as POLL_INTERVAL
-from . import errors, prompts
+from . import errors
 
 PathLike = Union[str, Path]
 

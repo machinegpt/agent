@@ -46,7 +46,7 @@ from . import errors, prompts
 from .config import INSTALL_COMMAND_TIMEOUT_S, INSTALL_LOCK_TIMEOUT_S
 from .fileops import replace_file
 from .locking import process_lock
-from .yamlutil import load_yaml_document
+from .yamlutil import dump_yaml_document, load_yaml_document
 
 PKG = Path(__file__).resolve().parent               # the jinx package this code belongs to
 AGENT_DIR = ".agent"
@@ -504,8 +504,10 @@ def runtime_files(kit: Kit) -> Dict[str, bytes]:
 
 def _save_manifest(agent: Path, version: str, files: Dict[str, str], blocks: Dict[str, str]) -> None:
     """Records what an install wrote, for the next one (see ``_load_manifest``)."""
-    _write(agent / MANIFEST, (yaml.safe_dump({"jinx": version, "files": files, "blocks": blocks}, allow_unicode=True,
-                                        sort_keys=True, default_flow_style=False) + "\n").encode("utf-8"))
+    _write(
+        agent / MANIFEST,
+        dump_yaml_document({"jinx": version, "files": files, "blocks": blocks}, sort_keys=True).encode("utf-8"),
+    )
 
 
 def _reject_duplicate_json_keys(pairs):
