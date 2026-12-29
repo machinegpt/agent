@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 
-from . import errors, prompts
+from . import errors
 
 
 def format_utc_iso(value: datetime, timespec: str = "seconds") -> str:

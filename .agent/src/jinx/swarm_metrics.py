@@ -22,7 +22,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from . import errors, mail, prompts
+from . import errors, mail
 from .config import (
     SWARM_METRICS_BACKUP_COUNT,
     SWARM_METRICS_EVENT_MAX_BYTES,
@@ -41,7 +41,7 @@ from .config import (
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
-from .yamlutil import load_yaml_document
+from .yamlutil import dump_yaml_document, load_yaml_document
 
 
 def _path(office: mail.Office, parent_sid: str) -> Path:
@@ -138,9 +138,7 @@ def record(office: mail.Office, parent_sid: str, event: str, **fields: Any) -> N
             accepted, normalized = _safe_field_value(key, value)
             if accepted:
                 safe[key] = normalized
-        payload = yaml.safe_dump(
-            safe, allow_unicode=True, sort_keys=False, default_flow_style=False, explicit_start=True,
-        ).encode("utf-8")
+        payload = dump_yaml_document(safe, explicit_start=True, include_index=False).encode("utf-8")
         if len(payload) > SWARM_METRICS_EVENT_MAX_BYTES:
             return
         path = _path(office, parent_sid)

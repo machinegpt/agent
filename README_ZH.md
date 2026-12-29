@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/JINX-Enterprise_Agent_Runtime-0F172A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyTDIgN2wxMCA1IDEwLTV6TTIgMTdsOCA0IDgtNE0yIDEybDggNCA4LTQiLz48L3N2Zz4=" alt="JINX Badge" />
-  <img src="https://img.shields.io/badge/version-1.4.9--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
+  <img src="https://img.shields.io/badge/version-1.5.0--enterprise-2563EB?style=for-the-badge" alt="Version Badge" />
   <img src="https://img.shields.io/badge/architecture-File_Based_IPC_State_Machine-0D9488?style=for-the-badge" alt="Architecture Badge" />
   <img src="https://img.shields.io/badge/integration-ReEntrant_Single_Step_Process-059669?style=for-the-badge" alt="Integration Badge" />
   <img src="https://img.shields.io/badge/license-JINX_EULA-DC2626?style=for-the-badge" alt="License Badge" />
@@ -382,7 +382,7 @@ history:                       # 最近消息的有界窗口
 
 ### 1.2 仅支持 YAML 的运行时
 
-系统只支持基于文件的传输。宿主读取 `jinx_request.yaml`，执行请求的操作，并写入 `jinx_response.yaml`，JINX 将续运行状态保存在 `jinx_run_state.yaml`。启用会话时，每个会话会在 `.agent/ipc/sessions/<sid>/` 下拥有独立文件副本。新的 IPC 文档和常规运行时写入均采用 block-style YAML，严格加载器会拒绝重复映射键和非空 flow 风格集合。少数明确指定的旧版读取路径会为兼容性接受已有的 flow-style YAML，但该例外不会改变写入格式。安装器还有一项范围严格的迁移规则：当 `.agent/.installed.yaml` 不存在时，可以将旧版 `.agent/.installed.json` 作为迁移输入读取并写出 YAML 清单，但绝不会写入 JSON。系统没有备用流式协议、JSON-RPC 传输或 `--ipc` 传输切换开关。
+系统只支持基于文件的传输。宿主读取 `jinx_request.yaml`，执行请求的操作，并写入 `jinx_response.yaml`，JINX 将续运行状态保存在 `jinx_run_state.yaml`。启用会话时，每个会话会在 `.agent/ipc/sessions/<sid>/` 下拥有独立文件副本。新的 IPC 文档和常规运行时写入均采用 block-style YAML，严格加载器会拒绝重复映射键和非空 flow 风格集合。大型 YAML 文档会附带仅含注释的索引，其中包含 RFC 6901 路径和文件中的闭区间行号；解析 YAML 时会忽略这些注释。少数明确指定的旧版读取路径会为兼容性接受已有的 flow-style YAML，但该例外不会改变写入格式。安装器还有一项范围严格的迁移规则：当 `.agent/.installed.yaml` 不存在时，可以将旧版 `.agent/.installed.json` 作为迁移输入读取并写出 YAML 清单，但绝不会写入 JSON。系统没有备用流式协议、JSON-RPC 传输或 `--ipc` 传输切换开关。
 
 ### 1.3 同一项目中的多个会话
 
@@ -1512,7 +1512,7 @@ v3 研究报告会记录编辑器实际执行的 `web_search`、`asset_search` �
 
 ### 持久化交付物与崩溃恢复
 
-JINX 在向宿主分发规范的 `file_write` 之前，会先把准确的 UTF-8 字节保存到项目级内容寻址 vault（`.agent/recovery/objects/`），并追加带 SHA-256 哈希链的日志记录。快照和日志会在 IPC 请求发布前执行 fsync。关键 YAML 状态和 IPC 文件使用同目录原子替换、文件 fsync，并在适用时保留上一份有效 `.bak`。宿主确认写入成功后，必须返回包含准确路径、字节长度、原子替换和 fsync 标志的结构化回执，随后 JINX 会重新读取文件并将精确字节与本地检查点比较。编辑器无需计算哈希。必需交付物在没有回读回执和匹配 vault 记录之前，不能标记完成或通过 `exit_ready`。
+JINX 在向宿主分发规范的 `file_write` 之前，会先把准确的 UTF-8 字节保存到项目级内容寻址 vault（`.agent/recovery/objects/`），并向 `.agent/recovery/journal.yaml` 追加独立的 block-style YAML 文档与 SHA-256 哈希链。旧 JSONL 日志会在之后首次写入时导入 YAML，原始文件会保留。快照和日志会在 IPC 请求发布前执行 fsync。关键 YAML 状态和 IPC 文件使用同目录原子替换、文件 fsync，并在适用时保留上一份有效 `.bak`。宿主确认写入成功后，必须返回包含准确路径、字节长度、原子替换和 fsync 标志的结构化回执，随后 JINX 会重新读取文件并将精确字节与本地检查点比较。编辑器无需计算哈希。必需交付物在没有回读回执和匹配 vault 记录之前，不能标记完成或通过 `exit_ready`。
 
 如果 CLI 或编辑器在操作中断开，下一次运行会验证哈希链、核对已确认写入，并且只在项目内目标文件缺失或仍与先前捕获版本一致时安全恢复。它不会覆盖之后发生的无关编辑。使用 `jinx recover --list` 查看检查点，使用 `jinx recover --restore ARTIFACT_ID` 显式恢复。日志损坏时会停止写入并保留日志以供检查。该 vault 可应对进程中断和 IPC 响应丢失，但无法防止磁盘物理故障、仓库被删除或整台机器丢失，这些情况仍需要 Git 提交、远程仓库和独立备份。
 

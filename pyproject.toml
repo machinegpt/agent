@@ -36,7 +36,7 @@ dev = [
 ]
 
 [project.scripts]
-# `jinx install` puts JINX into a project, `jinx doctor` checks it, and `jinx knowledge` manages shared project knowledge. `jinx-cli` is the runtime itself.
+# `jinx install` deploys JINX, `jinx drive` processes a pending YAML tool batch, `jinx doctor` checks it, and `jinx knowledge` manages shared knowledge. `jinx-cli` is the runtime itself.
 jinx = "jinx.install:main"
 jinx-cli = "jinx.cli:main"
 

@@ -34,12 +34,16 @@ ERROR_MESSAGES = {
  'yaml.recursive_alias': 'YAML document contains a recursive alias',
  'yaml.nesting_limit': 'YAML document exceeds the {limit}-level nesting limit',
  'yaml.collection_limit': 'YAML document exceeds the {limit}-collection limit',
+ 'yaml.document_limit': 'YAML stream exceeds the {limit}-document limit',
  'yaml.byte_limit': 'YAML document exceeds the {limit}-byte limit',
  'preflight.file_write_blocked': 'PREFLIGHT_GATE=file_write is unavailable until a valid '
                                  'state.preflight reaches stage=ready. Continue with read-only '
                                  'repository discovery, required research and design. Do not route '
                                  'around this gate with mutating shell commands.',
  'yaml.max_bytes_invalid': 'max_bytes must be a non-negative integer or None',
+ 'yaml.max_tokens_invalid': 'max_tokens must be a non-negative integer or None',
+ 'yaml.max_documents_invalid': 'max_documents must be a non-negative integer or None',
+ 'yaml.dump_width_invalid': 'YAML output width must be a positive integer',
  'knowledge.records_must_be_list': '{message}, records must be a list',
  'knowledge.serialized_store_exceeds_document_limit': 'serialized knowledge store is {size} bytes. '
                                                       'Maximum is {limit} bytes',
@@ -492,6 +496,8 @@ ERROR_MESSAGES = {
  'state.phase_new_not_pending': 'new phase {phase_id} must start as pending',
  'state.control_flag_must_be_bool': 'exit_ready and deadlock must be literal YAML booleans (true '
                                     'or false), not quoted or numeric values',
+ 'state.task_immutable': 'state.task is the original task contract and cannot be changed during an active run',
+ 'state.score_requirements_must_match_preflight_acceptance': 'the current score requirement keys must exactly match every accepted schema-v3 preflight acceptance criterion; add no substitutes and omit none',
  'state.quality_review_items_invalid': 'quality review items must be non-empty strings no longer '
                                        'than 320 characters',
  'state.quality_review_items_duplicate': 'quality review lists must not contain duplicate items',
@@ -517,7 +523,7 @@ ERROR_MESSAGES = {
  'state.quality_review_basis_round_mismatch': 'quality review basis_round must be the most recent '
                                               'earlier passing score ({expected})',
  'state.quality_review_requirement_evidence_invalid': 'requirement_evidence must map each '
-                                                      'criterion to one or more unique non-empty '
+                                                      'criterion (up to 500 characters) to one or more unique non-empty '
                                                       'evidence references (host tool-use IDs, or '
                                                       'final_response for answer-only output)',
  'state.quality_review_requirement_evidence_score_missing': 'quality review has no current scored '
@@ -535,10 +541,7 @@ ERROR_MESSAGES = {
                                                                         'reference the verified '
                                                                         'read-back ID for every '
                                                                         'required deliverable',
- 'state.quality_review_code_requires_verified_shell_evidence': 'source, patch and build acceptance '
-                                                               'require a referenced shell '
-                                                               'execution receipt with exit code 0 '
-                                                               'and a matching command hash',
+ 'state.quality_review_requires_each_declared_verification_command': 'quality review must cite a successful exact command receipt for every required deliverable',
  'state.phase_split_conflict': 'a run must use either the root protocol.split queue or '
                                'state.phases, not both. Clear protocol.split before switching to '
                                'sequential phases',
@@ -1697,6 +1700,11 @@ ERROR_MESSAGES = {
                                                                          'artifact or mixed)',
  'state.validation.deliverable_ids_must_be_unique': 'deliverable IDs must be unique',
  'state.validation.deliverable_paths_must_be_unique': 'deliverable paths must be unique',
+ 'state.validation.verification_command_must_be_nonblank_when_provided': 'verification_command must '
+                                                                         'contain a nonblank command '
+                                                                         'when provided',
+ 'state.validation.required_deliverable_verification_command_missing': 'every required deliverable must declare its exact verification_command before preflight is ready',
+ 'state.validation.required_deliverable_verification_receipt_missing': 'verified required deliverable has no successful host receipt for its exact declared verification_command',
  'state.validation.parent_contract_digest_must_be_lowercase_sha256': 'parent contract digest must '
                                                                      'be lowercase SHA-256',
  'state.validation.ready_deliverables_cannot_be_removed': 'ready deliverables cannot be removed',
@@ -2054,7 +2062,7 @@ RUNTIME_NOTICES = {
     'team.more_lines': '... {count} more lines',
     'split.plan_held': '[split plan held] schema v3 parent preflight must be ready before workers can be assigned.',
     'preflight.exit_held': 'PREFLIGHT_GATE=implementation/exit held until a valid task preflight reaches stage=ready.',
-    'quality_review.required': 'QUALITY_SWEEP_REQUIRED=acceptance currently passes, but this fresh task still needs an evidence-backed quality review for the current passing score. Inspect the actual deliverable and relevant quality dimensions, implement and verify a material in-scope improvement before recording `improved`, otherwise record `no_material_gap` only when none remains. Keep the final artifact review write-free and inspect the exact final artifact. For every required source/patch/build deliverable, execute a relevant shell verification in the final review cycle. File_read alone is insufficient. For other deliverables, use a fresh read or executable check. Do not discuss or optimize for round counters.',
+    'quality_review.required': 'QUALITY_SWEEP_REQUIRED=acceptance currently passes, but this fresh task still needs an evidence-backed quality review for the current passing score. Inspect the actual deliverable and relevant quality dimensions, implement and verify a material in-scope improvement before recording `improved`, otherwise record `no_material_gap` only when none remains. Keep the final artifact review write-free and inspect the exact final artifact. For every required deliverable, regardless of kind or path, execute its exact declared shell verification in the final review cycle. File_read alone is insufficient. For non-required deliverables, use a fresh read or executable check when relevant. Do not discuss or optimize for round counters.',
     'tool.host_capability_unavailable': 'HOST_CAPABILITY_GATE=the requested optional tool is not declared by this editor integration.',
     'tool.resource_install_waits_for_ready_preflight': 'RESOURCE_GATE=asset downloads and integration installs are withheld until a schema v3 preflight is ready.',
     'tool.resource_request_not_approved': 'RESOURCE_GATE=download/install must exactly match an approved resource in schema v3 state.preflight.',

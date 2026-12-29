@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from hashlib import blake2b
 from typing import Any, Iterable, Iterator, Sequence, overload
 
-from . import errors, prompts
+from . import errors
 
 
 BASE_DIGIT = 9

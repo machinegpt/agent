@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Optional, Union
 
-from . import errors, prompts
+from . import errors
 
 PathLike = Union[str, os.PathLike[str]]
 

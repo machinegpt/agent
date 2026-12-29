@@ -30,13 +30,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import errors
 from . import config, mail, prompts, split
 from .fileops import read_bytes
 from .pathutil import is_link_or_reparse_point, relative_posix
+from .yamlutil import dump_yaml_document
 from .config import (
     SWARM_CONTEXT_CHARS, TEAM_STALLED_MIN_AGE_S, TEAM_MAX_OUT_CHARS as MAX_OUT,
     TEAM_MAX_FULL_CHARS as MAX_FULL, TEAM_DIFF_LINES as DIFF_LINES,
@@ -1158,7 +1158,7 @@ def peek_main(argv: Sequence[str], agent_dir: Path) -> int:
                     if row["safe_to_resume"]:
                         print(row["resume"])
             elif args.yaml:
-                print(yaml.safe_dump({"host_pending": len(rows), "rows": rows}, allow_unicode=True, sort_keys=False), end="")
+                print(dump_yaml_document({"host_pending": len(rows), "rows": rows}), end="")
             else:
                 print(stalled(office, min_age_s=args.min_age))
         elif args.peek in (None, "*", ""):

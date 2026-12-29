@@ -17,7 +17,7 @@ import copyimport logging
 import math
 import osimport timefrom datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from . import errors, learning, prompts
+from . import errors, learning
 from .config import (
     SCOPED_LESSONS_ENABLED as SCOPED_ENABLED, SIGNAL_TTL_S,
     CORE_PROMOTION_SOURCES as PROMOTION_SOURCES, LESSON_ARCHIVE_AFTER_S as ARCHIVE_AFTER_S,

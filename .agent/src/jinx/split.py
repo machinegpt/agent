@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import yaml
 
-from .yamlutil import load_yaml_document
+from .yamlutil import canonical_yaml_bytes, load_yaml_document
 from .pathutil import is_link_or_reparse_point
 
 from . import errors, mail, prompts
@@ -42,13 +42,10 @@ from .config import (
     SPLIT_MAX_MODEL_HINT_CHARS,
     SPLIT_MAX_REPORT_FILES,
     SPLIT_DEPENDENCY_RESULTS_LIMIT,
-    SPLIT_DEPENDENCY_RESULT_CHARS,
     SPLIT_REPORT_SUMMARY_CHARS,
     SPLIT_REPORT_ITEM_CHARS,
     SPLIT_REPORT_BRANCH_CHARS,
     SPLIT_REPORT_EVIDENCE_PER_CRITERION,
-    SPLIT_STATUS_DETAIL_CHARS,
-    SPLIT_REVIEW_REASON_CHARS,
     SPLIT_PLAN_WARNING_TASK_COUNT,
     SPLIT_PLAN_WARNING_DEPENDENCY_COUNT,
     SPLIT_PLAN_DIAGNOSTICS_LIMIT,
@@ -1293,7 +1290,7 @@ def _preflight_contract(
         raise SplitError(errors.ERROR_MESSAGES['split.validation.cannot_publish_swarm_plan_parent_contract_contains_non_executed_evidence'])
     capabilities = list(host_capabilities) if isinstance(host_capabilities, list) else []
     canonical = {"preflight": dict(preflight), "evidence": evidence, "host_capabilities": capabilities}
-    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = canonical_yaml_bytes(canonical)
     return {**canonical, "digest": hashlib.sha256(encoded).hexdigest()}
 
 
@@ -1310,9 +1307,12 @@ def _validate_preflight_contract(value: Any) -> Dict[str, Any]:
     if preflight.get("schema_version") != 3 or preflight.get("stage") != "ready":
         raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_must_be_an_accepted_schema_v3_ready_report'])
     canonical = {"preflight": preflight, "evidence": evidence, "host_capabilities": list(value["host_capabilities"])}
-    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(encoded).hexdigest()
-    if value.get("digest") != digest:
+    digest = hashlib.sha256(canonical_yaml_bytes(canonical)).hexdigest()
+    # Older durable queues used canonical JSON for this digest. Accept that
+    # read-only form while all newly published contracts use canonical YAML.
+    legacy_encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    legacy_digest = hashlib.sha256(legacy_encoded).hexdigest()
+    if value.get("digest") not in (digest, legacy_digest):
         raise SplitError(errors.ERROR_MESSAGES['split.validation.parent_preflight_contract_digest_mismatch'])
     expected_ids = set()
     for finding in preflight.get("repository_findings") or []:
@@ -1822,7 +1822,6 @@ def claim_next(office: mail.Office, parent_sid: str, worker: mail.Session) -> Op
         # worker that has moved to another room still owns its task and continues
         # to consume a team slot until it closes or its heartbeat lease expires.
         _recover_lost_workers(office, state)
-        running = [item for item in tasks.values() if item.get("status") == "running"]
         # The host handoff already caps native worker starts at verified host
         # capacity. This bounds claims by the number of actual assignment nodes
         # in the durable plan. It is not a configured headcount limit.

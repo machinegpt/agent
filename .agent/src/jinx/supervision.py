@@ -35,7 +35,7 @@ from .config import (
 from .fileops import read_bytes
 from .locking import process_lock
 from .pathutil import is_link_or_reparse_point
-from .yamlutil import load_yaml_document
+from .yamlutil import dump_yaml_document, load_yaml_document
 
 logger = logging.getLogger("jinx.supervision")
 _MAX_CONTROL_BYTES = 64 * 1024
@@ -1045,7 +1045,6 @@ def watchdog_tick(office: mail.Office, parent_sid: str, actor_sid: str) -> List[
             except (OSError, ValueError, mail.MailError, split.SplitError):
                 return []
         plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
-        task_specs = {str(x.get("id")): x for x in plan.get("tasks", []) if isinstance(x, dict)}
         tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
         now = time.time()
         coordinator_report = inspect_assignment(
@@ -1387,7 +1386,7 @@ def consume_notice(office: mail.Office, sid: str) -> str:
 
 def _print_command_result(result: Any) -> None:
     """Print machine-readable supervisor results using JINX block-style YAML."""
-    print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False, default_flow_style=False), end="")
+    print(dump_yaml_document(result), end="")
 
 
 def command_main(office: mail.Office, parent_sid: str, worker_sid: Optional[str], action: str,
