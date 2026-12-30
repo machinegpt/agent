@@ -40,7 +40,6 @@ from .yamlutil import canonical_yaml_bytes, dump_yaml_document, load_yaml_docume
 
 logger = logging.getLogger("jinx.recovery")
 
-MAX_RECOVERY_FILE_BYTES = 16 * 1024 * 1024
 MAX_JOURNAL_BYTES = 128 * 1024 * 1024
 MAX_JOURNAL_EVENTS = 250_000
 
@@ -216,10 +215,7 @@ class RecoveryStore:
         return self.objects / digest[:2] / f"{digest}.blob"
 
     def _store_object(self, data: bytes) -> str:
-        if len(data) > MAX_RECOVERY_FILE_BYTES:
-            raise RecoveryError(
-                errors.ERROR_MESSAGES['recovery.validation.artifact_exceeds_the_value_byte_recovery_limit_refusing_an_uncheckpointed_write'].format(MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
-            )
+        """Persist an immutable recovery blob without an arbitrary file-size cap."""
         digest = _sha256(data)
         path = self._object_path(digest)
         if is_link_or_reparse_point(path):
@@ -227,7 +223,7 @@ class RecoveryStore:
         if path.exists():
             if not path.is_file():
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_object_path_is_not_a_regular_file_value'].format(path=path))
-            existing = read_bytes(path, MAX_RECOVERY_FILE_BYTES)
+            existing = read_bytes(path)
             if _sha256(existing) != digest:
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_object_hash_mismatch_value'].format(path=path))
             return digest
@@ -412,10 +408,6 @@ class RecoveryStore:
             if not isinstance(content, str):
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.file_write_value_has_no_complete_text_content'].format(call_id=call_id))
             content_bytes = content.encode("utf-8")
-            if len(content_bytes) > MAX_RECOVERY_FILE_BYTES:
-                raise RecoveryError(
-                    errors.ERROR_MESSAGES['recovery.validation.file_write_value_is_value_bytes_recovery_limit_is_value'].format(call_id=call_id, size=len(content_bytes), MAX_RECOVERY_FILE_BYTES=MAX_RECOVERY_FILE_BYTES)
-                )
             path_label, safe_target = _normalize_path(str(raw_path or ""), self.root)
             content_digest = _sha256(content_bytes)
 
@@ -440,7 +432,7 @@ class RecoveryStore:
             if safe_target is not None and safe_target.exists():
                 if is_link_or_reparse_point(safe_target) or not safe_target.is_file():
                     raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.refusing_to_overwrite_non_regular_artifact_target_value'].format(safe_target=safe_target))
-                previous_bytes = read_bytes(safe_target, MAX_RECOVERY_FILE_BYTES)
+                previous_bytes = read_bytes(safe_target)
                 previous_digest = _sha256(previous_bytes)
                 previous_blob = self._store_object(previous_bytes)
             self._store_object(content_bytes)
@@ -515,7 +507,7 @@ class RecoveryStore:
                     try:
                         if (safe_target.exists() and safe_target.is_file()
                                 and not is_link_or_reparse_point(safe_target)):
-                            actual_bytes = read_bytes(safe_target, MAX_RECOVERY_FILE_BYTES)
+                            actual_bytes = read_bytes(safe_target)
                             disk_matches = (
                                 len(actual_bytes) == target.get("byte_length")
                                 and _sha256(actual_bytes) == target.get("content_sha256")
@@ -555,7 +547,7 @@ class RecoveryStore:
                 except RecoveryError:
                     continue
                 content_bytes = content.encode("utf-8")
-                if returned_label != requested_label or len(content_bytes) > MAX_RECOVERY_FILE_BYTES:
+                if returned_label != requested_label:
                     continue
                 digest = _sha256(content_bytes)
                 pending = [item for item in self.records(session_id)
@@ -622,7 +614,7 @@ class RecoveryStore:
             if (target is None or requested_label != returned_label
                     or is_link_or_reparse_point(target) or not target.is_file()):
                 return False
-            actual_bytes = read_bytes(target, MAX_RECOVERY_FILE_BYTES)
+            actual_bytes = read_bytes(target)
             actual_text = actual_bytes.decode("utf-8")
         except (OSError, UnicodeError, ValueError, RecoveryError):
             return False
@@ -657,7 +649,7 @@ class RecoveryStore:
                 try:
                     _label, prepared_target = _normalize_path(str(record.get("target_path") or ""), self.root)
                     if prepared_target is not None and prepared_target.is_file() and not is_link_or_reparse_point(prepared_target):
-                        observed = read_bytes(prepared_target, MAX_RECOVERY_FILE_BYTES)
+                        observed = read_bytes(prepared_target)
                         observed_hash = _sha256(observed)
                         if observed_hash == record.get("content_sha256"):
                             blob_hash = self._store_object(observed)
@@ -685,7 +677,7 @@ class RecoveryStore:
                 if target.exists():
                     if is_link_or_reparse_point(target) or not target.is_file():
                         continue
-                    current = read_bytes(target, MAX_RECOVERY_FILE_BYTES)
+                    current = read_bytes(target)
                     current_hash = _sha256(current)
                     if current_hash == expected_hash:
                         # The destination survived exactly. No rewrite is needed.
@@ -694,7 +686,7 @@ class RecoveryStore:
                         self._append("conflict", {**record, "conflict_reason": "destination changed after the confirmed write"})
                         continue
                 blob_hash = str(record.get("snapshot_sha256") or expected_hash)
-                blob = read_bytes(self._object_path(blob_hash), MAX_RECOVERY_FILE_BYTES)
+                blob = read_bytes(self._object_path(blob_hash))
                 if _sha256(blob) != expected_hash:
                     raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.recovery_snapshot_digest_does_not_match_the_intended_artifact'])
                 _atomic_bytes(target, blob)
@@ -721,11 +713,11 @@ class RecoveryStore:
         if target.exists():
             if is_link_or_reparse_point(target) or not target.is_file():
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.refusing_to_replace_a_link_or_non_regular_file'])
-            current_hash = _sha256(read_bytes(target, MAX_RECOVERY_FILE_BYTES))
+            current_hash = _sha256(read_bytes(target))
             if current_hash not in (record.get("content_sha256"), record.get("previous_sha256")):
                 raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.destination_contains_different_data_refusing_to_overwrite_it'])
         digest = str(record.get("snapshot_sha256") or record.get("content_sha256") or "")
-        content = read_bytes(self._object_path(digest), MAX_RECOVERY_FILE_BYTES)
+        content = read_bytes(self._object_path(digest))
         if _sha256(content) != record.get("content_sha256"):
             raise RecoveryError(errors.ERROR_MESSAGES['recovery.validation.stored_recovery_snapshot_failed_sha256_verification'])
         _atomic_bytes(target, content)

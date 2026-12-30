@@ -12,26 +12,22 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional
 
 import yaml
 
-MAX_FILE_READ_BYTES = 4 * 1024 * 1024
-MAX_RESULT_CHARS = 200_000
 DEFAULT_TIMEOUT_SECONDS = 300
 
 
-def _document(path: Path, read_bytes: Any, load_yaml_document: Any, limit: int) -> Any:
+def _document(
+    path: Path, read_bytes: Any, load_yaml_document: Any, limit: Optional[int]
+) -> Any:
+    """Load one IPC document, with ``None`` reserved for tool payload batches.
+
+    A request may contain the complete contents of a large file_write call, so
+    it must not inherit the smaller metadata-document byte limit.
+    """
     return load_yaml_document(read_bytes(path, limit), allow_flow=True, max_bytes=limit)
-
-
-def _clip(text: str) -> Tuple[str, bool]:
-    if len(text) <= MAX_RESULT_CHARS:
-        return text, False
-    marker = "\n[JINX drive truncated output]\n"
-    retained = MAX_RESULT_CHARS - len(marker)
-    left = retained // 2
-    return text[:left] + marker + text[-(retained - left) :], True
 
 
 def _blocked(call_id: str, reason: str) -> Dict[str, Any]:
@@ -128,18 +124,6 @@ def _execute_shell(script: str, shell: str, root: Path, timeout: int) -> Dict[st
             "executed": False,
             "error": f"the selected {shell} executable is unavailable",
         }
-    command = (
-        [executable, "-lc", script]
-        if shell == "bash"
-        else [
-            executable,
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ]
-    )
     temp_root = root / ".agent" / "tmp"
     from .pathutil import is_link_or_reparse_point
 
@@ -147,7 +131,28 @@ def _execute_shell(script: str, shell: str, root: Path, timeout: int) -> Dict[st
         return {"executed": False, "error": "the JINX temporary directory is unsafe"}
     temp_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="jinx-drive-", dir=temp_root) as temp_dir:
-        out_path, err_path = Path(temp_dir) / "stdout", Path(temp_dir) / "stderr"
+        temp_path = Path(temp_dir)
+        script_path = temp_path / ("command.sh" if shell == "bash" else "command.ps1")
+        # Passing the complete script as an argv element hits OS command-line
+        # limits on Windows and POSIX. A temporary script keeps argv short.
+        # The UTF-8 BOM keeps Windows PowerShell 5.1 from decoding non-ASCII
+        # source through the active ANSI code page.
+        script_path.write_text(
+            script, encoding="utf-8" if shell == "bash" else "utf-8-sig"
+        )
+        command = (
+            [executable, "-lc", 'source "$1"', "jinx-drive", str(script_path)]
+            if shell == "bash"
+            else [
+                executable,
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(script_path),
+            ]
+        )
+        out_path, err_path = temp_path / "stdout", temp_path / "stderr"
         with out_path.open("wb") as out_stream, err_path.open("wb") as err_stream:
             try:
                 process = subprocess.Popen(
@@ -171,19 +176,19 @@ def _execute_shell(script: str, shell: str, root: Path, timeout: int) -> Dict[st
                 timed_out = True
                 process.kill()
                 exit_code = process.wait()
-        stdout, out_cut = _clip(out_path.read_bytes().decode("utf-8", errors="replace"))
-        stderr, err_cut = _clip(err_path.read_bytes().decode("utf-8", errors="replace"))
-    combined, combined_cut = _clip("\n".join(part for part in (stdout, stderr) if part))
+        stdout = out_path.read_bytes().decode("utf-8", errors="replace")
+        stderr = err_path.read_bytes().decode("utf-8", errors="replace")
+    combined = "\n".join(part for part in (stdout, stderr) if part)
     return {
         "executed": True,
         "exit_code": exit_code,
         "timed_out": timed_out,
         "stdout": stdout,
         "stderr": stderr,
-        "stdout_truncated": out_cut,
-        "stderr_truncated": err_cut,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
         "content": combined,
-        "content_truncated": combined_cut,
+        "content_truncated": False,
     }
 
 
@@ -227,16 +232,12 @@ def _run_call(
         path = params["path"]
         try:
             target = Path(path) if Path(path).is_absolute() else root / path
-            raw = fileops.read_bytes(target, MAX_FILE_READ_BYTES)
+            raw = fileops.read_bytes(target)
             text = raw.decode("utf-8")
             lines = text.splitlines(keepends=True)
             start_line = params.get("start_line")
             start_line = 1 if start_line is None else start_line
             selected = "".join(lines[start_line - 1 : params.get("end_line")])
-            if len(selected) > MAX_RESULT_CHARS:
-                raise ValueError(
-                    "requested section exceeds the YAML result limit; use narrower line bounds"
-                )
         except (OSError, UnicodeError, ValueError) as exc:
             return {
                 "tool_use_id": call_id,
@@ -410,7 +411,7 @@ def drive_tool_calls(
                 request_path,
                 fileops.read_bytes,
                 load_yaml_document,
-                MAX_YAML_DOCUMENT_BYTES,
+                None,
             )
             run_state = _document(
                 run_state_path,
