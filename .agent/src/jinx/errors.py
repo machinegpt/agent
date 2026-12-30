@@ -578,16 +578,6 @@ ERROR_MESSAGES = {
                                                                                       'project '
                                                                                       'root',
  'recovery.validation.invalid_recovery_object_digest': 'invalid recovery object digest',
- 'recovery.validation.artifact_exceeds_the_value_byte_recovery_limit_refusing_an_uncheckpointed_write': 'artifact '
-                                                                                                        'exceeds '
-                                                                                                        'the '
-                                                                                                        '{MAX_RECOVERY_FILE_BYTES}-byte '
-                                                                                                        'recovery '
-                                                                                                        'limit. '
-                                                                                                        'Refusing '
-                                                                                                        'an '
-                                                                                                        'uncheckpointed '
-                                                                                                        'write',
  'recovery.validation.recovery_object_path_is_a_link_reparse_point_value': 'recovery object path '
                                                                            'is a link/reparse '
                                                                            'point: {path}',
@@ -658,11 +648,6 @@ ERROR_MESSAGES = {
                                                                   'tool-use ID',
  'recovery.validation.file_write_value_has_no_complete_text_content': 'file_write {call_id} has no '
                                                                       'complete text content',
- 'recovery.validation.file_write_value_is_value_bytes_recovery_limit_is_value': 'file_write '
-                                                                                '{call_id} is '
-                                                                                '{size} bytes, '
-                                                                                'recovery limit is '
-                                                                                '{MAX_RECOVERY_FILE_BYTES}',
  'recovery.validation.refusing_to_replace_a_link_or_non_regular_file': 'refusing to replace a link '
                                                                        'or non-regular file',
  'recovery.validation.destination_contains_different_data_refusing_to_overwrite_it': 'destination '
