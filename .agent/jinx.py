@@ -208,6 +208,11 @@ if platform.python_implementation() != "CPython" or sys.version_info < (3, 15):
     )
     sys.exit(1)
 
+if sys.argv[1:2] == ["host-adapter"]:
+    from jinx.cli import host_adapter_main
+
+    sys.exit(host_adapter_main(sys.argv[2:]))
+
 # Looking at the other sessions (--peek) does not need the runner. Collecting the rounds
 # into one .mbox (--export) reads the round files and writes nothing but its own output (.agent/export/).
 # Closing sessions (--close) touches only their own files and cards, never JINX's source, so it needs neither.

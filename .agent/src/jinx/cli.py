@@ -11,13 +11,15 @@ these factories, preventing editor/CLI entry points from drifting apart.
 
 import argparse
 import contextlib
+import json
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from . import errors
-from . import export, mail, prompts, runner, scope, sessions, team, wait
+from . import export, hostdrive, mail, prompts, runner, scope, sessions, team, wait
 from .state import AGENT_DIR
 from .config import (
     AWAIT_TIMEOUT_S, AWAIT_POLL_S,
@@ -250,6 +252,67 @@ def parse_install_args(
         parser.print_help()
         return None
     return args
+
+
+def build_host_adapter_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="jinx host-adapter")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("request", "response", "drive"):
+        command_parser = commands.add_parser(command)
+        command_parser.add_argument("--project", default=".")
+        command_parser.add_argument("--session", required=True)
+        command_parser.add_argument("--ipc-dir")
+        if command == "drive":
+            command_parser.add_argument(
+                "--shell", required=True, choices=("bash", "powershell")
+            )
+            command_parser.add_argument(
+                "--timeout", type=int, default=hostdrive.DEFAULT_TIMEOUT_SECONDS
+            )
+    return parser
+
+
+def host_adapter_main(argv: Sequence[str]) -> int:
+    """Parse host-adapter commands and delegate validated work to hostdrive."""
+    args = build_host_adapter_parser().parse_args(list(argv))
+    if args.ipc_dir:
+        os.environ["JINX_IPC_DIR"] = args.ipc_dir
+    project = Path(args.project)
+    if args.command == "request":
+        return hostdrive.read_pending_request(project, args.session)
+    if args.command == "drive":
+        return hostdrive.drive_tool_calls(
+            project,
+            args.session,
+            args.shell,
+            timeout_seconds=args.timeout,
+        )
+
+    from .config import CONFIG_VALUES
+
+    max_document_bytes = CONFIG_VALUES["MAX_YAML_DOCUMENT_BYTES"]
+    raw_response = sys.stdin.buffer.read(max_document_bytes + 1)
+    if len(raw_response) > max_document_bytes:
+        print(json.dumps(
+            {
+                "status": "blocked",
+                "error": "model response exceeds the document size limit",
+            },
+            ensure_ascii=False,
+        ))
+        return 2
+    try:
+        response_data = json.loads(raw_response.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(json.dumps(
+            {
+                "status": "blocked",
+                "error": f"model response is not valid UTF-8 JSON: {exc}",
+            },
+            ensure_ascii=False,
+        ))
+        return 2
+    return hostdrive.submit_model_response(project, args.session, response_data)
 
 
 def main() -> None:

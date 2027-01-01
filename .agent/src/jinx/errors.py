@@ -2051,6 +2051,7 @@ RUNTIME_NOTICES = {
     'tool.host_capability_unavailable': 'HOST_CAPABILITY_GATE=the requested optional tool is not declared by this editor integration.',
     'tool.resource_install_waits_for_ready_preflight': 'RESOURCE_GATE=asset downloads and integration installs are withheld until a schema v3 preflight is ready.',
     'tool.resource_request_not_approved': 'RESOURCE_GATE=download/install must exactly match an approved resource in schema v3 state.preflight.',
+    'tool.host_result_missing': 'The editor {reason}; this call is unverified and its execution outcome is unknown. Do not repeat a potentially side-effecting call blindly. Read back affected state when safe, continue independent work on the original user task, and return to this verification when safe.',
     'recovery.automatically_restored_count': 'JINX_RECOVERY_RESTORED: automatically restored {count} confirmed artifact(s). Read back their exact paths before claiming delivery.',
     'recovery.integrity_blocked_notice': 'JINX_RECOVERY_BLOCKED: the recovery journal failed integrity validation. Do not write or claim completion. {error}',
     'recovery.startup_head': 'JINX_RECOVERY_NOTICE: the recovery vault contains artifacts from interrupted or unverified work.',

@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: LicenseRef-JINX-EULA
 # See LICENSE.md at the repository root. Installed projects receive the license files in .agent/.
 
-"""Drive one exact pending JINX tool batch through the portable YAML CLI."""
+"""Bridge pending model requests and drive validated JINX tool batches."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import yaml
 
@@ -28,6 +29,151 @@ def _document(
     it must not inherit the smaller metadata-document byte limit.
     """
     return load_yaml_document(read_bytes(path, limit), allow_flow=True, max_bytes=limit)
+
+
+def _session_context(project: Path, session_id: str) -> Tuple[Path, Path, Path, Path, Path]:
+    root = project.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("project root does not exist")
+    ipc_candidate = Path(
+        os.environ.get("JINX_IPC_DIR") or root / ".agent" / "ipc"
+    ).expanduser()
+    if not ipc_candidate.is_absolute():
+        ipc_candidate = root / ipc_candidate
+    from . import mail
+    from .pathutil import is_link_or_reparse_point
+
+    if is_link_or_reparse_point(root / ".agent") or is_link_or_reparse_point(
+        ipc_candidate
+    ):
+        raise ValueError("project or IPC path is a link or reparse point")
+    ipc_root = ipc_candidate.resolve()
+    sessions_dir = ipc_root / "sessions"
+    session_dir = sessions_dir / session_id
+    try:
+        lock_path = mail.session_step_lock_path(sessions_dir, session_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+    for path in (ipc_root, sessions_dir, session_dir, lock_path):
+        if is_link_or_reparse_point(path):
+            raise ValueError(f"unsafe session path: {path}")
+    if not session_dir.is_dir():
+        raise ValueError("session directory does not exist")
+
+    os.environ["JINX_PROJECT_ROOT"] = str(root)
+    os.environ["JINX_IPC_DIR"] = str(ipc_root)
+    os.environ["JINX_PATH"] = str(session_dir / "JINX.yaml")
+    return root, ipc_root, sessions_dir, session_dir, lock_path
+
+
+def _load_pending_llm_request(session_dir: Path) -> Dict[str, Any]:
+    from . import fileops, sessions
+    from .config import CONFIG_VALUES
+    from .pathutil import is_link_or_reparse_point
+    from .yamlutil import load_yaml_document
+
+    max_document_bytes = CONFIG_VALUES["MAX_YAML_DOCUMENT_BYTES"]
+    request_path = session_dir / sessions.REQUEST_NAME
+    response_path = session_dir / sessions.RESPONSE_NAME
+    run_state_path = session_dir / sessions.RUN_STATE_NAME
+    manifest_path = session_dir / sessions.MANIFEST_NAME
+    if any(
+        is_link_or_reparse_point(path)
+        for path in (request_path, response_path, run_state_path, manifest_path)
+    ):
+        raise ValueError("session control file is a link or reparse point")
+    if response_path.exists():
+        raise ValueError("a response already exists; refusing to replay the request")
+    request = _document(request_path, fileops.read_bytes, load_yaml_document, None)
+    run_state = _document(
+        run_state_path,
+        fileops.read_bytes,
+        load_yaml_document,
+        max_document_bytes,
+    )
+    if not isinstance(request, dict) or not isinstance(run_state, dict):
+        raise ValueError("request and run state must be YAML mappings")
+    if (
+        request.get("type") != "llm_generate"
+        or run_state.get("waiting_for") != "llm_generate"
+        or not isinstance(request.get("system"), str)
+        or not isinstance(request.get("messages"), list)
+        or not isinstance(request.get("tools"), list)
+    ):
+        raise ValueError("request is stale or is not a pending llm_generate request")
+    return request
+
+
+def _adapter_status(status: str, **details: Any) -> None:
+    print(json.dumps({"status": status, **details}, ensure_ascii=False))
+
+
+def read_pending_request(project: Path, session_id: str) -> int:
+    """Print the exact active model request without modifying session state."""
+    from .locking import process_lock
+
+    try:
+        _, _, _, session_dir, lock_path = _session_context(project, session_id)
+    except (OSError, TypeError, ValueError) as exc:
+        _adapter_status("blocked", error=str(exc))
+        return 2
+
+    with process_lock(lock_path, timeout=0) as acquired:
+        if not acquired:
+            _adapter_status("blocked", error="session is active in another process")
+            return 2
+        try:
+            request = _load_pending_llm_request(session_dir)
+            _adapter_status("pending", request=request)
+        except (OSError, UnicodeError, TypeError, ValueError, yaml.YAMLError) as exc:
+            _adapter_status("blocked", error=f"could not load current JINX request: {exc}")
+            return 2
+    return 0
+
+
+def submit_model_response(
+    project: Path, session_id: str, response_data: Any
+) -> int:
+    """Write only a model's content for the exact active llm_generate request."""
+    from . import fileops
+    from .locking import process_lock
+    from . import sessions
+    from .yamlutil import dump_yaml_document
+
+    if (
+        not isinstance(response_data, dict)
+        or set(response_data) != {"content"}
+        or not isinstance(response_data["content"], (str, list))
+    ):
+        _adapter_status(
+            "blocked",
+            error="model response must contain only string or list content",
+        )
+        return 2
+    try:
+        root, _, _, session_dir, lock_path = _session_context(project, session_id)
+    except (OSError, TypeError, ValueError) as exc:
+        _adapter_status("blocked", error=str(exc))
+        return 2
+
+    response_path = session_dir / sessions.RESPONSE_NAME
+    with process_lock(lock_path, timeout=0) as acquired:
+        if not acquired:
+            _adapter_status("blocked", error="session is active in another process")
+            return 2
+        try:
+            _load_pending_llm_request(session_dir)
+            response_bytes = dump_yaml_document(
+                {"content": response_data["content"]}, include_index=False
+            ).encode("utf-8")
+            fileops.durable_atomic_write_bytes(response_path, response_bytes)
+            if fileops.read_bytes(response_path, len(response_bytes) + 1) != response_bytes:
+                raise OSError("response byte read-back failed")
+        except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
+            _adapter_status("blocked", error=f"could not submit JINX response: {exc}")
+            return 1
+    _adapter_status("submitted", project=str(root), session=session_id)
+    return 0
 
 
 def _blocked(call_id: str, reason: str) -> Dict[str, Any]:
@@ -301,44 +447,18 @@ def drive_tool_calls(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> int:
     """Execute the exact active session batch and atomically write its YAML response."""
-    root = project.expanduser().resolve()
+    from .yamlutil import dump_yaml_document
+
     if (
-        not root.is_dir()
-        or shell not in ("bash", "powershell")
+        shell not in ("bash", "powershell")
         or type(timeout_seconds) is not int
         or not 1 <= timeout_seconds <= 86_400
     ):
         print("status: blocked\nerror: invalid project, shell or timeout")
         return 2
-    os.environ["JINX_PROJECT_ROOT"] = str(root)
-    ipc_candidate = Path(
-        os.environ.get("JINX_IPC_DIR") or root / ".agent" / "ipc"
-    ).expanduser()
-    if not ipc_candidate.is_absolute():
-        ipc_candidate = root / ipc_candidate
-    from .pathutil import is_link_or_reparse_point
-
-    if is_link_or_reparse_point(root / ".agent") or is_link_or_reparse_point(
-        ipc_candidate
-    ):
-        print("status: blocked")
-        return 2
-    ipc_root = ipc_candidate.resolve()
-    os.environ["JINX_IPC_DIR"] = str(ipc_root)
-    os.environ["JINX_PATH"] = str(ipc_root / "sessions" / session_id / "JINX.yaml")
-    from . import fileops, mail, recovery, runner, sessions
-    from .config import MAX_YAML_DOCUMENT_BYTES
-    from .locking import process_lock
-    from .state import StateBlock
-    from .yamlutil import dump_yaml_document, load_yaml_document
-
-    sessions_dir, session_dir = (
-        ipc_root / "sessions",
-        ipc_root / "sessions" / session_id,
-    )
     try:
-        lock_path = mail.session_step_lock_path(sessions_dir, session_id)
-    except (TypeError, ValueError) as exc:
+        root, _, _, session_dir, lock_path = _session_context(project, session_id)
+    except (OSError, TypeError, ValueError) as exc:
         print(
             dump_yaml_document(
                 {"status": "blocked", "error": str(exc)}, include_index=False
@@ -346,25 +466,14 @@ def drive_tool_calls(
             end="",
         )
         return 2
-    for path in (ipc_root, sessions_dir, session_dir, lock_path):
-        if is_link_or_reparse_point(path):
-            print(
-                dump_yaml_document(
-                    {"status": "blocked", "error": f"unsafe session path: {path}"},
-                    include_index=False,
-                ),
-                end="",
-            )
-            return 2
-    if not session_dir.is_dir():
-        print(
-            dump_yaml_document(
-                {"status": "blocked", "error": "session directory does not exist"},
-                include_index=False,
-            ),
-            end="",
-        )
-        return 2
+
+    from . import fileops, recovery, runner, sessions
+    from .config import CONFIG_VALUES
+    from .locking import process_lock
+    from .pathutil import is_link_or_reparse_point
+    from .state import StateBlock
+    from .yamlutil import dump_yaml_document, load_yaml_document
+    max_document_bytes = CONFIG_VALUES["MAX_YAML_DOCUMENT_BYTES"]
 
     with process_lock(lock_path, timeout=0) as acquired:
         if not acquired:
@@ -417,13 +526,13 @@ def drive_tool_calls(
                 run_state_path,
                 fileops.read_bytes,
                 load_yaml_document,
-                MAX_YAML_DOCUMENT_BYTES,
+                max_document_bytes,
             )
             manifest = _document(
                 manifest_path,
                 fileops.read_bytes,
                 load_yaml_document,
-                MAX_YAML_DOCUMENT_BYTES,
+                max_document_bytes,
             )
         except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
             print(

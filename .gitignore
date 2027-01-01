@@ -53,6 +53,7 @@ Thumbs.db
 *.log
 /test/
 /tests/
+/checks/
 .agent/tests/
 
 # >>> JINX >>> (kept up to date by `jinx install`. Write your own lines outside these markers)

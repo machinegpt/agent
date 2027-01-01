@@ -557,6 +557,12 @@ The editor-facing `/jinx` skill is a launch adapter. The commands below are the 
 | `/jinx --wait` (`--await-reply` alias, optional filters: `--for MSGID`, `--from SID`, `--kind`) | Wait for matching session mail without a hand-written polling loop. `--kind` accepts `tell`, `ask`, `reply`, `patch`, `conflict`, `ack`, or `nack`, omitting it matches any kind. `--timeout 0` waits indefinitely, `--poll` / `--interval` controls polling. |
 | `jinx knowledge <subcommand>` | Query or update the shared project knowledge store, see §4b. |
 
+### Copilot CLI host-adapter bridge
+
+The project extension `.github/extensions/jinx-host-adapter/extension.mjs` exposes `jinx_host_adapter_read_request`, `jinx_host_adapter_submit_response`, and `jinx_host_adapter_drive_tools`. Use the project root and exact session ID from `[JINX_SESSION]`; pass the absolute shared IPC directory when the session uses one. The bridge reads only an active `llm_generate` request, writes only the model's `content`, and delegates `tool_calls` to the existing validated host driver. It uses the current Copilot CLI session rather than starting a nested model session. It does not attest team orchestration, model policy, or other trusted capabilities, so JINX remains in single-session fallback unless another verified adapter provides those claims. Extension activation or reload requires separate user approval.
+
+Copilot CLI extensions are experimental. Enable them with `--experimental` when launching Copilot CLI or `/experimental on` in an active session (see [the official extension tutorial](https://github.com/github/docs/blob/main/content/copilot/tutorials/create-an-extension.md)). This bridge has not been validated in a live Copilot CLI session in this repository, so compatibility beyond the documented SDK contract remains unverified.
+
 For `--wait`, `--ack` consumes the matched message and clears the corresponding await entry, `--no-ack` leaves it unread. `--remind` enables bounded reminders to live recipients. `--close-finished` may terminalize an await when its target session has ended, but a terminal no-reply is explicitly **not** approval. `--wait` is unavailable with `JINX_SESSIONS=0`.
 
 The explicit legacy shared-knowledge commands are separate from a normal run and persist to `.agent/knowledge/store.yaml` by default:

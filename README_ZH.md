@@ -533,6 +533,12 @@ evidence:                     # 仅包含模型自己对该轮所说的内容
 | `/jinx --wait`（别名 `--await-reply`，可选过滤项：`--for MSGID`、`--from SID`、`--kind`） | 等待符合条件的会话邮件，无需自行编写轮询循环。`--kind` 可选 `tell`、`ask`、`reply`、`patch`、`conflict`、`ack` 或 `nack`，省略时匹配所有类型。`--timeout 0` 表示无限等待，`--poll` / `--interval` 控制轮询间隔。必须启用会话。 |
 | ``jinx knowledge <subcommand>`` | 查询或更新共享项目知识库，参见 §4b。 |
 
+### Copilot CLI 宿主适配器桥接
+
+项目扩展 `.github/extensions/jinx-host-adapter/extension.mjs` 提供 `jinx_host_adapter_read_request`、`jinx_host_adapter_submit_response` 和 `jinx_host_adapter_drive_tools`。请使用 `[JINX_SESSION]` 中的项目根目录和准确会话 ID；会话使用共享 IPC 目录时，还要传入该目录的绝对路径。桥接只读取当前等待处理的 `llm_generate` 请求，只写入模型的 `content`，并将 `tool_calls` 交给现有的验证型宿主驱动。它使用当前 Copilot CLI 会话，不会启动嵌套模型会话。它不会证明团队编排、模型策略或其他可信能力，因此除非另有已验证适配器提供这些声明，JINX 将继续使用单会话回退模式。激活或重新加载扩展需要用户另行批准。
+
+Copilot CLI 扩展仍属实验性功能。启动 Copilot CLI 时使用 `--experimental`，或在当前会话中执行 `/experimental on`（参阅[官方扩展教程](https://github.com/github/docs/blob/main/content/copilot/tutorials/create-an-extension.md)）。本仓库尚未在实际 Copilot CLI 会话中验证该桥接，因此超出所述 SDK 契约的兼容性仍未得到验证。
+
 对于 `--wait`，`--ack` 会消费匹配的消息并清除相应的等待记录，`--no-ack` 会保留未读状态。`--remind` 会向仍存活的接收方发送次数受限的提醒。若目标会话已经结束，`--close-finished` 可以将等待终结化，但终结状态下的无回复**不代表批准**。当 `JINX_SESSIONS=0` 时，`--wait` 不可用。
 
 共享知识库命令独立于普通运行，默认持久化到 `.agent/knowledge/store.yaml`：
