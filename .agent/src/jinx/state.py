@@ -1074,7 +1074,7 @@ def _validate_preflight_progression(existing: Any, proposed: TaskPreflight) -> N
                     new_sources = {item["url"]: item for item in new[key]}
                     retained = all(new_sources.get(url) == item for url, item in old_sources.items())
                 else:
-                    retained = set(old[key]).issubset(set(new[key]))
+                    retained = all(item in new[key] for item in old[key])
                 if not retained:
                     raise ValueError(errors.ERROR_MESSAGES['state.validation.ready_preflight_evidence_is_append_only_existing_records_cannot_be_changed_or_removed'])
                 old.pop(key, None)

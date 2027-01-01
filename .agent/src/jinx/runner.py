@@ -2185,17 +2185,24 @@ def _close_round(
     applied = bool(outcome.get("applied"))
     if applied:
         _note_round_result(ledger, scores, rnd)
-    ledger["no_state_streak"] = 0 if applied else ledger.get("no_state_streak", 0) + 1
 
     after_signature = _progress_state_signature(jinx)
     state_improved = _objective_progressed(before_signature, after_signature)
     material_progress = bool(
         state_improved or int(ledger.get("last_round_material_mutations", 0) or 0) > 0
     )
+    # A rejected state block does not erase task progress already observed in
+    # this round. Recovery streaks must track stalled work, not state acceptance.
+    ledger["no_state_streak"] = (
+        0 if applied or material_progress else ledger.get("no_state_streak", 0) + 1
+    )
     ledger["last_round_material_progress"] = material_progress
     if material_progress:
         ledger["last_material_progress_round"] = rnd
-    if outcome.get("applied") and isinstance(update, dict) and "quality_review" in update:
+    state_update = update
+    if isinstance(update, dict) and isinstance(update.get("state"), dict):
+        state_update = update["state"]
+    if outcome.get("applied") and isinstance(state_update, dict) and "quality_review" in state_update:
         review = (jinx.get("state") or {}).get("quality_review") if isinstance(jinx.get("state"), dict) else None
         if isinstance(review, dict) and review.get("reviewed_round") == rnd:
             ledger["quality_review_file_write_count"] = int(ledger.get("file_write_count", 0) or 0)
@@ -2210,7 +2217,7 @@ def _close_round(
         ledger["dead_streak"] = 0
         dead = False
 
-    if state_improved:
+    if material_progress:
         ledger["same_state_streak"] = 0
         ledger["recoveries"] = 0
         ledger["recovery_mode"] = False
@@ -2511,7 +2518,7 @@ def _validate_tool_result_batch(
             diagnostics.append(f"{reason} for pending tool_use_id {call_id}")
             accepted.append({
                 "tool_use_id": call_id,
-                "content": f"JINX rejected this result: {reason}. No execution evidence was recorded.",
+                "content": errors.RUNTIME_NOTICES["tool.host_result_missing"].format(reason=reason),
                 "executed": False,
                 "blocked": True,
                 "synthetic": True,
@@ -2528,7 +2535,6 @@ def _validate_tool_result_batch(
         accepted.append(result)
 
     return accepted, diagnostics
-
 
 
 def _has_orphan_tool_result(msg: Dict[str, Any]) -> bool:
@@ -4319,6 +4325,7 @@ def _handle_tool_response(
         run_state["tool_execution_cache"] = _update_tool_execution_cache(
             run_state.get("tool_execution_cache"), results
         )
+        run_state["updated_at"] = time.time()
         try:
             Yaml.safe_atomic_write(RUN_STATE_PATH, _compact_run_state_for_storage(run_state))
         except JinxError as e:
